@@ -133,12 +133,13 @@ tara-broker get health https://minu.terviseportaal.ee/api/auth/current-user
 tara-broker get health https://minu.terviseportaal.ee/sso/token-info
 ```
 
-`/sso/token-info` answers `{"expiresAt":<unix>,"amr":"smartid"}`. Measured: a
-hard **~29 minutes** from login, no sliding window — after `expiresAt` the API
-answers 401/403 and the open SPA lands on `/viga?errorCode=SESSION_TIMEOUT`
-("Seanss aegus"). The TARA cookies on `govsso.ria.ee` live an hour, but they do
-not buy a silent re-login: a fresh token needs a new QR/PIN1. Read-only
-endpoints that matter:
+`/sso/token-info` answers `{"expiresAt":<unix>,"amr":"smartid"}`. Measured twice
+from clean logins: **28 min** and **15 min**, so the lifetime is not constant —
+read `expiresAt` before a batch, don't cache the session by wall clock. After
+`expiresAt` the API answers 401/403 and the open SPA lands on
+`/viga?errorCode=SESSION_TIMEOUT` ("Seanss aegus"). The TARA cookies on
+`govsso.ria.ee` live an hour, but they do not buy a silent re-login: a fresh
+token needs a new QR/PIN1. Read-only endpoints that matter:
 `/api/auth/current-user`, `/api/benefits/dental-benefit`,
 `/api/dashboard/blood-type`, `/api/appointments`, `/api/referrals`,
 `/api/prescriptions?startDate=…&endDate=…&requestTypes=SOLD,WRITTEN`,

@@ -5,6 +5,24 @@ the code against the live portals; nothing is copied from documentation.
 
 ---
 
+## 2026-12-13 13:58 — Second login (serve restart): token TTL was 15 min, not 29
+
+Restarted the `serve` unit (`systemd-run --user --unit=tara-serve`) so the page
+re-arms; the first QR it served completed at 13:58:56. `/sso/token-info` then
+reported `expiresAt 14:13:55`, i.e. **15:00 from the save**, against **28:02**
+for the 13:21 login. So the portal token lifetime is not a constant: both
+numbers came from a clean login with no activity in between.
+
+Practical rule: never cache the session by wall clock — read
+`/sso/token-info` (`expiresAt`) before a batch of calls, and expect the window
+to be anywhere in ~15–30 min.
+
+Note: `serve` stops at `authenticated` and keeps the same page forever. After a
+successful login it must be restarted to hand out a new QR (or be changed to
+re-arm itself).
+
+---
+
 ## 2026-12-13 — Session lifetime measured: 29 min, hard limit, no silent renewal
 
 Login at 13:21:39 → `/sso/token-info` said `expiresAt 13:49:41`. Checks after it:
