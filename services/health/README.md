@@ -42,12 +42,9 @@ Some parts of the portal are left out on purpose: bank accounts, consents and de
 
 ## State
 
-| | |
-| --- | --- |
-| Works today | in the current version of tara-broker, where the tools carry the prefix `health_` (`health_overview`, `health_appointments`, …) together with `health_refresh`, `health_representatives` and `health_switch`. The code is in `internal/health/` |
-| Being built | this directory: the same thing as a separate plugin behind the [plugin contract](../../docs/service-contract.md), with the tool names above. Plan: [E4](../../docs/plan/E4-health.md) |
+Being built, as a plugin behind the [plugin contract](../../docs/service-contract.md). Plan: [E4](../../docs/plan/E4-health.md).
 
-In the current version, call `health_refresh` before a batch of `health_*` tools — the portal's token is short-lived. One call can be made for another person with the `person` argument (switch, read, switch back). In the new plugin neither exists: the core refreshes by itself and decides the person.
+Everything in the table above was already read successfully by the earlier command-line version of tara-broker (last commit with its code: `52c62b3`, directory `mvp/internal/health/`). The facts below were measured with it.
 
 ## What is known about the portal (measured, not guessed)
 
@@ -63,7 +60,7 @@ tara-broker get health https://minu.terviseportaal.ee/sso/token-info
 `/sso/token-info` answers `{"expiresAt":<unix>,"amr":"smartid"}`. Measured twice
 from clean logins: **28 min** and **15 min**, so the lifetime is not constant.
 `GET /sso/refresh` (cookie only, no CSRF) re-issues the token for another
-**15 min**, also when called repeatedly — that is what `keepalive` does every
+**15 min**, also when called repeatedly — the earlier version did that every
 10 minutes. Without a refresh the token dies hard: the API answers 401/403 and
 the open SPA lands on `/viga?errorCode=SESSION_TIMEOUT` ("Seanss aegus").
 

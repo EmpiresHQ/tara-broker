@@ -26,7 +26,7 @@ flowchart LR
 
 ## 2. Packages and who imports whom
 
-An arrow means "imports" in non-test code. Nothing imports `mvp`. The router and the dashboard use the core only through the interface `tara.Broker`. Dashed boxes are imported by tests only.
+An arrow means "imports" in non-test code. The router and the dashboard use the core only through the interface `tara.Broker`. Dashed boxes are imported by tests only.
 
 ```mermaid
 flowchart TB
