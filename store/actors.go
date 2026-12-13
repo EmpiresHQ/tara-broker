@@ -1,0 +1,142 @@
+package store
+
+import (
+	"database/sql"
+	"fmt"
+)
+
+// ActorRow is one cached identity a principal may act as.
+type ActorRow struct {
+	ID, Name, Kind, Relation string
+	Switchable               string // "yes", "no", "unknown"
+	CheckedAt                int64
+}
+
+// ReplaceActors makes the cached list for (service, principalID) equal to rows,
+// except that an existing row's Switchable and CheckedAt are kept when the
+// incoming Switchable is "unknown".
+func (s *Store) ReplaceActors(service, principalID string, rows []ActorRow) error {
+	return s.write(func(tx *sql.Tx) error {
+		if err := validateActorRows(rows); err != nil {
+			return userError(err)
+		}
+		old, err := oldActorRows(tx, service, principalID)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(
+			`DELETE FROM actors WHERE service = ? AND principal_id = ?`, service, principalID); err != nil {
+			return err
+		}
+		for _, row := range rows {
+			if row.Switchable == "unknown" {
+				if prev, ok := old[row.ID]; ok {
+					row.Switchable = prev.Switchable
+					row.CheckedAt = prev.CheckedAt
+				}
+			}
+			if _, err := tx.Exec(
+				`INSERT INTO actors(service, principal_id, id, name, kind, relation, switchable, checked_at)
+				 VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+				service, principalID, row.ID, row.Name, row.Kind, row.Relation, row.Switchable, row.CheckedAt); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// validateActorRows rejects rows the schema would refuse. The whole list is
+// checked before anything is deleted, so a bad list leaves the cache unchanged.
+func validateActorRows(rows []ActorRow) error {
+	seen := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		switch row.Switchable {
+		case "yes", "no", "unknown":
+		default:
+			return fmt.Errorf("switchable value %q is not one of yes, no, unknown", row.Switchable)
+		}
+		if seen[row.ID] {
+			return fmt.Errorf("the replaced list contains a duplicate actor id")
+		}
+		seen[row.ID] = true
+	}
+	return nil
+}
+
+// ListActors returns the cached identities for (service, principalID), the
+// principal itself first and then by name.
+func (s *Store) ListActors(service, principalID string) ([]ActorRow, error) {
+	var rows []ActorRow
+	err := s.read(func(tx *sql.Tx) error {
+		var err error
+		rows, err = scanActorRows(tx,
+			`SELECT id, name, kind, relation, switchable, checked_at FROM actors
+			 WHERE service = ? AND principal_id = ?
+			 ORDER BY (relation = 'SELF') DESC, name`,
+			service, principalID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+// SetSwitchable records whether a principal may switch to one identity. A
+// value other than the three the schema allows is a caller error and never
+// reaches the database.
+func (s *Store) SetSwitchable(service, principalID, actorID, value string, at int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch value {
+	case "yes", "no", "unknown":
+	default:
+		return fmt.Errorf("switchable value %q is not one of yes, no, unknown", value)
+	}
+	return s.writeLocked(func(tx *sql.Tx) error {
+		res, err := tx.Exec(
+			`UPDATE actors SET switchable = ?, checked_at = ?
+			 WHERE service = ? AND principal_id = ? AND id = ?`,
+			value, at, service, principalID, actorID)
+		if err != nil {
+			return err
+		}
+		return requireOneRow(res)
+	})
+}
+
+// oldActorRows reads the current rows of a principal into a map by id.
+func oldActorRows(tx *sql.Tx, service, principalID string) (map[string]ActorRow, error) {
+	rows, err := scanActorRows(tx,
+		`SELECT id, name, kind, relation, switchable, checked_at FROM actors
+		 WHERE service = ? AND principal_id = ?`,
+		service, principalID)
+	if err != nil {
+		return nil, err
+	}
+	old := make(map[string]ActorRow, len(rows))
+	for _, row := range rows {
+		old[row.ID] = row
+	}
+	return old, nil
+}
+
+// scanActorRows runs query and scans its rows.
+func scanActorRows(tx *sql.Tx, query string, args ...any) ([]ActorRow, error) {
+	res, err := tx.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Close()
+
+	var rows []ActorRow
+	for res.Next() {
+		var row ActorRow
+		if err := res.Scan(&row.ID, &row.Name, &row.Kind, &row.Relation, &row.Switchable, &row.CheckedAt); err != nil {
+			return nil, err
+		}
+		rows = append(rows, row)
+	}
+	return rows, res.Err()
+}
