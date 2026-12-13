@@ -14,13 +14,29 @@ func (sess *session) setExpiry(exp, now time.Time) {
 	sess.nextRefreshAt = next
 }
 
-// next decides what the worker does now. It runs with s.mu held, so it must
-// not block: for actJob it takes the oldest job out of pending and makes it the
-// running one, which is also what keeps the queue bounded.
+// next decides what the worker does now, in the priority order of the plan. It
+// runs with s.mu held, so it must not block: for actJob it takes the oldest job
+// out of pending and makes it the running one, which is also what keeps the
+// queue bounded.
 func (c *Core) next(s *svc, now time.Time) (a action, j *job, wait time.Duration) {
 	if s.closing && s.running == nil {
 		s.failPending(Errf(CodeNotConnected, "shutting down"))
 		return actExit, nil, 0
+	}
+	if s.state == StateRecovering && s.needRecover && !now.Before(s.recoverRetryAt) {
+		return actRecover, nil, 0
+	}
+	if s.sess != nil && s.dirtyLocked() && !now.Before(s.persistRetryAt) {
+		return actPersist, nil, 0
+	}
+	if s.state == StateConnected && s.sess != nil &&
+		!now.Before(s.sess.nextRefreshAt) && !now.Before(s.refreshRetryAt) {
+		return actRefresh, nil, 0
+	}
+	if s.state == StateConnected && s.needDiscover {
+		// Discovery arrives in E3-T20. Until then the flag is cleared, so that
+		// the worker does not come back to it in a loop.
+		s.needDiscover = false
 	}
 	if s.state == StateConnected && len(s.pending) > 0 {
 		j = s.pending[0]
@@ -29,8 +45,48 @@ func (c *Core) next(s *svc, now time.Time) (a action, j *job, wait time.Duration
 		s.running = j
 		return actJob, j, 0
 	}
-	// wait == 0: wait until the worker is woken, with no timer at all.
-	return actWait, nil, 0
+	return actWait, nil, c.waitUntil(s, now)
+}
+
+// dirtyLocked reports whether what is in memory is not in the store yet. Call it
+// with s.mu held.
+func (s *svc) dirtyLocked() bool {
+	if s.sess != nil && s.sess.jar != nil && s.sess.jar.Dirty() {
+		return true
+	}
+	return s.expiryDirty || s.cookiesDirty || s.unsettledDirty
+}
+
+// waitUntil is how long an idle worker may wait: the earliest moment one of the
+// actions of next can become due. Zero means "until woken". Call it with s.mu
+// held, after next has decided that nothing is due now, so a positive wait is
+// never needed where a condition is already true: that would spin.
+func (c *Core) waitUntil(s *svc, now time.Time) time.Duration {
+	var wait time.Duration
+	consider := func(at time.Time) {
+		if !at.After(now) {
+			return
+		}
+		if d := at.Sub(now); wait == 0 || d < wait {
+			wait = d
+		}
+	}
+	if s.state == StateConnected && s.sess != nil {
+		// A refresh needs both the session's own moment and the retry gate, so
+		// the later of the two is when it can happen.
+		gate := s.sess.nextRefreshAt
+		if s.refreshRetryAt.After(gate) {
+			gate = s.refreshRetryAt
+		}
+		consider(gate)
+	}
+	if s.state == StateRecovering && s.needRecover {
+		consider(s.recoverRetryAt)
+	}
+	if s.sess != nil && s.dirtyLocked() {
+		consider(s.persistRetryAt)
+	}
+	return wait
 }
 
 // worker is one service's worker. Everything that touches the service's
@@ -48,10 +104,18 @@ func (c *Core) worker(s *svc) {
 		now := c.clock.Now()
 		s.mu.Lock()
 		a, j, wait := c.next(s, now)
+		// The work of the cases below is given the session and the generation it
+		// was decided for, taken in the same locked section as the decision: the
+		// worker never reads s.sess itself.
+		sess, gen := s.sess, s.gen
 		s.mu.Unlock()
 		switch a {
 		case actExit:
 			return
+		case actPersist:
+			c.persist(s, sess, gen)
+		case actRefresh:
+			c.refresh(s, sess, gen)
 		case actJob:
 			c.execute(s, j)
 			s.mu.Lock()
