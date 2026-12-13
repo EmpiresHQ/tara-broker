@@ -187,22 +187,6 @@ func (c *Core) adoptSession(service string, principal Actor, sess store.Session)
 	return nil
 }
 
-// Close stops admitting work and waits for the workers. This is the temporary
-// version of E3-T7; E3-T10 replaces it with the shutdown of contracts section 8.
-func (c *Core) Close() {
-	c.closeOnce.Do(func() {
-		for _, name := range c.order {
-			s := c.svcs[name]
-			s.mu.Lock()
-			s.closing = true
-			s.mu.Unlock()
-			s.signal()
-		}
-		c.cancelWork()
-		c.wg.Wait()
-	})
-}
-
 // Statuses returns one Status per service, in Options.Services order.
 func (c *Core) Statuses() []Status {
 	statuses := make([]Status, 0, len(c.order))
