@@ -104,7 +104,8 @@ Tools: `services`, `login`, `login_wait`, `session_status`, `http_get`, plus the
 Terviseportaal set: `health_refresh`, `health_whoami`, `health_overview`,
 `health_appointments`, `health_referrals`, `health_prescriptions`,
 `health_history`, `health_record`, `health_immunizations`, `health_work`,
-`health_dental`, `health_certificates`, `health_profile`. The `login` tool
+`health_dental`, `health_certificates`, `health_profile`,
+`health_representatives`, `health_switch`. The `login` tool
 returns the device link and verification code; show both to the human, then
 call `login_wait` to finish the flow and store the session. Call
 `health_refresh` before a batch of `health_*` tools — the token lives 15

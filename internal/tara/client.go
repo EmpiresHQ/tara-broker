@@ -176,7 +176,17 @@ func (c *Client) Probe(ctx context.Context, raw string) (int, []byte, string, er
 // ProbeH is Probe with extra request headers: the health portal rejects every
 // /api call that lacks x-upp-personal-code.
 func (c *Client) ProbeH(ctx context.Context, raw string, hdr map[string]string) (int, []byte, string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+	return c.Do(ctx, http.MethodGet, raw, hdr, nil)
+}
+
+// Do performs one request with the session cookies and returns the status,
+// body and final URL. extra headers win over the defaults.
+func (c *Client) Do(ctx context.Context, method, raw string, hdr map[string]string, payload []byte) (int, []byte, string, error) {
+	var body io.Reader
+	if payload != nil {
+		body = bytes.NewReader(payload)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, raw, body)
 	if err != nil {
 		return 0, nil, "", err
 	}
@@ -191,11 +201,11 @@ func (c *Client) ProbeH(ctx context.Context, raw string, hdr map[string]string) 
 		return 0, nil, "", err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	out, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return resp.StatusCode, nil, "", err
 	}
-	return resp.StatusCode, body, resp.Request.URL.String(), nil
+	return resp.StatusCode, out, resp.Request.URL.String(), nil
 }
 
 // GetJSON fetches a URL expecting JSON, with the headers TARA's AJAX

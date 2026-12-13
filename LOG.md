@@ -5,6 +5,39 @@ the code against the live portals; nothing is copied from documentation.
 
 ---
 
+## 2026-12-13 15:05 — Represented persons: PUT /api/auth/current-user switches the session
+
+The dashboard's "Rolli valik" picker is not a client-side view: it changes the
+subject **server-side for the whole session**. Captured by clicking it with real
+CDP mouse events — the switch fires `PUT /api/auth/current-user` right before a
+full page reload, which is why in-page recorders lost it and only network
+events showed the method.
+
+Request that works (and the only one):
+
+```
+PUT /api/auth/current-user
+Content-Type: application/vnd.health-portal.current-user.put-request+json;version=1.0;charset=utf-8
+
+{"id":{"root":"1.3.6.1.4.1.28284.6.2.2.1","extension":"62108250154"}}
+```
+
+- `application/json` → **415**; `{"personalCode":…}` / `"…"` / `{"idCode":…}` → **400**.
+- After 200 every `/api` call resolves to the child, including from other
+  processes using the same cookie jar (our CLI immediately saw EVA REVINA,
+  `representationTypes:["CHILD1"]`). Switching back = same PUT with the adult's
+  own isikukood.
+- The dashboard's switcher lists `GET /api/auth/representatives` — three children
+  here (EVA 62108250154, TEYA 62301220039, ANASTASIA 61107040145, all CHILD1).
+
+Implemented: `health.Client.Switch` (typed PUT via the new `tara.Client.Do`),
+MCP `health_representatives` and `health_switch`, unit test pinning the media
+type + body shape. Verified live: switch to TEYA → overview shows
+`benefitLevel: FREE_CHILD`, doctor D07367, insured until 2042-01-22; switch back
+→ ALEKSEI, 60 € balance.
+
+---
+
 ## 2026-12-13 14:50 — Full health-portal crawl; 13 `health_*` MCP tools
 
 Crawled the portal the same way as the header hunt: raw CDP, injected

@@ -28,6 +28,7 @@ const Base = "https://minu.terviseportaal.ee"
 // Prober is the subset of tara.Session the client needs.
 type Prober interface {
 	ProbeH(ctx context.Context, url string, hdr map[string]string) (int, []byte, string, error)
+	Do(ctx context.Context, method, url string, hdr map[string]string, body []byte) (int, []byte, string, error)
 }
 
 // Client is a read-only Terviseportaal API client bound to one stored session.

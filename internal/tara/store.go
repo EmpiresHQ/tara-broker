@@ -159,6 +159,17 @@ func (s *Session) Probe(ctx context.Context, rawURL string) (int, []byte, string
 	return s.ProbeH(ctx, rawURL, nil)
 }
 
+// Do performs a request with the session's cookies (any method).
+func (s *Session) Do(ctx context.Context, method, rawURL string, hdr map[string]string, payload []byte) (int, []byte, string, error) {
+	c := s.Client()
+	status, body, finalURL, err := c.Do(ctx, method, rawURL, hdr, payload)
+	if err != nil {
+		return status, nil, finalURL, err
+	}
+	s.Cookies = c.Jar.Snapshot()
+	return status, body, finalURL, nil
+}
+
 // ProbeH is Probe with extra request headers.
 func (s *Session) ProbeH(ctx context.Context, rawURL string, hdr map[string]string) (int, []byte, string, error) {
 	c := s.Client()
