@@ -50,8 +50,43 @@ func (c *Core) execute(s *svc, j *job) {
 	now := c.clock.Now()
 	remaining := expiresAt.Sub(now) - RefreshReserve
 	if remaining < MinOpBudget {
-		deliverRejected(j, Errf(CodeTimeout, "session about to expire"))
-		return
+		// There is not enough time left to run anything, but one refresh may give
+		// the session, and so this operation, its room back. A retry that is
+		// already pending is not second-guessed here: the worker owns it.
+		s.mu.Lock()
+		retryAt := s.refreshRetryAt
+		s.mu.Unlock()
+		if !now.Before(retryAt) {
+			c.refresh(s, sess, gen)
+		}
+		// The refresh may have found the session dead, the service may have been
+		// disabled or replaced while it ran, and its answer may not have reached the
+		// store: only after it is done is the time read again, the state checked and
+		// the budget measured afresh.
+		s.mu.Lock()
+		live := s.state == StateConnected && s.gen == gen && s.sess == sess
+		unsaved := live && s.dirtyLocked()
+		if live {
+			expiresAt = sess.expiresAt
+		}
+		s.mu.Unlock()
+		if !live {
+			deliverRejected(j, Errf(CodeNotConnected, "session expired"))
+			return
+		}
+		// An operation may not start on a session whose state is not stored: rule
+		// 9 keeps its data from being returned, and starting it would be work on a
+		// state nobody has written down yet.
+		if unsaved || !c.opts.Store.Healthy() {
+			deliverRejected(j, Errf(CodeStorage, "could not save state"))
+			return
+		}
+		now = c.clock.Now()
+		remaining = expiresAt.Sub(now) - RefreshReserve
+		if remaining < MinOpBudget {
+			deliverRejected(j, Errf(CodeTimeout, "session about to expire"))
+			return
+		}
 	}
 	// The operation ends with the session's budget, not with the caller: a
 	// caller that gives up must not cut the work the worker has already begun.
