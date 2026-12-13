@@ -38,7 +38,7 @@ go build ./... && go test -count=1 ./mvp/... && test ! -e internal && test ! -e 
 
 **Goal:** create the new package directories and the script that keeps their imports honest.
 
-**Files:** `store/doc.go`, `tara/doc.go`, `service/doc.go`, `services/health/doc.go`, `router/doc.go`, `dashboard/doc.go`, `daemon/doc.go`, `testutil/fakeportal/doc.go`, `cmd/tara-brokerd/main.go`, `scripts/check-imports.sh`.
+**Files:** `store/doc.go`, `tara/doc.go`, `service/doc.go`, `services/health/doc.go`, `router/doc.go`, `dashboard/doc.go`, `daemon/doc.go`, `testutil/fakeportal/doc.go`, `tara/taratest/doc.go`, `cmd/tara-brokerd/main.go`, `scripts/check-imports.sh`.
 
 **Do**
 1. Each `doc.go` contains only a package comment (one sentence taken from the "Responsible for" column of the package table in `docs/architecture.md`) and the `package` line. Package names are in contracts section 1.
