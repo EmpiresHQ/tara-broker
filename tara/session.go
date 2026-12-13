@@ -11,22 +11,8 @@ import (
 // portal session belongs to a browser, so the core always sends one.
 const DefaultUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 
-// session is one portal session: the cookies, the HTTP client that carries
-// them, and the times we know about it. Every field is guarded by the state
-// mutex of the service the session belongs to (svc.mu from E3-T7 on).
-type session struct {
-	gen       uint64 // the service generation this session belongs to
-	jar       *Jar
-	httpc     *http.Client
-	userAgent string
-	expiresAt time.Time
-	// refreshedAt is when the portal last extended the session; it is not the
-	// same as expiresAt moving, which liveness also does.
-	refreshedAt time.Time
-	// unsettledSince is when an identity switch became ambiguous; zero when the
-	// session is not flagged.
-	unsettledSince time.Time
-}
+// session is declared in svc.go: it belongs to the service state, whose
+// fields E3-T7 fixed there.
 
 // newSession builds a session from stored cookies: a jar holding them, and an
 // HTTP client that carries that jar, follows no redirect, and gives up after
