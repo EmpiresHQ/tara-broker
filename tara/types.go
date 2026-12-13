@@ -1,0 +1,122 @@
+// Package tara runs the TARA, Smart-ID and Mobile-ID flow, the live sessions,
+// the per-service scheduler and the HTTP client that enforces declared
+// endpoints.
+package tara
+
+import (
+	"context"
+	"net/http"
+	"net/url"
+	"time"
+)
+
+// Actor is one person or company the portal knows.
+type Actor struct {
+	ID       string // personal code or registry code
+	Name     string
+	Kind     string // "person" or "company"
+	Relation string // the portal's own word: "SELF", "CHILD1", "MOTHER1", ...
+}
+
+// Switchable records whether the portal let us act as this identity.
+type Switchable string
+
+const (
+	SwitchYes     Switchable = "yes"
+	SwitchNo      Switchable = "no"
+	SwitchUnknown Switchable = "unknown"
+)
+
+// KnownActor is an Actor with what we know about switching to it.
+type KnownActor struct {
+	Actor
+	Switchable Switchable
+}
+
+// Endpoint is one request a service will ever make.
+type Endpoint struct {
+	Name          string   // unique within the service, e.g. "prescriptions"
+	Method        string   // "GET" or "PUT"
+	Path          string   // "/api/health-history/{id}": {name} is one path segment
+	Query         []string // names of the query parameters that may be sent
+	AgentReadable bool     // may be requested from inside a tool handler
+	StateChanging bool     // true for refresh and identity switch
+}
+
+// Request is one request through the client.
+type Request struct {
+	Endpoint string            // Endpoint.Name
+	PathArgs map[string]string // one value per {name} in Path
+	Query    url.Values
+	Header   http.Header // extra headers (Accept, Content-Type, x-upp-personal-code)
+	Body     []byte
+}
+
+// Response is what the portal answered.
+type Response struct {
+	Status int
+	Header http.Header
+	Body   []byte
+}
+
+// Client is the way to a portal. The core's client carries the session's
+// cookies; the fakes in taratest stand in for it in tests.
+type Client interface {
+	Do(ctx context.Context, req Request) (*Response, error)
+}
+
+// Service is everything a portal plugin declares and does.
+type Service interface {
+	Name() string   // "health"
+	Title() string  // "Terviseportaal"
+	Origin() string // "https://minu.terviseportaal.ee"
+	Endpoints() []Endpoint
+
+	// LoginStart is the URL whose redirect chain ends on TARA's login page.
+	LoginStart() string
+	// LoginHosts are host names the login chain may pass through, in addition
+	// to the service origin and the core's TARA and GovSSO hosts.
+	LoginHosts() []string
+
+	// CompleteLogin runs after the redirect chain has returned to the service.
+	// It proves the session is authenticated and reports who logged in and
+	// until when the session is valid.
+	CompleteLogin(ctx context.Context, c Client) (principal Actor, expiresAt time.Time, err error)
+
+	// Refresh extends the session and returns the new, verified expiry.
+	Refresh(ctx context.Context, c Client) (expiresAt time.Time, err error)
+
+	// Liveness reports the current expiry. It returns ErrExpired when the
+	// portal's own session check says the session is dead.
+	Liveness(ctx context.Context, c Client) (expiresAt time.Time, err error)
+}
+
+// IdentityService is optional. A service that does not implement it can only
+// act as the principal.
+type IdentityService interface {
+	// Current reads who the session resolves to right now.
+	Current(ctx context.Context, c Client) (Actor, error)
+	// Switch asks the portal to resolve the session to id.
+	Switch(ctx context.Context, c Client, id string) (SwitchResult, error)
+	// ListActors returns the identities the principal may act as, including
+	// the principal itself. The core calls it only while the subject is the principal.
+	ListActors(ctx context.Context, c Client) ([]Actor, error)
+}
+
+// SwitchResult is what a switch request achieved.
+type SwitchResult int
+
+const (
+	SwitchApplied   SwitchResult = iota // 2xx
+	SwitchDenied                        // the portal refuses this identity (health: 404)
+	SwitchProtocol                      // we built the request wrong (400, 406, 415); nothing changed
+	SwitchAmbiguous                     // anything else: the outcome is unknown
+)
+
+// Op is what a tool handler receives.
+type Op struct {
+	Client    Client // agent mode
+	Subject   Actor  // verified: the portal resolves the session to this identity
+	Principal Actor
+	Now       time.Time
+}
