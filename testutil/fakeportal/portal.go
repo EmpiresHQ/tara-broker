@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -57,6 +56,12 @@ type Portal struct {
 	strict   bool
 	requests []Recorded
 	nextID   int
+
+	// faults is the failure injection of faults.go.
+	faults faultState
+	// arrived is closed and replaced after every recorded request, so that
+	// WaitRequest can wake up without polling.
+	arrived chan struct{}
 }
 
 // portalSession is one authenticated session and the subject it resolves to.
@@ -110,6 +115,8 @@ func New(t testing.TB) *Portal {
 		sessions:  make(map[string]*portalSession),
 		data:      make(map[dataKey]string),
 		accept:    make(map[string]string),
+		faults:    newFaultState(),
+		arrived:   make(chan struct{}),
 	}
 }
 
@@ -126,31 +133,58 @@ func (t portalTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r == nil || r.URL == nil {
 		return nil, errors.New("fakeportal: request without a URL")
 	}
-	t.p.record(r)
+	// The host is decided before anything is used up, so that a fault cannot turn
+	// a host the fake does not serve into an answer.
+	handler, known := t.p.route(r.URL.Hostname())
+	// The request is recorded whether or not the fake serves its host, and the
+	// faults that apply to it are reserved at the same moment: what a test
+	// registers after the request arrived belongs to later requests.
+	res := t.p.record(r, known)
 	if r.Body != nil {
 		defer r.Body.Close()
 	}
-
-	var handler http.HandlerFunc
-	switch r.URL.Hostname() {
-	case portalHost:
-		handler = t.p.servePortal
-	case taraHost, govssoHost:
-		handler = serveNotFound
-	default:
+	if !known {
 		return nil, fmt.Errorf("fakeportal: no route to host %q", r.URL.Hostname())
 	}
 
-	rec := httptest.NewRecorder()
-	handler(rec, r)
-	resp := rec.Result()
-	resp.Request = r
+	if res.transport {
+		return nil, fmt.Errorf("fakeportal: injected transport failure for %s %s", r.Method, r.URL.Path)
+	}
+	if err := res.waitHeld(r); err != nil {
+		return nil, err
+	}
+	resp := res.answer(r, handler)
+	// A handler that waited for the request's context to end has no answer to
+	// give: the request failed in the transport, as it would have on a real one.
+	if err := r.Context().Err(); err != nil {
+		return nil, err
+	}
+	// The Set-Cookie header belongs to a response, so only a request that gets one
+	// uses the pending cookie up.
+	t.p.addInjectedCookie(r, resp)
 	return resp, nil
 }
 
+// route returns the handler of a host, and false for a host the fake does not
+// serve.
+func (p *Portal) route(host string) (http.HandlerFunc, bool) {
+	switch host {
+	case portalHost:
+		return p.servePortal, true
+	case taraHost, govssoHost:
+		return serveNotFound, true
+	default:
+		return nil, false
+	}
+}
+
 // record appends the request to the log. It happens before the request is
-// handled, so a request the fake refuses is still one it received.
-func (p *Portal) record(r *http.Request) {
+// handled, so a request the fake refuses is still one it received. For a host
+// the fake serves, it also reserves the faults that apply to the request, in the
+// same locked section as the log entry, before WaitRequest is woken: a fault
+// registered later belongs to a later request. The request waits for a hold
+// outside the mutex.
+func (p *Portal) record(r *http.Request, known bool) reservation {
 	host := r.URL.Hostname()
 	if host == "" {
 		host = r.Host
@@ -169,7 +203,19 @@ func (p *Portal) record(r *http.Request) {
 		RawQuery:    r.URL.RawQuery,
 		Header:      header,
 	})
+	var res reservation
+	if known {
+		res = p.reserveLocked(r)
+	}
+	arrived := p.arrived
+	p.arrived = make(chan struct{})
 	p.mu.Unlock()
+
+	// A request that is about to be held still counts as arrived.
+	if arrived != nil {
+		close(arrived)
+	}
+	return res
 }
 
 // AddPerson records a person the portal knows by name.
@@ -474,20 +520,74 @@ func (p *Portal) serveSwitch(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
-	allowed := target == s.principal || p.isChildLocked(s.principal, target)
-	if allowed {
+	mode := p.faults.switchMode
+	// A change from one child of the principal to another is refused before any
+	// mode is dispatched: the portal answers its own 404 and nothing is applied or
+	// postponed.
+	if p.childSwitchRefusedLocked(s, target) {
+		p.mu.Unlock()
+		writeSwitchRefused(w)
+		return
+	}
+	allowed := p.switchAllowedLocked(s, target)
+	// The subject changes before the answer is written, and only in the modes that
+	// include the change: SwitchNormal, SwitchApplyThenHang and
+	// SwitchError500Applied. The others leave it alone.
+	if allowed && (mode == SwitchNormal || mode == SwitchApplyThenHang || mode == SwitchError500Applied) {
 		s.subject = target
+	}
+	// A postponed switch is kept only when the portal would accept it.
+	if allowed && mode == SwitchApplyLate {
+		p.faults.ensureLocked()
+		p.faults.pending[value] = target
 	}
 	p.mu.Unlock()
 
-	if !allowed {
-		writeJSON(w, http.StatusNotFound, struct {
-			Code   string            `json:"code"`
-			Params map[string]string `json:"params"`
-		}{Params: map[string]string{}})
-		return
+	switch mode {
+	case SwitchNormal:
+		if !allowed {
+			writeSwitchRefused(w)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	case SwitchApplyThenHang:
+		// The change is already in place; the request never answers. The
+		// transport turns the ended context into a transport error.
+		<-r.Context().Done()
+	case SwitchOKNotApplied:
+		w.WriteHeader(http.StatusOK)
+	case SwitchError500, SwitchError500Applied, SwitchApplyLate:
+		w.WriteHeader(http.StatusInternalServerError)
+	default:
+		// SetSwitchMode keeps other modes out; a Portal built by hand could still
+		// hold one, and it must neither hang nor panic.
+		w.WriteHeader(http.StatusInternalServerError)
 	}
-	w.WriteHeader(http.StatusOK)
+}
+
+// switchAllowedLocked reports whether the target is the principal or one of its
+// children. Call it with p.mu held.
+func (p *Portal) switchAllowedLocked(s *portalSession, target string) bool {
+	return target == s.principal || p.isChildLocked(s.principal, target)
+}
+
+// childSwitchRefusedLocked reports whether SetChildToChildDenied refuses this
+// change: a session that already acts as a child may not be moved straight to a
+// different child of the principal. Call it with p.mu held.
+func (p *Portal) childSwitchRefusedLocked(s *portalSession, target string) bool {
+	if !p.faults.childDenied || target == s.principal || target == s.subject || s.subject == s.principal {
+		return false
+	}
+	return p.isChildLocked(s.principal, target)
+}
+
+// writeSwitchRefused answers the portal's own 404 to an identity the session may
+// not resolve to.
+func writeSwitchRefused(w http.ResponseWriter) {
+	writeJSON(w, http.StatusNotFound, struct {
+		Code   string            `json:"code"`
+		Params map[string]string `json:"params"`
+	}{Params: map[string]string{}})
 }
 
 // serveRepresentatives answers GET /api/auth/representatives. The
