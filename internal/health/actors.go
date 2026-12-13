@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/EmpiresHQ/tara-broker/internal/actors"
 )
@@ -39,7 +40,7 @@ func (s *actorSource) Active(ctx context.Context) (actors.Actor, error) {
 	if len(u.RepresentationTypes) > 0 {
 		rel = u.RepresentationTypes[0]
 	}
-	return actors.Actor{ID: u.IDCode, Name: u.Name, Kind: actors.KindPerson, Relation: rel, Active: true}, nil
+	return actors.Actor{ID: u.IDCode, Name: u.Name, Kind: actors.KindPerson, Relation: rel, Active: true, Switchable: true}, nil
 }
 
 func (s *actorSource) Actors(ctx context.Context) ([]actors.Actor, error) {
@@ -77,8 +78,13 @@ func (s *actorSource) Actors(ctx context.Context) ([]actors.Actor, error) {
 		if len(r.Types) > 0 {
 			rel = r.Types[0]
 		}
+		// MOTHER*/FATHER* are relations of the active subject (who represents
+		// them), not people the session may switch to: the portal answers 404
+		// on the PUT. Mark them so a caller does not try.
+		switchable := !strings.HasPrefix(rel, "MOTHER") && !strings.HasPrefix(rel, "FATHER")
 		out = append(out, actors.Actor{
-			ID: id, Name: r.GivenName + " " + r.FamilyName, Kind: actors.KindPerson, Relation: rel,
+			ID: id, Name: r.GivenName + " " + r.FamilyName, Kind: actors.KindPerson,
+			Relation: rel, Switchable: switchable,
 		})
 	}
 	return out, nil

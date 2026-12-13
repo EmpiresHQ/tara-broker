@@ -28,11 +28,12 @@ const (
 
 // Actor is one identity a session may represent.
 type Actor struct {
-	ID       string `json:"id"`                 // isikukood or registry code
-	Name     string `json:"name"`               // display name
-	Kind     string `json:"kind"`               // person | company
-	Relation string `json:"relation,omitempty"` // SELF, CHILD1, BOARD_MEMBER, …
-	Active   bool   `json:"active,omitempty"`
+	ID         string `json:"id"`                 // isikukood or registry code
+	Name       string `json:"name"`               // display name
+	Kind       string `json:"kind"`               // person | company
+	Relation   string `json:"relation,omitempty"` // SELF, CHILD1, BOARD_MEMBER, …
+	Active     bool   `json:"active,omitempty"`
+	Switchable bool   `json:"switchable"` // false: listed for context, the portal refuses a switch
 }
 
 // Source is what one service has to implement to participate.

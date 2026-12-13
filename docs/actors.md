@@ -26,9 +26,13 @@ the agent picks it, keeps it across calls, and the dashboard only displays it.
 
 Measured quirk: the list is **relative to the active subject**. As the father
 you see three children (`CHILD1`); as one of the children the same endpoint
-returns her parents (`MOTHER1`, `FATHER1`) instead of her siblings. The graph is
-bidirectional, so "act as" can walk from a child to a parent — worth remembering
-before exposing `act` to an untrusted prompt.
+returns her parents (`MOTHER1`, `FATHER1`) instead of her siblings.
+
+Relations are not permissions. Switching to a child returns 200; switching to
+the other parent returns **404** with an empty `{"code":"","params":{}}` — the
+portal shows the relation but refuses the switch. So `act` cannot walk from a
+child to an adult, and the broker marks `MOTHER*`/`FATHER*` actors
+`switchable:false` instead of offering them.
 
 ## Other services (designed, not built)
 
