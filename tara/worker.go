@@ -23,7 +23,7 @@ func (c *Core) next(s *svc, now time.Time) (a action, j *job, wait time.Duration
 		s.failPending(Errf(CodeNotConnected, "shutting down"))
 		return actExit, nil, 0
 	}
-	if s.state == StateRecovering && s.needRecover && !now.Before(s.recoverRetryAt) {
+	if s.state == StateRecovering && s.needRecover && s.sess != nil && !now.Before(s.recoverRetryAt) {
 		return actRecover, nil, 0
 	}
 	if s.sess != nil && s.dirtyLocked() && !now.Before(s.persistRetryAt) {
@@ -106,12 +106,16 @@ func (c *Core) worker(s *svc) {
 		a, j, wait := c.next(s, now)
 		// The work of the cases below is given the session and the generation it
 		// was decided for, taken in the same locked section as the decision: the
-		// worker never reads s.sess itself.
+		// worker never reads s.sess itself. Whether the wait about to be entered is
+		// a connected one decides whether it is checked for a time jump.
 		sess, gen := s.sess, s.gen
+		connected := s.state == StateConnected
 		s.mu.Unlock()
 		switch a {
 		case actExit:
 			return
+		case actRecover:
+			c.recover(s, sess, gen)
 		case actPersist:
 			c.persist(s, sess, gen)
 		case actRefresh:
@@ -123,6 +127,7 @@ func (c *Core) worker(s *svc) {
 			s.mu.Unlock()
 		case actWait:
 			var timer <-chan time.Time // nil: never fires
+			before := c.clock.Now()
 			if wait > 0 {
 				timer = c.clock.After(wait)
 			}
@@ -130,6 +135,15 @@ func (c *Core) worker(s *svc) {
 			case <-s.wake:
 			case <-timer:
 			case <-c.workCtx.Done():
+			}
+			// Clock.Now has no monotonic reading, so how long the machine was
+			// suspended is in the gap between the two readings: a timed wait of a
+			// connected session that took far longer than it asked for means the
+			// session has to be checked before anything else uses it.
+			if wait > 0 && connected {
+				if gap := c.clock.Now().Sub(before); gap > wait+TimeJump {
+					c.timeJump(s, gen)
+				}
 			}
 		}
 	}

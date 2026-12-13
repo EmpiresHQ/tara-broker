@@ -86,13 +86,17 @@ func New(opts Options) (*Core, error) {
 
 // Start reads the stored state of every service first, and starts one worker
 // per service only when every read succeeded: a core that half remembers its
-// services is worse than one that does not start.
+// services is worse than one that does not start. A stored session is not
+// waited for here: the worker hands it to the portal's session check after
+// Start has returned.
 func (c *Core) Start() error {
 	type stored struct {
 		enabled   bool
 		principal *Actor
+		session   storedSession
 	}
 	restored := make(map[string]stored, len(c.order))
+	now := c.clock.Now()
 
 	for _, name := range c.order {
 		enabled, err := c.opts.Store.ServiceEnabled(name)
@@ -103,29 +107,54 @@ func (c *Core) Start() error {
 		p, err := c.opts.Store.LoadPrincipal(name)
 		switch {
 		case err == nil:
-			principal = &Actor{ID: p.ID, Name: p.Name}
+			// The store keeps an id and a name only: the kind and the relation
+			// discovery learns are not remembered.
+			principal = &Actor{ID: p.ID, Name: p.Name, Kind: "person"}
 		case errors.Is(err, store.ErrNotFound):
 			// Nobody has logged in to this service yet.
 		default:
 			return err
 		}
-		restored[name] = stored{enabled: enabled, principal: principal}
+		found := stored{enabled: enabled, principal: principal}
+		if enabled {
+			found.session, err = readStoredSession(c.opts.Store, name, principal != nil, now)
+			if err != nil {
+				return err
+			}
+		}
+		restored[name] = found
 	}
 
 	for _, name := range c.order {
 		s := c.svcs[name]
 		got := restored[name]
+		var dropErr error
+		if got.session.drop {
+			// A row nobody may use is removed before the worker starts, so that
+			// the next restart does not find it either. It is not a read: a store
+			// that cannot take the delete does not keep the daemon from starting.
+			dropErr = c.opts.Store.DeleteSession(name)
+		}
 		s.mu.Lock()
 		s.principal = got.principal
 		switch {
 		case !got.enabled:
 			s.state = StateDisabled
 			s.reason = ""
-		default:
+		case got.session.row != nil:
 			// A session in the store is not trusted until recovery has checked
-			// it, which is E3-T15.
+			// it, so the service is not connected yet.
+			s.gen++
+			s.sess = c.sessionFromStored(s.gen, *got.session.row, now)
+			s.state = StateRecovering
+			s.reason = ""
+			s.needRecover = true
+		default:
 			s.state = StateNotConnected
-			s.reason = "never"
+			s.reason = got.session.reason
+		}
+		if dropErr != nil {
+			s.lastErr = CodeStorage
 		}
 		s.mu.Unlock()
 	}
@@ -169,13 +198,7 @@ func (c *Core) adoptSession(service string, principal Actor, sess store.Session)
 		return Errf(CodeStorage, "could not save the session")
 	}
 	s.gen++
-	session := newSession(s.gen, sess.UserAgent, sess.Cookies,
-		c.opts.Transport, c.clock.Now, c.opts.AllowInsecureHTTP)
-	session.refreshedAt = time.Unix(sess.RefreshedAt, 0)
-	session.setExpiry(time.Unix(sess.ExpiresAt, 0), now)
-	if sess.UnsettledSince != 0 {
-		session.unsettledSince = time.Unix(sess.UnsettledSince, 0)
-	}
+	session := c.sessionFromStored(s.gen, sess, now)
 	adopted := principal
 	s.sess = session
 	s.principal = &adopted
