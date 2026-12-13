@@ -1,0 +1,120 @@
+# Terviseportaal — API map
+
+Everything below was observed on the live portal (session: TARA + Smart-ID QR,
+`FULL_ACCESS`, SELF representation) by loading each page in Obscura and recording
+its XHR traffic. Shapes are what the endpoints actually returned, not what a
+spec claims.
+
+## Auth model
+
+- One cookie matters: `__Host-SESSION` on `minu.terviseportaal.ee` (HttpOnly,
+  secure, path `/`). The TARA cookies (`govsso.ria.ee`, `tara.ria.ee`) only
+  matter while logging in.
+- **Every `/api/*` call must send `x-upp-personal-code: <isikukood>`.** Without
+  it the portal answers `400` with an empty body — no hint at all. The value
+  comes from `/api/auth/current-user`; the client caches it.
+- Content negotiation is strict (`406` on a wrong `Accept`). Most endpoints are
+  happy with `*/*`; the vendor types are listed per endpoint below.
+- `/sso/*` needs neither the personal-code header nor a vendor type.
+- Token life: ~15 min (28 min once). `GET /sso/refresh` slides it for another
+  15 min using only the cookie; `GET /sso/token-info` reports `expiresAt` + `amr`.
+
+## SPA architecture
+
+The shell loads Module Federation remotes (from
+`/assets/module-federation.manifest.json`): `appointments`, `dashboard`,
+`dental`, `digital_registry`, `health_certificates`, `health_history`,
+`immunisation`, `log_book`, `mailbox` (external host), `personalised_medicine`,
+`prescriptions`, `settings`, `treatment_cost`, `work_ability`.
+Each remote's `remoteEntry.js` is a ~350 KB host stub; the real chunks are
+numbered/ hashed and only load when their route is visited.
+
+Routes are Estonian and live under the root (not under `/toolaud`):
+
+| route | page | endpoints it calls |
+|---|---|---|
+| `/toolaud/et/` | dashboard | current-user, dental-benefit, prosthesis-benefit, blood-type, practitioner, appointments, referrals, prescriptions (12m), health-history (6m), immunizations/recommendations, quicklinks, family-medical-center-services |
+| `/vastuvotud` | appointments / referrals | current-user, practitioner, appointments, referrals |
+| `/tervise-ajalugu` | health history | current-user, health-history (5 years) |
+| `/tervise-ajalugu/uuringud/<b64id>` | one imaging/lab report | health-history/<id> (`details.examination-report`), practitioner-access/status |
+| `/tervise-ajalugu/kiirabi/<b64id>` | one ambulance card | health-history/<id> (`details.ambulance-card`) |
+| `/tervise-ajalugu/vastuvott/<b64id>?docType=2` | one reception summary | health-history/<id> (`details.epicrisis`) |
+| `/vaktsineerimine` | vaccinations | current-user, immunizations |
+| `/toovoime` | work ability / incapacity | current-user, work-incapacity, work-incapacity/bank-accounts, work-ability |
+| `/hammaste-tervis` | dental health | current-user, dental, dental/visit, dental/prosthesis benefits |
+| `/tervisetoendid/toendid/<id>` | one health certificate | health-certificates/<id>, practitioner-access/status |
+| `/minu-seaded` | profile & consents | current-user, practitioner, european-health-insurance-card, voluntary-insurance(+history), patients/lookup, bank-accounts, contact-details, representatives, image-reference, health-data-access, practitioner-access/status, consents, related-persons |
+| `/digiregistratuur` | booking / clinic search | current-user, practitioner, family-medical-center-services, digital-registry/services, (POSTs for booking) |
+
+Remotes `log_book`, `personalised_medicine`, `treatment_cost` and `mailbox` are
+declared but no working route was found for them in the current UI.
+
+## Endpoints
+
+All are `GET`, all require the cookie + `x-upp-personal-code`.
+
+| endpoint | params | Accept | returns (observed) |
+|---|---|---|---|
+| `/api/auth/current-user` | — | `*/*` | idCode, name, gender, permissions, representationTypes, roles |
+| `/api/auth/representatives` | `type=TRUST,GRD,CHILD,TRUSTEE,GUARDIAN,MOTHER,FATHER` | `*/*` | persons you may act for |
+| `/api/appointments` | — | `*/*` | `{result:[…]}` upcoming appointments (empty for this account) |
+| `/api/referrals` | — | `*/*` | `{result:[…]}` saatekirjad: dateCreated, serviceCode, displayName, validFrom/Until |
+| `/api/prescriptions` | `startDate`, `endDate`, `requestTypes=SOLD,WRITTEN` | `…prescription.list+json; version=4.0` | `{result:[…]}` |
+| `/api/health-history` | `startFrom`, `dateTo` | `*/*` | `{result:[…]}` 5 themes: RECEPTION / DIAGNOSTIC_REPORTS / AMBULANCE / …; each has id{root,extension}, effectiveTime, organizationName, code.displayName, diagnoses, analyses, diagnosticReportResults |
+| `/api/health-history/<b64>` | id is base64(`root_extension`) | `…details.examination-report`, `…details.ambulance-card`, `…details.epicrisis` (v1.0) | one document: reports, epicrisis text, ambulance card |
+| `/api/immunizations` | — | `*/*` | vaccinations given (diseases, dates) |
+| `/api/immunizations/recommendations` | — | `*/*` | next shots + reasonCode (e.g. TETANUS_DIPHTHERIA_10_YEAR_REMINDER) |
+| `/api/benefits/dental-benefit` | — | `*/*` | `{result:{insurance, benefitLevel, balance, validFrom, validUntil}}` |
+| `/api/benefits/dental-prosthesis-benefit` | — | `…benefits.dental-prosthesis-benefit+json;version=1.0` | same shape |
+| `/api/dashboard/blood-type` | — | `*/*` | `{result:{bloodType, rhd}}` (null when unset) |
+| `/api/dashboard/quicklinks` | — | `*/*` | dashboard cards: WORK_INCAPACITIES, REPRESENTATIVES, ACTIVE_DRIVER_HEALTH_CERTIFICATE {startDate,endDate}, DENTAL |
+| `/api/settings/practitioner` | — | `…practitioner.details+json; version=2.0` | family doctor: practitionerCode/Name, organizationName, platform, insuredUntil |
+| `/api/settings/practitioner-access/status` | — | `*/*` | whether the doctor may see your data |
+| `/api/settings/contact-details` | — | `*/*` | redirect e-mail + status |
+| `/api/settings/bank-accounts` | — | `*/*` | accountNumber + ownerName (used for benefits payouts) |
+| `/api/settings/european-health-insurance-card` | — | `*/*` | insuranceValidUntil + cards[] with number/validFrom |
+| `/api/settings/voluntary-insurance` | — | `*/*` | canConcludeContract, contracts[] |
+| `/api/settings/voluntary-insurance/history` | — | `*/*` | contract history |
+| `/api/settings/related-persons` | — | `*/*` | related persons (empty for this account) |
+| `/api/settings/consents` | — | `…settings.consent.list+json;version=1.0` | ORGAN_DONOR, BODY_HANDOVER_FOR_STUDY, … with isActive |
+| `/api/settings/health-data-access` | — | `…health.data.consent.list+json;version=1.0` | who may read your data |
+| `/api/settings/patients/lookup` | — | `*/*` | patient search (for representatives) |
+| `/api/settings/image-reference` | — | `…image-reference-list.response+json; version=1.0` | imaging references |
+| `/api/work-incapacity` | — | `…work.incapacity.list+json; version=2.0` | sick-leave metadata + certificates |
+| `/api/work-incapacity/bank-accounts` | — | `…bank-account+json; version=1.0` | payout account |
+| `/api/work-ability` | `startDate` (SPA uses 2020-01-01) | `…work.ability.list+json; version=2.0` | capacity assessments |
+| `/api/dental` | — | `*/*` | dental visits |
+| `/api/dental/visit` | — | `*/*` | visit details |
+| `/api/health-certificates/<id>` | id = `root_extension` | `…health-certificate.details+json;version=1.0` | full certificate, ~90 KB JSON (driver's licence: 2021-07-19 → 2031-07-18) |
+| `/api/digital-registry/family-medical-center-services` | `searchTerm` | `*/*` | empty term → `{result:null}`; non-empty → **400** |
+| `/api/digital-registry/services` | `serviceFields`, `excludePaid`, `requestType=ALL` | `…digital-registry.service.list+json; version=2.0` | **400** from our client |
+| `/sso/token-info` | — | `*/*` | `{expiresAt:<unix>, amr:"smartid"}` |
+| `/sso/refresh` | — | `*/*` | 200, empty body, expiry := now + 15 min |
+
+## Blocked / not implemented
+
+- `digital-registry/*` search answers `400` for every header/param combination
+  we tried; the SPA presumably sends something we have not pinned down (extra
+  header or a POST). Booking (`/digiregistratuur`) is out of scope anyway —
+  the broker is read-only.
+- `mailbox` is a separate host (`terviseportaal.pk2-client.eesti.ee`).
+- There are POST endpoints behind the settings pages (consents, contact e-mail,
+  representatives) — deliberately not implemented.
+
+## MCP mapping
+
+| tool | endpoints |
+|---|---|
+| `health_refresh` | /sso/refresh + /sso/token-info |
+| `health_whoami` | /api/auth/current-user |
+| `health_overview` | current-user, token-info, practitioner, dental-benefit, appointments, referrals, prescriptions |
+| `health_appointments` | /api/appointments |
+| `health_referrals` | /api/referrals |
+| `health_prescriptions` | /api/prescriptions |
+| `health_history` | /api/health-history |
+| `health_record` | /api/health-history/<b64> (examination / ambulance / epicrisis) |
+| `health_immunizations` | /api/immunizations + /recommendations |
+| `health_work` | /api/work-incapacity + /api/work-ability |
+| `health_dental` | /api/dental, /api/dental/visit, dental + prosthesis benefits |
+| `health_certificates` | /api/dashboard/quicklinks or /api/health-certificates/<id> |
+| `health_profile` | contact, doctor, EHIC, voluntary, bank, representatives, consents, related persons |

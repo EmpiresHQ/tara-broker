@@ -101,13 +101,15 @@ code are stored with the pending login (`0600`) and dropped once it completes.
 ```
 
 Tools: `services`, `login`, `login_wait`, `session_status`, `http_get`, plus the
-Terviseportaal set: `health_refresh`, `health_whoami`, `health_appointments`,
-`health_referrals`, `health_prescriptions`, `health_history`, `health_benefits`,
-`health_immunizations`. The `login` tool returns the device link and
-verification code; show both to the human, then call `login_wait` to finish the
-flow and store the session. Call `health_refresh` before a batch of `health_*`
-tools — the token lives 15 minutes. Everything is read-only — there is no tool
-that submits a form or moves money.
+Terviseportaal set: `health_refresh`, `health_whoami`, `health_overview`,
+`health_appointments`, `health_referrals`, `health_prescriptions`,
+`health_history`, `health_record`, `health_immunizations`, `health_work`,
+`health_dental`, `health_certificates`, `health_profile`. The `login` tool
+returns the device link and verification code; show both to the human, then
+call `login_wait` to finish the flow and store the session. Call
+`health_refresh` before a batch of `health_*` tools — the token lives 15
+minutes. Everything is read-only — there is no tool that submits a form or
+moves money. Full endpoint map: [docs/health-portal.md](docs/health-portal.md).
 
 ## What the broker knows about TARA (measured, not guessed)
 
@@ -196,5 +198,8 @@ internal/tara/client.go  serialisable cookie jar + HTTP client
 internal/tara/flow.go    TARA/Smart-ID state machine (begin → poll → accept)
 internal/tara/services.go portal registry
 internal/tara/store.go   sessions and pending logins on disk
+internal/health/         Terviseportaal API client (endpoints, refresh, records)
 internal/mcp/server.go   stdio MCP server
+internal/serve/          self-refreshing QR page
+docs/health-portal.md    measured endpoint map of the health portal
 ```

@@ -229,16 +229,6 @@ func (c *Client) Immunizations(ctx context.Context) (json.RawMessage, error) {
 	return c.Get(ctx, "/api/immunizations/recommendations")
 }
 
-// Practitioner is /api/settings/practitioner (chosen family doctor).
-func (c *Client) Practitioner(ctx context.Context) (json.RawMessage, error) {
-	return c.Get(ctx, "/api/settings/practitioner")
-}
-
-// QuickLinks is /api/dashboard/quicklinks.
-func (c *Client) QuickLinks(ctx context.Context) (json.RawMessage, error) {
-	return c.Get(ctx, "/api/dashboard/quicklinks")
-}
-
 // Window returns the default [from, to] range for list endpoints.
 func Window(months int) (time.Time, time.Time) {
 	now := time.Now()
