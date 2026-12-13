@@ -1,0 +1,133 @@
+package tara
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"sync/atomic"
+)
+
+// maxResponseBody is the largest body a portal may answer with (contracts
+// section 5): 8 MiB.
+const maxResponseBody = 8 << 20
+
+// client is the real Client: it turns a Request into an HTTP request for the
+// declared endpoint, carries the session's cookies, and reads the answer as
+// contracts section 5 says. agent is true for a client handed to a tool
+// handler; closed and opCtx belong to the operation such a client lives in.
+type client struct {
+	sess   *session
+	def    Service
+	agent  bool            // agent mode
+	closed *atomic.Bool    // set when the operation is over; nil for service-mode clients
+	opCtx  context.Context // the operation's context; nil for service-mode clients
+}
+
+var _ Client = (*client)(nil)
+
+// Do sends one request to the portal and returns its answer. It returns an
+// error only for an unusable request, a transport failure, a redirect, a body
+// that is too large, or a client that outlived its operation; any HTTP status
+// is a response the caller reads.
+func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
+	if c == nil || c.sess == nil || c.def == nil {
+		return nil, Errf(CodeBadRequest, "client is not usable")
+	}
+	if c.closed != nil && c.closed.Load() {
+		return nil, Errf(CodeBadRequest, "operation is over")
+	}
+	if ctx == nil {
+		return nil, Errf(CodeBadRequest, "context is nil")
+	}
+	ep, path, err := CheckRequest(c.def.Endpoints(), c.agent, req)
+	if err != nil {
+		return nil, err
+	}
+
+	// A handler must not escape the operation's deadline by passing another
+	// context: the request ends when either context does.
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if c.opCtx != nil {
+		stop := context.AfterFunc(c.opCtx, cancel)
+		defer stop()
+		// The callback of a context that has already ended runs in its own
+		// goroutine, so the cancel above may not have happened yet: an
+		// operation that is over must not send a request at all.
+		if c.opCtx.Err() != nil {
+			return nil, Errf(CodeTimeout, "request timed out")
+		}
+	}
+
+	httpReq, err := buildRequest(rctx, ep, c.def.Origin()+path, c.sess.userAgent, req)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.sess.httpc.Do(httpReq)
+	if err != nil {
+		return nil, requestError(rctx, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, Errf(CodeUpstream, "unexpected redirect")
+	}
+	// Read one byte past the limit, so that a body that does not fit is refused
+	// instead of being cut into a shorter one.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody+1))
+	if err != nil {
+		return nil, requestError(rctx, err)
+	}
+	if len(body) > maxResponseBody {
+		return nil, Errf(CodeUpstream, "response too large")
+	}
+	return &Response{Status: resp.StatusCode, Header: resp.Header, Body: body}, nil
+}
+
+// buildRequest turns a checked Request into the HTTP request that goes to the
+// portal. The client's own User-Agent and Accept-Language are set last, so a
+// plugin cannot replace them.
+func buildRequest(ctx context.Context, ep Endpoint, target, userAgent string, req Request) (*http.Request, error) {
+	var body io.Reader
+	if len(req.Body) > 0 {
+		body = bytes.NewReader(req.Body)
+	}
+	target += queryString(req)
+	httpReq, err := http.NewRequestWithContext(ctx, ep.Method, target, body)
+	if err != nil {
+		return nil, Errf(CodeBadRequest, "could not build the request")
+	}
+	for name, values := range req.Header {
+		for _, value := range values {
+			httpReq.Header.Add(name, value)
+		}
+	}
+	httpReq.Header.Set("User-Agent", userAgent)
+	httpReq.Header.Set("Accept-Language", "et,en;q=0.8")
+	return httpReq, nil
+}
+
+// queryString returns the encoded query of req, with a leading "?", or "".
+func queryString(req Request) string {
+	if len(req.Query) == 0 {
+		return ""
+	}
+	encoded := req.Query.Encode()
+	if encoded == "" {
+		return ""
+	}
+	return "?" + encoded
+}
+
+// requestError classifies a failed request: one that ended because a context
+// ended is a timeout, anything else is a transport failure.
+func requestError(ctx context.Context, err error) error {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return Errf(CodeTimeout, "request timed out")
+	}
+	// Both codes matter: CodeOf reports the upstream failure and errors.Is
+	// still finds ErrTransport.
+	return fmt.Errorf("%w: %w", Errf(CodeUpstream, "portal request failed"), ErrTransport)
+}
