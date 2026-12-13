@@ -36,7 +36,7 @@ go install github.com/EmpiresHQ/tara-broker@latest
 
 ```bash
 tara-broker services                  # portals + stored sessions
-tara-broker login health --mode link  # phone: prints a link + code, waits
+tara-broker login health --mode mid --phone +3725555555 --id-code 3xxxxxxxxxx
 tara-broker login health --mode qr    # desktop: prints a device link to render as QR
 tara-broker status                    # ping stored sessions, alive or redirected to login
 tara-broker get health https://minu.terviseportaal.ee/toolaud/et/
@@ -44,10 +44,27 @@ tara-broker keepalive health --every 20m   # keeps the TARA SSO session warm
 tara-broker mcp                       # MCP server on stdio
 ```
 
-`--mode link` is the phone path: the `https://smart-id.com/device-link?deviceLinkType=Web2App…`
-URL is a universal link that opens the Smart-ID app directly, so nothing has to
-be scanned off a screen. `--mode qr` returns the same flow with
-`deviceLinkType=QR`.
+### Which mode to use
+
+| mode | who confirms | works from a server-side broker? |
+|---|---|---|
+| `mid` — Mobile-ID | phone's SIM, PIN1, control code shown in chat | **yes** — the phone-only path |
+| `qr` — Smart-ID QR | Smart-ID app scans a code from another screen | yes, if you have a second screen |
+| `link` — Smart-ID Web2App | Smart-ID app opened by a universal link | **no**: TARA ties the login to the browser that started it, so a phone tapping the link gets «Kasutaja tuvastamine ebaõnnestus» |
+
+`link` is kept because it is the right flow when the *same* phone browser starts
+the login. From a broker that runs elsewhere, use `mid` (no scanning, no second
+screen) or `qr`.
+
+### Mobile-ID
+
+```bash
+tara-broker login health --mode mid --phone +3725555555 --id-code 38001010000 --wait 120s
+```
+
+TARA starts the SIM exchange; the phone shows a control code that must match the
+one printed here, then PIN1 confirms. The person's phone number and personal
+code are stored with the pending login (`0600`) and dropped once it completes.
 
 ## MCP
 
@@ -76,6 +93,14 @@ read-only — there is no tool that submits a form or moves money.
   returns `deviceLink: null` on the first poll; the link appears on the next one.
 - Finish: `POST /auth/accept` with `_csrf`; the client then follows the OIDC
   redirect chain back to the portal, collecting `__Host-SESSION` and friends.
+- Mobile-ID: `POST /auth/mid/init` with `_csrf`, `telephone_number` and `id_code`
+  (both are validated server-side: a wrong isikukood is rejected with HTTP 400);
+  poll `GET /auth/mid/poll` answers `{"name":"PENDING"|"COMPLETED"}` — the field
+  is `name`, not `status`.
+- Smart-ID Web2App is bound to the browser that started the flow: opening the
+  universal link elsewhere ends in «Kasutaja tuvastamine ebaõnnestus» (user
+  identification failed — different browser). That is why the broker defaults to
+  Mobile-ID or QR.
 - Timeouts from the TARA spec: TARA session 30 min idle, authorization code 30 s,
   ID token 40 s. Portal sessions have their own (unmeasured) lifetimes.
 - A warm TARA session re-authenticates silently: with the TARA cookies still

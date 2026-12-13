@@ -177,16 +177,22 @@ func dispatch(ctx context.Context, name string, raw json.RawMessage) (string, er
 	case "services":
 		return listServices()
 	case "login":
-		var args struct{ Service, Mode string }
+		var args struct{ Service, Mode, Phone, IDCode string }
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return "", fmt.Errorf("invalid arguments: %w", err)
 		}
-		_, p, err := tara.Begin(ctx, args.Service, tara.Mode(args.Mode))
+		_, p, err := tara.BeginWith(ctx, args.Service, tara.Options{
+			Mode: tara.Mode(args.Mode), Phone: args.Phone, IDCode: args.IDCode,
+		})
 		if err != nil {
 			return "", err
 		}
 		if err := tara.SavePending(p); err != nil {
 			return "", err
+		}
+		if p.Mode == tara.ModeMID {
+			return fmt.Sprintf("Mobile-ID: отправлен запрос на %s.\nКод контроля: %s (должен совпасть с тем, что на телефоне).\n"+
+				"Подтверди PIN1 и вызови login_wait(service=%q).", p.Phone, p.ControlCode, p.Service), nil
 		}
 		code := p.AuthCode
 		if code == "" {

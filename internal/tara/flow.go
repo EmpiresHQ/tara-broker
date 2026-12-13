@@ -17,6 +17,9 @@ const (
 	ModeLink Mode = "link"
 	// ModeQR returns a device link that is meant to be rendered as a QR code.
 	ModeQR Mode = "qr"
+	// ModeMID uses Mobile-ID: TARA asks the phone's SIM to confirm with PIN1.
+	// No app, no QR, no second screen — the phone-only path.
+	ModeMID Mode = "mid"
 )
 
 const taraBase = "https://tara.ria.ee"
@@ -36,6 +39,11 @@ type Pending struct {
 	// Cookies carries TARA's own login session between processes: the poll
 	// endpoint only answers the client that started the flow.
 	Cookies []Cookie `json:"cookies,omitempty"`
+	// Mobile-ID only: the phone number and personal code used for init, plus
+	// the control code TARA shows and the phone's SIM displays as well.
+	Phone       string `json:"phone,omitempty"`
+	IDCode      string `json:"id_code,omitempty"`
+	ControlCode string `json:"control_code,omitempty"`
 }
 
 // Flow drives one login: service -> TARA -> Smart-ID -> back to the service.
@@ -45,14 +53,29 @@ type Flow struct {
 	pending *Pending
 }
 
-// Begin walks the service's redirect chain until TARA's login page and asks
-// TARA for a Smart-ID session. It returns the device link and verification code
-// the user has to confirm; nothing is authenticated yet.
+// Options configures a login attempt.
+type Options struct {
+	Mode Mode
+	// Phone and IDCode are required for ModeMID (Mobile-ID: confirmation
+	// happens on the phone's SIM, no app and no screen scanning involved).
+	Phone  string
+	IDCode string
+}
+
+// Begin walks the service's redirect chain until TARA's login page and starts
+// the chosen Smart-ID / Mobile-ID exchange. It returns everything the user has
+// to confirm; nothing is authenticated yet.
 func Begin(ctx context.Context, serviceName string, mode Mode) (*Flow, *Pending, error) {
+	return BeginWith(ctx, serviceName, Options{Mode: mode})
+}
+
+// BeginWith is Begin with full control over the login method.
+func BeginWith(ctx context.Context, serviceName string, opt Options) (*Flow, *Pending, error) {
 	svc, err := Lookup(serviceName)
 	if err != nil {
 		return nil, nil, err
 	}
+	mode := opt.Mode
 	if mode == "" {
 		mode = ModeLink
 	}
@@ -81,6 +104,33 @@ func Begin(ctx context.Context, serviceName string, mode Mode) (*Flow, *Pending,
 		return nil, nil, fmt.Errorf("TARA login page: no CSRF token found")
 	}
 
+	p := &Pending{Service: svc.Name, Mode: mode, CSRF: csrf, StartedAt: time.Now(), UA: ua}
+
+	if mode == ModeMID {
+		if opt.Phone == "" || opt.IDCode == "" {
+			return nil, nil, fmt.Errorf("mobile-id needs both the phone number and the Estonian personal code (isikukood)")
+		}
+		respBody, _, status, err := c.PostFormCookies(ctx, taraBase+"/auth/mid/init", map[string][]string{
+			"_csrf":            {csrf},
+			"telephone_number": {opt.Phone},
+			"id_code":          {opt.IDCode},
+		}, taraInitPage)
+		if err != nil {
+			return nil, nil, err
+		}
+		if status >= 400 {
+			return nil, nil, fmt.Errorf("mobile-id init: HTTP %d: %s", status, taraMessage(respBody))
+		}
+		p.Phone = opt.Phone
+		p.IDCode = opt.IDCode
+		p.ControlCode = controlCodeFromHTML(respBody)
+		if csrf2 := extractCSRF(respBody); csrf2 != "" {
+			p.CSRF = csrf2
+		}
+		p.Cookies = c.Jar.Snapshot()
+		return &Flow{svc: svc, client: c, pending: p}, p, nil
+	}
+
 	endpoint := taraBase + "/auth/sid/qr-code/init"
 	if mode == ModeLink {
 		endpoint = taraBase + "/auth/sid/web2app/init"
@@ -93,7 +143,7 @@ func Begin(ctx context.Context, serviceName string, mode Mode) (*Flow, *Pending,
 		return nil, nil, fmt.Errorf("Smart-ID init %s: HTTP %d: %s", mode, status, truncate(string(respBody), 200))
 	}
 
-	p := &Pending{Service: svc.Name, Mode: mode, CSRF: csrf, StartedAt: time.Now(), UA: ua}
+	p = &Pending{Service: svc.Name, Mode: mode, CSRF: csrf, StartedAt: time.Now(), UA: ua}
 	// Web2App init answers with JSON; the QR flow only reveals the link on poll.
 	var init struct {
 		DeviceLink string `json:"deviceLink"`
@@ -164,6 +214,29 @@ func (f *Flow) Pending() *Pending { return f.pending }
 // TARA only accepts GET here: a POST is treated as a duplicate request and the
 // whole login session is invalidated with 403 "Keelatud päring".
 func (f *Flow) PollOnce(ctx context.Context) (string, string, error) {
+	if f.pending.Mode == ModeMID {
+		body, _, err := f.client.GetJSON(ctx, taraBase+"/auth/mid/poll", taraBase+"/auth/mid/init")
+		if err != nil {
+			return "", "", err
+		}
+		var mid struct {
+			Name    string `json:"name"` // TARA answers {"name":"PENDING"|"COMPLETED"}
+			Status  string `json:"status"`
+			Error   string `json:"error"`
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal(body, &mid); err != nil {
+			return "", "", fmt.Errorf("mobile-id poll: %w (body: %s)", err, truncate(string(body), 160))
+		}
+		status := mid.Name
+		if status == "" {
+			status = mid.Status
+		}
+		if mid.Error != "" {
+			return status, "", fmt.Errorf("mobile-id: %s: %s", mid.Error, taraMessage(body))
+		}
+		return status, "", nil
+	}
 	endpoint := taraBase + "/auth/sid/qr-code/poll"
 	if f.pending.Mode == ModeLink {
 		endpoint = taraBase + "/auth/sid/web2app/poll"

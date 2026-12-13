@@ -291,3 +291,25 @@ func truncate(s string, n int) string {
 	}
 	return s[:n] + "…"
 }
+
+var (
+	jsonMessageRe = regexp.MustCompile(`"message"\s*:\s*"([^"]+)"`)
+	controlCodeRe = regexp.MustCompile(`(?i)(?:control[-_ ]?code|kood)[^0-9]{0,40}?(\d{4})`)
+)
+
+// taraMessage pulls the human-readable message out of TARA's JSON error body.
+func taraMessage(body []byte) string {
+	if m := jsonMessageRe.FindSubmatch(body); m != nil {
+		return string(m[1])
+	}
+	return truncate(strings.TrimSpace(string(body)), 160)
+}
+
+// controlCodeFromHTML reads the 4-digit Mobile-ID control code TARA shows to
+// the user (the phone's SIM displays the same number).
+func controlCodeFromHTML(body []byte) string {
+	if m := controlCodeRe.FindSubmatch(body); m != nil {
+		return string(m[1])
+	}
+	return ""
+}

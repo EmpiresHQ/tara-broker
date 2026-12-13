@@ -99,12 +99,16 @@ func cmdLogin(ctx context.Context, args []string) error {
 	}
 	service := args[0]
 	fs := flag.NewFlagSet("login", flag.ContinueOnError)
-	mode := fs.String("mode", "link", "link (phone) or qr (scannable code)")
+	mode := fs.String("mode", "link", "link (phone browser), qr (scannable), mid (Mobile-ID)")
 	wait := fs.Duration("wait", 180*time.Second, "how long to wait for the confirmation")
+	phone := fs.String("phone", "", "Mobile-ID: phone number, e.g. +3725555555")
+	idCode := fs.String("id-code", "", "Mobile-ID: Estonian personal code (isikukood)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
-	_, p, err := tara.Begin(ctx, service, tara.Mode(*mode))
+	_, p, err := tara.BeginWith(ctx, service, tara.Options{
+		Mode: tara.Mode(*mode), Phone: *phone, IDCode: *idCode,
+	})
 	if err != nil {
 		return err
 	}
@@ -163,12 +167,25 @@ func finish(ctx context.Context, p *tara.Pending, timeout time.Duration) error {
 func printPending(p *tara.Pending) {
 	fmt.Printf("service: %s   mode: %s\n", p.Service, p.Mode)
 	fmt.Println()
+	if p.Mode == tara.ModeMID {
+		fmt.Printf("phone: %s\n", p.Phone)
+		if p.ControlCode != "" {
+			fmt.Printf("control code: %s  (must match the number on the phone)\n", p.ControlCode)
+		}
+		fmt.Println("\nconfirm on the phone with your Mobile-ID PIN1 when the SIM asks")
+		fmt.Println()
+		return
+	}
 	fmt.Printf("open: %s\n", p.DeviceLink)
 	if p.AuthCode != "" {
 		fmt.Printf("verification code: %s\n", p.AuthCode)
 	}
 	if p.Mode == tara.ModeQR {
 		fmt.Println("\n(render the link above as a QR code, then scan it with Smart-ID)")
+	}
+	if p.Mode == tara.ModeLink {
+		fmt.Println("\n(open the link in the SAME phone browser that started the login; " +
+			"a server-side broker cannot use this mode — TARA matches the browser)")
 	}
 	fmt.Println()
 }
