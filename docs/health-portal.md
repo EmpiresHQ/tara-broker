@@ -116,6 +116,22 @@ The list of people you may act for is `GET /api/auth/representatives?type=TRUST,
 be set, but the server ignores it for this endpoint; the subject comes from the
 session.
 
+Keep it read-only — there is no tool that submits a form or moves money.
+
+## Act as: one call, one person
+
+Because the active person is session state, the broker implements explicit
+"act as" by switching, running the call and switching back under a process-wide
+mutex: `Client.As(ctx, idCode, fn)`.
+
+- Every `health_*` reading tool accepts an optional `person` (isikukood).
+- Restore is best effort but reported: on failure the tool returns
+  `restoring <code>: …` instead of silently leaving the session on a child.
+- Parallel calls with different `person` are serialised, so they cannot read
+  each other's subject. Parallel calls *without* `person` still share whatever
+  subject the session has.
+- `health_switch` remains for pinning the session deliberately.
+
 ## Blocked / not implemented
 
 - `digital-registry/*` search answers `400` for every header/param combination
