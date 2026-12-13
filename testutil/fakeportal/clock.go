@@ -1,0 +1,123 @@
+// Package fakeportal is an in-memory stand-in for a state portal, TARA and
+// GovSSO, and a fake clock. Tests only.
+package fakeportal
+
+import (
+	"sync"
+	"testing"
+	"time"
+)
+
+// FakeClock is a clock that only moves when Advance is called. Every method is
+// safe for concurrent use.
+type FakeClock struct {
+	mu      sync.Mutex
+	now     time.Time
+	waiters []*clockWaiter
+}
+
+// clockWaiter is one timer still waiting for its time to come.
+type clockWaiter struct {
+	at time.Time
+	ch chan time.Time
+}
+
+// NewFakeClock returns a FakeClock that reads start.
+func NewFakeClock(start time.Time) *FakeClock {
+	// Round(0) drops the monotonic reading, so that differences show a suspend.
+	return &FakeClock{now: start.Round(0)}
+}
+
+// Now returns the clock's current time.
+func (c *FakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+// After returns a buffered channel (capacity 1). d <= 0: the value is already in it.
+func (c *FakeClock) After(d time.Duration) <-chan time.Time {
+	ch := make(chan time.Time, 1)
+
+	c.mu.Lock()
+	if d <= 0 {
+		now := c.now
+		c.mu.Unlock()
+		ch <- now
+		return ch
+	}
+	c.waiters = append(c.waiters, &clockWaiter{at: c.now.Add(d), ch: ch})
+	c.mu.Unlock()
+
+	return ch
+}
+
+// Advance moves the time forward and fires every waiter whose time has come.
+func (c *FakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	now := c.now
+	var waiting, due []*clockWaiter
+	for _, w := range c.waiters {
+		if w.at.After(now) {
+			waiting = append(waiting, w)
+			continue
+		}
+		due = append(due, w)
+	}
+	c.waiters = waiting
+	c.mu.Unlock()
+
+	// Each channel has room for one value and is fired once, so this never
+	// blocks, whether or not anybody is still listening.
+	for _, w := range due {
+		w.ch <- w.at
+	}
+}
+
+// AdvanceUntil advances the clock by step, sleeps 1 ms of real time, and checks
+// cond; it repeats until cond is true. After 2 s of real time it calls t.Fatalf.
+// The total advance is therefore not exact: use it for "this eventually
+// happens", never to count timer firings.
+func (c *FakeClock) AdvanceUntil(t testing.TB, step time.Duration, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		c.Advance(step)
+		time.Sleep(time.Millisecond)
+		if cond() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the condition did not become true within 2s of real time")
+		}
+	}
+}
+
+// Eventually polls cond every 1 ms of real time without moving the clock.
+// After 2 s it calls t.Fatalf.
+func Eventually(t testing.TB, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if cond() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the condition did not become true within 2s of real time")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// Never checks for 50 ms of real time that cond stays false, without moving the clock.
+func Never(t testing.TB, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(50 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if cond() {
+			t.Fatal("the condition became true while it had to stay false")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
