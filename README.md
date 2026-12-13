@@ -105,7 +105,8 @@ Terviseportaal set: `health_refresh`, `health_whoami`, `health_overview`,
 `health_appointments`, `health_referrals`, `health_prescriptions`,
 `health_history`, `health_record`, `health_immunizations`, `health_work`,
 `health_dental`, `health_certificates`, `health_profile`,
-`health_representatives`, `health_switch`. The `login` tool
+`health_representatives`, `health_switch`, plus the generic `actors` and `act`.
+The `login` tool
 returns the device link and verification code; show both to the human, then
 call `login_wait` to finish the flow and store the session. Call
 `health_refresh` before a batch of `health_*` tools — the token lives 15
@@ -113,18 +114,20 @@ minutes.
 
 ### Acting for someone else
 
-Every `health_*` reading tool takes an optional `person` (isikukood). The broker
-switches the session to that person, runs the call and switches back, so two
-agents can read two children in parallel without stepping on each other:
+Identity is agent context: the agent chooses who it is acting for and the broker
+keeps that choice. `actors` lists everybody the session may represent (you,
+children, later companies), `act` switches and remembers it in
+`~/.local/state/tara-broker/actors/<service>.json` — the dashboard reads that
+file to *show* the choice, it does not set it.
 
 ```
-health_overview  {"person": "00000000003"}
-health_switch    {"id_code": "00000000001"}   # pin the session, no auto-restore
-health_representatives                        # who you may act for
+actors                                        # * marks the active actor
+act        {"service": "health", "actor": "00000000003"}
+health_overview  {"person": "00000000002"}    # one call only, then restored
 ```
 
-Use `person` for one-off reads; `health_switch` only when you deliberately want
-the whole session to move. Everything is read-only — there is no tool that submits a form or
+`person` on a single call is a temporary override: switch, run, restore to
+whoever was active before. Design notes: [docs/actors.md](docs/actors.md). Everything is read-only — there is no tool that submits a form or
 moves money. Full endpoint map: [docs/health-portal.md](docs/health-portal.md).
 
 ## What the broker knows about TARA (measured, not guessed)

@@ -5,6 +5,26 @@ the code against the live portals; nothing is copied from documentation.
 
 ---
 
+## 2026-12-13 15:55 — Generic actor layer: the agent owns "act as"
+
+Extracted `internal/actors`: a `Source` per service (`Actors`/`Activate`/`Active`),
+a remembered choice in `$TARA_BROKER_HOME/actors/<service>.json` (0600), and two
+generic MCP tools, `actors` and `act`. Terviseportaal registers itself as the
+first source; EMTA (person + companies by registry code) and Transpordiamet
+(company owns the vehicles) plug into the same interface.
+
+Measured while testing: the representatives list is **relative to the active
+subject**. As MARI it returns LIIS/TIIA/ANNA (`CHILD1`); as ANNA the
+same call returns KATI TAMM (`MOTHER1`) and MARI MAASIKAS (`FATHER1`) —
+her parents, not her siblings. The graph walks both ways, so a session sitting
+on a child can list adults; not probed further (would read a third person's
+records without being asked).
+
+`person` stays as a per-call override; it restores to whoever was active before
+the call, which is now the remembered actor rather than always self.
+
+---
+
 ## 2026-12-13 15:30 — "act as" per call, session restored afterwards
 
 `health.Client.As` switches the session, runs the tool and switches back under a
