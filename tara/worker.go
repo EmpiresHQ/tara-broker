@@ -70,27 +70,3 @@ func (c *Core) worker(s *svc) {
 		}
 	}
 }
-
-// execute runs one job on the service's session. The state mutex is not held
-// while fn runs: an operation never blocks the state of its service.
-func (c *Core) execute(s *svc, j *job) {
-	now := c.clock.Now()
-	s.mu.Lock()
-	sess, gen := s.sess, s.gen
-	var principal Actor
-	if s.principal != nil {
-		principal = *s.principal
-	}
-	s.mu.Unlock()
-
-	if sess == nil || gen != j.gen {
-		err := Errf(CodeNotConnected, "session changed")
-		if j.hooks.Reject != nil {
-			j.hooks.Reject(err)
-		}
-		j.done <- jobResult{err: err}
-		return
-	}
-	result, err := j.fn(c.workCtx, &Op{Principal: principal, Subject: principal, Now: now})
-	j.done <- jobResult{result: result, subject: principal, err: err}
-}
