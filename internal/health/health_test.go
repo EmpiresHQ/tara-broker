@@ -17,10 +17,14 @@ type fakeProber struct {
 	lastMethod string
 	lastHdr    map[string]string
 	lastBody   []byte
+	putBodies  [][]byte
 }
 
 func (f *fakeProber) Do(ctx context.Context, method, raw string, hdr map[string]string, body []byte) (int, []byte, string, error) {
 	f.lastMethod, f.lastHdr, f.lastBody = method, hdr, body
+	if method == "PUT" {
+		f.putBodies = append(f.putBodies, body)
+	}
 	return f.ProbeH(ctx, raw, hdr)
 }
 
@@ -163,6 +167,32 @@ func TestSwitchSendsTheRepresentativeObject(t *testing.T) {
 	// Switching invalidates the cached personal code.
 	if c.personCode != "" {
 		t.Errorf("personCode still %q after switch", c.personCode)
+	}
+}
+
+func TestAsSwitchesForTheCallAndRestores(t *testing.T) {
+	f := newFake()
+	c := &Client{Base: "https://x", Do: f}
+	ran := false
+	if err := c.As(context.Background(), "00000000003", func() error { ran = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if !ran {
+		t.Fatal("fn did not run")
+	}
+	if len(f.putBodies) != 2 {
+		t.Fatalf("PUTs = %d, want 2 (switch + restore)", len(f.putBodies))
+	}
+	for i, want := range []string{"00000000003", "00000000001"} {
+		var body struct {
+			ID struct{ Extension string } `json:"id"`
+		}
+		if err := json.Unmarshal(f.putBodies[i], &body); err != nil {
+			t.Fatalf("PUT %d: %v", i, err)
+		}
+		if body.ID.Extension != want {
+			t.Errorf("PUT %d extension = %s, want %s", i, body.ID.Extension, want)
+		}
 	}
 }
 

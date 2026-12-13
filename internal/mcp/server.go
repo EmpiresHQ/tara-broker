@@ -120,7 +120,7 @@ func handle(ctx context.Context, req Request) Response {
 }
 
 func tools() []tool {
-	return []tool{
+	list := []tool{
 		{
 			Name:        "services",
 			Description: "List the portals this broker knows and their stored session state.",
@@ -260,6 +260,29 @@ func tools() []tool {
 			}, "id_code"),
 		},
 	}
+	return withPerson(list)
+}
+
+// withPerson advertises the optional "person" argument on every health tool
+// that reads data, so an agent can act for a child without touching the
+// session's default subject.
+func withPerson(list []tool) []tool {
+	for i := range list {
+		n := list[i].Name
+		if !strings.HasPrefix(n, "health_") || n == "health_switch" || n == "health_representatives" {
+			continue
+		}
+		props, ok := list[i].InputSchema["properties"].(map[string]any)
+		if !ok {
+			props = map[string]any{}
+			list[i].InputSchema["properties"] = props
+		}
+		props["person"] = map[string]any{
+			"type":        "string",
+			"description": "isikukood to act as (child); the session is switched for this call and restored afterwards",
+		}
+	}
+	return list
 }
 
 func obj(props map[string]any, required ...string) map[string]any {
@@ -331,6 +354,29 @@ func windowFromArgs(raw json.RawMessage, defMonths int) (time.Time, time.Time, e
 }
 
 func dispatch(ctx context.Context, name string, raw json.RawMessage) (string, error) {
+	// Explicit "act as": switch for the duration of one call, then restore.
+	var scope struct {
+		Person string `json:"person"`
+	}
+	_ = json.Unmarshal(raw, &scope)
+	if scope.Person != "" && strings.HasPrefix(name, "health_") &&
+		name != "health_switch" && name != "health_representatives" {
+		c, err := health.Open("health")
+		if err != nil {
+			return "", err
+		}
+		var out string
+		err = c.As(ctx, scope.Person, func() error {
+			var callErr error
+			out, callErr = dispatchDirect(ctx, name, raw)
+			return callErr
+		})
+		return out, err
+	}
+	return dispatchDirect(ctx, name, raw)
+}
+
+func dispatchDirect(ctx context.Context, name string, raw json.RawMessage) (string, error) {
 	switch name {
 	case "services":
 		return listServices()

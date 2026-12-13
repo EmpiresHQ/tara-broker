@@ -5,6 +5,20 @@ the code against the live portals; nothing is copied from documentation.
 
 ---
 
+## 2026-12-13 15:30 — "act as" per call, session restored afterwards
+
+`health.Client.As` switches the session, runs the tool and switches back under a
+process-wide mutex; every `health_*` reading tool now takes an optional
+`person` argument (isikukood). Verified live: `health_overview{person:
+00000000002}` returned ANNA MAASIKAS (`FREE_CHILD`), and the next
+`health_whoami` without `person` was MARI again — the session is back on the
+owner, not left on the child.
+
+Restore failures are surfaced as `restoring <code>: …` rather than swallowed:
+a silent failure would mean the next tool reads the wrong person's records.
+
+---
+
 ## 2026-12-13 15:05 — Represented persons: PUT /api/auth/current-user switches the session
 
 The dashboard's "Rolli valik" picker is not a client-side view: it changes the

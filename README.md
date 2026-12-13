@@ -109,7 +109,22 @@ Terviseportaal set: `health_refresh`, `health_whoami`, `health_overview`,
 returns the device link and verification code; show both to the human, then
 call `login_wait` to finish the flow and store the session. Call
 `health_refresh` before a batch of `health_*` tools — the token lives 15
-minutes. Everything is read-only — there is no tool that submits a form or
+minutes.
+
+### Acting for someone else
+
+Every `health_*` reading tool takes an optional `person` (isikukood). The broker
+switches the session to that person, runs the call and switches back, so two
+agents can read two children in parallel without stepping on each other:
+
+```
+health_overview  {"person": "00000000003"}
+health_switch    {"id_code": "00000000001"}   # pin the session, no auto-restore
+health_representatives                        # who you may act for
+```
+
+Use `person` for one-off reads; `health_switch` only when you deliberately want
+the whole session to move. Everything is read-only — there is no tool that submits a form or
 moves money. Full endpoint map: [docs/health-portal.md](docs/health-portal.md).
 
 ## What the broker knows about TARA (measured, not guessed)
