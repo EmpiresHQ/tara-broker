@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/EmpiresHQ/tara-broker/internal/actors"
+	"github.com/EmpiresHQ/tara-broker/mvp/internal/actors"
 )
 
 func init() {

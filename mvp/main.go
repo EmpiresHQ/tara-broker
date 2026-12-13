@@ -15,10 +15,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/EmpiresHQ/tara-broker/internal/health"
-	"github.com/EmpiresHQ/tara-broker/internal/mcp"
-	"github.com/EmpiresHQ/tara-broker/internal/serve"
-	"github.com/EmpiresHQ/tara-broker/internal/tara"
+	"github.com/EmpiresHQ/tara-broker/mvp/internal/health"
+	"github.com/EmpiresHQ/tara-broker/mvp/internal/mcp"
+	"github.com/EmpiresHQ/tara-broker/mvp/internal/serve"
+	"github.com/EmpiresHQ/tara-broker/mvp/internal/tara"
 )
 
 const usage = `tara-broker — TARA + Smart-ID session broker

@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/EmpiresHQ/tara-broker/internal/tara"
+	"github.com/EmpiresHQ/tara-broker/mvp/internal/tara"
 )
 
 // Kind distinguishes a natural person from an organisation.
