@@ -254,13 +254,15 @@ func cmdGet(ctx context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("no stored session for %q: %w", args[0], err)
 	}
-	body, finalURL, err := s.Get(ctx, args[1])
+	status, body, finalURL, err := s.Probe(ctx, args[1])
 	if err != nil {
 		return err
 	}
-	fmt.Printf("# %s\n", finalURL)
+	fmt.Printf("# %s (HTTP %d)\n", finalURL, status)
 	if strings.Contains(finalURL, "tara.ria.ee") || strings.Contains(finalURL, "login") {
 		fmt.Fprintln(os.Stderr, "warning: ended on a login page — the session is probably expired")
+	} else if status >= 400 {
+		fmt.Fprintf(os.Stderr, "warning: HTTP %d — the session is expired or the endpoint needs auth\n", status)
 	}
 	os.Stdout.Write(body)
 	return nil

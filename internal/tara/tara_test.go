@@ -1,7 +1,9 @@
 package tara
 
 import (
+	"context"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"testing"
 	"time"
@@ -78,5 +80,49 @@ func TestSessionDescribe(t *testing.T) {
 	s := &Session{Service: "health", Alive: true, SavedAt: time.Now(), Cookies: []Cookie{{Name: "a"}}}
 	if got := s.Describe(); got == "" {
 		t.Fatal("empty description")
+	}
+}
+
+// A dead SPA session answers 401/403 in place, with no redirect to a login
+// page. Liveness must not be decided on the redirect target alone: the health
+// dashboard shell is served with 200 even when logged out.
+func TestAliveFrom(t *testing.T) {
+	cases := []struct {
+		status   int
+		finalURL string
+		want     bool
+	}{
+		{200, "https://minu.terviseportaal.ee/api/auth/current-user", true},
+		{401, "https://minu.terviseportaal.ee/sso/token-info", false},
+		{403, "https://minu.terviseportaal.ee/api/auth/current-user", false},
+		{200, "https://tara.ria.ee/auth/init?login_challenge=x", false},
+		{200, "https://minu.terviseportaal.ee/sso/login?redirect_uri=x", false},
+		{500, "https://minu.terviseportaal.ee/api/appointments", false},
+	}
+	for _, c := range cases {
+		if got := aliveFrom(c.status, c.finalURL); got != c.want {
+			t.Errorf("aliveFrom(%d, %q) = %t, want %t", c.status, c.finalURL, got, c.want)
+		}
+	}
+}
+
+func TestProbeReportsStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/dead" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient("test-agent", nil)
+	status, body, _, err := c.Probe(context.Background(), srv.URL+"/alive")
+	if err != nil || status != 200 || string(body) != `{"ok":true}` {
+		t.Fatalf("alive probe: status=%d body=%q err=%v", status, body, err)
+	}
+	status, _, _, err = c.Probe(context.Background(), srv.URL+"/dead")
+	if err != nil || status != http.StatusForbidden {
+		t.Fatalf("dead probe: status=%d err=%v", status, err)
 	}
 }
