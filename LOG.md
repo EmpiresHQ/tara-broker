@@ -1,0 +1,140 @@
+# Development log
+
+Measured facts and changes, newest first. Everything here was produced by running
+the code against the live portals; nothing is copied from documentation.
+
+---
+
+## 2026-12-13 — Terviseportaal session verified end-to-end from the QR page
+
+**What was done.** The QR link was produced by the local `serve` page
+(`tara-broker serve --port 8099 --service health`, `TARA_BROKER_HOME=/root/.local/state/tara-broker`),
+scanned with Smart-ID, PIN1 confirmed. The broker polled `COMPLETED`, posted
+`/auth/accept`, followed the OIDC redirect chain and stored the jar as
+`session-health.json` (`mode: qr`, `saved_at 13:21:39 +02`). File mode `0600`,
+state dir `0700`.
+
+**Proof the session is real, not just "no redirect":**
+
+```
+$ tara-broker status health
+health: alive=true final=https://minu.terviseportaal.ee/toolaud/et/
+
+$ tara-broker get health https://minu.terviseportaal.ee/api/auth/current-user
+{"idCode":"38408043721","name":"ALEKSEI REVIN","permissions":["FULL_ACCESS"],...}
+```
+
+The dashboard also renders live data when the jar is loaded into a browser
+(dental benefit 60 € remaining, insurance valid, 1 referral, 5 studies in 6 months).
+
+### The health portal is an SPA — HTML GET proves nothing
+
+`GET /toolaud/et/` returns the same 3 KB shell whether or not you are logged in
+(`<div id="tp-root">` + `main.<hash>.js`). All data comes from XHR behind the
+`__Host-SESSION` cookie. So `status` is useful (a dead session redirects to
+`/sso/login`), but "200 OK on the dashboard URL" is not evidence of auth.
+
+The SPA is a Module Federation host; the dashboard is a remote module
+(`/dashboard/mf-manifest.json`).
+
+### Health portal API map (captured from the live dashboard)
+
+Public, no auth:
+
+- `GET /public-api/feature-flags`
+- `GET /public-api/translations?locale=et&namespace=<general|enum|diagnosis|header|breadcrumbs|footer|sidenav|dashboard>`
+- `GET /public-api/notifications` (needs the session cookie)
+- `GET /assets/config.json`, `/assets/module-federation.manifest.json`
+
+Authenticated (`/api/*`, cookie jar is enough, no CSRF for GET):
+
+| endpoint | returns |
+|---|---|
+| `/sso/token-info` | `{"expiresAt":<unix>,"amr":"smartid"}` — session TTL |
+| `/api/auth/current-user` | idCode, name, permissions, representationTypes |
+| `/api/benefits/dental-benefit` | dental benefit (empty body when nothing to show) |
+| `/api/benefits/dental-prosthesis-benefit` | prosthesis benefit |
+| `/api/dashboard/blood-type` | blood type |
+| `/api/dashboard/quicklinks` | dashboard links |
+| `/api/settings/practitioner` | chosen family doctor |
+| `/api/appointments` | appointments |
+| `/api/referrals` | referrals (saatekirjad) |
+| `/api/prescriptions?startDate=…&endDate=…&requestTypes=SOLD,WRITTEN` | prescriptions |
+| `/api/health-history?startFrom=…&dateTo=…` | visits/analyses window |
+| `/api/immunizations/recommendations` | vaccination recommendations |
+| `/api/digital-registry/family-medical-center-services?searchTerm=` | clinic registry |
+
+Date params are plain `YYYY-MM-DD`; ranges are inclusive and the SPA sends a
+rolling 6- or 12-month window.
+
+### Session lifetime: measured, not guessed
+
+- `/sso/token-info` right after login (13:21 local) → `expiresAt 13:49:41`,
+  i.e. **~29 minutes**, `amr: smartid`.
+- The TARA-side cookies tell a different story: `__Host-AUTH` and
+  `__Host-XSRF-TOKEN` on `govsso.ria.ee` expire at 14:20:37 (**1 hour**),
+  `__Host-ory_hydra_session` is a session cookie.
+- So the portal token dies well before the TARA SSO session. Whether the portal
+  silently re-auths through TARA after `expiresAt` (no phone) is the next thing
+  to measure; `amr: smartid` suggests the token is re-minted from the TARA
+  session rather than from the phone again.
+
+Portal cookies are `__Host-`-prefixed: `secure`, `path=/`, no `Domain`, so any
+browser import must set them by URL (CDP `Network.setCookie` with `url=`), not
+by domain.
+
+### `serve` — why the QR page self-refreshes
+
+TARA re-signs the Smart-ID device link on **every poll**: `elapsedSeconds`
+advances, and a QR image older than a couple of seconds is rejected by the app
+with `SmartIdError.ERROR_CODE_DEVICE_LINK_OUTDATED`. `serve` therefore carries
+one live `Flow` and re-renders the PNG once a second, exactly like TARA's own
+login page. A static screenshot of the QR is useless.
+
+---
+
+## 2026-12-13 — QR-mode quirks found while wiring `serve`
+
+- The poll is **GET only**: `/auth/sid/qr-code/poll?sessionToken=…`. A POST is
+  answered with `403 Keelatud päring` and kills the session.
+- The **first** QR poll returns `{"deviceLink": null}`; the link appears on the
+  second poll (and changes on every subsequent one). `Begin` does a couple of
+  polls before showing a code, otherwise the page would render `null`.
+- The poll needs a matching `Referer`: `…/auth/sid/qr-code/init` for QR,
+  `…/auth/sid/web2app/init` for the link flow. Without it the link is not
+  returned.
+- `POST /auth/accept` with `_csrf` finishes the flow; the client then follows
+  the 302 chain to the portal and collects `__Host-SESSION`.
+
+## 2026-12-13 — Web2App (`--mode link`) is browser-bound
+
+`login health --mode link` does produce a real `deviceLink` with
+`deviceLinkType=Web2App` + `authCode`, and the Smart-ID app opens from it. But
+TARA ties the login to the browser that started it: confirming on a phone that
+did not start the flow ends in «Kasutaja tuvastamine ebaõnnestus» and the poll
+never reaches `COMPLETED`. From a server-side broker, use `qr` (scan from a
+second screen) or `mid`. `link` is only correct when the same phone browser
+starts the login.
+
+## 2026-12-13 — Mobile-ID works; the notification Smart-ID flow does not exist
+
+- `POST /auth/mid/init` with `_csrf`, `telephone_number`, `id_code`; a wrong
+  isikukood is rejected server-side with HTTP 400. Poll `GET /auth/mid/poll`
+  answers `{"name":"PENDING"|"COMPLETED"}` — the field is `name`, not `status`.
+- `POST /auth/sid/init` (push by personal code, present in the TARA-Login
+  source) answers **404 in production**. Three methods exist: `qr-code`, `web2app`,
+  `mid`.
+
+## 2026-12-13 — EMTA is still WIP
+
+`maasikas.emta.ee` replaced its login page with a JS SPA; `authst` is no longer
+in the HTML, so the existing regex handoff cannot run. The service fails with an
+explicit message instead of a mysterious error. Open question: whether a warm
+TARA session silently signs EMTA in once the handoff XHR is understood.
+
+## 2026-12-12 — Bootstrap
+
+Initial CLI + MCP server (`services`, `login`, `login_wait`, `session_status`,
+`http_get`), serialisable cookie jar, `0600`/`0700` state under
+`~/.local/state/tara-broker`, `keepalive --every 20m`. Offline unit tests plus a
+`-tags probe` live test for the TARA poll.

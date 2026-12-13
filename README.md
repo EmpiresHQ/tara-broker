@@ -24,7 +24,11 @@ portal  ──302──▶  TARA /auth/init?login_challenge=…  ──▶  Smar
 
 `login` produces a real Smart-ID device link and verification code for both
 modes; the human step (tap the link / scan the code, PIN1) is the only manual
-part. `health` is verified end to end.
+part. `health` is verified end to end (QR, 2026-12-13): the stored jar returns
+`/api/auth/current-user` with `FULL_ACCESS`, and the portal issues data, not a
+login redirect.
+
+Measured facts, in order, live in [LOG.md](LOG.md).
 
 ## Install
 
@@ -41,8 +45,13 @@ tara-broker login health --mode qr    # desktop: prints a device link to render 
 tara-broker status                    # ping stored sessions, alive or redirected to login
 tara-broker get health https://minu.terviseportaal.ee/toolaud/et/
 tara-broker keepalive health --every 20m   # keeps the TARA SSO session warm
+tara-broker serve --port 8099         # self-refreshing QR page in a browser
 tara-broker mcp                       # MCP server on stdio
 ```
+
+`serve` keeps one live QR login warm and re-renders the code once a second:
+TARA re-signs the Smart-ID device link on every poll, so a static QR image is
+rejected as `ERROR_CODE_DEVICE_LINK_OUTDATED` after a couple of seconds.
 
 ### Which mode to use
 
@@ -110,6 +119,27 @@ read-only — there is no tool that submits a form or moves money.
   ID token 40 s. Portal sessions have their own (unmeasured) lifetimes.
 - A warm TARA session re-authenticates silently: with the TARA cookies still
   valid, a new portal login completes without touching the phone.
+
+## Terviseportaal API (health)
+
+`minu.terviseportaal.ee` is an SPA: the dashboard HTML is the same 3 KB shell
+whether you are logged in or not. Auth lives in `__Host-SESSION`; data comes
+from XHR. So check auth with an API call, not with the page:
+
+```bash
+tara-broker get health https://minu.terviseportaal.ee/api/auth/current-user
+tara-broker get health https://minu.terviseportaal.ee/sso/token-info
+```
+
+`/sso/token-info` answers `{"expiresAt":<unix>,"amr":"smartid"}`. Measured:
+about **29 minutes** after login, while the TARA cookies on `govsso.ria.ee`
+last an hour — the portal token expires first, and the SPA re-mints it through
+TARA when the page is open. Read-only endpoints that matter:
+`/api/auth/current-user`, `/api/benefits/dental-benefit`,
+`/api/dashboard/blood-type`, `/api/appointments`, `/api/referrals`,
+`/api/prescriptions?startDate=…&endDate=…&requestTypes=SOLD,WRITTEN`,
+`/api/health-history?startFrom=…&dateTo=…`, `/api/immunizations/recommendations`.
+Full list and dates format: [LOG.md](LOG.md).
 
 ## Security
 
