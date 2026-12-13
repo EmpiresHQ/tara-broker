@@ -116,41 +116,61 @@ func (s *Session) Client() *Client {
 
 // Check pings the service with the stored cookies and reports whether the
 // session still authenticates. Expired sessions land back on TARA or on the
-// portal's own login page.
+// portal's own login page — or, for SPA backends, answer 401 in place.
 func (s *Session) Check(ctx context.Context) (bool, string, error) {
 	svc, err := Lookup(s.Service)
 	if err != nil {
 		return false, "", err
 	}
 	c := s.Client()
-	body, finalURL, err := c.Get(ctx, svc.Ping)
+	status, _, finalURL, err := c.Probe(ctx, svc.Ping)
 	if err != nil {
 		return false, "", err
 	}
 	s.LastCheck = time.Now()
 	s.LastError = ""
-	alive := !strings.Contains(finalURL, "tara.ria.ee") &&
-		!strings.Contains(finalURL, "/v1/login") &&
-		!strings.Contains(finalURL, "/sso/login")
-	if !alive {
+	alive := aliveFrom(status, finalURL)
+	switch {
+	case alive:
+	case strings.Contains(finalURL, "tara.ria.ee") || strings.Contains(finalURL, "/login"):
 		s.LastError = "redirected to login: " + finalURL
+	case status >= 400:
+		s.LastError = fmt.Sprintf("HTTP %d from %s", status, finalURL)
 	}
 	// Persist rotated cookies and the new verdict.
 	s.Cookies = c.Jar.Snapshot()
 	s.Alive = alive
 	_ = SaveSession(s)
-	_ = body
 	return alive, finalURL, nil
+}
+
+// aliveFrom reports whether a probe means "still logged in": any 4xx/5xx or a
+// redirect to a login page is dead. SPAs answer 401/403 in place with no
+// redirect, so the status has to be part of the verdict.
+func aliveFrom(status int, finalURL string) bool {
+	return status < 400 &&
+		!strings.Contains(finalURL, "tara.ria.ee") &&
+		!strings.Contains(finalURL, "/v1/login") &&
+		!strings.Contains(finalURL, "/sso/login")
+}
+
+// Probe fetches a URL with the session's cookies and reports the HTTP status.
+func (s *Session) Probe(ctx context.Context, rawURL string) (int, []byte, string, error) {
+	c := s.Client()
+	status, body, finalURL, err := c.Probe(ctx, rawURL)
+	if err != nil {
+		return status, nil, finalURL, err
+	}
+	s.Cookies = c.Jar.Snapshot()
+	return status, body, finalURL, nil
 }
 
 // Get fetches a path on an authenticated service, e.g. Get(ctx, "health", "/toolaud/et/").
 func (s *Session) Get(ctx context.Context, rawURL string) ([]byte, string, error) {
-	c := s.Client()
-	body, finalURL, err := c.Get(ctx, rawURL)
+	_, body, finalURL, err := s.Probe(ctx, rawURL)
 	if err != nil {
 		return nil, finalURL, err
 	}
-	s.Cookies = c.Jar.Snapshot()
 	return body, finalURL, nil
 }
 

@@ -162,23 +162,31 @@ const MobileUA = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (K
 
 // Get fetches a URL and returns the body plus the final URL after redirects.
 func (c *Client) Get(ctx context.Context, raw string) ([]byte, string, error) {
+	_, body, finalURL, err := c.Probe(ctx, raw)
+	return body, finalURL, err
+}
+
+// Probe is Get with the HTTP status code. Session liveness must be decided on
+// the status: SPA backends answer 401 for an expired session without
+// redirecting, so "no redirect to /login" alone proves nothing.
+func (c *Client) Probe(ctx context.Context, raw string) (int, []byte, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if err != nil {
-		return nil, "", err
+		return 0, nil, "", err
 	}
 	req.Header.Set("User-Agent", c.UA)
 	req.Header.Set("Accept-Language", "et,en;q=0.8")
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return nil, "", err
+		return 0, nil, "", err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, "", err
+		return resp.StatusCode, nil, "", err
 	}
-	return body, resp.Request.URL.String(), nil
+	return resp.StatusCode, body, resp.Request.URL.String(), nil
 }
 
 // GetJSON fetches a URL expecting JSON, with the headers TARA's AJAX

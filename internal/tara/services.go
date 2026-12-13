@@ -34,7 +34,7 @@ var Services = map[string]Service{
 		Title: "Terviseportaal (health records)",
 		Start: "https://minu.terviseportaal.ee/sso/login?redirect_uri=" +
 			"https%3A%2F%2Fminu.terviseportaal.ee%2Ftoolaud%2Fet%2F&ui_locales=et",
-		Ping: "https://minu.terviseportaal.ee/toolaud/et/",
+		Ping: "https://minu.terviseportaal.ee/api/auth/current-user",
 	},
 	"emta": {
 		Name:  "emta",

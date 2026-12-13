@@ -5,6 +5,52 @@ the code against the live portals; nothing is copied from documentation.
 
 ---
 
+## 2026-12-13 — Session lifetime measured: 29 min, hard limit, no silent renewal
+
+Login at 13:21:39 → `/sso/token-info` said `expiresAt 13:49:41`. Checks after it:
+
+| time | `/sso/token-info` | `/api/auth/current-user` | old `status` |
+|---|---|---|---|
+| 13:48 | 200, same `expiresAt` | 200, FULL_ACCESS | alive=true |
+| 13:52 | **401** (Spring whitelabel) | **403**, empty body | alive=true (**wrong**) |
+
+- The portal token is a hard ~29 minutes from login. It does not slide with
+  activity: the SPA tab left open the whole time ended on
+  `https://www.terviseportaal.ee/viga?errorCode=SESSION_TIMEOUT` («Seanss aegus»).
+- Replaying the service `Start` URL with the stored jar lands on the TARA login
+  page (`/auth/init?login_challenge=…`, HTTP 200), not on the portal. So a warm
+  TARA cookie does **not** re-authenticate this portal silently; the next token
+  needs a new QR confirmation. `keepalive` is therefore a monitor, not a
+  refresher.
+- `login` always starts with a fresh jar (`NewClient(ua, nil)`), so it could not
+  have exercised silent SSO even if TARA supported it.
+
+### Bug found and fixed: `status` said "alive" for a dead session
+
+`Check` decided liveness only from the redirect target. The health `Ping` was
+`/toolaud/et/`, and that URL returns the SPA shell with **200** even when the
+session is gone — so after expiry `status` reported `alive=true`.
+
+Fix:
+
+- `Client.Probe` returns the HTTP status (the TARA JSON endpoints already used a
+  status-returning variant; the plain `Get` hid it).
+- `Session.Check` now requires `status < 400` **and** no redirect to a login page.
+- health `Ping` → `/api/auth/current-user` (cheap JSON, 403 when expired).
+- `get` prints `# url (HTTP n)` and warns on `>= 400`.
+
+Verified after the fix, with the same expired session:
+
+```
+$ tara-broker status health
+health: alive=false final=https://minu.terviseportaal.ee/api/auth/current-user
+$ tara-broker get health https://minu.terviseportaal.ee/api/auth/current-user
+# https://minu.terviseportaal.ee/api/auth/current-user (HTTP 403)
+warning: HTTP 403 — the session is expired or the endpoint needs auth
+```
+
+---
+
 ## 2026-12-13 — Terviseportaal session verified end-to-end from the QR page
 
 **What was done.** The QR link was produced by the local `serve` page

@@ -44,7 +44,7 @@ tara-broker login health --mode mid --phone +3725555555 --id-code 3xxxxxxxxxx
 tara-broker login health --mode qr    # desktop: prints a device link to render as QR
 tara-broker status                    # ping stored sessions, alive or redirected to login
 tara-broker get health https://minu.terviseportaal.ee/toolaud/et/
-tara-broker keepalive health --every 20m   # keeps the TARA SSO session warm
+tara-broker keepalive health --every 20m   # watch the session; prints alive / EXPIRED
 tara-broker serve --port 8099         # self-refreshing QR page in a browser
 tara-broker mcp                       # MCP server on stdio
 ```
@@ -116,9 +116,11 @@ read-only — there is no tool that submits a form or moves money.
   (`POST /auth/sid/init` with `idCode`) is **disabled in production** — the route
   answers 404. So there is no "push to the Smart-ID app by personal code" method.
 - Timeouts from the TARA spec: TARA session 30 min idle, authorization code 30 s,
-  ID token 40 s. Portal sessions have their own (unmeasured) lifetimes.
-- A warm TARA session re-authenticates silently: with the TARA cookies still
-  valid, a new portal login completes without touching the phone.
+  ID token 40 s. Measured for the health portal: a hard 29 min from login,
+  no sliding renewal (see below).
+- A warm TARA cookie does **not** silently re-authenticate a portal: replaying
+  the service's start URL with a valid `govsso.ria.ee` jar still lands on
+  `/auth/init` (the login page). Re-auth costs a new QR/PIN1 confirmation.
 
 ## Terviseportaal API (health)
 
@@ -131,10 +133,12 @@ tara-broker get health https://minu.terviseportaal.ee/api/auth/current-user
 tara-broker get health https://minu.terviseportaal.ee/sso/token-info
 ```
 
-`/sso/token-info` answers `{"expiresAt":<unix>,"amr":"smartid"}`. Measured:
-about **29 minutes** after login, while the TARA cookies on `govsso.ria.ee`
-last an hour — the portal token expires first, and the SPA re-mints it through
-TARA when the page is open. Read-only endpoints that matter:
+`/sso/token-info` answers `{"expiresAt":<unix>,"amr":"smartid"}`. Measured: a
+hard **~29 minutes** from login, no sliding window — after `expiresAt` the API
+answers 401/403 and the open SPA lands on `/viga?errorCode=SESSION_TIMEOUT`
+("Seanss aegus"). The TARA cookies on `govsso.ria.ee` live an hour, but they do
+not buy a silent re-login: a fresh token needs a new QR/PIN1. Read-only
+endpoints that matter:
 `/api/auth/current-user`, `/api/benefits/dental-benefit`,
 `/api/dashboard/blood-type`, `/api/appointments`, `/api/referrals`,
 `/api/prescriptions?startDate=…&endDate=…&requestTypes=SOLD,WRITTEN`,
