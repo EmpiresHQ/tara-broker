@@ -812,7 +812,11 @@ func dispatchDirect(ctx context.Context, name string, raw json.RawMessage) (stri
 			if rel == "" {
 				rel = a.Kind
 			}
-			lines = append(lines, fmt.Sprintf("%s %s  %-22s %-8s [%s]", mark, a.ID, a.Name, a.Kind, rel))
+			note := ""
+			if !a.Switchable {
+				note = "  (relation only — the portal refuses a switch)"
+			}
+			lines = append(lines, fmt.Sprintf("%s %s  %-22s %-8s [%s]%s", mark, a.ID, a.Name, a.Kind, rel, note))
 		}
 		if chosen, ok := actors.Remembered(args.Service); ok {
 			lines = append(lines, fmt.Sprintf("remembered: %s (%s) at %s", chosen.ID, chosen.Name, chosen.At.Format(time.RFC3339)))

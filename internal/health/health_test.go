@@ -3,6 +3,7 @@ package health
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -193,6 +194,17 @@ func TestAsSwitchesForTheCallAndRestores(t *testing.T) {
 		if body.ID.Extension != want {
 			t.Errorf("PUT %d extension = %s, want %s", i, body.ID.Extension, want)
 		}
+	}
+}
+
+func TestSwitchRejectsANonRepresentedAdult(t *testing.T) {
+	f := &fakeProber{responses: map[string]resp{
+		"/api/auth/current-user": {404, `{"code":"","params":{}}`},
+	}}
+	c := &Client{Base: "https://x", Do: f}
+	err := c.Switch(context.Background(), "00000000005")
+	if !errors.Is(err, ErrNotRepresentable) {
+		t.Fatalf("err = %v, want ErrNotRepresentable", err)
 	}
 }
 

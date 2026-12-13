@@ -16,9 +16,14 @@ first source; EMTA (person + companies by registry code) and Transpordiamet
 Measured while testing: the representatives list is **relative to the active
 subject**. As MARI it returns LIIS/TIIA/ANNA (`CHILD1`); as ANNA the
 same call returns KATI TAMM (`MOTHER1`) and MARI MAASIKAS (`FATHER1`) —
-her parents, not her siblings. The graph walks both ways, so a session sitting
-on a child can list adults; not probed further (would read a third person's
-records without being asked).
+her parents, not her siblings.
+
+Relations are not permissions: `PUT` back to the mother answers **404**
+(`{"code":"","params":{}}`), so a session on a child cannot walk up to an adult.
+`act` now maps that 404 to `ErrNotRepresentable` and `actors` marks
+`MOTHER*`/`FATHER*` entries `switchable:false` with "relation only — the portal
+refuses a switch". Verified live: child 200 → parents listed → act mother fails →
+act self 200.
 
 `person` stays as a per-call override; it restores to whoever was active before
 the call, which is now the remembered actor rather than always self.

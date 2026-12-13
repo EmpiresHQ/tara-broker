@@ -3,6 +3,8 @@ package health
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 )
 
@@ -12,6 +14,10 @@ const RepresentativeRoot = "1.3.6.1.4.1.28284.6.2.2.1"
 // currentUserPut is the media type the portal demands for switching the
 // represented person. A plain application/json is answered 415.
 const currentUserPut = "application/vnd.health-portal.current-user.put-request+json;version=1.0;charset=utf-8"
+
+// ErrNotRepresentable is returned when the portal refuses a switch: it answers
+// 404 (not 403) for a person the session does not actually represent.
+var ErrNotRepresentable = errors.New("not a person this session may act for")
 
 // Switch changes the active person of the stored session (self ↔ child).
 //
@@ -35,6 +41,11 @@ func (c *Client) Switch(ctx context.Context, idCode string) error {
 	}, payload)
 	if err != nil {
 		return err
+	}
+	if status == http.StatusNotFound {
+		// The portal lists people you may not act for (e.g. a child's other
+		// parent) and rejects the switch with 404 and an empty code.
+		return fmt.Errorf("%w: %s", ErrNotRepresentable, idCode)
 	}
 	if status < 200 || status >= 300 {
 		return &APIError{Status: status, Path: "/api/auth/current-user (PUT)", Body: string(body)}
