@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/internal/actors"
 	"github.com/EmpiresHQ/tara-broker/internal/health"
 	"github.com/EmpiresHQ/tara-broker/internal/tara"
 )
@@ -258,6 +259,24 @@ func tools() []tool {
 			InputSchema: obj(map[string]any{
 				"id_code": map[string]any{"type": "string", "description": "isikukood of the person to act as"},
 			}, "id_code"),
+		},
+		{
+			Name: "actors",
+			Description: "Identities the stored session may act for in a service — you (self), children, companies — " +
+				"with the one currently active. Use service=health for Terviseportaal.",
+			InputSchema: obj(map[string]any{
+				"service": map[string]any{"type": "string", "description": "portal name, e.g. health"},
+			}, "service"),
+		},
+		{
+			Name: "act",
+			Description: "Choose the actor (person or company) for a service. The choice is yours to keep: it is applied " +
+				"to the session, remembered in the broker state and shown read-only on the dashboard. Reads without an " +
+				"explicit `person` argument then see that actor.",
+			InputSchema: obj(map[string]any{
+				"service": map[string]any{"type": "string", "description": "portal name, e.g. health"},
+				"actor":   map[string]any{"type": "string", "description": "isikukood / registry code from the actors tool"},
+			}, "service", "actor"),
 		},
 	}
 	return withPerson(list)
@@ -767,6 +786,68 @@ func dispatchDirect(ctx context.Context, name string, raw json.RawMessage) (stri
 		_ = json.Unmarshal(user, &who)
 		return fmt.Sprintf("active person: %s (%s), representation=%v\n%s",
 			who.Name, who.IDCode, who.RepresentationTypes, pretty(user)), nil
+	case "actors":
+		var args struct{ Service string }
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return "", fmt.Errorf("invalid arguments: %w", err)
+		}
+		if args.Service == "" {
+			args.Service = "health"
+		}
+		src, err := actors.Open(args.Service)
+		if err != nil {
+			return "", err
+		}
+		list, err := src.Actors(ctx)
+		if err != nil {
+			return "", err
+		}
+		lines := make([]string, 0, len(list)+1)
+		for _, a := range list {
+			mark := " "
+			if a.Active {
+				mark = "*"
+			}
+			rel := a.Relation
+			if rel == "" {
+				rel = a.Kind
+			}
+			lines = append(lines, fmt.Sprintf("%s %s  %-22s %-8s [%s]", mark, a.ID, a.Name, a.Kind, rel))
+		}
+		if chosen, ok := actors.Remembered(args.Service); ok {
+			lines = append(lines, fmt.Sprintf("remembered: %s (%s) at %s", chosen.ID, chosen.Name, chosen.At.Format(time.RFC3339)))
+		}
+		if len(lines) == 0 {
+			return "no actors", nil
+		}
+		return strings.Join(lines, "\n"), nil
+	case "act":
+		var args struct{ Service, Actor string }
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return "", fmt.Errorf("invalid arguments: %w", err)
+		}
+		if args.Service == "" {
+			args.Service = "health"
+		}
+		if args.Actor == "" {
+			return "", fmt.Errorf("actor is required (list them with the actors tool)")
+		}
+		src, err := actors.Open(args.Service)
+		if err != nil {
+			return "", err
+		}
+		if err := src.Activate(ctx, args.Actor); err != nil {
+			return "", err
+		}
+		active, err := src.Active(ctx)
+		if err != nil {
+			return "", err
+		}
+		if err := actors.Remember(actors.Choice{Service: args.Service, ID: active.ID, Name: active.Name}); err != nil {
+			return "", fmt.Errorf("activated %s but could not remember the choice: %w", active.Name, err)
+		}
+		return fmt.Sprintf("acting as %s (%s, %s) on %s — remembered for later calls",
+			active.Name, active.ID, active.Relation, args.Service), nil
 	}
 	return "", fmt.Errorf("unknown tool %q", name)
 }
