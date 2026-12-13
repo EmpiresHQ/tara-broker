@@ -1,0 +1,284 @@
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+)
+
+// ErrCorrupt is returned when a stored row exists but cannot be decoded.
+var ErrCorrupt = errors.New("stored data is unreadable")
+
+// Principal is the identity that logged in to a service.
+type Principal struct {
+	ID   string
+	Name string
+}
+
+// Session is the stored browser session of one service.
+type Session struct {
+	Service        string
+	UserAgent      string
+	Cookies        []Cookie
+	ExpiresAt      int64
+	RefreshedAt    int64
+	UnsettledSince int64 // 0 when not flagged
+	CreatedAt      int64
+}
+
+// ServiceEnabled reports whether the service is enabled. An unknown name is
+// not enabled.
+func (s *Store) ServiceEnabled(name string) (bool, error) {
+	var enabled int64
+	err := s.read(func(tx *sql.Tx) error {
+		return tx.QueryRow(`SELECT enabled FROM services WHERE name = ?`, name).Scan(&enabled)
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return enabled != 0, nil
+}
+
+// SetServiceEnabled records the enabled flag of a service, with its audit row
+// when one is given.
+func (s *Store) SetServiceEnabled(name string, enabled bool, audit *AuditRow) error {
+	return s.write(func(tx *sql.Tx) error {
+		if err := upsertService(tx, name, enabled); err != nil {
+			return err
+		}
+		return insertAudit(tx, audit)
+	})
+}
+
+// DisableService clears the enabled flag and deletes the session row (not the
+// principal) in one transaction, with its audit row when one is given.
+func (s *Store) DisableService(name string, audit *AuditRow) error {
+	return s.write(func(tx *sql.Tx) error {
+		if err := upsertService(tx, name, false); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM sessions WHERE service = ?`, name); err != nil {
+			return err
+		}
+		return insertAudit(tx, audit)
+	})
+}
+
+// upsertService writes the enabled flag of one service.
+func upsertService(tx *sql.Tx, name string, enabled bool) error {
+	flag := 0
+	if enabled {
+		flag = 1
+	}
+	_, err := tx.Exec(
+		`INSERT INTO services(name, enabled) VALUES(?, ?)
+		 ON CONFLICT(name) DO UPDATE SET enabled = excluded.enabled`, name, flag)
+	return err
+}
+
+// SaveLogin stores the principal and the session in one transaction. The
+// principal's updated_at is the session's creation time.
+func (s *Store) SaveLogin(p Principal, sess Session) error {
+	return s.write(func(tx *sql.Tx) error {
+		cookies, err := encodeCookies(sess.Cookies)
+		if err != nil {
+			return userError(err)
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO principals(service, id, name, updated_at) VALUES(?, ?, ?, ?)
+			 ON CONFLICT(service) DO UPDATE SET id = excluded.id, name = excluded.name, updated_at = excluded.updated_at`,
+			sess.Service, p.ID, p.Name, sess.CreatedAt); err != nil {
+			return err
+		}
+		_, err = tx.Exec(
+			`INSERT INTO sessions(service, user_agent, cookies, expires_at, refreshed_at, unsettled_since, created_at)
+			 VALUES(?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(service) DO UPDATE SET user_agent = excluded.user_agent, cookies = excluded.cookies,
+				expires_at = excluded.expires_at, refreshed_at = excluded.refreshed_at,
+				unsettled_since = excluded.unsettled_since, created_at = excluded.created_at`,
+			sess.Service, sess.UserAgent, cookies, sess.ExpiresAt, sess.RefreshedAt,
+			nullableSeconds(sess.UnsettledSince), sess.CreatedAt)
+		return err
+	})
+}
+
+// LoadSession returns the stored session of a service. A row whose columns
+// cannot be decoded is ErrCorrupt; a query that failed is that error.
+func (s *Store) LoadSession(service string) (Session, error) {
+	sess := Session{Service: service}
+	err := s.read(func(tx *sql.Tx) error {
+		// The integer columns are scanned as driver values and decoded here, so
+		// that a stored value that is not a number reads as ErrCorrupt instead
+		// of as a scan error.
+		var rawCookies string
+		var expiresAt, refreshedAt, unsettledSince, createdAt any
+		if err := tx.QueryRow(
+			`SELECT user_agent, cookies, expires_at, refreshed_at, unsettled_since, created_at
+			 FROM sessions WHERE service = ?`, service).
+			Scan(&sess.UserAgent, &rawCookies, &expiresAt, &refreshedAt, &unsettledSince, &createdAt); err != nil {
+			return err
+		}
+		var ok bool
+		if sess.ExpiresAt, ok = requiredSeconds(expiresAt); !ok {
+			return corruptSession(service, "expires_at")
+		}
+		if sess.RefreshedAt, ok = requiredSeconds(refreshedAt); !ok {
+			return corruptSession(service, "refreshed_at")
+		}
+		if sess.UnsettledSince, ok = optionalSeconds(unsettledSince); !ok {
+			return corruptSession(service, "unsettled_since")
+		}
+		if sess.CreatedAt, ok = requiredSeconds(createdAt); !ok {
+			return corruptSession(service, "created_at")
+		}
+		cookies, err := decodeCookies(rawCookies)
+		if err != nil {
+			return corruptSession(service, "cookies")
+		}
+		sess.Cookies = cookies
+		return nil
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return Session{}, ErrNotFound
+	}
+	if err != nil {
+		return Session{}, err
+	}
+	return sess, nil
+}
+
+// LoadPrincipal returns the stored principal of a service.
+func (s *Store) LoadPrincipal(service string) (Principal, error) {
+	var p Principal
+	err := s.read(func(tx *sql.Tx) error {
+		return tx.QueryRow(`SELECT id, name FROM principals WHERE service = ?`, service).Scan(&p.ID, &p.Name)
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return Principal{}, ErrNotFound
+	}
+	if err != nil {
+		return Principal{}, err
+	}
+	return p, nil
+}
+
+// UpdateCookies replaces the cookies of a stored session.
+func (s *Store) UpdateCookies(service string, cookies []Cookie) error {
+	return s.write(func(tx *sql.Tx) error {
+		encoded, err := encodeCookies(cookies)
+		if err != nil {
+			return userError(err)
+		}
+		res, err := tx.Exec(`UPDATE sessions SET cookies = ? WHERE service = ?`, encoded, service)
+		if err != nil {
+			return err
+		}
+		return requireOneRow(res)
+	})
+}
+
+// UpdateExpiry replaces the expiry of a stored session.
+func (s *Store) UpdateExpiry(service string, expiresAt, refreshedAt int64) error {
+	return s.write(func(tx *sql.Tx) error {
+		res, err := tx.Exec(
+			`UPDATE sessions SET expires_at = ?, refreshed_at = ? WHERE service = ?`,
+			expiresAt, refreshedAt, service)
+		if err != nil {
+			return err
+		}
+		return requireOneRow(res)
+	})
+}
+
+// SetUnsettled sets or clears (since 0) the unsettled flag of a stored session.
+func (s *Store) SetUnsettled(service string, since int64) error {
+	return s.write(func(tx *sql.Tx) error {
+		res, err := tx.Exec(
+			`UPDATE sessions SET unsettled_since = ? WHERE service = ?`,
+			nullableSeconds(since), service)
+		if err != nil {
+			return err
+		}
+		return requireOneRow(res)
+	})
+}
+
+// DeleteSession deletes the session row of a service, keeping the principal.
+// Deleting a session that is not there is not an error.
+func (s *Store) DeleteSession(service string) error {
+	return s.write(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`DELETE FROM sessions WHERE service = ?`, service)
+		return err
+	})
+}
+
+// requireOneRow turns an UPDATE that matched nothing into a caller error.
+func requireOneRow(res sql.Result) error {
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return userError(ErrNotFound)
+	}
+	return nil
+}
+
+// nullableSeconds is the column value of a Unix-seconds field where 0 means "no
+// value": SQLite stores it as NULL.
+func nullableSeconds(v int64) any {
+	if v == 0 {
+		return nil
+	}
+	return v
+}
+
+// requiredSeconds decodes a NOT NULL Unix-seconds column.
+func requiredSeconds(v any) (int64, bool) {
+	n, ok := v.(int64)
+	return n, ok
+}
+
+// optionalSeconds decodes an integer column that may be NULL; NULL is 0.
+func optionalSeconds(v any) (int64, bool) {
+	if v == nil {
+		return 0, true
+	}
+	return requiredSeconds(v)
+}
+
+// corruptSession is the error of a stored session row that cannot be decoded.
+// It names the column, never its value: cookies carry session secrets.
+func corruptSession(service, field string) error {
+	return fmt.Errorf("unreadable session for service %q: %s: %w", service, field, ErrCorrupt)
+}
+
+// encodeCookies is the cookies column of a session. A nil slice becomes "[]":
+// the column is NOT NULL and always holds a JSON array.
+func encodeCookies(cookies []Cookie) (string, error) {
+	if cookies == nil {
+		cookies = []Cookie{}
+	}
+	data, err := json.Marshal(cookies)
+	if err != nil {
+		return "", fmt.Errorf("encoding cookies: %w", err)
+	}
+	return string(data), nil
+}
+
+// decodeCookies reads the cookies column of a session. The value has to be a
+// JSON array: "null" is valid JSON but not a cookie list.
+func decodeCookies(raw string) ([]Cookie, error) {
+	var cookies *[]Cookie
+	if err := json.Unmarshal([]byte(raw), &cookies); err != nil {
+		return nil, err
+	}
+	if cookies == nil {
+		return nil, errors.New("cookies is not a JSON array")
+	}
+	return *cookies, nil
+}
