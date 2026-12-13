@@ -1,0 +1,145 @@
+package health
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+)
+
+// fakeProber answers canned bodies by URL substring and records headers.
+type fakeProber struct {
+	responses map[string]resp // key: URL substring
+	seen      []string
+	headers   []map[string]string
+}
+
+type resp struct {
+	status int
+	body   string
+}
+
+func (f *fakeProber) ProbeH(ctx context.Context, raw string, hdr map[string]string) (int, []byte, string, error) {
+	f.seen = append(f.seen, raw)
+	f.headers = append(f.headers, hdr)
+	for k, v := range f.responses {
+		if strings.Contains(raw, k) {
+			return v.status, []byte(v.body), raw, nil
+		}
+	}
+	return 200, []byte("{}"), raw, nil
+}
+
+func newFake() *fakeProber {
+	return &fakeProber{responses: map[string]resp{
+		"/sso/token-info":        {200, `{"expiresAt":1797164035,"amr":"smartid"}`},
+		"/api/auth/current-user": {200, `{"idCode":"38408043721"}`},
+		"/api/prescriptions":     {200, `[]`},
+		"/api/appointments":      {200, `{"result":[]}`},
+	}}
+}
+
+func TestTokenInfoParsesUnixExpiry(t *testing.T) {
+	f := newFake()
+	c := &Client{Base: "https://x", Do: f}
+	ti, err := c.TokenInfo(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ti.ExpiresAt.UTC().Format("15:04"); got != "12:13" {
+		t.Errorf("expiry = %s, want 12:13 UTC", got)
+	}
+	if ti.AMR != "smartid" {
+		t.Errorf("amr = %q", ti.AMR)
+	}
+}
+
+func TestRefreshHitsRefreshThenTokenInfo(t *testing.T) {
+	f := newFake()
+	c := &Client{Base: "https://x", Do: f}
+	if _, err := c.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.seen) != 2 || !strings.HasSuffix(f.seen[0], "/sso/refresh") || !strings.HasSuffix(f.seen[1], "/sso/token-info") {
+		t.Errorf("unexpected call order: %v", f.seen)
+	}
+}
+
+func TestEveryAPICallCarriesPersonalCode(t *testing.T) {
+	f := newFake()
+	c := &Client{Base: "https://x", Do: f}
+	if _, err := c.Appointments(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var apiHeaders map[string]string
+	for i, u := range f.seen {
+		if strings.Contains(u, "/api/appointments") {
+			apiHeaders = f.headers[i]
+		}
+	}
+	if apiHeaders == nil {
+		t.Fatalf("appointments not called: %v", f.seen)
+	}
+	if got := apiHeaders["x-upp-personal-code"]; got != "38408043721" {
+		t.Errorf("x-upp-personal-code = %q, want the isikukood", got)
+	}
+}
+
+func TestExpiredSessionIsAnAPIErrorWithHint(t *testing.T) {
+	f := &fakeProber{responses: map[string]resp{
+		"/api/auth/current-user": {403, ""},
+	}}
+	c := &Client{Base: "https://x", Do: f}
+	_, err := c.CurrentUser(context.Background())
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	apiErr, ok := err.(*APIError)
+	if !ok {
+		t.Fatalf("error is %T, want *APIError", err)
+	}
+	if apiErr.Status != 403 {
+		t.Errorf("status = %d", apiErr.Status)
+	}
+	if !strings.Contains(err.Error(), "session expired") {
+		t.Errorf("no hint in %q", err.Error())
+	}
+}
+
+func TestPrescriptionsUsesVendorMediaType(t *testing.T) {
+	f := newFake()
+	c := &Client{Base: "https://x", Do: f}
+	from := time.Date(2025, 12, 13, 0, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+	if _, err := c.Prescriptions(context.Background(), from, to); err != nil {
+		t.Fatal(err)
+	}
+	want := "/api/prescriptions?endDate=2026-12-13&requestTypes=SOLD%2CWRITTEN&startDate=2025-12-13"
+	var last map[string]string
+	for i, u := range f.seen {
+		if strings.HasSuffix(u, want) {
+			last = f.headers[i]
+		}
+	}
+	if last == nil {
+		t.Fatalf("prescriptions called with %v, want suffix %s", f.seen, want)
+	}
+	if last["Accept"] != PrescriptionAccept {
+		t.Errorf("Accept = %q, want %q", last["Accept"], PrescriptionAccept)
+	}
+}
+
+func TestEmptyBodyIsNullJSON(t *testing.T) {
+	f := &fakeProber{responses: map[string]resp{
+		"/api/auth/current-user":       {200, `{"idCode":"38408043721"}`},
+		"/api/benefits/dental-benefit": {204, ""},
+	}}
+	c := &Client{Base: "https://x", Do: f}
+	raw, err := c.DentalBenefit(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != "null" {
+		t.Errorf("body = %q, want null", raw)
+	}
+}

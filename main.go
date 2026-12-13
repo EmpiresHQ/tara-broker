@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/internal/health"
 	"github.com/EmpiresHQ/tara-broker/internal/mcp"
 	"github.com/EmpiresHQ/tara-broker/internal/serve"
 	"github.com/EmpiresHQ/tara-broker/internal/tara"
@@ -28,7 +29,8 @@ usage:
   tara-broker wait <service> [flags]        finish a login started earlier
   tara-broker status [service]              check whether stored sessions still work
   tara-broker get <service> <url>           authenticated read-only GET
-  tara-broker keepalive <service> [flags]   ping the session every interval
+  tara-broker refresh [service]             slide the session (/sso/refresh), print the new expiry
+  tara-broker keepalive <service> [flags]   refresh + ping the session every interval
   tara-broker mcp                           run the MCP server on stdio
   tara-broker serve [flags]                 self-refreshing QR page (TARA re-signs the link every second)
 
@@ -60,6 +62,8 @@ func main() {
 		err = cmdStatus(ctx, os.Args[2:])
 	case "get":
 		err = cmdGet(ctx, os.Args[2:])
+	case "refresh":
+		err = cmdRefresh(ctx, os.Args[2:])
 	case "keepalive":
 		err = cmdKeepalive(ctx, os.Args[2:])
 	case "mcp":
@@ -268,14 +272,34 @@ func cmdGet(ctx context.Context, args []string) error {
 	return nil
 }
 
+func cmdRefresh(ctx context.Context, args []string) error {
+	service := "health"
+	if len(args) > 0 {
+		service = args[0]
+	}
+	c, err := health.Open(service)
+	if err != nil {
+		return err
+	}
+	ti, err := c.Refresh(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("%s: refreshed, expires %s (%s left, amr=%s)\n", service,
+		ti.ExpiresAt.Local().Format("15:04:05"),
+		time.Until(ti.ExpiresAt).Round(time.Minute), ti.AMR)
+	return nil
+}
+
 func cmdKeepalive(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: tara-broker keepalive <service> [--every 20m] [--once]")
+		return fmt.Errorf("usage: tara-broker keepalive <service> [--every 10m] [--once] [--no-refresh]")
 	}
 	service := args[0]
 	fs := flag.NewFlagSet("keepalive", flag.ContinueOnError)
-	every := fs.Duration("every", 20*time.Minute, "ping interval")
-	once := fs.Bool("once", false, "ping once and exit")
+	every := fs.Duration("every", 10*time.Minute, "refresh + ping interval (below the 15m token TTL)")
+	once := fs.Bool("once", false, "refresh, ping once and exit")
+	noRefresh := fs.Bool("no-refresh", false, "only report state, do not slide the session")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -283,6 +307,16 @@ func cmdKeepalive(ctx context.Context, args []string) error {
 		s, err := tara.LoadSession(service)
 		if err != nil {
 			return fmt.Errorf("no stored session for %q: %w", service, err)
+		}
+		if !*noRefresh {
+			if c, herr := health.Open(service); herr == nil {
+				if ti, rerr := c.Refresh(ctx); rerr != nil {
+					fmt.Printf("%s  %s  refresh failed: %v\n", time.Now().Format("15:04:05"), service, rerr)
+				} else {
+					fmt.Printf("%s  %s  refreshed until %s\n", time.Now().Format("15:04:05"), service,
+						ti.ExpiresAt.Local().Format("15:04:05"))
+				}
+			}
 		}
 		alive, finalURL, err := s.Check(ctx)
 		switch {

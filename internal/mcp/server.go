@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/internal/health"
 	"github.com/EmpiresHQ/tara-broker/internal/tara"
 )
 
@@ -85,7 +87,9 @@ func handle(ctx context.Context, req Request) Response {
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
 			"serverInfo":      map[string]any{"name": "tara-broker", "version": "0.1.0"},
 			"instructions": "Holds TARA/Smart-ID portal sessions. login -> show the link+code to the " +
-				"human, then login_wait to finish. Sessions are read-only: nothing here can move money.",
+				"human, then login_wait to finish. Sessions are read-only: nothing here can move money. " +
+				"Terviseportaal tokens die after ~15 min: call health_refresh before a batch of " +
+				"health_* calls, and again between them if the batch is slow.",
 		}
 	case "ping":
 		resp.Result = map[string]any{}
@@ -158,6 +162,53 @@ func tools() []tool {
 				"max_chars": map[string]any{"type": "integer", "description": "default 20000"},
 			}, "service", "url"),
 		},
+		{
+			Name: "health_refresh",
+			Description: "Slide the Terviseportaal session (GET /sso/refresh) and return the new expiry. " +
+				"The token lives ~15 minutes and dies hard, so call this before the expiry — no phone needed.",
+			InputSchema: obj(nil),
+		},
+		{
+			Name:        "health_whoami",
+			Description: "Terviseportaal /api/auth/current-user: name, isikukood, permissions, roles.",
+			InputSchema: obj(nil),
+		},
+		{
+			Name:        "health_appointments",
+			Description: "Terviseportaal appointments (vastuvõtud) with time, place and practitioner.",
+			InputSchema: obj(nil),
+		},
+		{
+			Name:        "health_referrals",
+			Description: "Terviseportaal referrals (saatekirjad) with issuer, target and validity.",
+			InputSchema: obj(nil),
+		},
+		{
+			Name:        "health_prescriptions",
+			Description: "Prescriptions (retseptid) in a date range; defaults to the last 12 months.",
+			InputSchema: obj(map[string]any{
+				"from": map[string]any{"type": "string", "description": "YYYY-MM-DD, default 12 months ago"},
+				"to":   map[string]any{"type": "string", "description": "YYYY-MM-DD, default today"},
+			}),
+		},
+		{
+			Name:        "health_history",
+			Description: "Visits, analyses and procedures (health history) in a date range; defaults to 6 months.",
+			InputSchema: obj(map[string]any{
+				"from": map[string]any{"type": "string", "description": "YYYY-MM-DD, default 6 months ago"},
+				"to":   map[string]any{"type": "string", "description": "YYYY-MM-DD, default today"},
+			}),
+		},
+		{
+			Name:        "health_benefits",
+			Description: "Dental benefit, dental prosthesis benefit and blood type in one call.",
+			InputSchema: obj(nil),
+		},
+		{
+			Name:        "health_immunizations",
+			Description: "Vaccination recommendations (/api/immunizations/recommendations).",
+			InputSchema: obj(nil),
+		},
 	}
 }
 
@@ -170,6 +221,43 @@ func obj(props map[string]any, required ...string) map[string]any {
 		schema["required"] = required
 	}
 	return schema
+}
+
+// pretty re-indents a JSON body for the tool output; invalid JSON is returned
+// as-is (some endpoints answer an empty body, which is rendered as "null").
+func pretty(raw json.RawMessage) string {
+	var buf bytes.Buffer
+	if err := json.Indent(&buf, raw, "", "  "); err != nil {
+		return string(raw)
+	}
+	return buf.String()
+}
+
+// windowFromArgs reads optional from/to (YYYY-MM-DD) and falls back to the
+// default rolling window.
+func windowFromArgs(raw json.RawMessage, defMonths int) (time.Time, time.Time, error) {
+	var args struct{ From, To string }
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return time.Time{}, time.Time{}, fmt.Errorf("invalid arguments: %w", err)
+		}
+	}
+	from, to := health.Window(defMonths)
+	if args.From != "" {
+		t, err := time.Parse("2006-01-02", args.From)
+		if err != nil {
+			return time.Time{}, time.Time{}, fmt.Errorf("from: want YYYY-MM-DD: %w", err)
+		}
+		from = t
+	}
+	if args.To != "" {
+		t, err := time.Parse("2006-01-02", args.To)
+		if err != nil {
+			return time.Time{}, time.Time{}, fmt.Errorf("to: want YYYY-MM-DD: %w", err)
+		}
+		to = t
+	}
+	return from, to, nil
 }
 
 func dispatch(ctx context.Context, name string, raw json.RawMessage) (string, error) {
@@ -265,6 +353,107 @@ func dispatch(ctx context.Context, name string, raw json.RawMessage) (string, er
 			text = text[:limit] + "\n…(truncated)"
 		}
 		return fmt.Sprintf("URL: %s\n\n%s", finalURL, text), nil
+	case "health_refresh":
+		c, err := health.Open("health")
+		if err != nil {
+			return "", err
+		}
+		ti, err := c.Refresh(ctx)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("refreshed: expires %s (%s left, amr=%s)",
+			ti.ExpiresAt.Local().Format("15:04:05"),
+			time.Until(ti.ExpiresAt).Round(time.Minute), ti.AMR), nil
+	case "health_whoami":
+		c, err := health.Open("health")
+		if err != nil {
+			return "", err
+		}
+		raw, err := c.CurrentUser(ctx)
+		if err != nil {
+			return "", err
+		}
+		return pretty(raw), nil
+	case "health_appointments":
+		c, err := health.Open("health")
+		if err != nil {
+			return "", err
+		}
+		raw, err := c.Appointments(ctx)
+		if err != nil {
+			return "", err
+		}
+		return pretty(raw), nil
+	case "health_referrals":
+		c, err := health.Open("health")
+		if err != nil {
+			return "", err
+		}
+		raw, err := c.Referrals(ctx)
+		if err != nil {
+			return "", err
+		}
+		return pretty(raw), nil
+	case "health_prescriptions":
+		from, to, err := windowFromArgs(raw, 12)
+		if err != nil {
+			return "", err
+		}
+		c, err := health.Open("health")
+		if err != nil {
+			return "", err
+		}
+		body, err := c.Prescriptions(ctx, from, to)
+		if err != nil {
+			return "", err
+		}
+		return pretty(body), nil
+	case "health_history":
+		from, to, err := windowFromArgs(raw, 6)
+		if err != nil {
+			return "", err
+		}
+		c, err := health.Open("health")
+		if err != nil {
+			return "", err
+		}
+		body, err := c.HealthHistory(ctx, from, to)
+		if err != nil {
+			return "", err
+		}
+		return pretty(body), nil
+	case "health_benefits":
+		c, err := health.Open("health")
+		if err != nil {
+			return "", err
+		}
+		dental, err := c.DentalBenefit(ctx)
+		if err != nil {
+			return "", err
+		}
+		prosthesis, err := c.DentalProsthesisBenefit(ctx)
+		if err != nil {
+			return "", err
+		}
+		blood, err := c.BloodType(ctx)
+		if err != nil {
+			return "", err
+		}
+		combined, _ := json.MarshalIndent(map[string]json.RawMessage{
+			"dental": dental, "dentalProsthesis": prosthesis, "bloodType": blood,
+		}, "", "  ")
+		return string(combined), nil
+	case "health_immunizations":
+		c, err := health.Open("health")
+		if err != nil {
+			return "", err
+		}
+		raw, err := c.Immunizations(ctx)
+		if err != nil {
+			return "", err
+		}
+		return pretty(raw), nil
 	}
 	return "", fmt.Errorf("unknown tool %q", name)
 }
