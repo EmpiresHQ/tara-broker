@@ -1,0 +1,705 @@
+package tara
+
+import (
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/EmpiresHQ/tara-broker/store"
+	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+)
+
+// testStore opens a store in a directory Open has to create, so that the
+// directory gets the owner-only mode Open insists on, and closes it when the
+// test ends.
+func testStore(t *testing.T) *store.Store {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatalf("store.Open returned an error: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	return st
+}
+
+// testCoreOptions returns the options every core test uses: the fake portal's
+// clock and transport, and the fake's own TARA and GovSSO hosts.
+func testCoreOptions(st *store.Store, p *fakeportal.Portal, defs ...Service) Options {
+	return Options{
+		Store:      st,
+		Services:   defs,
+		Clock:      p.Clock,
+		Transport:  p.Transport(),
+		TARABase:   p.TARAURL,
+		GovSSOHost: "govsso.test",
+	}
+}
+
+// newTestCore builds and starts a core, and closes it when the test ends.
+func newTestCore(t *testing.T, st *store.Store, p *fakeportal.Portal, defs ...Service) *Core {
+	t.Helper()
+	c, err := New(testCoreOptions(st, p, defs...))
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	if c == nil {
+		t.Fatalf("New returned no core")
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	return c
+}
+
+// testSvc returns the state of the service named "test".
+func testSvc(t *testing.T, c *Core) *svc {
+	t.Helper()
+	s, ok := c.svcs["test"]
+	if !ok || s == nil {
+		t.Fatalf("the core holds no state for the test service")
+	}
+	return s
+}
+
+// stateOf returns the state of a service under its mutex.
+func stateOf(s *svc) State {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state
+}
+
+// seedStoredService stores what an earlier run of the daemon leaves behind:
+// the enabled flag, the principal and the session row.
+func seedStoredService(t *testing.T, st *store.Store, service, id, name string, cookies []store.Cookie, at time.Time) {
+	t.Helper()
+	if err := st.SetServiceEnabled(service, true, nil); err != nil {
+		t.Fatalf("seeding the enabled flag: %v", err)
+	}
+	err := st.SaveLogin(store.Principal{ID: id, Name: name}, store.Session{
+		Service:     service,
+		UserAgent:   DefaultUserAgent,
+		Cookies:     cookies,
+		ExpiresAt:   at.Add(time.Hour).Unix(),
+		RefreshedAt: at.Unix(),
+		CreatedAt:   at.Unix(),
+	})
+	if err != nil {
+		t.Fatalf("seeding the login: %v", err)
+	}
+}
+
+// httpOriginService is the test service with an origin no daemon may accept.
+type httpOriginService struct {
+	*testService
+}
+
+func (s httpOriginService) Origin() string { return "http://portal.test" }
+
+// namedService is the test service under another name, so that one core can
+// hold more than one service.
+type namedService struct {
+	*testService
+	name string
+}
+
+func (s namedService) Name() string { return s.name }
+
+func TestNewValidates(t *testing.T) {
+	p := fakeportal.New(t)
+	st := testStore(t)
+	ok := newTestService(p)
+
+	cases := []struct {
+		name string
+		opts Options
+		want string // the exact error, "" for a core
+	}{
+		{
+			name: "no store",
+			opts: Options{Services: []Service{ok}},
+			want: "bad_request: store is required",
+		},
+		{
+			name: "no services",
+			opts: Options{Store: st},
+			want: "bad_request: at least one service is required",
+		},
+		{
+			name: "nil service",
+			opts: Options{Store: st, Services: []Service{nil}},
+			want: "bad_request: service is nil",
+		},
+		{
+			name: "invalid service",
+			opts: Options{Store: st, Services: []Service{httpOriginService{ok}}},
+			want: "bad_request: origin scheme must be https",
+		},
+		{
+			name: "no name",
+			opts: Options{Store: st, Services: []Service{namedService{testService: ok, name: ""}}},
+			want: "bad_request: service has no name",
+		},
+		{
+			name: "duplicate name",
+			opts: Options{Store: st, Services: []Service{ok, ok}},
+			want: `bad_request: duplicate service name "test"`,
+		},
+		{
+			name: "valid",
+			opts: testCoreOptions(st, p, ok),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := New(tc.opts)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("New returned an error: %v", err)
+				}
+				if c == nil {
+					t.Fatalf("New returned no core")
+				}
+				statuses := c.Statuses()
+				if len(statuses) != 1 {
+					t.Fatalf("New built %d services, want 1", len(statuses))
+				}
+				if statuses[0].State != StateDisabled {
+					t.Fatalf("a new core has the service in state %q, want %q", statuses[0].State, StateDisabled)
+				}
+				return
+			}
+			if c != nil {
+				t.Fatalf("New returned a core together with an error")
+			}
+			if err == nil || err.Error() != tc.want {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestNewDefaults(t *testing.T) {
+	p := fakeportal.New(t)
+	st := testStore(t)
+
+	c, err := New(Options{Store: st, Services: []Service{newTestService(p)}})
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	if c == nil {
+		t.Fatalf("New returned no core")
+	}
+	if c.clock == nil {
+		t.Fatalf("a core without a clock has no clock at all")
+	}
+	if c.opts.Transport == nil {
+		t.Fatalf("a core without a transport has no transport at all")
+	}
+	if c.opts.Logger == nil {
+		t.Fatalf("a core without a logger has no logger at all")
+	}
+	if c.opts.TARABase != "https://tara.ria.ee" {
+		t.Fatalf("default TARA base = %q, want %q", c.opts.TARABase, "https://tara.ria.ee")
+	}
+	if c.opts.GovSSOHost != "govsso.ria.ee" {
+		t.Fatalf("default GovSSO host = %q, want %q", c.opts.GovSSOHost, "govsso.ria.ee")
+	}
+	if c.switchTimeout != SwitchTimeout {
+		t.Fatalf("switch timeout = %v, want %v", c.switchTimeout, SwitchTimeout)
+	}
+	if c.shutdownGrace != ShutdownGrace {
+		t.Fatalf("shutdown grace = %v, want %v", c.shutdownGrace, ShutdownGrace)
+	}
+	if len(c.order) != 1 || c.order[0] != "test" {
+		t.Fatalf("service order = %v, want [test]", c.order)
+	}
+	if s := testSvc(t, c); s.ident == nil {
+		t.Fatalf("the test service implements IdentityService, but the core has no identity interface for it")
+	}
+	c.Close()
+}
+
+func TestStartReadsEnabledFlag(t *testing.T) {
+	p := fakeportal.New(t)
+	st := testStore(t)
+	if err := st.SetServiceEnabled("on", true, nil); err != nil {
+		t.Fatalf("seeding the enabled flag: %v", err)
+	}
+
+	c := newTestCore(t, st, p,
+		namedService{testService: newTestService(p), name: "on"},
+		namedService{testService: newTestService(p), name: "off"})
+
+	statuses := c.Statuses()
+	if len(statuses) != 2 {
+		t.Fatalf("Statuses returned %d statuses, want 2", len(statuses))
+	}
+	if statuses[0].Service != "on" || statuses[1].Service != "off" {
+		t.Fatalf("Statuses is not in Options.Services order: %q then %q", statuses[0].Service, statuses[1].Service)
+	}
+
+	on := statuses[0]
+	if on.State != StateNotConnected {
+		t.Fatalf("an enabled service is in state %q after Start, want %q", on.State, StateNotConnected)
+	}
+	if on.Reason != "never" {
+		t.Fatalf("an enabled service has reason %q after Start, want %q", on.Reason, "never")
+	}
+	if on.Principal != nil {
+		t.Fatalf("an enabled service nobody has logged in to has a principal, want none")
+	}
+	if !on.ExpiresAt.IsZero() {
+		t.Fatalf("Start made up an expiry %v", on.ExpiresAt)
+	}
+
+	off := statuses[1]
+	if off.State != StateDisabled {
+		t.Fatalf("a disabled service is in state %q after Start, want %q", off.State, StateDisabled)
+	}
+	if off.Reason != "" {
+		t.Fatalf("a disabled service has reason %q, want none", off.Reason)
+	}
+	if off.Principal != nil {
+		t.Fatalf("a disabled service has a principal, want none")
+	}
+}
+
+func TestStartStoreError(t *testing.T) {
+	p := fakeportal.New(t)
+	st := testStore(t)
+
+	c, err := New(testCoreOptions(st, p, newTestService(p)))
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	if c == nil {
+		t.Fatalf("New returned no core")
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("closing the store: %v", err)
+	}
+
+	if err := c.Start(); err == nil {
+		t.Fatalf("Start accepted a store it cannot read")
+	}
+	status, err := c.Status("test")
+	if err != nil {
+		t.Fatalf("Status returned an error: %v", err)
+	}
+	if status.State != StateDisabled {
+		t.Fatalf("a failed Start left the service in state %q, want %q", status.State, StateDisabled)
+	}
+	c.Close()
+}
+
+func TestEnableWritesAudit(t *testing.T) {
+	p := fakeportal.New(t)
+	st := testStore(t)
+	c := newTestCore(t, st, p, newTestService(p))
+
+	if err := c.Enable("test", "admin"); err != nil {
+		t.Fatalf("Enable returned an error: %v", err)
+	}
+
+	enabled, err := st.ServiceEnabled("test")
+	if err != nil {
+		t.Fatalf("reading the enabled flag: %v", err)
+	}
+	if !enabled {
+		t.Fatalf("the service is not enabled in the store after Enable")
+	}
+
+	status, err := c.Status("test")
+	if err != nil {
+		t.Fatalf("Status returned an error: %v", err)
+	}
+	if status.State != StateNotConnected {
+		t.Fatalf("an enabled service is in state %q, want %q", status.State, StateNotConnected)
+	}
+	if status.Reason != "never" {
+		t.Fatalf("an enabled service has reason %q, want %q", status.Reason, "never")
+	}
+
+	rows, err := st.AuditList(0, 10)
+	if err != nil {
+		t.Fatalf("reading the audit table: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("the audit table holds %d rows after one Enable, want 1", len(rows))
+	}
+	row := rows[0]
+	if row.Kind != "admin" || row.Agent != "admin" || row.Service != "test" ||
+		row.Tool != "enable" || row.Outcome != "ok" {
+		t.Fatalf("the audit row of Enable is kind %q agent %q service %q tool %q outcome %q, "+
+			"want admin/admin/test/enable/ok", row.Kind, row.Agent, row.Service, row.Tool, row.Outcome)
+	}
+	if row.At != p.Clock.Now().Unix() {
+		t.Fatalf("the audit row is at %d, want the core's clock %d", row.At, p.Clock.Now().Unix())
+	}
+}
+
+func TestDisableDeletesSessionKeepsPrincipal(t *testing.T) {
+	p := fakeportal.New(t)
+	st := testStore(t)
+	p.AddPerson(testPrincipalID, "Mari Maasikas")
+	cookies := []store.Cookie{{
+		Name:     "__Host-SESSION",
+		Value:    p.NewSession(testPrincipalID),
+		Domain:   "portal.test",
+		HostOnly: true,
+		Path:     "/",
+		Secure:   true,
+		HTTPOnly: true,
+		Expires:  p.Clock.Now().Add(time.Hour).Unix(),
+	}}
+	seedStoredService(t, st, "test", testPrincipalID, "Mari Maasikas", cookies, p.Clock.Now())
+
+	c := newTestCore(t, st, p, newTestService(p))
+	if _, err := st.LoadSession("test"); err != nil {
+		t.Fatalf("the seeded session is not in the store: %v", err)
+	}
+	// Start loads the stored principal; what recovery then makes of the stored
+	// session is E3-T15's business, so its state is not read here.
+	before, err := c.Status("test")
+	if err != nil {
+		t.Fatalf("Status returned an error: %v", err)
+	}
+	if before.Principal == nil {
+		t.Fatalf("Start did not load the stored principal")
+	}
+	if before.Principal.ID != testPrincipalID {
+		t.Fatalf("the loaded principal is not the stored one")
+	}
+	if before.Principal.Name != "Mari Maasikas" {
+		t.Fatalf("the loaded principal's name = %q, want %q", before.Principal.Name, "Mari Maasikas")
+	}
+
+	if err := c.Disable("test", "admin"); err != nil {
+		t.Fatalf("Disable returned an error: %v", err)
+	}
+
+	if _, err := st.LoadSession("test"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("the session row survived Disable: %v", err)
+	}
+	principal, err := st.LoadPrincipal("test")
+	if err != nil {
+		t.Fatalf("Disable deleted the principal row as well: %v", err)
+	}
+	if principal.ID != testPrincipalID {
+		t.Fatalf("the stored principal is not the one that logged in")
+	}
+	if principal.Name != "Mari Maasikas" {
+		t.Fatalf("the stored principal's name = %q, want %q", principal.Name, "Mari Maasikas")
+	}
+	enabled, err := st.ServiceEnabled("test")
+	if err != nil {
+		t.Fatalf("reading the enabled flag: %v", err)
+	}
+	if enabled {
+		t.Fatalf("the service is still enabled in the store after Disable")
+	}
+
+	status, err := c.Status("test")
+	if err != nil {
+		t.Fatalf("Status returned an error: %v", err)
+	}
+	if status.State != StateDisabled {
+		t.Fatalf("the service is in state %q after Disable, want %q", status.State, StateDisabled)
+	}
+	if status.Reason != "" {
+		t.Fatalf("the disabled service has reason %q, want none", status.Reason)
+	}
+	if !status.ExpiresAt.IsZero() || !status.RefreshedAt.IsZero() {
+		t.Fatalf("the disabled service still reports the old session times")
+	}
+	if status.Unsettled {
+		t.Fatalf("the disabled service is still unsettled")
+	}
+	if status.Principal == nil || status.Principal.ID != testPrincipalID {
+		t.Fatalf("Disable forgot the principal the store still holds")
+	}
+
+	rows, err := st.AuditList(0, 10)
+	if err != nil {
+		t.Fatalf("reading the audit table: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("the audit table holds %d rows after one Disable, want 1", len(rows))
+	}
+	if rows[0].Kind != "admin" || rows[0].Tool != "disable" || rows[0].Outcome != "ok" ||
+		rows[0].Agent != "admin" || rows[0].Service != "test" {
+		t.Fatalf("the audit row of Disable is kind %q agent %q service %q tool %q outcome %q, "+
+			"want admin/admin/test/disable/ok", rows[0].Kind, rows[0].Agent, rows[0].Service,
+			rows[0].Tool, rows[0].Outcome)
+	}
+}
+
+func TestDisableFailsPendingJobs(t *testing.T) {
+	p := fakeportal.New(t)
+	st := testStore(t)
+	c := newTestCore(t, st, p, newTestService(p))
+	s := testSvc(t, c)
+
+	first := &job{done: make(chan jobResult, 1)}
+	second := &job{done: make(chan jobResult, 1)}
+	s.mu.Lock()
+	s.pending = append(s.pending, first, second)
+	s.mu.Unlock()
+
+	if err := c.Disable("test", "admin"); err != nil {
+		t.Fatalf("Disable returned an error: %v", err)
+	}
+
+	for _, j := range []*job{first, second} {
+		select {
+		case res := <-j.done:
+			if !res.rejected {
+				t.Fatalf("a job failed while it was still pending is not marked rejected")
+			}
+			if res.err == nil || res.err.Error() != "not_connected: service disabled" {
+				t.Fatalf("a job failed by Disable got %v, want %q", res.err, "not_connected: service disabled")
+			}
+		default:
+			t.Fatalf("Disable left a pending job without an answer")
+		}
+	}
+
+	s.mu.Lock()
+	left := len(s.pending)
+	s.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("%d jobs are still pending after Disable", left)
+	}
+}
+
+func TestEnableStorageError(t *testing.T) {
+	p := fakeportal.New(t)
+	st := testStore(t)
+	c := newTestCore(t, st, p, newTestService(p))
+
+	if err := st.Close(); err != nil {
+		t.Fatalf("closing the store: %v", err)
+	}
+
+	err := c.Enable("test", "admin")
+	if err == nil || err.Error() != "storage_failed: could not save" {
+		t.Fatalf("Enable with a closed store returned %v, want %q", err, "storage_failed: could not save")
+	}
+	if code := CodeOf(err); code != CodeStorage {
+		t.Fatalf("Enable with a closed store gave code %q, want %q", code, CodeStorage)
+	}
+
+	status, err := c.Status("test")
+	if err != nil {
+		t.Fatalf("Status returned an error: %v", err)
+	}
+	if status.State != StateDisabled {
+		t.Fatalf("a failed Enable changed the state to %q, want %q", status.State, StateDisabled)
+	}
+	if status.Reason != "" {
+		t.Fatalf("a failed Enable set the reason to %q, want none", status.Reason)
+	}
+}
+
+// After Close returns nothing writes to the store (contracts section 8), and
+// that includes the two admin methods.
+func TestEnableDisableAfterClose(t *testing.T) {
+	p := fakeportal.New(t)
+	st := testStore(t)
+	c := newTestCore(t, st, p, newTestService(p))
+	c.Close()
+
+	calls := map[string]func() error{
+		"enable":  func() error { return c.Enable("test", "admin") },
+		"disable": func() error { return c.Disable("test", "admin") },
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			err := call()
+			if err == nil || err.Error() != "not_connected: shutting down" {
+				t.Fatalf("%s after Close returned %v, want %q", name, err, "not_connected: shutting down")
+			}
+			if code := CodeOf(err); code != CodeNotConnected {
+				t.Fatalf("%s after Close gave code %q, want %q", name, code, CodeNotConnected)
+			}
+		})
+	}
+
+	rows, err := st.AuditList(0, 10)
+	if err != nil {
+		t.Fatalf("reading the audit table: %v", err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("Enable or Disable wrote %d audit rows after Close, want none", len(rows))
+	}
+	enabled, err := st.ServiceEnabled("test")
+	if err != nil {
+		t.Fatalf("reading the enabled flag: %v", err)
+	}
+	if enabled {
+		t.Fatalf("Enable after Close enabled the service in the store")
+	}
+	if got := stateOf(testSvc(t, c)); got != StateDisabled {
+		t.Fatalf("an admin call after Close changed the state to %q, want %q", got, StateDisabled)
+	}
+}
+
+func TestEnableDisableUnknownService(t *testing.T) {
+	p := fakeportal.New(t)
+	st := testStore(t)
+	c := newTestCore(t, st, p, newTestService(p))
+
+	calls := map[string]func() error{
+		"enable":  func() error { return c.Enable("nope", "admin") },
+		"disable": func() error { return c.Disable("nope", "admin") },
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			err := call()
+			if err == nil || err.Error() != "bad_request: unknown service" {
+				t.Fatalf("%s of an unknown service returned %v, want %q", name, err, "bad_request: unknown service")
+			}
+			if code := CodeOf(err); code != CodeBadRequest {
+				t.Fatalf("%s of an unknown service gave code %q, want %q", name, code, CodeBadRequest)
+			}
+		})
+	}
+
+	rows, err := st.AuditList(0, 10)
+	if err != nil {
+		t.Fatalf("reading the audit table: %v", err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("an unknown service left %d audit rows, want none", len(rows))
+	}
+}
+
+func TestEnableDisableNeedsAgent(t *testing.T) {
+	p := fakeportal.New(t)
+	st := testStore(t)
+	c := newTestCore(t, st, p, newTestService(p))
+
+	calls := map[string]func() error{
+		"enable":  func() error { return c.Enable("test", "") },
+		"disable": func() error { return c.Disable("test", "") },
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			err := call()
+			if err == nil || err.Error() != "bad_request: agent is required" {
+				t.Fatalf("%s without an agent returned %v, want %q", name, err, "bad_request: agent is required")
+			}
+			if code := CodeOf(err); code != CodeBadRequest {
+				t.Fatalf("%s without an agent gave code %q, want %q", name, code, CodeBadRequest)
+			}
+		})
+	}
+
+	if got := stateOf(testSvc(t, c)); got != StateDisabled {
+		t.Fatalf("a rejected Enable or Disable changed the state to %q, want %q", got, StateDisabled)
+	}
+	rows, err := st.AuditList(0, 10)
+	if err != nil {
+		t.Fatalf("reading the audit table: %v", err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("a rejected Enable or Disable left %d audit rows, want none", len(rows))
+	}
+}
+
+func TestPublishDropsStaleGeneration(t *testing.T) {
+	p := fakeportal.New(t)
+	st := testStore(t)
+	c := newTestCore(t, st, p, newTestService(p))
+	s := testSvc(t, c)
+
+	s.mu.Lock()
+	s.gen = 7
+	s.mu.Unlock()
+
+	runs := 0
+	ran, err := s.publish(6, func() error {
+		runs++
+		s.state = StateConnected
+		return nil
+	})
+	if ran {
+		t.Fatalf("publish ran its function for a generation that is no longer current")
+	}
+	if err != nil {
+		t.Fatalf("publish of a stale generation returned an error: %v", err)
+	}
+	if runs != 0 {
+		t.Fatalf("publish ran its function %d times for a stale generation, want 0", runs)
+	}
+	if got := stateOf(s); got != StateDisabled {
+		t.Fatalf("a stale publish changed the state to %q, want %q", got, StateDisabled)
+	}
+
+	want := errors.New("could not write")
+	ran, err = s.publish(7, func() error {
+		runs++
+		s.state = StateConnected
+		return want
+	})
+	if !ran {
+		t.Fatalf("publish did not run its function for the current generation")
+	}
+	if !errors.Is(err, want) {
+		t.Fatalf("publish returned %v, want the error of its function", err)
+	}
+	if runs != 1 {
+		t.Fatalf("publish ran its function %d times, want 1", runs)
+	}
+	if got := stateOf(s); got != StateConnected {
+		t.Fatalf("the state after a publish is %q, want %q", got, StateConnected)
+	}
+}
+
+func TestPublishRunsUnderMutex(t *testing.T) {
+	// An isolated svc: no worker shares this mutex, so a TryLock that succeeds
+	// means publish itself did not hold it.
+	s := &svc{}
+
+	s.mu.Lock()
+	gen := s.gen
+	s.mu.Unlock()
+
+	held := true // set to false if the function could take the mutex itself
+	ran, err := s.publish(gen, func() error {
+		if s.mu.TryLock() {
+			held = false
+			s.mu.Unlock()
+		}
+		return nil
+	})
+	if !ran || err != nil {
+		t.Fatalf("publish of the current generation returned ran = %v, err = %v", ran, err)
+	}
+	if !held {
+		t.Fatalf("publish ran its function without holding the state mutex")
+	}
+	if !s.mu.TryLock() {
+		t.Fatalf("publish left the state mutex locked after it returned")
+	}
+	s.mu.Unlock()
+}
+
+func TestStatusUnknownService(t *testing.T) {
+	p := fakeportal.New(t)
+	st := testStore(t)
+	c := newTestCore(t, st, p, newTestService(p))
+
+	status, err := c.Status("nope")
+	if err == nil || err.Error() != "bad_request: unknown service" {
+		t.Fatalf("Status of an unknown service returned %v, want %q", err, "bad_request: unknown service")
+	}
+	if code := CodeOf(err); code != CodeBadRequest {
+		t.Fatalf("Status of an unknown service gave code %q, want %q", code, CodeBadRequest)
+	}
+	if status != (Status{}) {
+		t.Fatalf("Status of an unknown service returned a filled status, want the zero value")
+	}
+}

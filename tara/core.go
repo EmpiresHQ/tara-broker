@@ -1,0 +1,336 @@
+package tara
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/EmpiresHQ/tara-broker/store"
+)
+
+// Core is the broker: one worker per service, each with its own session.
+type Core struct {
+	opts          Options
+	clock         Clock
+	svcs          map[string]*svc
+	order         []string        // service names in Options.Services order
+	workCtx       context.Context // cancelled when the shutdown grace is over
+	cancelWork    context.CancelFunc
+	wg            sync.WaitGroup // workers and login goroutines
+	closeOnce     sync.Once
+	switchTimeout time.Duration // SwitchTimeout; tests shorten it
+	shutdownGrace time.Duration // ShutdownGrace; tests shorten it
+}
+
+// A *Core is what the router and the dashboard take.
+var _ Broker = (*Core)(nil)
+
+// New validates the options and builds one svc per service, disabled.
+func New(opts Options) (*Core, error) {
+	if opts.Store == nil {
+		return nil, Errf(CodeBadRequest, "store is required")
+	}
+	if len(opts.Services) == 0 {
+		return nil, Errf(CodeBadRequest, "at least one service is required")
+	}
+
+	c := &Core{
+		opts:          opts,
+		clock:         opts.Clock,
+		svcs:          make(map[string]*svc, len(opts.Services)),
+		switchTimeout: SwitchTimeout,
+		shutdownGrace: ShutdownGrace,
+	}
+	if c.clock == nil {
+		c.clock = RealClock{}
+	}
+	if c.opts.Transport == nil {
+		c.opts.Transport = http.DefaultTransport
+	}
+	if c.opts.TARABase == "" {
+		c.opts.TARABase = "https://tara.ria.ee"
+	}
+	if c.opts.GovSSOHost == "" {
+		c.opts.GovSSOHost = "govsso.ria.ee"
+	}
+	if c.opts.Logger == nil {
+		c.opts.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+
+	for _, def := range opts.Services {
+		if err := ValidateService(def, opts.AllowInsecureHTTP); err != nil {
+			return nil, err
+		}
+		name := def.Name()
+		if name == "" {
+			return nil, Errf(CodeBadRequest, "service has no name")
+		}
+		if _, duplicate := c.svcs[name]; duplicate {
+			return nil, Errf(CodeBadRequest, "duplicate service name %q", name)
+		}
+		s := &svc{def: def, state: StateDisabled, wake: make(chan struct{}, 1)}
+		if ident, ok := def.(IdentityService); ok {
+			s.ident = ident
+		}
+		c.svcs[name] = s
+		c.order = append(c.order, name)
+	}
+
+	c.workCtx, c.cancelWork = context.WithCancel(context.Background())
+	return c, nil
+}
+
+// Start reads the stored state of every service first, and starts one worker
+// per service only when every read succeeded: a core that half remembers its
+// services is worse than one that does not start.
+func (c *Core) Start() error {
+	type stored struct {
+		enabled   bool
+		principal *Actor
+	}
+	restored := make(map[string]stored, len(c.order))
+
+	for _, name := range c.order {
+		enabled, err := c.opts.Store.ServiceEnabled(name)
+		if err != nil {
+			return err
+		}
+		var principal *Actor
+		p, err := c.opts.Store.LoadPrincipal(name)
+		switch {
+		case err == nil:
+			principal = &Actor{ID: p.ID, Name: p.Name}
+		case errors.Is(err, store.ErrNotFound):
+			// Nobody has logged in to this service yet.
+		default:
+			return err
+		}
+		restored[name] = stored{enabled: enabled, principal: principal}
+	}
+
+	for _, name := range c.order {
+		s := c.svcs[name]
+		got := restored[name]
+		s.mu.Lock()
+		s.principal = got.principal
+		switch {
+		case !got.enabled:
+			s.state = StateDisabled
+			s.reason = ""
+		default:
+			// A session in the store is not trusted until recovery has checked
+			// it, which is E3-T15.
+			s.state = StateNotConnected
+			s.reason = "never"
+		}
+		s.mu.Unlock()
+	}
+
+	for _, name := range c.order {
+		c.wg.Add(1)
+		go c.worker(c.svcs[name])
+	}
+	return nil
+}
+
+// Close stops admitting work and waits for the workers. This is the temporary
+// version of E3-T7; E3-T10 replaces it with the shutdown of contracts section 8.
+func (c *Core) Close() {
+	c.closeOnce.Do(func() {
+		for _, name := range c.order {
+			s := c.svcs[name]
+			s.mu.Lock()
+			s.closing = true
+			s.mu.Unlock()
+			s.signal()
+		}
+		c.cancelWork()
+		c.wg.Wait()
+	})
+}
+
+// worker is one service's worker. It does nothing yet: the queue arrives in
+// E3-T8 and the session work in the tasks after that.
+func (c *Core) worker(s *svc) {
+	defer c.wg.Done()
+	<-c.workCtx.Done()
+}
+
+// Statuses returns one Status per service, in Options.Services order.
+func (c *Core) Statuses() []Status {
+	statuses := make([]Status, 0, len(c.order))
+	for _, name := range c.order {
+		statuses = append(statuses, c.status(c.svcs[name]))
+	}
+	return statuses
+}
+
+// Status returns one service as the dashboard and the router see it.
+func (c *Core) Status(service string) (Status, error) {
+	s, ok := c.svcs[service]
+	if !ok {
+		return Status{}, Errf(CodeBadRequest, "unknown service")
+	}
+	return c.status(s), nil
+}
+
+// status copies the state of one service. The plugin's own strings are read
+// before the mutex is taken: a plugin method is never called under it.
+func (c *Core) status(s *svc) Status {
+	name, title := s.def.Name(), s.def.Title()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	status := Status{
+		Service:   name,
+		Title:     title,
+		State:     s.state,
+		Reason:    s.reason,
+		LastError: s.lastErr,
+	}
+	if s.principal != nil {
+		principal := *s.principal
+		status.Principal = &principal
+	}
+	if s.sess != nil {
+		status.ExpiresAt = s.sess.expiresAt
+		status.RefreshedAt = s.sess.refreshedAt
+		status.Unsettled = !s.sess.unsettledSince.IsZero()
+	}
+	return status
+}
+
+// adminArgs validates what Enable and Disable are given: an audit row without
+// an agent, or for a service that does not exist, must never be written.
+func (c *Core) adminArgs(service, by string) (*svc, error) {
+	if by == "" {
+		return nil, Errf(CodeBadRequest, "agent is required")
+	}
+	s, ok := c.svcs[service]
+	if !ok {
+		return nil, Errf(CodeBadRequest, "unknown service")
+	}
+	return s, nil
+}
+
+// Enable records the service as enabled, with its audit row, in one
+// transaction, and then lets the worker take over.
+func (c *Core) Enable(service, by string) error {
+	s, err := c.adminArgs(service, by)
+	if err != nil {
+		return err
+	}
+	now := c.clock.Now().Unix()
+
+	s.mu.Lock()
+	if cerr := s.admitLocked(); cerr != nil {
+		s.mu.Unlock()
+		return cerr
+	}
+	werr := c.opts.Store.SetServiceEnabled(service, true, &store.AuditRow{
+		Kind: "admin", Agent: by, Service: service, Tool: "enable", Outcome: "ok", At: now,
+	})
+	if werr != nil {
+		s.mu.Unlock()
+		return Errf(CodeStorage, "could not save")
+	}
+	if s.state == StateDisabled {
+		s.state = StateNotConnected
+		s.reason = "never"
+	}
+	s.mu.Unlock()
+
+	s.signal()
+	return nil
+}
+
+// Disable records the service as disabled, deletes its session and audits the
+// change in one transaction, and then forgets everything about the session in
+// memory.
+func (c *Core) Disable(service, by string) error {
+	s, err := c.adminArgs(service, by)
+	if err != nil {
+		return err
+	}
+	now := c.clock.Now().Unix()
+	disabled := Errf(CodeNotConnected, "service disabled")
+
+	s.mu.Lock()
+	if cerr := s.admitLocked(); cerr != nil {
+		s.mu.Unlock()
+		return cerr
+	}
+	if werr := c.opts.Store.DisableService(service, &store.AuditRow{
+		Kind: "admin", Agent: by, Service: service, Tool: "disable", Outcome: "ok", At: now,
+	}); werr != nil {
+		s.mu.Unlock()
+		return Errf(CodeStorage, "could not save")
+	}
+	if s.login != nil {
+		s.login.cancel()
+		s.login = nil
+	}
+	s.gen++
+	s.sess = nil
+	s.state = StateDisabled
+	s.reason = ""
+	s.needRecover = false
+	s.needDiscover = false
+	s.refreshRetryAt = time.Time{}
+	s.refreshBackoff = 0
+	s.recoverRetryAt = time.Time{}
+	s.recoverBackoff = 0
+	s.expiryDirty = false
+	s.cookiesDirty = false
+	s.unsettledDirty = false
+	s.persistRetryAt = time.Time{}
+	s.failPending(disabled)
+	waiters := s.discoverWaiters
+	s.discoverWaiters = nil
+	s.mu.Unlock()
+
+	for _, ch := range waiters {
+		select {
+		case ch <- disabled:
+		default:
+		}
+	}
+	s.signal()
+	return nil
+}
+
+// BeginLogin starts a login attempt and returns its id. E3-T17 fills this in.
+func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
+	return "", Errf(CodeBadRequest, "not implemented")
+}
+
+// Login returns what the dashboard draws for the current attempt. E3-T17 fills
+// this in.
+func (c *Core) Login(service string) LoginView { return LoginView{} }
+
+// CancelLogin gives up on the current attempt. E3-T17 fills this in.
+func (c *Core) CancelLogin(service string) {}
+
+// Run executes fn as one exclusive operation on the service's session. E3-T8
+// fills this in.
+func (c *Core) Run(ctx context.Context, service, actorID string, hooks RunHooks,
+	fn func(ctx context.Context, op *Op) (any, error),
+) (any, Actor, error) {
+	return nil, Actor{}, Errf(CodeBadRequest, "not implemented")
+}
+
+// Actors returns the cached identities of the service's principal. E3-T20
+// fills this in.
+func (c *Core) Actors(service string) ([]KnownActor, error) {
+	return nil, Errf(CodeBadRequest, "not implemented")
+}
+
+// Rediscover re-reads the actor list of the service. E3-T20 fills this in.
+func (c *Core) Rediscover(ctx context.Context, service string) error {
+	return Errf(CodeBadRequest, "not implemented")
+}
