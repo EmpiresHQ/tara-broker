@@ -5,6 +5,45 @@ the code against the live portals; nothing is copied from documentation.
 
 ---
 
+## 2026-12-13 14:50 — Full health-portal crawl; 13 `health_*` MCP tools
+
+Crawled the portal the same way as the header hunt: raw CDP, injected
+`fetch`/`XHR` recorder, one navigation per route, then read
+`window.__api`. The route list came from the dashboard's own anchors — the SPA
+routes are Estonian and sit at the root (`/vastuvotud`, `/tervise-ajalugu`,
+`/toovoime`, `/minu-seaded`, `/tervisetoendid/...`, `/hammaste-tervis`,
+`/digiregistratuur`), not under `/toolaud`.
+
+Result: **30 endpoints**, catalogued with their required `Accept` types in
+`docs/health-portal.md`, plus the page → endpoint table.
+
+New things learned while crawling:
+
+- Detail documents need per-kind media types: `…details.examination-report`
+  (uuringud), `…details.ambulance-card` (kiirabi), `…details.epicrisis`
+  (vastuvõtt, docType=2). Their ids are base64(`root_extension`) in the URL.
+- `GET /api/immunizations` (given) is separate from `/recommendations`.
+- Work ability and incapacity are two different shapes: `/api/work-ability`
+  (assessments since a date) vs `/api/work-incapacity` (sick-leave metadata +
+  certificates) — plus a separate payout-account endpoint.
+- `/api/health-certificates/<id>` answers ~90 KB for a driver's licence, so
+  tool output is now capped at 20 KB with a truncation marker.
+- `digital-registry/*` search answers 400 for every combination we tried
+  (headers, params, media types); the tool was dropped rather than shipped
+  broken, and the gap is documented.
+
+Tools now (19 total, 13 health): `health_refresh`, `health_whoami`,
+`health_overview` (user + expiry + doctor + dental + counts), `health_appointments`,
+`health_referrals`, `health_prescriptions`, `health_history`, `health_record`,
+`health_immunizations`, `health_work`, `health_dental`, `health_certificates`,
+`health_profile`.
+
+Verified live, every tool `isError=false`: overview 1.3 KB, examination record
+1.4 KB, epicrisis 4.4 KB, work 2.4 KB, dental 318 B, certificate 89 KB
+(truncated), profile 3.7 KB, immunizations 5.3 KB.
+
+---
+
 ## 2026-12-13 14:30 — Sessions can be slid: `GET /sso/refresh` (+15 min), and `/api/*` needs a header
 
 Two findings, both measured.

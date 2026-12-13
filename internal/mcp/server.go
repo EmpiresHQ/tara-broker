@@ -206,7 +206,44 @@ func tools() []tool {
 		},
 		{
 			Name:        "health_immunizations",
-			Description: "Vaccination recommendations (/api/immunizations/recommendations).",
+			Description: "Vaccinations actually given (/api/immunizations) plus what is recommended next.",
+			InputSchema: obj(nil),
+		},
+		{
+			Name:        "health_overview",
+			Description: "One-shot dashboard: user, token expiry, family doctor, dental benefit, counts of appointments/referrals/prescriptions.",
+			InputSchema: obj(nil),
+		},
+		{
+			Name: "health_record",
+			Description: "One health-history document in full (reception summary, imaging report, ambulance card). " +
+				"id is the base64 document id from the /tervise-ajalugu URL (health_history returns it).",
+			InputSchema: obj(map[string]any{
+				"id":   map[string]any{"type": "string", "description": "base64 document id"},
+				"kind": map[string]any{"type": "string", "enum": []string{"examination", "ambulance", "epicrisis"}, "description": "default examination"},
+			}, "id"),
+		},
+		{
+			Name:        "health_work",
+			Description: "Work incapacity (sick-leave certificates) and work ability assessments.",
+			InputSchema: obj(nil),
+		},
+		{
+			Name:        "health_dental",
+			Description: "Dental visits and the dental/prosthesis benefit balances.",
+			InputSchema: obj(nil),
+		},
+		{
+			Name: "health_certificates",
+			Description: "Health certificates (driver's licence, etc.). Without id: the dashboard quicklinks; " +
+				"with id: the full certificate document.",
+			InputSchema: obj(map[string]any{
+				"id": map[string]any{"type": "string", "description": "e.g. 1.3.6.1.4.1.28284.6.2.4.79_20210715194840430"},
+			}),
+		},
+		{
+			Name:        "health_profile",
+			Description: "Profile settings: contact details, family doctor, insurance (EHIC, voluntary), bank account, representatives, consents.",
 			InputSchema: obj(nil),
 		},
 	}
@@ -225,12 +262,32 @@ func obj(props map[string]any, required ...string) map[string]any {
 
 // pretty re-indents a JSON body for the tool output; invalid JSON is returned
 // as-is (some endpoints answer an empty body, which is rendered as "null").
+// Output is capped: a driver's-licence certificate is ~90 KB of JSON and would
+// swamp an agent's context.
 func pretty(raw json.RawMessage) string {
 	var buf bytes.Buffer
+	var text string
 	if err := json.Indent(&buf, raw, "", "  "); err != nil {
-		return string(raw)
+		text = string(raw)
+	} else {
+		text = buf.String()
 	}
-	return buf.String()
+	const limit = 20000
+	if len(text) > limit {
+		return text[:limit] + fmt.Sprintf("\n…(truncated, %d bytes total)", len(text))
+	}
+	return text
+}
+
+// countResult counts entries of a {"result":[…]} envelope.
+func countResult(raw json.RawMessage) int {
+	var wire struct {
+		Result []json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return 0
+	}
+	return len(wire.Result)
 }
 
 // windowFromArgs reads optional from/to (YYYY-MM-DD) and falls back to the
@@ -449,11 +506,169 @@ func dispatch(ctx context.Context, name string, raw json.RawMessage) (string, er
 		if err != nil {
 			return "", err
 		}
-		raw, err := c.Immunizations(ctx)
+		history, err := c.ImmunizationHistory(ctx)
 		if err != nil {
 			return "", err
 		}
-		return pretty(raw), nil
+		recs, err := c.Immunizations(ctx)
+		if err != nil {
+			return "", err
+		}
+		combined, _ := json.MarshalIndent(map[string]json.RawMessage{
+			"given": history, "recommendations": recs,
+		}, "", "  ")
+		return string(combined), nil
+	case "health_overview":
+		c, err := health.Open("health")
+		if err != nil {
+			return "", err
+		}
+		user, err := c.CurrentUser(ctx)
+		if err != nil {
+			return "", err
+		}
+		ti, err := c.TokenInfo(ctx)
+		if err != nil {
+			return "", err
+		}
+		doc, err := c.PractitionerDetails(ctx)
+		if err != nil {
+			return "", err
+		}
+		dental, err := c.DentalBenefit(ctx)
+		if err != nil {
+			return "", err
+		}
+		appts, err := c.Appointments(ctx)
+		if err != nil {
+			return "", err
+		}
+		refs, err := c.Referrals(ctx)
+		if err != nil {
+			return "", err
+		}
+		from, to := health.Window(12)
+		rx, err := c.Prescriptions(ctx, from, to)
+		if err != nil {
+			return "", err
+		}
+		combined, _ := json.MarshalIndent(map[string]any{
+			"user":   json.RawMessage(user),
+			"token":  map[string]any{"expiresAt": ti.ExpiresAt.Local().Format(time.RFC3339), "amr": ti.AMR, "minutesLeft": int(time.Until(ti.ExpiresAt).Minutes())},
+			"doctor": json.RawMessage(doc),
+			"dental": json.RawMessage(dental),
+			"counts": map[string]int{"appointments": countResult(appts), "referrals": countResult(refs), "prescriptions": countResult(rx)},
+		}, "", "  ")
+		return string(combined), nil
+	case "health_record":
+		var args struct {
+			ID   string `json:"id"`
+			Kind string `json:"kind"`
+		}
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return "", fmt.Errorf("invalid arguments: %w", err)
+		}
+		if args.ID == "" {
+			return "", fmt.Errorf("id is required (the base64 document id from /tervise-ajalugu)")
+		}
+		c, err := health.Open("health")
+		if err != nil {
+			return "", err
+		}
+		rec, err := c.Record(ctx, args.ID, health.RecordKind(args.Kind))
+		if err != nil {
+			return "", err
+		}
+		return pretty(rec), nil
+	case "health_work":
+		c, err := health.Open("health")
+		if err != nil {
+			return "", err
+		}
+		incap, err := c.WorkIncapacity(ctx)
+		if err != nil {
+			return "", err
+		}
+		ability, err := c.WorkAbility(ctx, time.Date(2020, 1, 1, 0, 0, 0, 0, time.Local))
+		if err != nil {
+			return "", err
+		}
+		combined, _ := json.MarshalIndent(map[string]json.RawMessage{
+			"incapacity": incap, "ability": ability,
+		}, "", "  ")
+		return string(combined), nil
+	case "health_dental":
+		c, err := health.Open("health")
+		if err != nil {
+			return "", err
+		}
+		visits, err := c.Dental(ctx)
+		if err != nil {
+			return "", err
+		}
+		detail, err := c.DentalVisits(ctx)
+		if err != nil {
+			return "", err
+		}
+		dental, err := c.DentalBenefit(ctx)
+		if err != nil {
+			return "", err
+		}
+		prosthesis, err := c.DentalProsthesisBenefit(ctx)
+		if err != nil {
+			return "", err
+		}
+		combined, _ := json.MarshalIndent(map[string]json.RawMessage{
+			"visits": visits, "visitDetails": detail,
+			"benefit": dental, "prosthesisBenefit": prosthesis,
+		}, "", "  ")
+		return string(combined), nil
+	case "health_certificates":
+		var args struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(raw, &args)
+		c, err := health.Open("health")
+		if err != nil {
+			return "", err
+		}
+		if args.ID == "" {
+			links, err := c.QuickLinks(ctx)
+			if err != nil {
+				return "", err
+			}
+			return pretty(links), nil
+		}
+		cert, err := c.Certificate(ctx, args.ID)
+		if err != nil {
+			return "", err
+		}
+		return pretty(cert), nil
+	case "health_profile":
+		c, err := health.Open("health")
+		if err != nil {
+			return "", err
+		}
+		parts := map[string]func(context.Context) (json.RawMessage, error){
+			"contact":         c.ContactDetails,
+			"doctor":          c.PractitionerDetails,
+			"ehic":            c.EuropeanHealthInsuranceCard,
+			"voluntary":       c.VoluntaryInsurance,
+			"bankAccount":     c.BankAccounts,
+			"representatives": c.Representatives,
+			"consents":        c.Consents,
+			"relatedPersons":  c.RelatedPersons,
+		}
+		out := map[string]json.RawMessage{}
+		for name, fn := range parts {
+			v, err := fn(ctx)
+			if err != nil {
+				return "", fmt.Errorf("%s: %w", name, err)
+			}
+			out[name] = v
+		}
+		combined, _ := json.MarshalIndent(out, "", "  ")
+		return string(combined), nil
 	}
 	return "", fmt.Errorf("unknown tool %q", name)
 }
