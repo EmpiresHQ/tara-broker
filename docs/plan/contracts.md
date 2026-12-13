@@ -20,7 +20,6 @@ Module path: `github.com/EmpiresHQ/tara-broker`. The `go` line in `go.mod` is `1
 | `daemon/` | `daemon` | all of the above except `taratest` |
 | `cmd/tara-brokerd/` | `main` | `daemon`, `store`, `dashboard` (only for `HashPassword`), `tara` (only for `RealClock`) |
 | `testutil/fakeportal/` | `fakeportal` | none |
-| `mvp/` | old code | **never imported** |
 
 Test files (`*_test.go`) may additionally import `tara/taratest`, `testutil/fakeportal`, `store`, `service`, `services/health` and the MCP SDK. No file ever imports `mvp/`.
 

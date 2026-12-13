@@ -51,7 +51,7 @@ flowchart TB
 
 | Plugin | Portal | State | Page |
 | --- | --- | --- | --- |
-| `health` | Terviseportaal, `minu.terviseportaal.ee` | works | [services/health](services/health/README.md) |
+| `health` | Terviseportaal, `minu.terviseportaal.ee` | being built | [services/health](services/health/README.md) |
 | `emta` | e-MTA, the tax office | planned | — |
 
 How a plugin and the core talk to each other, and how to add a portal: [docs/service-contract.md](docs/service-contract.md).
@@ -155,17 +155,17 @@ flowchart TB
 
 ## Where the project stands
 
+The service described on this page is **being built**; there is nothing to install yet.
+
 | Part of the core | State |
 | --- | --- |
-| Login through TARA with Smart-ID QR and Mobile-ID | works |
-| Keeping a session alive | works |
-| Acting for another person | works |
-| Command-line tool and a local server for AI assistants (MCP) | works — this is the current version, described under [The current version](#the-current-version) |
-| One always-running service with a web page for the owner, a key per assistant and the request log | designed, being built |
-| Portals as separate plugins behind one contract | designed, being built |
-| Three commands for assistants, plugin commands exported through them | designed, being built |
+| Storage: sessions, people you may act for, keys, the log | done |
+| The core: login through TARA, keeping a session alive, acting for another person | in progress |
+| Three commands for assistants; plugin commands exported through them | planned |
+| The owner's web page | planned |
+| Packaging as one always-running service | planned |
 
-The diagrams above show the design the project is moving to. Today's version already logs in, keeps the session alive and reads; the keys per assistant, the owner's web page and the log come with the new service.
+An earlier command-line version proved the approach: it logged in with Smart-ID QR and Mobile-ID, kept the session alive and read the health portal, also for children. Its code was removed from this branch when the rebuild started; the last commit that contains it is `52c62b3` (directory `mvp/`).
 
 ## Read more
 
@@ -178,102 +178,7 @@ The diagrams above show the design the project is moving to. Today's version alr
 | [docs/actors.md](docs/actors.md) | acting for another person: design notes |
 | [LOG.md](LOG.md) | measured facts, in order |
 
----
-
-## The current version
-
-The rest of this page is the technical reference for the core of the version that works today: a command-line tool and an MCP server on stdio. What it can read on a particular portal is on that plugin's page.
-
-The whole e-state login chain funnels through one OIDC provider at
-`tara.ria.ee`, which can be driven from plain HTTP: no browser, no contract with
-SK ID Solutions, no QR-scanning when you are on a phone.
-
-```
-portal  ──302──▶  TARA /auth/init?login_challenge=…  ──▶  Smart-ID (QR | Web2App link)
-   ▲                                                        │
-   └────── 302 chain + session cookies ◀── /auth/accept ◀── poll COMPLETED
-```
-
-### Install
-
-```bash
-go install github.com/EmpiresHQ/tara-broker@latest
-```
-
-### Use
-
-`<portal>` is a plugin name from the table above.
-
-```bash
-tara-broker services                      # portals + stored sessions
-tara-broker login <portal> --mode qr      # desktop: prints a device link to render as QR
-tara-broker login <portal> --mode mid --phone +3725555555 --id-code 3xxxxxxxxxx
-tara-broker status                        # ping stored sessions
-tara-broker get <portal> <url>            # one authenticated GET
-tara-broker refresh <portal>              # extend the session, print the new expiry
-tara-broker keepalive <portal> --every 10m    # keep the session alive indefinitely
-tara-broker serve --port 8099             # self-refreshing QR page in a browser
-tara-broker mcp                           # MCP server on stdio
-```
-
-`serve` keeps one live QR login warm and re-renders the code once a second:
-TARA re-signs the Smart-ID device link on every poll, so a static QR image is
-rejected as `ERROR_CODE_DEVICE_LINK_OUTDATED` after a couple of seconds.
-
-#### Which mode to use
-
-| mode | who confirms | works from a server-side broker? |
-|---|---|---|
-| `mid` — Mobile-ID | phone's SIM, PIN1, control code shown in chat | **yes** — the phone-only path |
-| `qr` — Smart-ID QR | Smart-ID app scans a code from another screen | yes, if you have a second screen |
-| `link` — Smart-ID Web2App | Smart-ID app opened by a universal link | **no**: TARA ties the login to the browser that started it, so a phone tapping the link gets «Kasutaja tuvastamine ebaõnnestus» |
-
-`link` is kept because it is the right flow when the *same* phone browser starts
-the login. From a broker that runs elsewhere, use `mid` (no scanning, no second
-screen) or `qr`.
-
-#### Mobile-ID
-
-```bash
-tara-broker login <portal> --mode mid --phone +3725555555 --id-code 38001010000 --wait 120s
-```
-
-TARA starts the SIM exchange; the phone shows a control code that must match the
-one printed here, then PIN1 confirms. The person's phone number and personal
-code are stored with the pending login (`0600`) and dropped once it completes.
-
-### MCP
-
-```json
-{
-  "mcpServers": {
-    "tara": { "command": "tara-broker", "args": ["mcp"] }
-  }
-}
-```
-
-Core tools: `services`, `login`, `login_wait`, `session_status`, `http_get`,
-`actors`, `act`. In this version every plugin command is also registered as a
-tool of its own, next to the core ones — so the list grows with every portal.
-That is exactly what the three commands above replace in the new service. The
-plugin commands are listed on the plugin's page, not here. The `login` tool returns the device link and verification code; show both
-to the human, then call `login_wait` to finish the flow and store the session.
-
-#### Acting for someone else
-
-Identity is agent context: the agent chooses who it is acting for and the broker
-keeps that choice. `actors` lists everybody the session may represent (you,
-children, later companies), `act` switches and remembers it.
-
-```
-actors                                                   # * marks the active actor
-act   {"service": "<portal>", "actor": "<personal code>"}
-```
-
-Design notes: [docs/actors.md](docs/actors.md). Everything is read-only — there
-is no tool that submits a form or moves money.
-
-### What the broker knows about TARA (measured, not guessed)
+## What is known about the state login (measured, not guessed)
 
 - Login page: `https://tara.ria.ee/auth/init?login_challenge=…`; CSRF token in
   `<form id="sidQrCodeForm">` (and in `<meta name="_csrf">`).
@@ -291,8 +196,8 @@ is no tool that submits a form or moves money.
   is `name`, not `status`.
 - Smart-ID Web2App is bound to the browser that started the flow: opening the
   universal link elsewhere ends in «Kasutaja tuvastamine ebaõnnestus» (user
-  identification failed — different browser). That is why the broker defaults to
-  Mobile-ID or QR.
+  identification failed — different browser). That is why tara-broker offers
+  Mobile-ID and QR only.
 - TARA production offers exactly three non-eIDAS methods, visible as forms on the
   login page: `/auth/sid/qr-code/init`, `/auth/sid/web2app/*`, `/auth/mid/init`.
   The notification-based Smart-ID flow that exists in the TARA-Login source
@@ -304,33 +209,8 @@ is no tool that submits a form or moves money.
   the service's start URL with a valid `govsso.ria.ee` jar still lands on
   `/auth/init` (the login page). Re-auth costs a new QR/PIN1 confirmation.
 
-### Security
+## Security
 
-A stored session is a full read access to tax or health data. State lives in
-`~/.local/state/tara-broker/` (`0700`, session files `0600`), never in the repo.
-`TARA_BROKER_HOME` overrides the directory. Treat the machine as holding a live
-bank-grade identity: no shared shells, no backups to public storage.
+A stored session is full read access to someone's records. The service keeps its state in one database in a directory only its owner can open, never in the repository. Treat the machine as holding a live bank-grade identity: no shared shells, no backups to public storage.
 
-Automating these portals may violate their terms of use even though the traffic
-is indistinguishable from a browser. Use it on your own accounts, at your own
-risk, and keep it read-only.
-
-### Tests
-
-```bash
-go test ./...                                    # offline unit tests
-go test -tags probe -run TestDebugPollQR -v ./internal/tara   # live TARA probe
-```
-
-### Layout
-
-```
-main.go                   CLI
-internal/tara/client.go   serialisable cookie jar + HTTP client
-internal/tara/flow.go     TARA/Smart-ID state machine (begin → poll → accept)
-internal/tara/services.go portal registry
-internal/tara/store.go    sessions and pending logins on disk
-internal/mcp/server.go    stdio MCP server
-internal/serve/           self-refreshing QR page
-internal/health/          the health plugin's code today (see services/health)
-```
+Automating these portals may violate their terms of use even though the traffic is indistinguishable from a browser. Use it on your own accounts, at your own risk, and keep it read-only.

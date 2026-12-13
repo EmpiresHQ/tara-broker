@@ -2,6 +2,8 @@
 
 T1 to T5 are for the CODER. T6 and T7 are done by SENIOR with the HUMAN: they touch the running system and the real portal. T8 comes last, after the HUMAN has signed off the cutover.
 
+The "MVP" in T6 and T7 is the **installed** old binary and its `tara-keepalive` service, which keep running until the cutover; its source is no longer in this repository.
+
 Order: T1, T2, T3, T4, T5, T6, T7, T8.
 
 ## E7-T1. Configuration and listeners
@@ -176,12 +178,12 @@ In this order, and not at the same moment:
 
 Rollback before step 6: stop the daemon first, wait until it has exited, then start `tara-keepalive.service` again and log in with the MVP. Never run both against one session.
 
-## E7-T8. Remove the MVP (CODER, after the sign-off)
+## E7-T8. Final documentation (CODER, after the sign-off)
 
-This task and E1-T1 are the only ones allowed to change `mvp/`.
+The old code was already removed from the tree (owner's decision, after E2; last commit with it: `52c62b3`).
 
-**Files:** delete `mvp/`; `README.md`; `HANDOFF.md`; `scripts/check-imports.sh`; `go.mod`; `go.sum`.
+**Files:** `README.md`; `HANDOFF.md`; `scripts/check-imports.sh`.
 
-**Do:** `git rm -r mvp`; rewrite `README.md` to describe the daemon (what it is, install, the dashboard, connecting an agent, the three MCP tools, the trust boundary) by condensing `docs/architecture.md` and `deploy/README.md`; remove the MVP sections from `HANDOFF.md`; drop the `mvp/` exceptions from the script; `go mod tidy`.
+**Do:** update `README.md` so that "Where the project stands" describes the finished service and add install instructions taken from `deploy/README.md`; remove the sections about the old version from `HANDOFF.md`; drop the `mvp/` exceptions from the script.
 
-**Accept:** `go build ./... && go test -race -count=1 ./... && test ! -e mvp`
+**Accept:** `go build ./... && go test -race -count=1 ./... && sh scripts/check-imports.sh`

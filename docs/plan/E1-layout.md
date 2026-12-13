@@ -116,3 +116,5 @@ go build ./... && grep -q 'modernc.org/sqlite v1.64.0' go.mod && grep -q 'modelc
 **Do not** run `go get -u`. Do not add any other module. If `go get` changes the `go` line in `go.mod` to a higher version, keep what it wrote and note it in the commit message.
 
 Package comment for `testutil/fakeportal/doc.go` (the architecture document has no entry for it): `// Package fakeportal is an in-memory stand-in for a state portal, TARA and GovSSO, and a fake clock. Tests only.` For `tara/taratest/doc.go`: `// Package taratest holds fakes of tara.Broker and tara.Client and the conformance suite for service plugins. Tests only.`
+
+**Later note:** this epic is done. `mvp/` was afterwards removed from the tree by the owner's decision; the last commit that contains it is `52c62b3`.

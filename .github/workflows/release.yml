@@ -32,9 +32,6 @@ jobs:
             dir="tara-broker-${TAG}-linux-${arch}"
             mkdir -p "build/${dir}"
             GOOS=linux GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.version=${TAG}" -o "build/${dir}/tara-brokerd" ./cmd/tara-brokerd
-            if [ -d mvp ]; then
-              GOOS=linux GOARCH=$arch go build -trimpath -ldflags "-s -w" -o "build/${dir}/tara-broker" ./mvp
-            fi
             cp README.md "build/${dir}/"
             cp deploy/tara-brokerd.service "build/${dir}/" 2>/dev/null || true
             tar -C build -czf "dist/${dir}.tar.gz" "${dir}"
