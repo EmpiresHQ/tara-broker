@@ -1,0 +1,50 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: checks
+        run: |
+          out=$(gofmt -l . | grep -v '^mvp/' || true)
+          if [ -n "$out" ]; then echo "$out"; exit 1; fi
+          go vet ./...
+          go test -race -count=1 ./...
+          sh scripts/check-imports.sh
+      - name: build
+        env:
+          CGO_ENABLED: "0"
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            dir="tara-broker-${TAG}-linux-${arch}"
+            mkdir -p "build/${dir}"
+            GOOS=linux GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.version=${TAG}" -o "build/${dir}/tara-brokerd" ./cmd/tara-brokerd
+            if [ -d mvp ]; then
+              GOOS=linux GOARCH=$arch go build -trimpath -ldflags "-s -w" -o "build/${dir}/tara-broker" ./mvp
+            fi
+            cp README.md "build/${dir}/"
+            cp deploy/tara-brokerd.service "build/${dir}/" 2>/dev/null || true
+            tar -C build -czf "dist/${dir}.tar.gz" "${dir}"
+          done
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          flags=""
+          case "$TAG" in *-*) flags="--prerelease" ;; esac
+          gh release create "$TAG" dist/* --title "$TAG" --generate-notes --verify-tag $flags
