@@ -1,0 +1,326 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// helperEnv names the state directory for the child process of
+// TestOpenTwiceFailsFromAnotherProcess.
+const helperEnv = "TARA_BROKERD_TEST_OPEN_DIR"
+
+// openTest opens a fresh store in a directory that Open has to create, so that
+// the directory gets the owner-only mode Open insists on.
+func openTest(t *testing.T) *Store {
+	t.Helper()
+	s, err := Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+// queryOne runs one query on the store's pinned connection and scans the first
+// row into dest. It is the test-only way of looking at the file behind the API.
+func queryOne(s *Store, dest []any, query string, args ...any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.conn == nil {
+		return errors.New("store has no connection")
+	}
+	return s.conn.QueryRowContext(context.Background(), query, args...).Scan(dest...)
+}
+
+// execRaw runs one statement on the store's pinned connection.
+func execRaw(s *Store, query string, args ...any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.conn == nil {
+		return errors.New("store has no connection")
+	}
+	_, err := s.conn.ExecContext(context.Background(), query, args...)
+	return err
+}
+
+// tableCount reports how many tables of sqlite_master are called name.
+func tableCount(t *testing.T, s *Store, name string) int64 {
+	t.Helper()
+	var n int64
+	if err := queryOne(s, []any{&n}, `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, name); err != nil {
+		t.Fatalf("counting table %q: %v", name, err)
+	}
+	return n
+}
+
+// metaValue reads one value of the meta table.
+func metaValue(t *testing.T, s *Store, key string) string {
+	t.Helper()
+	var v string
+	if err := queryOne(s, []any{&v}, `SELECT value FROM meta WHERE key = ?`, key); err != nil {
+		t.Fatalf("reading meta %q: %v", key, err)
+	}
+	return v
+}
+
+func TestOpenCreatesSchema(t *testing.T) {
+	s := openTest(t)
+	for _, name := range []string{
+		"meta", "services", "principals", "sessions", "actors",
+		"tokens", "grants", "admin", "audit",
+	} {
+		if n := tableCount(t, s, name); n != 1 {
+			t.Errorf("table %q exists %d times, want 1", name, n)
+		}
+	}
+}
+
+func TestOpenTwiceFails(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("first Open: %v", err)
+	}
+	defer s.Close()
+
+	if _, err := Open(dir); !errors.Is(err, ErrLocked) {
+		t.Fatalf("second Open returned %v, want ErrLocked", err)
+	}
+}
+
+func TestReopenAfterClose(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("first Open: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	s2, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer s2.Close()
+
+	if v := metaValue(t, s2, "schema_version"); v != "1" {
+		t.Errorf("schema_version is %q after a reopen, want \"1\"", v)
+	}
+}
+
+func TestOpenTwiceFailsFromAnotherProcess(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("first Open: %v", err)
+	}
+	defer s.Close()
+
+	cmd := exec.Command(os.Args[0], "-test.run=TestHelperOpen")
+	cmd.Env = append(os.Environ(), helperEnv+"="+dir)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("child process opened the locked database: %s", out)
+	}
+	if !strings.Contains(string(out), ErrLocked.Error()) {
+		t.Fatalf("child output %q does not contain %q", out, ErrLocked.Error())
+	}
+}
+
+// TestHelperOpen is the child half of TestOpenTwiceFailsFromAnotherProcess. It
+// does nothing unless that test names a state directory in the environment.
+func TestHelperOpen(t *testing.T) {
+	dir := os.Getenv(helperEnv)
+	if dir == "" {
+		t.Skip("helper process for TestOpenTwiceFailsFromAnotherProcess")
+	}
+	s, err := Open(dir)
+	if err != nil {
+		fmt.Println("helper: Open:", err)
+		os.Exit(1)
+	}
+	s.Close()
+	fmt.Println("helper: Open succeeded")
+	os.Exit(0)
+}
+
+func TestUserErrorKeepsHealthy(t *testing.T) {
+	s := openTest(t)
+
+	// An error that is the caller's fault leaves the healthy flag alone.
+	err := s.write(func(tx *sql.Tx) error { return userError(ErrNotFound) })
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("write returned %v, want ErrNotFound", err)
+	}
+	if !s.Healthy() {
+		t.Fatal("Healthy() is false after a caller error")
+	}
+
+	// A failure of the database itself clears the flag.
+	if err := s.write(func(tx *sql.Tx) error { return errors.New("disk is on fire") }); err == nil {
+		t.Fatal("write returned nil for a function that failed")
+	}
+	if s.Healthy() {
+		t.Fatal("Healthy() is true after a failing write")
+	}
+
+	// ... and a caller error after it does not restore it.
+	if err := s.write(func(tx *sql.Tx) error { return userError(ErrNotFound) }); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("write returned %v, want ErrNotFound", err)
+	}
+	if s.Healthy() {
+		t.Fatal("a caller error restored the healthy flag")
+	}
+}
+
+func TestHealthyFlag(t *testing.T) {
+	s := openTest(t)
+	if !s.Healthy() {
+		t.Fatal("Healthy() is false after Open")
+	}
+
+	if err := s.write(func(tx *sql.Tx) error { return errors.New("disk is on fire") }); err == nil {
+		t.Fatal("write returned nil for a function that failed")
+	}
+	if s.Healthy() {
+		t.Fatal("Healthy() is true after a failing write")
+	}
+
+	if err := s.Ping(); err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+	if !s.Healthy() {
+		t.Fatal("Healthy() is false after a successful Ping")
+	}
+}
+
+func TestCloseMakesUnhealthy(t *testing.T) {
+	s := openTest(t)
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if s.Healthy() {
+		t.Error("Healthy() is true after Close")
+	}
+	if err := s.Ping(); err == nil {
+		t.Error("Ping() returned nil after Close")
+	}
+	if err := s.Close(); err != nil {
+		t.Errorf("second Close: %v", err)
+	}
+}
+
+func TestOpenClosesHandlesOnMigrationFailure(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("creating %s: %v", dir, err)
+	}
+	raw, err := sql.Open("sqlite", filepath.Join(dir, "broker.db"))
+	if err != nil {
+		t.Fatalf("opening a raw database: %v", err)
+	}
+	if _, err := raw.Exec(`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
+		t.Fatalf("creating meta: %v", err)
+	}
+	if _, err := raw.Exec(`INSERT INTO meta(key, value) VALUES('schema_version', '999')`); err != nil {
+		t.Fatalf("writing schema_version: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("closing the raw database: %v", err)
+	}
+
+	_, err1 := Open(dir)
+	if err1 == nil {
+		t.Fatal("Open accepted a database with a newer schema")
+	}
+	if !strings.Contains(err1.Error(), "newer") {
+		t.Errorf("first Open returned %q, want an error about a newer database", err1)
+	}
+
+	_, err2 := Open(dir)
+	if err2 == nil {
+		t.Fatal("second Open succeeded after a failed migration")
+	}
+	if errors.Is(err2, ErrLocked) {
+		t.Errorf("second Open returned ErrLocked: the failed Open did not close its handles")
+	}
+	if err2.Error() != err1.Error() {
+		t.Errorf("second Open returned %q, want the first error %q", err2, err1)
+	}
+}
+
+func TestPingWritesNewValue(t *testing.T) {
+	s := openTest(t)
+	if err := s.Ping(); err != nil {
+		t.Fatalf("first Ping: %v", err)
+	}
+	first := metaValue(t, s, "ping")
+	if len(first) != 32 {
+		t.Fatalf("ping value %q is not 16 random bytes as hex", first)
+	}
+	if err := s.Ping(); err != nil {
+		t.Fatalf("second Ping: %v", err)
+	}
+	if second := metaValue(t, s, "ping"); second == first {
+		t.Fatalf("the second Ping wrote the same value %q", first)
+	}
+}
+
+func TestJoinedUserErrorIsNotUserError(t *testing.T) {
+	if !isUserErr(userError(ErrNotFound)) {
+		t.Fatal("a standalone caller error was not recognised")
+	}
+	joined := errors.Join(userError(ErrNotFound), errors.New("rollback failed"))
+	if !errors.Is(joined, ErrNotFound) {
+		t.Fatal("the joined error lost the caller error")
+	}
+	if isUserErr(joined) {
+		t.Fatal("a caller error joined with a rollback failure was treated as standalone")
+	}
+}
+
+func TestJoinedUserErrorMakesUnhealthy(t *testing.T) {
+	s := openTest(t)
+	joined := errors.Join(userError(ErrNotFound), errors.New("rollback failed"))
+	if err := s.write(func(tx *sql.Tx) error { return joined }); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("write returned %v, want the caller error in it", err)
+	}
+	if s.Healthy() {
+		t.Fatal("Healthy() is true after a caller error joined with a rollback failure")
+	}
+}
+
+func TestCallbackPanicLeavesNoTransaction(t *testing.T) {
+	// Deliberately not openTest: while the transaction of a panicking callback
+	// is still open, the leaked transaction holds the only connection, so a
+	// cleanup Close would hang behind it.
+	s, err := Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	func() {
+		defer func() { _ = recover() }()
+		_ = s.write(func(*sql.Tx) error { panic("test panic") })
+	}()
+
+	done := make(chan error, 1)
+	go func() { done <- s.Ping() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Ping after a write callback panicked: %v", err)
+		}
+		s.Close()
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("a callback that panicked left the transaction open: the next Ping never returned")
+	}
+}

@@ -1,0 +1,386 @@
+// Package store is the SQLite database: schema, migrations and transactions.
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"database/sql/driver"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strconv"
+	"sync"
+
+	sqlite "modernc.org/sqlite" // SQLite driver, registered as "sqlite"; isBusy needs its error type
+)
+
+var (
+	// ErrLocked is returned by Open when another process holds the database.
+	ErrLocked = errors.New("database is in use by another tara-brokerd")
+	// ErrNotFound is returned when the requested row does not exist.
+	ErrNotFound = errors.New("not found")
+)
+
+// Store is the one connection to broker.db in the state directory. Every query
+// goes through conn; mu guards all of it, the flags included.
+type Store struct {
+	db   *sql.DB
+	conn *sql.Conn
+
+	mu      sync.Mutex
+	healthy bool
+	dead    bool
+	closed  bool
+}
+
+// AuditRow is one row of the audit table. Methods the owner triggers take an
+// optional *AuditRow and insert it in the same transaction as the change.
+type AuditRow struct {
+	ID             int64
+	At             int64
+	Kind           string
+	Agent          string
+	Service        string
+	Tool           string
+	RequestedActor string
+	VerifiedActor  string
+	Outcome        string
+	FinishedAt     int64
+}
+
+// userErr marks an error that is the caller's fault, not the database's.
+type userErr struct {
+	err error
+}
+
+func (e *userErr) Error() string { return e.err.Error() }
+
+func (e *userErr) Unwrap() error { return e.err }
+
+// userError wraps err so that a failed write does not clear the healthy flag.
+func userError(err error) error { return &userErr{err: err} }
+
+// isUserErr reports whether err is a caller error on its own. An error joined
+// with a rollback failure is not: the write failed for a reason of the
+// database's too, and the flags have to show that.
+func isUserErr(err error) bool {
+	if _, joined := err.(interface{ Unwrap() []error }); joined {
+		return false
+	}
+	var ue *userErr
+	return errors.As(err, &ue)
+}
+
+// isBusy reports whether SQLite refused because another process holds the
+// database: SQLITE_BUSY is the primary result code 5.
+func isBusy(err error) bool {
+	var se *sqlite.Error
+	return errors.As(err, &se) && se.Code()&0xff == 5
+}
+
+// isDeadErr reports whether the pinned connection itself is gone.
+func isDeadErr(err error) bool {
+	return errors.Is(err, driver.ErrBadConn) || errors.Is(err, sql.ErrConnDone)
+}
+
+// Open prepares the state directory, opens broker.db inside it, takes the
+// exclusive lock and migrates the schema.
+func Open(stateDir string) (*Store, error) {
+	if err := prepareDir(stateDir); err != nil {
+		return nil, err
+	}
+
+	db, err := sql.Open("sqlite", filepath.Join(stateDir, "broker.db"))
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+
+	s := &Store{db: db, conn: conn, healthy: true}
+	if err := s.prepare(); err != nil {
+		s.closeHandles()
+		if isBusy(err) {
+			return nil, ErrLocked
+		}
+		return nil, err
+	}
+	return s, nil
+}
+
+// prepare sets the pragmas, takes the exclusive lock and migrates the schema.
+// On failure it leaves it to Open to close the handles.
+func (s *Store) prepare() error {
+	for _, pragma := range []string{
+		`PRAGMA busy_timeout = 0`,
+		`PRAGMA journal_mode = DELETE`,
+		`PRAGMA locking_mode = EXCLUSIVE`,
+		`PRAGMA temp_store = MEMORY`,
+		`PRAGMA secure_delete = ON`,
+		`PRAGMA foreign_keys = ON`,
+	} {
+		if _, err := s.conn.ExecContext(context.Background(), pragma); err != nil {
+			return err
+		}
+	}
+	if err := s.takeLock(); err != nil {
+		return err
+	}
+	if err := s.checkPragmas(); err != nil {
+		return err
+	}
+	return s.migrate()
+}
+
+// takeLock writes a fresh random value into meta under the exclusive lock, so
+// that the write really happens and the lock is really taken.
+func (s *Store) takeLock() error {
+	return s.immediateTx(context.Background(), s.writeLockValue)
+}
+
+// immediateTx runs fn in one BEGIN IMMEDIATE transaction on the pinned
+// connection and leaves no transaction open whatever happens. The error of fn
+// wins, with a rollback failure joined to it; a COMMIT failure is returned on
+// its own, so that Open can still map SQLITE_BUSY with isBusy.
+func (s *Store) immediateTx(ctx context.Context, fn func(ctx context.Context) error) error {
+	if _, err := s.conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return err
+	}
+	if err := fn(ctx); err != nil {
+		if rbErr := s.rollbackTx(ctx); rbErr != nil {
+			return errors.Join(err, rbErr)
+		}
+		return err
+	}
+	if _, err := s.conn.ExecContext(ctx, `COMMIT`); err != nil {
+		// The transaction may still be open, so it is ended here as well; the
+		// COMMIT error is the one the caller has to see, so a rollback failure
+		// is dropped.
+		s.rollbackTx(ctx)
+		return err
+	}
+	return nil
+}
+
+// rollbackTx ends the transaction of immediateTx.
+func (s *Store) rollbackTx(ctx context.Context) error {
+	_, err := s.conn.ExecContext(ctx, `ROLLBACK`)
+	return err
+}
+
+// writeLockValue runs the two statements of takeLock's transaction.
+func (s *Store) writeLockValue(ctx context.Context) error {
+	if _, err := s.conn.ExecContext(ctx,
+		`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
+		return err
+	}
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return err
+	}
+	_, err := s.conn.ExecContext(ctx,
+		`INSERT INTO meta(key, value) VALUES('lock', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		hex.EncodeToString(buf))
+	return err
+}
+
+// checkPragmas reads the two pragmas back that must have taken effect.
+func (s *Store) checkPragmas() error {
+	ctx := context.Background()
+	for _, want := range []struct{ pragma, value string }{
+		{`PRAGMA journal_mode`, "delete"},
+		{`PRAGMA locking_mode`, "exclusive"},
+	} {
+		var got string
+		if err := s.conn.QueryRowContext(ctx, want.pragma).Scan(&got); err != nil {
+			return err
+		}
+		if got != want.value {
+			return fmt.Errorf("%s is %q, want %q", want.pragma, got, want.value)
+		}
+	}
+	return nil
+}
+
+// migrate brings the schema up to version 1, or refuses a newer database.
+func (s *Store) migrate() error {
+	ctx := context.Background()
+	var raw string
+	err := s.conn.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&raw)
+	version := 0
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+	case err != nil:
+		return err
+	default:
+		version, err = strconv.Atoi(raw)
+		if err != nil {
+			return fmt.Errorf("schema_version %q is not a number", raw)
+		}
+	}
+
+	switch {
+	case version == 1:
+		return nil
+	case version > 1:
+		return fmt.Errorf("database is newer than this binary (schema version %d)", version)
+	}
+
+	return s.immediateTx(ctx, s.applySchemaV1)
+}
+
+// applySchemaV1 runs the two statements of migrate's transaction.
+func (s *Store) applySchemaV1(ctx context.Context) error {
+	if _, err := s.conn.ExecContext(ctx, schemaV1); err != nil {
+		return err
+	}
+	_, err := s.conn.ExecContext(ctx,
+		`INSERT INTO meta(key, value) VALUES('schema_version', '1') ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+	return err
+}
+
+// Close closes the connection and the database. It is safe to call twice.
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	s.healthy = false
+	return s.closeHandles()
+}
+
+// closeHandles closes conn and then db. The caller holds mu, or Open has not
+// published the Store yet.
+func (s *Store) closeHandles() error {
+	var errs []error
+	if s.conn != nil {
+		if err := s.conn.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		s.conn = nil
+	}
+	if s.db != nil {
+		if err := s.db.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		s.db = nil
+	}
+	return errors.Join(errs...)
+}
+
+// Healthy reports whether the last write succeeded.
+func (s *Store) Healthy() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.healthy
+}
+
+// Dead reports whether the pinned connection is gone for good.
+func (s *Store) Dead() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dead
+}
+
+// Ping performs a trivial write of a fresh random value, leaving the failed
+// state. The value has to differ every time: a write that changes nothing
+// proves nothing about the database.
+func (s *Store) Ping() error {
+	return s.write(func(tx *sql.Tx) error {
+		_, err := tx.Exec(
+			`INSERT INTO meta(key, value) VALUES('ping', hex(randomblob(16))) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+		return err
+	})
+}
+
+// write runs fn in one transaction and sets the health flags from its outcome.
+// An error wrapped by userError is the caller's fault and leaves the healthy
+// flag alone.
+func (s *Store) write(fn func(tx *sql.Tx) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writeLocked(fn)
+}
+
+// writeLocked is write for callers that already hold mu.
+func (s *Store) writeLocked(fn func(tx *sql.Tx) error) error {
+	if err := s.begin(fn); err != nil {
+		if isUserErr(err) {
+			return err
+		}
+		return s.failed(err)
+	}
+	s.healthy = true
+	return nil
+}
+
+// read runs fn in one transaction without touching the healthy flag.
+func (s *Store) read(fn func(tx *sql.Tx) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.readLocked(fn)
+}
+
+// readLocked is read for callers that already hold mu.
+func (s *Store) readLocked(fn func(tx *sql.Tx) error) error {
+	if err := s.begin(fn); err != nil {
+		if isDeadErr(err) {
+			s.dead = true
+		}
+		return err
+	}
+	return nil
+}
+
+// begin runs fn in one transaction on the pinned connection and commits it, or
+// rolls it back when fn fails.
+func (s *Store) begin(fn func(tx *sql.Tx) error) error {
+	if s.closed || s.conn == nil {
+		return errors.New("store is closed")
+	}
+	tx, err := s.conn.BeginTx(context.Background(), nil)
+	if err != nil {
+		return err
+	}
+	// Commit and Rollback both end the transaction, so on the normal paths this
+	// is a no-op; it keeps the transaction from staying open on the pinned
+	// connection when fn panics.
+	defer tx.Rollback()
+	if err := fn(tx); err != nil {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			return errors.Join(err, rbErr)
+		}
+		return err
+	}
+	return tx.Commit()
+}
+
+// failed records a write that failed because of the database.
+func (s *Store) failed(err error) error {
+	s.healthy = false
+	if isDeadErr(err) {
+		s.dead = true
+	}
+	return err
+}
+
+// insertAudit inserts r as an administrative audit row in the caller's
+// transaction. A nil r does nothing.
+func insertAudit(tx *sql.Tx, r *AuditRow) error {
+	if r == nil {
+		return nil
+	}
+	_, err := tx.Exec(
+		`INSERT INTO audit(at, kind, agent, service, tool, requested_actor, verified_actor, outcome, finished_at)
+		 VALUES(?, 'admin', ?, ?, ?, ?, ?, ?, ?)`,
+		r.At, r.Agent, r.Service, r.Tool, r.RequestedActor, r.VerifiedActor, r.Outcome, r.At)
+	return err
+}
