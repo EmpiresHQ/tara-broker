@@ -67,23 +67,42 @@ State lives in `~/.local/state/tara-broker/` (`0700`, files `0600`):
 
 Order of work, from `docs/architecture.md`:
 
-1. Two measurements on a live health session: does the portal reset the active
-   person by itself (for example on `/sso/refresh`), and does one Smart-ID
-   confirmation cover more than one portal. The service contract depends on
-   both.
-2. Core: TARA flow, in-memory sessions behind a per-service lock, storage, one
-   refresh loop, an HTTP client that only lets through GET to the service's
-   domains, a single-instance guard that also works on Windows.
-3. Service contract and the `health` service (tools, calls as an identity).
+1. Measurements on a live health session, listed in order under "Risks and
+   what is not verified" in the architecture doc. The first one — do data
+   endpoints refuse a mismatched `x-upp-personal-code` — decides how the
+   daemon makes sure of the identity, so nothing is built before it.
+2. `store`: one SQLite database for everything persistent (sessions,
+   principals, actors, grants, token hashes, audit). No state in loose files.
+   One pinned connection whose exclusive lock is the single-instance guard.
+3. Core, service contract and the `health` service together: TARA flow with
+   single-flight login and a hop-by-hop host allow-list (TARA, GovSSO, the
+   service's hosts), session objects under a per-service mutex, one exclusive
+   operation per call with a deadline, background recovery, an HTTP client
+   that only lets through endpoints a service declared and follows no
+   redirects on data requests. Test the core against a fake portal with a
+   server-side subject and delayed switches.
 4. Router: MCP over HTTP, three meta-tools (list / describe / call), per-agent
-   tokens, audit log without response bodies, a stdio proxy command.
-5. Dashboard on its own port behind an admin password: status, login, enabling
-   services, tokens, audit log. It never starts a login by itself.
-6. systemd unit on Linux. Stop `tara-keepalive.service` and every
-   `tara-broker mcp` process at the same moment: they share the cookie file
-   with the daemon and will break its session.
-7. Tray shell for Windows.
-8. EMTA, as the first service written against the finished contract.
+   tokens and grants, two-step audit without response bodies, projected
+   results. No stdio proxy for now.
+5. Dashboard on its own listener behind an admin password: status, login,
+   enabling services, tokens, audit log. It never starts a login by itself.
+   Both listeners bind to localhost or the Tailscale address; no TLS.
+6. Cutover on Linux, in order: stop `tara-keepalive.service` and every
+   `tara-broker mcp` process and keep them from restarting, wait until none
+   runs, then start the daemon and log in afresh. Do not run both generations
+   against one session.
+7. EMTA, as the first service written against the finished contract.
+
+The design was reviewed three times (2026-12-13, two different models); the
+accepted findings are folded into the architecture doc and summarised in its
+"Review outcome" section.
+
+The daemon is written in this repository, replacing the MVP in place.
+
+Deferred: the Windows tray application. It is not designed yet; the only
+constraints fixed now are that it will be a separate Go module calling
+`daemon.Run`, and that the daemon module must stay free of single-OS features.
+
 
 ## Later: EMTA (maasikas.emta.ee)
 
@@ -126,10 +145,10 @@ for what was tried. Suggested path:
   tried — either a different auth path or an unknown base path.
 - Token TTL measured at 15 and at 28–29 minutes on different logins; the reason
   is unknown, so keep the refresh interval well under 15 minutes.
-- Does Terviseportaal reset the active person by itself? Not measured. If it
-  does, the daemon cannot trust its memory of the current identity and must
-  check with the portal before every call.
-- Does one Smart-ID confirmation cover several portals, or does every service
-  need its own login? Not measured.
+- Ten portal facts the daemon's design depends on are not measured (reset of
+  the active person, principal vs active subject, switches that complete after
+  a timeout, sibling-to-sibling switches, the personal-code header on data
+  endpoints, an absolute session lifetime, one confirmation for several
+  portals, EMTA's flow). The list is in `docs/architecture.md`.
 - In the MVP `health_switch`, `act` and the per-call `person` overlap. The
   daemon keeps only the per-call form (`as`); see `docs/actors.md`.
