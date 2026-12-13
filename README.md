@@ -1,30 +1,97 @@
 # tara-broker
 
-**Lets your AI assistant read your data from Estonian state portals — after you log in once with Smart-ID or Mobile-ID.**
+**Lets your AI assistant read your data from Estonian state portals — after you log in to a portal with Smart-ID or Mobile-ID.**
 
-Estonian state portals (the health portal, the tax office and others) hold a lot of information about you: doctor's appointments, prescriptions, vaccinations, certificates. To see it you log in with Smart-ID or Mobile-ID, and a few minutes later the portal logs you out again.
+Estonian state portals hold a lot of information about you. To see it you log in with Smart-ID or Mobile-ID, and a few minutes later the portal logs you out again.
 
-An AI assistant cannot log in for you: it has no phone and no PIN. So it cannot answer simple questions such as "when is my child's next vaccination due?" or "which prescriptions do I still have?".
+An AI assistant cannot log in for you: it has no phone and no PIN. So it cannot look anything up there, however simple the question.
 
 tara-broker closes that gap. **You** log in, on your own phone, as usual. tara-broker keeps that login alive and lets the assistants you choose **read** through it.
+
+A login is always a login **to one portal**. The state login service is shared, but it does not hand out one pass for everything: every portal asks for its own confirmation on your phone and gives its own session. So you connect the portals you want one by one, and each stays connected on its own.
 
 ```mermaid
 flowchart LR
     you["You<br/>phone with Smart-ID"]
     ai["Your AI assistants"]
     broker["tara-broker<br/>runs on your own computer"]
-    portals["State portals<br/>health portal, later others"]
-    you -- "log in once" --> broker
+    portals["State portals"]
+    you -- "log in to each portal<br/>you want to connect" --> broker
     ai -- "ask a question" --> broker
     broker -- "reads your data" --> portals
     broker -- "answer" --> ai
 ```
 
-## What it does
+## The core and the plugins
 
-- **Keeps you logged in.** A portal session normally ends after about 15 minutes. tara-broker quietly extends it, so you do not reach for your phone every time.
-- **Gives assistants a simple way to ask.** An assistant says "show the appointments"; tara-broker fetches them from the portal and returns the useful part.
-- **Knows who you may act for.** If the portal lets you see your children's data, an assistant can be allowed to read for one child, for you, or for both — you decide.
+This repository has two kinds of parts, and this page is about the first one.
+
+- **The core** knows nothing about any particular portal. It does the things that are the same everywhere: logging in through the state login service, keeping the session alive, remembering who you may act for, deciding which assistant may read what, and writing the log.
+- **A plugin** knows one portal: which pages to read there and how to turn them into short, useful answers. Each portal of a ministry or an agency is its own plugin, with its own page.
+
+```mermaid
+flowchart TB
+    ai["AI assistants"]
+    subgraph core["Core"]
+        login["Login and session keeping"]
+        access["Keys, permissions, log"]
+    end
+    subgraph plugins["Plugins: one per portal"]
+        health["Health portal"]
+        tax["Tax office (planned)"]
+        more["..."]
+    end
+    ai --> access
+    access --> health
+    access --> tax
+    health --> login
+    tax --> login
+    login --> portals["State portals"]
+```
+
+| Plugin | Portal | State | Page |
+| --- | --- | --- | --- |
+| `health` | Terviseportaal, `minu.terviseportaal.ee` | works | [services/health](services/health/README.md) |
+| `emta` | e-MTA, the tax office | planned | — |
+
+How a plugin and the core talk to each other, and how to add a portal: [docs/service-contract.md](docs/service-contract.md).
+
+## What the core does
+
+- **Logs you in to one portal at a time.** You choose a portal and confirm on your phone; that connects this portal and no other.
+- **Keeps you logged in.** A portal session normally ends after some minutes. The core quietly extends each one, so you do not reach for your phone every time.
+- **Gives assistants one simple way to ask.** An assistant sees which portals are connected and what can be read there, and asks; the answer is the useful part, not the whole page.
+- **Knows who you may act for.** If a portal lets you see other people's data — your children's, for example — an assistant can be allowed to read for one of them, for you, or for several. You decide.
+
+## Three commands, however many portals
+
+An assistant talking to tara-broker sees **three commands**, and that number does not grow when portals are added:
+
+| Command | What it answers |
+| --- | --- |
+| `list_services` | which portals are connected, and for whom this assistant may read |
+| `describe_service` | what can be read on one portal: the plugin's own commands, with their arguments |
+| `call` | run one of those commands, optionally for another person |
+
+Everything specific to a portal is exported by its plugin and reached through `call`. The core does not list, name or know those commands; it only passes them on. Ten portals with twenty commands each are still three commands to the assistant, and it looks up the details only for the portal it needs.
+
+```mermaid
+sequenceDiagram
+    participant A as AI assistant
+    participant C as Core
+    participant H as health plugin
+    A->>C: list_services
+    C-->>A: health (connected)
+    A->>C: describe_service health
+    C->>H: which commands do you export?
+    C-->>A: appointments, prescriptions, ...
+    A->>C: call health / appointments
+    C->>H: run it
+    H-->>C: result
+    C-->>A: result
+```
+
+The owner's side is just as small: a web page to connect portals and hand out keys, and three commands in the terminal — `run`, `admin set-password`, `version`.
 
 ## What it never does
 
@@ -43,7 +110,7 @@ sequenceDiagram
     participant B as tara-broker
     participant T as State login (TARA)
     participant P as Portal
-    You->>B: "Connect the health portal"
+    You->>B: "Connect this portal"
     B->>T: start a login
     T-->>B: QR code
     B-->>You: shows the QR code
@@ -60,10 +127,10 @@ sequenceDiagram
     participant A as AI assistant
     participant B as tara-broker
     participant P as Portal
-    A->>B: "prescriptions, for my daughter"
+    A->>B: a question, for example about your daughter
     B->>B: is this assistant allowed to read for her?
     B->>P: switch to her and check it worked
-    B->>P: read the prescriptions
+    B->>P: read what was asked
     P-->>B: data
     B-->>A: the answer, marked with whose data it is
     Note over B: writes down who asked for what — not the data itself
@@ -88,14 +155,15 @@ flowchart TB
 
 ## Where the project stands
 
-| Part | State |
+| Part of the core | State |
 | --- | --- |
 | Login through TARA with Smart-ID QR and Mobile-ID | works |
-| Health portal (`minu.terviseportaal.ee`): appointments, referrals, prescriptions, history, vaccinations, certificates and more | works |
-| Acting for children | works |
+| Keeping a session alive | works |
+| Acting for another person | works |
 | Command-line tool and a local server for AI assistants (MCP) | works — this is the current version, described under [The current version](#the-current-version) |
 | One always-running service with a web page for the owner, a key per assistant and the request log | designed, being built |
-| Tax office (e-MTA) and other portals | planned |
+| Portals as separate plugins behind one contract | designed, being built |
+| Three commands for assistants, plugin commands exported through them | designed, being built |
 
 The diagrams above show the design the project is moving to. Today's version already logs in, keeps the session alive and reads; the keys per assistant, the owner's web page and the log come with the new service.
 
@@ -105,42 +173,26 @@ The diagrams above show the design the project is moving to. Today's version alr
 | --- | --- |
 | [docs/architecture.md](docs/architecture.md) | the design of the new service and the reasons behind it |
 | [docs/diagrams.md](docs/diagrams.md) | detailed diagrams |
-| [docs/service-contract.md](docs/service-contract.md) | how to add another portal |
+| [docs/service-contract.md](docs/service-contract.md) | the contract between the core and a plugin |
 | [docs/plan/](docs/plan/README.md) | the development plan, task by task |
-| [docs/health-portal.md](docs/health-portal.md) | what was measured about the health portal |
+| [docs/actors.md](docs/actors.md) | acting for another person: design notes |
 | [LOG.md](LOG.md) | measured facts, in order |
 
 ---
 
 ## The current version
 
-The rest of this page is the technical reference for the version that works today: a command-line tool and an MCP server on stdio.
+The rest of this page is the technical reference for the core of the version that works today: a command-line tool and an MCP server on stdio. What it can read on a particular portal is on that plugin's page.
 
-Written after finding out that the whole e-state login chain
-(`EMTA`, `terviseportaal`, `eesti.ee`, …) funnels through one OIDC provider at
+The whole e-state login chain funnels through one OIDC provider at
 `tara.ria.ee`, which can be driven from plain HTTP: no browser, no contract with
 SK ID Solutions, no QR-scanning when you are on a phone.
 
 ```
 portal  ──302──▶  TARA /auth/init?login_challenge=…  ──▶  Smart-ID (QR | Web2App link)
    ▲                                                        │
-   └────── 302 chain + __Host-SESSION cookies ◀── /auth/accept ◀── poll COMPLETED
+   └────── 302 chain + session cookies ◀── /auth/accept ◀── poll COMPLETED
 ```
-
-### Status
-
-| portal | flow | state |
-|---|---|---|
-| `health` — Terviseportaal (`minu.terviseportaal.ee`) | its SSO redirects straight to TARA | works |
-| `emta` — e-MTA (`maasikas.emta.ee`) | login page is a JS shell, `authst` is no longer in the HTML | WIP |
-
-`login` produces a real Smart-ID device link and verification code for both
-modes; the human step (tap the link / scan the code, PIN1) is the only manual
-part. `health` is verified end to end (QR, 2026-12-13): the stored jar returns
-`/api/auth/current-user` with `FULL_ACCESS`, and the portal issues data, not a
-login redirect.
-
-Measured facts, in order, live in [LOG.md](LOG.md).
 
 ### Install
 
@@ -150,30 +202,18 @@ go install github.com/EmpiresHQ/tara-broker@latest
 
 ### Use
 
+`<portal>` is a plugin name from the table above.
+
 ```bash
-tara-broker services                  # portals + stored sessions
-tara-broker login health --mode mid --phone +3725555555 --id-code 3xxxxxxxxxx
-tara-broker login health --mode qr    # desktop: prints a device link to render as QR
-tara-broker status                    # ping stored sessions, alive or redirected to login
-tara-broker get health https://minu.terviseportaal.ee/toolaud/et/
-tara-broker refresh health            # slide the session (GET /sso/refresh), print new expiry
-tara-broker keepalive health --every 10m   # refresh + watch; keeps the session alive indefinitely
-tara-broker serve --port 8099         # self-refreshing QR page in a browser
-tara-broker mcp                       # MCP server on stdio
-```
-
-The token lives ~15 minutes but `GET /sso/refresh` slides it for another 15
-without a phone, so `keepalive` is a real refresher, not just a monitor. Ship it
-as a user unit so it survives reboots:
-
-```ini
-# ~/.config/systemd/user/tara-keepalive.service
-[Service]
-Environment=TARA_BROKER_HOME=/root/.local/state/tara-broker
-ExecStart=/root/.hermes/bin/tara-broker keepalive health --every 10m
-Restart=on-failure
-[Install]
-WantedBy=default.target
+tara-broker services                      # portals + stored sessions
+tara-broker login <portal> --mode qr      # desktop: prints a device link to render as QR
+tara-broker login <portal> --mode mid --phone +3725555555 --id-code 3xxxxxxxxxx
+tara-broker status                        # ping stored sessions
+tara-broker get <portal> <url>            # one authenticated GET
+tara-broker refresh <portal>              # extend the session, print the new expiry
+tara-broker keepalive <portal> --every 10m    # keep the session alive indefinitely
+tara-broker serve --port 8099             # self-refreshing QR page in a browser
+tara-broker mcp                           # MCP server on stdio
 ```
 
 `serve` keeps one live QR login warm and re-renders the code once a second:
@@ -195,7 +235,7 @@ screen) or `qr`.
 #### Mobile-ID
 
 ```bash
-tara-broker login health --mode mid --phone +3725555555 --id-code 38001010000 --wait 120s
+tara-broker login <portal> --mode mid --phone +3725555555 --id-code 38001010000 --wait 120s
 ```
 
 TARA starts the SIM exchange; the phone shows a control code that must match the
@@ -212,35 +252,26 @@ code are stored with the pending login (`0600`) and dropped once it completes.
 }
 ```
 
-Tools: `services`, `login`, `login_wait`, `session_status`, `http_get`, plus the
-Terviseportaal set: `health_refresh`, `health_whoami`, `health_overview`,
-`health_appointments`, `health_referrals`, `health_prescriptions`,
-`health_history`, `health_record`, `health_immunizations`, `health_work`,
-`health_dental`, `health_certificates`, `health_profile`,
-`health_representatives`, `health_switch`, plus the generic `actors` and `act`.
-The `login` tool
-returns the device link and verification code; show both to the human, then
-call `login_wait` to finish the flow and store the session. Call
-`health_refresh` before a batch of `health_*` tools — the token lives 15
-minutes.
+Core tools: `services`, `login`, `login_wait`, `session_status`, `http_get`,
+`actors`, `act`. In this version every plugin command is also registered as a
+tool of its own, next to the core ones — so the list grows with every portal.
+That is exactly what the three commands above replace in the new service. The
+plugin commands are listed on the plugin's page, not here. The `login` tool returns the device link and verification code; show both
+to the human, then call `login_wait` to finish the flow and store the session.
 
 #### Acting for someone else
 
 Identity is agent context: the agent chooses who it is acting for and the broker
 keeps that choice. `actors` lists everybody the session may represent (you,
-children, later companies), `act` switches and remembers it in
-`~/.local/state/tara-broker/actors/<service>.json` — the dashboard reads that
-file to *show* the choice, it does not set it.
+children, later companies), `act` switches and remembers it.
 
 ```
-actors                                        # * marks the active actor
-act        {"service": "health", "actor": "00000000003"}
-health_overview  {"person": "00000000002"}    # one call only, then restored
+actors                                                   # * marks the active actor
+act   {"service": "<portal>", "actor": "<personal code>"}
 ```
 
-`person` on a single call is a temporary override: switch, run, restore to
-whoever was active before. Design notes: [docs/actors.md](docs/actors.md). Everything is read-only — there is no tool that submits a form or
-moves money. Full endpoint map: [docs/health-portal.md](docs/health-portal.md).
+Design notes: [docs/actors.md](docs/actors.md). Everything is read-only — there
+is no tool that submits a form or moves money.
 
 ### What the broker knows about TARA (measured, not guessed)
 
@@ -268,40 +299,10 @@ moves money. Full endpoint map: [docs/health-portal.md](docs/health-portal.md).
   (`POST /auth/sid/init` with `idCode`) is **disabled in production** — the route
   answers 404. So there is no "push to the Smart-ID app by personal code" method.
 - Timeouts from the TARA spec: TARA session 30 min idle, authorization code 30 s,
-  ID token 40 s. Measured for the health portal: a hard 29 min from login,
-  no sliding renewal (see below).
+  ID token 40 s. How long a portal's own session lives is a fact about that portal: see the plugin's page.
 - A warm TARA cookie does **not** silently re-authenticate a portal: replaying
   the service's start URL with a valid `govsso.ria.ee` jar still lands on
   `/auth/init` (the login page). Re-auth costs a new QR/PIN1 confirmation.
-
-### Terviseportaal API (health)
-
-`minu.terviseportaal.ee` is an SPA: the dashboard HTML is the same 3 KB shell
-whether you are logged in or not. Auth lives in `__Host-SESSION`; data comes
-from XHR. So check auth with an API call, not with the page:
-
-```bash
-tara-broker get health https://minu.terviseportaal.ee/api/auth/current-user
-tara-broker get health https://minu.terviseportaal.ee/sso/token-info
-```
-
-`/sso/token-info` answers `{"expiresAt":<unix>,"amr":"smartid"}`. Measured twice
-from clean logins: **28 min** and **15 min**, so the lifetime is not constant.
-`GET /sso/refresh` (cookie only, no CSRF) re-issues the token for another
-**15 min**, also when called repeatedly — that is what `keepalive` does every
-10 minutes. Without a refresh the token dies hard: the API answers 401/403 and
-the open SPA lands on `/viga?errorCode=SESSION_TIMEOUT` ("Seanss aegus").
-
-Every `/api/*` call must carry `x-upp-personal-code: <isikukood>` (from
-`/api/auth/current-user`); without it the portal answers **400**. Content
-negotiation is `*/*` for most endpoints, but `/api/prescriptions` insists on
-`application/vnd.health-portal.prescription.list+json; version=4.0`. Read-only
-endpoints that matter:
-`/api/auth/current-user`, `/api/benefits/dental-benefit`,
-`/api/dashboard/blood-type`, `/api/appointments`, `/api/referrals`,
-`/api/prescriptions?startDate=…&endDate=…&requestTypes=SOLD,WRITTEN`,
-`/api/health-history?startFrom=…&dateTo=…`, `/api/immunizations/recommendations`.
-Full list and dates format: [LOG.md](LOG.md).
 
 ### Security
 
@@ -324,13 +325,12 @@ go test -tags probe -run TestDebugPollQR -v ./internal/tara   # live TARA probe
 ### Layout
 
 ```
-main.go                  CLI
-internal/tara/client.go  serialisable cookie jar + HTTP client
-internal/tara/flow.go    TARA/Smart-ID state machine (begin → poll → accept)
+main.go                   CLI
+internal/tara/client.go   serialisable cookie jar + HTTP client
+internal/tara/flow.go     TARA/Smart-ID state machine (begin → poll → accept)
 internal/tara/services.go portal registry
-internal/tara/store.go   sessions and pending logins on disk
-internal/health/         Terviseportaal API client (endpoints, refresh, records)
-internal/mcp/server.go   stdio MCP server
-internal/serve/          self-refreshing QR page
-docs/health-portal.md    measured endpoint map of the health portal
+internal/tara/store.go    sessions and pending logins on disk
+internal/mcp/server.go    stdio MCP server
+internal/serve/           self-refreshing QR page
+internal/health/          the health plugin's code today (see services/health)
 ```
