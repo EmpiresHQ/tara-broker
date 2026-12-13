@@ -1,0 +1,147 @@
+package tara
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/EmpiresHQ/tara-broker/store"
+)
+
+// storedSession is what a restart found in the store for one enabled service:
+// the session to hand to the portal's own session check, or the reason there is
+// none.
+type storedSession struct {
+	row    *store.Session // the session to recover; nil when there is none
+	reason string         // "never", "expired" or "unreadable"; empty with a row
+	drop   bool           // the stored row has to be deleted
+}
+
+// readStoredSession reads what an earlier run left for one enabled service. A
+// row that cannot be used is marked for deletion; a store that cannot answer the
+// query is the error Start has to refuse, because nothing of such a database can
+// be believed.
+func readStoredSession(st *store.Store, name string, havePrincipal bool, now time.Time) (storedSession, error) {
+	row, err := st.LoadSession(name)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		// An ended session leaves its principal behind, so a service with a
+		// principal and no session is one whose session expired.
+		if havePrincipal {
+			return storedSession{reason: "expired"}, nil
+		}
+		return storedSession{reason: "never"}, nil
+	case errors.Is(err, store.ErrCorrupt):
+		return storedSession{reason: "unreadable", drop: true}, nil
+	case err != nil:
+		return storedSession{}, err
+	}
+	switch {
+	case !havePrincipal:
+		// A session whose principal is gone cannot be acted as for anyone.
+		return storedSession{reason: "unreadable", drop: true}, nil
+	case row.ExpiresAt <= now.Unix():
+		// The stored lifetime is over. The portal is not asked: its answer could
+		// only be about a session the store has already given up on.
+		return storedSession{reason: "expired", drop: true}, nil
+	}
+	return storedSession{row: &row}, nil
+}
+
+// sessionFromStored rebuilds the session object of a stored row: its cookies,
+// the times the store recorded, and the doubt an earlier run left about its
+// identity.
+func (c *Core) sessionFromStored(gen uint64, row store.Session, now time.Time) *session {
+	userAgent := row.UserAgent
+	if userAgent == "" {
+		userAgent = DefaultUserAgent
+	}
+	sess := newSession(gen, userAgent, row.Cookies, c.opts.Transport, c.clock.Now, c.opts.AllowInsecureHTTP)
+	sess.refreshedAt = time.Unix(row.RefreshedAt, 0)
+	sess.setExpiry(time.Unix(row.ExpiresAt, 0), now)
+	if row.UnsettledSince != 0 {
+		sess.unsettledSince = time.Unix(row.UnsettledSince, 0)
+	}
+	return sess
+}
+
+// recover is the worker's first look at a session the core did not see the
+// login of: the store handed it over, and only the portal's own session check
+// says whether it is still alive. A dead session is dropped; one the portal
+// cannot be asked about is kept and tried again, but never past the lifetime
+// the store recorded, because nothing would be left to recover.
+func (c *Core) recover(s *svc, sess *session, gen uint64) {
+	if s == nil || s.def == nil || sess == nil {
+		return
+	}
+	// One session check, with its own deadline: a portal that does not answer
+	// must not hold the worker longer than one request may take.
+	ctx, cancel := context.WithTimeout(c.workCtx, RequestTimeout)
+	defer cancel()
+
+	cl := &client{sess: sess, def: s.def}
+	exp, err := sessionCheck(ctx, s.def, cl)
+	now := c.clock.Now()
+
+	switch {
+	case err == nil:
+		_, _ = s.publish(gen, func() error {
+			sess.setExpiry(exp, now)
+			s.expiryDirty = true
+			s.state = StateConnected
+			s.reason = ""
+			s.needRecover = false
+			// The check proves the session, not the list of identities it may act
+			// as: that list is read again on the worker's own time.
+			s.needDiscover = true
+			s.recoverRetryAt = time.Time{}
+			s.recoverBackoff = 0
+			// The refresh schedule starts over with the session the check just
+			// proved: a delay an earlier failure left behind belongs to the state
+			// that was replaced, not to this one.
+			s.refreshRetryAt = time.Time{}
+			s.refreshBackoff = 0
+			s.lastErr = ""
+			return nil
+		})
+	case errors.Is(err, ErrExpired):
+		c.expire(s, gen, "expired")
+	default:
+		s.mu.Lock()
+		expiresAt := sess.expiresAt
+		s.mu.Unlock()
+		if !now.Before(expiresAt) {
+			c.expire(s, gen, "expired")
+		} else {
+			_, _ = s.publish(gen, func() error {
+				s.recoverBackoff = backoff(s.recoverBackoff)
+				retryAt := now.Add(s.recoverBackoff)
+				if sess.expiresAt.Before(retryAt) {
+					// No attempt past the stored expiry: there would be nothing
+					// left to keep.
+					retryAt = sess.expiresAt
+				}
+				s.recoverRetryAt = retryAt
+				s.lastErr = CodeUpstream
+				return nil
+			})
+		}
+	}
+	c.persist(s, sess, gen)
+}
+
+// timeJump puts a connected session back through the portal's session check
+// after a wait that overshot by much more than a timer can: the machine was
+// suspended, and a session the core still remembers may have ended while it
+// slept. The generation is the one the wait was entered with, so a session that
+// was replaced meanwhile is left alone.
+func (c *Core) timeJump(s *svc, gen uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != StateConnected || s.gen != gen {
+		return
+	}
+	s.state = StateRecovering
+	s.needRecover = true
+	s.recoverRetryAt = time.Time{}
+}
