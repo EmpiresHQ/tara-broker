@@ -4,8 +4,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -13,6 +16,7 @@ import (
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/internal/mcp"
+	"github.com/EmpiresHQ/tara-broker/internal/serve"
 	"github.com/EmpiresHQ/tara-broker/internal/tara"
 )
 
@@ -26,6 +30,7 @@ usage:
   tara-broker get <service> <url>           authenticated read-only GET
   tara-broker keepalive <service> [flags]   ping the session every interval
   tara-broker mcp                           run the MCP server on stdio
+  tara-broker serve [flags]                 self-refreshing QR page (TARA re-signs the link every second)
 
 login flags:
   --mode link|qr     link (default, for phones) or qr (render a QR code)
@@ -59,6 +64,8 @@ func main() {
 		err = cmdKeepalive(ctx, os.Args[2:])
 	case "mcp":
 		err = mcp.Serve(ctx)
+	case "serve":
+		err = cmdServe(ctx, os.Args[2:])
 	case "-h", "--help", "help":
 		fmt.Print(usage)
 		return
@@ -103,6 +110,7 @@ func cmdLogin(ctx context.Context, args []string) error {
 	wait := fs.Duration("wait", 180*time.Second, "how long to wait for the confirmation")
 	phone := fs.String("phone", "", "Mobile-ID: phone number, e.g. +3725555555")
 	idCode := fs.String("id-code", "", "Mobile-ID: Estonian personal code (isikukood)")
+	png := fs.String("png", "", "write the Smart-ID device link as a QR code PNG to this path")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -111,6 +119,12 @@ func cmdLogin(ctx context.Context, args []string) error {
 	})
 	if err != nil {
 		return err
+	}
+	if *png != "" && p.DeviceLink != "" {
+		if err := tara.WriteQRPNG(p.DeviceLink, *png, 512); err != nil {
+			return fmt.Errorf("writing QR PNG: %w", err)
+		}
+		fmt.Printf("QR code written to %s\n", *png)
 	}
 	if err := tara.SavePending(p); err != nil {
 		return err
@@ -181,7 +195,10 @@ func printPending(p *tara.Pending) {
 		fmt.Printf("verification code: %s\n", p.AuthCode)
 	}
 	if p.Mode == tara.ModeQR {
-		fmt.Println("\n(render the link above as a QR code, then scan it with Smart-ID)")
+		if art, err := tara.QRText(p.DeviceLink); err == nil {
+			fmt.Println(art)
+		}
+		fmt.Println("\n(scan the code above with Smart-ID)")
 	}
 	if p.Mode == tara.ModeLink {
 		fmt.Println("\n(open the link in the SAME phone browser that started the login; " +
@@ -290,4 +307,34 @@ func stampOrNever(t time.Time) string {
 		return "never"
 	}
 	return t.Format("2006-01-02 15:04")
+}
+
+// cmdServe runs a self-refreshing QR page: TARA re-signs the Smart-ID device
+// link every second, so a saved screenshot dies immediately.
+func cmdServe(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	service := fs.String("service", "health", "portal to log in to")
+	bind := fs.String("bind", "127.0.0.1", "listen address")
+	port := fs.Int("port", 8099, "listen port")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	live := serve.NewLive(*service, func(format string, a ...any) {
+		log.Printf(format, a...)
+	})
+	go live.Run(ctx)
+
+	addr := fmt.Sprintf("%s:%d", *bind, *port)
+	srv := &http.Server{Addr: addr, Handler: live.Handler(), ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+	fmt.Printf("QR page: http://%s/  — open it on a screen and scan with Smart-ID\n", addr)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
 }
