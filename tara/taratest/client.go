@@ -1,0 +1,273 @@
+package taratest
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"sync"
+
+	"github.com/EmpiresHQ/tara-broker/tara"
+)
+
+const (
+	// maxResponseBody is the response limit of docs/plan/contracts.md section 5:
+	// a larger body is an upstream failure.
+	maxResponseBody = 8 << 20
+	// noAnswerStatus is what an endpoint answers when neither it nor the
+	// default has an answer. It is a status no portal uses, so that a test that
+	// forgot to set an answer sees an unexpected number instead of a plausible
+	// one.
+	noAnswerStatus = 599
+)
+
+// answerFunc produces the answer to one request.
+type answerFunc func(req tara.Request) (*tara.Response, error)
+
+// FakeClient is the tara.Client a plugin is tested with. It holds one canned
+// answer per endpoint, applies the request rules (tara.CheckRequest) and the
+// response rules of contracts section 5, and records what it was asked. It is
+// safe for concurrent use.
+type FakeClient struct {
+	endpoints []tara.Endpoint // fixed at construction
+	agent     bool            // agent mode: only agent-readable endpoints
+
+	mu       sync.Mutex
+	answers  map[string]answerFunc // by endpoint name
+	broken   map[string]bool       // FailTransport, by endpoint name
+	def      answerFunc            // nil: noAnswerStatus
+	requests []tara.Request        // every request that passed the rules, in order
+	refused  []tara.Request        // every request the rules rejected, in order
+}
+
+// NewFakeClient builds a client for def's endpoints. agentMode is true for a
+// client handed to a tool handler, as in tara.CheckRequest.
+func NewFakeClient(def tara.Service, agentMode bool) *FakeClient {
+	if def == nil {
+		panic("taratest: NewFakeClient needs a service")
+	}
+	return &FakeClient{
+		endpoints: append([]tara.Endpoint(nil), def.Endpoints()...),
+		agent:     agentMode,
+		answers:   make(map[string]answerFunc),
+	}
+}
+
+// On sets the answer for an endpoint name: every request to it gets this
+// status and body.
+func (c *FakeClient) On(endpoint string, status int, body string) *FakeClient {
+	c.mustDeclare("On", endpoint)
+	mustBeHTTPStatus("On", status)
+	c.set(endpoint, staticAnswer(status, body))
+	return c
+}
+
+// FailTransport makes requests to an endpoint fail as a broken connection
+// does: an error that has CodeUpstream and wraps tara.ErrTransport. It is not
+// an answer, so it never passes through the answer rules.
+func (c *FakeClient) FailTransport(endpoint string) *FakeClient {
+	c.mustDeclare("FailTransport", endpoint)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.answers, endpoint)
+	if c.broken == nil {
+		c.broken = make(map[string]bool)
+	}
+	c.broken[endpoint] = true
+	return c
+}
+
+// transportFailure is what a broken connection looks like: a CodeUpstream
+// error that also matches tara.ErrTransport, as contracts section 5 requires.
+func transportFailure() error {
+	return fmt.Errorf("%w: %w", tara.Errf(tara.CodeUpstream, "transport failed"), tara.ErrTransport)
+}
+
+// OnFunc sets a function that answers requests to an endpoint.
+func (c *FakeClient) OnFunc(endpoint string, fn func(req tara.Request) (*tara.Response, error)) *FakeClient {
+	c.mustDeclare("OnFunc", endpoint)
+	if fn == nil {
+		panic(fmt.Sprintf("taratest: OnFunc(%q) needs a function", endpoint))
+	}
+	c.set(endpoint, fn)
+	return c
+}
+
+// Default sets the answer for endpoints that have none. Without it they answer
+// 599.
+func (c *FakeClient) Default(status int, body string) *FakeClient {
+	mustBeHTTPStatus("Default", status)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.def = staticAnswer(status, body)
+	return c
+}
+
+// staticAnswer is an answer that is the same for every request.
+func staticAnswer(status int, body string) answerFunc {
+	return func(tara.Request) (*tara.Response, error) {
+		return &tara.Response{Status: status, Body: []byte(body)}, nil
+	}
+}
+
+// mustBeHTTPStatus panics on a status the fake cannot send.
+func mustBeHTTPStatus(method string, status int) {
+	if status < 100 || status > 599 {
+		panic(fmt.Sprintf("taratest: %s got status %d, which is not an HTTP status", method, status))
+	}
+}
+
+// Requests returns every request that passed the rules, in order.
+func (c *FakeClient) Requests() []tara.Request {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return copyRequests(c.requests)
+}
+
+// Refused returns every request that the rules rejected.
+func (c *FakeClient) Refused() []tara.Request {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return copyRequests(c.refused)
+}
+
+// Do applies the request rules, records the request and produces the answer,
+// then applies the response rules of contracts section 5.
+func (c *FakeClient) Do(ctx context.Context, req tara.Request) (*tara.Response, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, tara.Errf(tara.CodeTimeout, "deadline reached")
+	}
+	if _, _, err := tara.CheckRequest(c.endpoints, c.agent, req); err != nil {
+		c.mu.Lock()
+		c.refused = append(c.refused, copyRequest(req))
+		c.mu.Unlock()
+		return nil, err
+	}
+
+	c.mu.Lock()
+	c.requests = append(c.requests, copyRequest(req))
+	broken := c.broken[req.Endpoint]
+	answer := c.answers[req.Endpoint]
+	if answer == nil {
+		answer = c.def
+	}
+	c.mu.Unlock()
+
+	if broken {
+		return nil, transportFailure()
+	}
+	if answer == nil {
+		return &tara.Response{Status: noAnswerStatus}, nil
+	}
+	resp, err := answer(copyRequest(req))
+	if err != nil {
+		return nil, answerError(err)
+	}
+	if resp == nil {
+		return nil, tara.Errf(tara.CodeUpstream, "no response")
+	}
+	return applyResponseRules(resp)
+}
+
+// answerError normalizes an error an answer produced. Only a *tara.Error
+// itself is passed on: a wrapper around one can carry portal text in its own
+// message and a code the answer did not mean to report.
+func answerError(err error) error {
+	if e, ok := err.(*tara.Error); ok {
+		return e
+	}
+	return tara.Errf(tara.CodeUpstream, "request failed")
+}
+
+// applyResponseRules is what the real client does with a response: a redirect
+// and an oversized body are failures, every other status is an answer.
+func applyResponseRules(resp *tara.Response) (*tara.Response, error) {
+	if resp.Status >= 300 && resp.Status < 400 {
+		return nil, tara.Errf(tara.CodeUpstream, "unexpected redirect")
+	}
+	if len(resp.Body) > maxResponseBody {
+		return nil, tara.Errf(tara.CodeUpstream, "response too large")
+	}
+	return copyResponse(resp), nil
+}
+
+// mustDeclare panics when an endpoint name is not one the service declares:
+// the fake answers declared endpoints only, like the real client.
+func (c *FakeClient) mustDeclare(method, endpoint string) {
+	for _, ep := range c.endpoints {
+		if ep.Name == endpoint {
+			return
+		}
+	}
+	panic(fmt.Sprintf("taratest: %s names endpoint %q, which the service does not declare", method, endpoint))
+}
+
+func (c *FakeClient) set(endpoint string, answer answerFunc) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.answers == nil {
+		c.answers = make(map[string]answerFunc)
+	}
+	c.answers[endpoint] = answer
+	delete(c.broken, endpoint)
+}
+
+// NewOp builds the Op a tool handler receives. It panics if c is not an
+// agent-mode client, because a handler must only ever get one of those.
+func NewOp(c *FakeClient, subject, principal tara.Actor) *tara.Op {
+	if c == nil {
+		panic("taratest: NewOp needs a client")
+	}
+	if !c.agent {
+		panic("taratest: NewOp needs an agent-mode client")
+	}
+	return &tara.Op{Client: c, Subject: subject, Principal: principal, Now: fakeNow}
+}
+
+// copyRequest returns a copy of req that shares nothing with it, so that the
+// caller and the record cannot change each other.
+func copyRequest(req tara.Request) tara.Request {
+	out := req
+	if req.PathArgs != nil {
+		out.PathArgs = make(map[string]string, len(req.PathArgs))
+		for k, v := range req.PathArgs {
+			out.PathArgs[k] = v
+		}
+	}
+	if req.Query != nil {
+		out.Query = make(url.Values, len(req.Query))
+		for k, values := range req.Query {
+			out.Query[k] = append([]string(nil), values...)
+		}
+	}
+	if req.Header != nil {
+		out.Header = req.Header.Clone()
+	}
+	if req.Body != nil {
+		out.Body = append([]byte(nil), req.Body...)
+	}
+	return out
+}
+
+func copyRequests(reqs []tara.Request) []tara.Request {
+	if reqs == nil {
+		return nil
+	}
+	out := make([]tara.Request, len(reqs))
+	for i, req := range reqs {
+		out[i] = copyRequest(req)
+	}
+	return out
+}
+
+// copyResponse returns a copy of r that shares nothing with it, so that a
+// plugin cannot change a canned answer.
+func copyResponse(r *tara.Response) *tara.Response {
+	out := &tara.Response{Status: r.Status}
+	if r.Header != nil {
+		out.Header = r.Header.Clone()
+	}
+	if r.Body != nil {
+		out.Body = append([]byte(nil), r.Body...)
+	}
+	return out
+}
