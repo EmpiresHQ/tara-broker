@@ -61,7 +61,7 @@ func (c *Core) execute(s *svc, j *job) {
 		}
 	}
 
-	subject, result, err := c.handle(s, sess, j, opCtx, principal, now)
+	subject, result, err := c.handle(s, sess, gen, j, opCtx, principal, now)
 	if err != nil {
 		err = shapeError(err)
 		// A portal's own text never leaves the core: a log line carries our
@@ -84,7 +84,7 @@ func (c *Core) execute(s *svc, j *job) {
 // function with the agent-mode client it may use. The client stops working in
 // every case, a panic in the handler included, and such a panic becomes
 // CodeUpstream.
-func (c *Core) handle(s *svc, sess *session, j *job, opCtx context.Context, principal Actor, now time.Time) (subject Actor, result any, err error) {
+func (c *Core) handle(s *svc, sess *session, gen uint64, j *job, opCtx context.Context, principal Actor, now time.Time) (subject Actor, result any, err error) {
 	cl := &client{
 		sess:   sess,
 		def:    s.def,
@@ -100,21 +100,14 @@ func (c *Core) handle(s *svc, sess *session, j *job, opCtx context.Context, prin
 		}
 	}()
 
-	subject, err = subjectFor(j, principal)
+	// The session must be proven to resolve to the wanted identity before the
+	// handler sees any of the portal's data.
+	subject, err = c.ensureSubject(opCtx, s, sess, gen, principal, j.actorID)
 	if err != nil {
 		return Actor{}, nil, err
 	}
 	result, err = j.fn(opCtx, &Op{Client: cl, Subject: subject, Principal: principal, Now: now})
 	return subject, result, err
-}
-
-// subjectFor decides which identity the operation acts as. Until E3-T11 checks
-// the session against the portal, only the principal can be acted as.
-func subjectFor(j *job, principal Actor) (Actor, error) {
-	if j.actorID == "" || j.actorID == principal.ID {
-		return principal, nil
-	}
-	return Actor{}, Errf(CodeActorRefused, "unknown actor")
 }
 
 // shapeError turns what a handler returned into an error an agent may see. An
