@@ -67,32 +67,160 @@ func (c *Core) ensureSubject(ctx context.Context, s *svc, sess *session, gen uin
 		return cur, nil
 	}
 
-	res, err := c.switchTo(ctx, s, sess, want)
+	return c.actOnSwitch(ctx, s, sess, gen, principal, cur, want, cl)
+}
+
+// attemptSwitch sends one switch and applies the pass-through rule to its
+// error: an answer that has to be handed back unchanged comes back as the
+// error, and every other error leaves res to say how unknown the outcome is.
+func (c *Core) attemptSwitch(ctx context.Context, s *svc, sess *session, id string) (SwitchResult, error) {
+	res, err := c.switchTo(ctx, s, sess, id)
+	if err == nil {
+		return res, nil
+	}
+	passed := identityErr(err)
+	if passThrough(passed, res) {
+		return res, passed
+	}
+	return res, nil
+}
+
+// actOnSwitch sends the switch and turns every outcome the portal can give into
+// an answer: an applied switch is verified, a refusal is read back before it is
+// believed, and anything else leaves the session flagged, because only the
+// portal knows what the session resolves to now.
+func (c *Core) actOnSwitch(ctx context.Context, s *svc, sess *session, gen uint64, principal Actor, cur Actor, want string, cl *client) (Actor, error) {
+	p := principal.ID
+
+	res, err := c.attemptSwitch(ctx, s, sess, want)
 	if err != nil {
-		if passed := identityErr(err); passThrough(passed, res) {
-			return Actor{}, passed
+		return Actor{}, err
+	}
+	switch res {
+	case SwitchApplied:
+		return c.verifySwitch(ctx, s, sess, gen, p, want, cl)
+	case SwitchDenied:
+		after, err := c.readBack(ctx, s, sess, gen, cl)
+		if err != nil {
+			return Actor{}, err
 		}
+		if after.ID != cur.ID {
+			// The portal refused the switch and the session moved anyway: the
+			// refusal says nothing about what the session is doing.
+			return Actor{}, c.unsettledSwitchError(s, sess, gen)
+		}
+		if cur.ID == p {
+			// A refusal made from the principal is final: this identity will not
+			// be asked for again.
+			c.setSwitchable(s, gen, p, want, SwitchNo)
+			return Actor{}, Errf(CodeActorRefused, "the portal does not allow acting as this identity")
+		}
+		return c.switchViaPrincipal(ctx, s, sess, gen, principal, want)
+	case SwitchProtocol:
+		after, err := c.readBack(ctx, s, sess, gen, cl)
+		if err != nil {
+			return Actor{}, err
+		}
+		if after.ID != cur.ID {
+			return Actor{}, c.unsettledSwitchError(s, sess, gen)
+		}
+		// Nothing changed and the portal rejected our request: it never left the
+		// identity it was on.
+		return Actor{}, Errf(CodeUpstream, "identity switch rejected")
+	default:
+		// The request may or may not have reached the portal.
+		return Actor{}, c.unsettledSwitchError(s, sess, gen)
+	}
+}
+
+// switchViaPrincipal completes a refusal the session was given while it was
+// acting as another represented person: such a refusal may only mean that the
+// change has to start from the principal. The switch is made once more, from
+// home; a second refusal is the portal's final answer.
+func (c *Core) switchViaPrincipal(ctx context.Context, s *svc, sess *session, gen uint64, principal Actor, want string) (Actor, error) {
+	p := principal.ID
+	cl := &client{sess: sess, def: s.def}
+
+	res, err := c.attemptSwitch(ctx, s, sess, p)
+	if err != nil {
+		return Actor{}, err
 	}
 	if res != SwitchApplied {
-		// E3-T12 replaces this line with the full table of refusals and
-		// ambiguous outcomes.
-		return Actor{}, Errf(CodeUpstream, "identity switch failed")
+		return Actor{}, c.unsettledSwitchError(s, sess, gen)
+	}
+	home, err := c.readBack(ctx, s, sess, gen, cl)
+	if err != nil {
+		return Actor{}, err
+	}
+	if home.ID != p {
+		return Actor{}, c.unsettledSwitchError(s, sess, gen)
 	}
 
-	after, err := s.ident.Current(ctx, cl)
+	res, err = c.attemptSwitch(ctx, s, sess, want)
 	if err != nil {
-		return Actor{}, identityErr(err)
+		return Actor{}, err
 	}
-	if !s.currentSession(sess, gen) {
-		return Actor{}, Errf(CodeNotConnected, "session changed")
+	switch res {
+	case SwitchApplied:
+		return c.verifySwitch(ctx, s, sess, gen, p, want, cl)
+	case SwitchDenied:
+		after, err := c.readBack(ctx, s, sess, gen, cl)
+		if err != nil {
+			return Actor{}, err
+		}
+		if after.ID != p {
+			return Actor{}, c.unsettledSwitchError(s, sess, gen)
+		}
+		// Refused from home as well: the portal means it.
+		c.setSwitchable(s, gen, p, want, SwitchNo)
+		return Actor{}, Errf(CodeActorRefused, "the portal does not allow acting as this identity")
+	default:
+		return Actor{}, c.unsettledSwitchError(s, sess, gen)
+	}
+}
+
+// verifySwitch reads back a switch the portal answered as applied and proves
+// that the session really resolves to want. A mismatch is as unknown as an
+// unreadable answer: the portal and we disagree about the session.
+func (c *Core) verifySwitch(ctx context.Context, s *svc, sess *session, gen uint64, p, want string, cl *client) (Actor, error) {
+	after, err := c.readBack(ctx, s, sess, gen, cl)
+	if err != nil {
+		return Actor{}, err
 	}
 	if after.ID != want {
+		c.markUnsettled(s, sess, gen)
 		return Actor{}, Errf(CodeUpstream, "identity could not be verified")
 	}
 	if want != p {
 		c.setSwitchable(s, gen, p, want, SwitchYes)
 	}
 	return after, nil
+}
+
+// readBack asks the portal who the session resolves to while a switch's outcome
+// is being decided. An error is either handed back unchanged, by the
+// pass-through rule, or it leaves the outcome unknown: the session is flagged
+// and the caller gets our own error.
+func (c *Core) readBack(ctx context.Context, s *svc, sess *session, gen uint64, cl *client) (Actor, error) {
+	cur, err := s.ident.Current(ctx, cl)
+	if err != nil {
+		if passed := identityErr(err); passThroughRead(passed) {
+			return Actor{}, passed
+		}
+		c.markUnsettled(s, sess, gen)
+		return Actor{}, Errf(CodeUpstream, "identity switch did not complete")
+	}
+	if !s.currentSession(sess, gen) {
+		return Actor{}, Errf(CodeNotConnected, "session changed")
+	}
+	return cur, nil
+}
+
+// unsettledSwitchError flags the session and gives the answer of a switch whose
+// outcome nobody knows: no data is returned while the flag stands.
+func (c *Core) unsettledSwitchError(s *svc, sess *session, gen uint64) error {
+	c.markUnsettled(s, sess, gen)
+	return Errf(CodeUpstream, "identity switch did not complete")
 }
 
 // currentSession reports whether the session this identity check started on is
@@ -174,11 +302,21 @@ func passThrough(err error, res SwitchResult) bool {
 	if res == SwitchAmbiguous {
 		return false
 	}
-	code := CodeOf(err)
-	if code == CodeStorage {
+	return passThroughRead(err)
+}
+
+// passThroughRead reports whether an error of an identity call that is not the
+// switch itself (a check or a read-back) is handed back unchanged: an expiry
+// sentinel, a timeout of ours, or a storage failure.
+func passThroughRead(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrMaybeExpired) || errors.Is(err, ErrExpired) {
 		return true
 	}
-	return code == CodeTimeout && res == SwitchProtocol
+	code := CodeOf(err)
+	return code == CodeTimeout || code == CodeStorage
 }
 
 // setSwitchable records in the actor cache what the portal answered about one
