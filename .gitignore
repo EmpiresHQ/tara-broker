@@ -1,0 +1,11 @@
+# binaries
+/tara-broker
+/bin/
+*.test
+*.exe
+
+# local state (sessions live in ~/.local/state/tara-broker, but keep this safe)
+/session-*.json
+/pending-*.json
+.env
+*.log
