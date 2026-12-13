@@ -137,6 +137,56 @@ func (c *Core) Start() error {
 	return nil
 }
 
+// adoptSession stores a session and its principal and makes the service
+// connected, exactly as the end of a login does. It is the test hook E3-T8
+// needs, and it does the work the login completion will do.
+//
+// The state mutex is held from the admission check through the store write and
+// the publication, so that a concurrent Disable cannot delete the row this
+// call is about to publish: the store and the memory tell the same story.
+func (c *Core) adoptSession(service string, principal Actor, sess store.Session) error {
+	s, ok := c.svcs[service]
+	if !ok {
+		return Errf(CodeBadRequest, "unknown service")
+	}
+	if principal.ID == "" {
+		return Errf(CodeBadRequest, "principal is required")
+	}
+	if sess.UserAgent == "" {
+		sess.UserAgent = DefaultUserAgent
+	}
+	sess.Service = service
+	now := c.clock.Now()
+
+	s.mu.Lock()
+	if unusable := s.admitLocked(); unusable != nil {
+		s.mu.Unlock()
+		return unusable // nothing writes to the store once Close was called
+	}
+	if err := c.opts.Store.SaveLogin(
+		store.Principal{ID: principal.ID, Name: principal.Name}, sess); err != nil {
+		s.mu.Unlock()
+		return Errf(CodeStorage, "could not save the session")
+	}
+	s.gen++
+	session := newSession(s.gen, sess.UserAgent, sess.Cookies,
+		c.opts.Transport, c.clock.Now, c.opts.AllowInsecureHTTP)
+	session.refreshedAt = time.Unix(sess.RefreshedAt, 0)
+	session.setExpiry(time.Unix(sess.ExpiresAt, 0), now)
+	if sess.UnsettledSince != 0 {
+		session.unsettledSince = time.Unix(sess.UnsettledSince, 0)
+	}
+	adopted := principal
+	s.sess = session
+	s.principal = &adopted
+	s.state = StateConnected
+	s.reason = ""
+	s.mu.Unlock()
+
+	s.signal()
+	return nil
+}
+
 // Close stops admitting work and waits for the workers. This is the temporary
 // version of E3-T7; E3-T10 replaces it with the shutdown of contracts section 8.
 func (c *Core) Close() {
@@ -151,13 +201,6 @@ func (c *Core) Close() {
 		c.cancelWork()
 		c.wg.Wait()
 	})
-}
-
-// worker is one service's worker. It does nothing yet: the queue arrives in
-// E3-T8 and the session work in the tasks after that.
-func (c *Core) worker(s *svc) {
-	defer c.wg.Done()
-	<-c.workCtx.Done()
 }
 
 // Statuses returns one Status per service, in Options.Services order.
@@ -315,14 +358,6 @@ func (c *Core) Login(service string) LoginView { return LoginView{} }
 
 // CancelLogin gives up on the current attempt. E3-T17 fills this in.
 func (c *Core) CancelLogin(service string) {}
-
-// Run executes fn as one exclusive operation on the service's session. E3-T8
-// fills this in.
-func (c *Core) Run(ctx context.Context, service, actorID string, hooks RunHooks,
-	fn func(ctx context.Context, op *Op) (any, error),
-) (any, Actor, error) {
-	return nil, Actor{}, Errf(CodeBadRequest, "not implemented")
-}
 
 // Actors returns the cached identities of the service's principal. E3-T20
 // fills this in.
