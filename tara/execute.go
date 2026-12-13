@@ -22,6 +22,10 @@ func (c *Core) execute(s *svc, j *job) {
 	if s.principal != nil {
 		principal = *s.principal
 	}
+	// A session that is still flagged was left unsure about its identity by an
+	// earlier switch; the operation's result has to be checked against it when
+	// its handler is done.
+	wasUnsettled := sess != nil && !sess.unsettledSince.IsZero()
 	s.mu.Unlock()
 
 	if sess == nil || gen != j.gen {
@@ -62,6 +66,16 @@ func (c *Core) execute(s *svc, j *job) {
 	}
 
 	subject, result, err := c.handle(s, sess, gen, j, opCtx, principal, now)
+	if wasUnsettled && s.ident != nil {
+		if err == nil {
+			// The switch we could not read may have landed while the handler ran.
+			result, err = c.endUnsettledCall(opCtx, s, sess, gen, subject, result)
+		} else {
+			// The handler failed, so the session cannot be checked for it: the
+			// half of someone's data it may have read leaves with nothing.
+			result = nil
+		}
+	}
 	if err != nil {
 		err = shapeError(err)
 		// A portal's own text never leaves the core: a log line carries our
