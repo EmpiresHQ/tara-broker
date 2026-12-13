@@ -44,9 +44,24 @@ tara-broker login health --mode mid --phone +3725555555 --id-code 3xxxxxxxxxx
 tara-broker login health --mode qr    # desktop: prints a device link to render as QR
 tara-broker status                    # ping stored sessions, alive or redirected to login
 tara-broker get health https://minu.terviseportaal.ee/toolaud/et/
-tara-broker keepalive health --every 20m   # watch the session; prints alive / EXPIRED
+tara-broker refresh health            # slide the session (GET /sso/refresh), print new expiry
+tara-broker keepalive health --every 10m   # refresh + watch; keeps the session alive indefinitely
 tara-broker serve --port 8099         # self-refreshing QR page in a browser
 tara-broker mcp                       # MCP server on stdio
+```
+
+The token lives ~15 minutes but `GET /sso/refresh` slides it for another 15
+without a phone, so `keepalive` is a real refresher, not just a monitor. Ship it
+as a user unit so it survives reboots:
+
+```ini
+# ~/.config/systemd/user/tara-keepalive.service
+[Service]
+Environment=TARA_BROKER_HOME=/root/.local/state/tara-broker
+ExecStart=/root/.hermes/bin/tara-broker keepalive health --every 10m
+Restart=on-failure
+[Install]
+WantedBy=default.target
 ```
 
 `serve` keeps one live QR login warm and re-renders the code once a second:
@@ -85,10 +100,14 @@ code are stored with the pending login (`0600`) and dropped once it completes.
 }
 ```
 
-Tools: `services`, `login`, `login_wait`, `session_status`, `http_get`.
-`login` returns the device link and verification code; show both to the human,
-then call `login_wait` to finish the flow and store the session. Everything is
-read-only — there is no tool that submits a form or moves money.
+Tools: `services`, `login`, `login_wait`, `session_status`, `http_get`, plus the
+Terviseportaal set: `health_refresh`, `health_whoami`, `health_appointments`,
+`health_referrals`, `health_prescriptions`, `health_history`, `health_benefits`,
+`health_immunizations`. The `login` tool returns the device link and
+verification code; show both to the human, then call `login_wait` to finish the
+flow and store the session. Call `health_refresh` before a batch of `health_*`
+tools — the token lives 15 minutes. Everything is read-only — there is no tool
+that submits a form or moves money.
 
 ## What the broker knows about TARA (measured, not guessed)
 
@@ -134,12 +153,17 @@ tara-broker get health https://minu.terviseportaal.ee/sso/token-info
 ```
 
 `/sso/token-info` answers `{"expiresAt":<unix>,"amr":"smartid"}`. Measured twice
-from clean logins: **28 min** and **15 min**, so the lifetime is not constant —
-read `expiresAt` before a batch, don't cache the session by wall clock. After
-`expiresAt` the API answers 401/403 and the open SPA lands on
-`/viga?errorCode=SESSION_TIMEOUT` ("Seanss aegus"). The TARA cookies on
-`govsso.ria.ee` live an hour, but they do not buy a silent re-login: a fresh
-token needs a new QR/PIN1. Read-only endpoints that matter:
+from clean logins: **28 min** and **15 min**, so the lifetime is not constant.
+`GET /sso/refresh` (cookie only, no CSRF) re-issues the token for another
+**15 min**, also when called repeatedly — that is what `keepalive` does every
+10 minutes. Without a refresh the token dies hard: the API answers 401/403 and
+the open SPA lands on `/viga?errorCode=SESSION_TIMEOUT` ("Seanss aegus").
+
+Every `/api/*` call must carry `x-upp-personal-code: <isikukood>` (from
+`/api/auth/current-user`); without it the portal answers **400**. Content
+negotiation is `*/*` for most endpoints, but `/api/prescriptions` insists on
+`application/vnd.health-portal.prescription.list+json; version=4.0`. Read-only
+endpoints that matter:
 `/api/auth/current-user`, `/api/benefits/dental-benefit`,
 `/api/dashboard/blood-type`, `/api/appointments`, `/api/referrals`,
 `/api/prescriptions?startDate=…&endDate=…&requestTypes=SOLD,WRITTEN`,

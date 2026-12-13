@@ -170,6 +170,12 @@ func (c *Client) Get(ctx context.Context, raw string) ([]byte, string, error) {
 // the status: SPA backends answer 401 for an expired session without
 // redirecting, so "no redirect to /login" alone proves nothing.
 func (c *Client) Probe(ctx context.Context, raw string) (int, []byte, string, error) {
+	return c.ProbeH(ctx, raw, nil)
+}
+
+// ProbeH is Probe with extra request headers: the health portal rejects every
+// /api call that lacks x-upp-personal-code.
+func (c *Client) ProbeH(ctx context.Context, raw string, hdr map[string]string) (int, []byte, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if err != nil {
 		return 0, nil, "", err
@@ -177,6 +183,9 @@ func (c *Client) Probe(ctx context.Context, raw string) (int, []byte, string, er
 	req.Header.Set("User-Agent", c.UA)
 	req.Header.Set("Accept-Language", "et,en;q=0.8")
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return 0, nil, "", err

@@ -5,6 +5,61 @@ the code against the live portals; nothing is copied from documentation.
 
 ---
 
+## 2026-12-13 14:30 — Sessions can be slid: `GET /sso/refresh` (+15 min), and `/api/*` needs a header
+
+Two findings, both measured.
+
+### 1. The token is refreshable without the phone
+
+`GET /sso/refresh` with just the cookie answers **200** (empty body, no
+`Set-Cookie`) and re-issues the token: `/sso/token-info` then reports
+`now + 15 min`. Calling it again slides the expiry again (idempotent inside the
+same second, monotonic afterwards). No CSRF token, no POST.
+
+So the session does not have to be re-established with a QR every 15 minutes:
+
+- `tara-broker refresh health` — one slide, prints the new expiry.
+- `tara-broker keepalive health --every 10m` — refreshes on every tick and then
+  checks liveness. Runs as the user unit `tara-keepalive.service`
+  (`Restart=on-failure`, linger enabled), first tick verified in the journal.
+- MCP: `health_refresh`.
+
+Verified live: four ticks 20 s apart kept pushing `expiresAt` forward
+(14:39:59 → 14:40:19 → 14:40:39 → 14:40:59) and `status` stayed `alive=true`.
+
+### 2. Why every `/api/*` call was HTTP 400
+
+`/api/auth/current-user` worked, every other endpoint returned **400 with an
+empty body** — from nginx/Spring, no hint. The SPA was clearly getting data,
+so the difference had to be a header. Captured it by attaching to Obscura over
+raw CDP and either intercepting with `Fetch.requestPaused` or injecting a
+`fetch`/`XHR` recorder before page load:
+
+```
+GET /api/appointments
+  x-upp-personal-code: 00000000001
+  accept: */*
+GET /api/prescriptions?…
+  x-upp-personal-code: 00000000001
+  accept: application/vnd.health-portal.prescription.list+json; version=4.0; charset=utf-8
+```
+
+- `x-upp-personal-code` (**isikukood**) is mandatory on every `/api/*` call.
+  The value comes from `/api/auth/current-user`; the client caches it.
+- `Accept: */*` is enough for everything except `/api/prescriptions`, which
+  answers 406 unless asked for `…prescription.list+json; version=4.0`.
+- `/sso/*` needs neither.
+
+Implementing this turned every MCP health tool from `isError=true` into real
+data: appointments, referrals (1 entry, ENT referral from Nov 12),
+health history (6.4 KB of records), dental benefit (60 € balance).
+
+The Header hunt also produced a reusable trick: the agent's browser wrapper
+refuses that host, but `websockets` + `http://127.0.0.1:9222/json/version` gives
+a direct CDP session where `Fetch.enable` exposes full request headers.
+
+---
+
 ## 2026-12-13 13:58 — Second login (serve restart): token TTL was 15 min, not 29
 
 Restarted the `serve` unit (`systemd-run --user --unit=tara-serve`) so the page

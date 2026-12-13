@@ -156,8 +156,13 @@ func aliveFrom(status int, finalURL string) bool {
 
 // Probe fetches a URL with the session's cookies and reports the HTTP status.
 func (s *Session) Probe(ctx context.Context, rawURL string) (int, []byte, string, error) {
+	return s.ProbeH(ctx, rawURL, nil)
+}
+
+// ProbeH is Probe with extra request headers.
+func (s *Session) ProbeH(ctx context.Context, rawURL string, hdr map[string]string) (int, []byte, string, error) {
 	c := s.Client()
-	status, body, finalURL, err := c.Probe(ctx, rawURL)
+	status, body, finalURL, err := c.ProbeH(ctx, rawURL, hdr)
 	if err != nil {
 		return status, nil, finalURL, err
 	}
