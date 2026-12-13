@@ -101,6 +101,11 @@ read-only — there is no tool that submits a form or moves money.
   universal link elsewhere ends in «Kasutaja tuvastamine ebaõnnestus» (user
   identification failed — different browser). That is why the broker defaults to
   Mobile-ID or QR.
+- TARA production offers exactly three non-eIDAS methods, visible as forms on the
+  login page: `/auth/sid/qr-code/init`, `/auth/sid/web2app/*`, `/auth/mid/init`.
+  The notification-based Smart-ID flow that exists in the TARA-Login source
+  (`POST /auth/sid/init` with `idCode`) is **disabled in production** — the route
+  answers 404. So there is no "push to the Smart-ID app by personal code" method.
 - Timeouts from the TARA spec: TARA session 30 min idle, authorization code 30 s,
   ID token 40 s. Portal sessions have their own (unmeasured) lifetimes.
 - A warm TARA session re-authenticates silently: with the TARA cookies still
