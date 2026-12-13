@@ -77,6 +77,10 @@ func (c *Core) execute(s *svc, j *job) {
 		}
 	}
 	if err != nil {
+		// A plugin's two expiry sentinels are decided before the generic
+		// shaping: the session check says whether the session is dead or the
+		// portal refused this one resource.
+		err = c.shapeExpiry(opCtx, s, sess, gen, err)
 		err = shapeError(err)
 		// A portal's own text never leaves the core: a log line carries our
 		// words, the service name and the code.
