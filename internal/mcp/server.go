@@ -246,6 +246,19 @@ func tools() []tool {
 			Description: "Profile settings: contact details, family doctor, insurance (EHIC, voluntary), bank account, representatives, consents.",
 			InputSchema: obj(nil),
 		},
+		{
+			Name:        "health_representatives",
+			Description: "People the session may act for (children, guardianships) with their isikukood and relation type.",
+			InputSchema: obj(nil),
+		},
+		{
+			Name: "health_switch",
+			Description: "Switch the active person of the session (self ↔ child). Affects every later health_* call and " +
+				"persists until switched back — pass the authenticated person's own code to return to self.",
+			InputSchema: obj(map[string]any{
+				"id_code": map[string]any{"type": "string", "description": "isikukood of the person to act as"},
+			}, "id_code"),
+		},
 	}
 }
 
@@ -669,6 +682,45 @@ func dispatch(ctx context.Context, name string, raw json.RawMessage) (string, er
 		}
 		combined, _ := json.MarshalIndent(out, "", "  ")
 		return string(combined), nil
+	case "health_representatives":
+		c, err := health.Open("health")
+		if err != nil {
+			return "", err
+		}
+		reps, err := c.Representatives(ctx)
+		if err != nil {
+			return "", err
+		}
+		return pretty(reps), nil
+	case "health_switch":
+		var args struct {
+			IDCode string `json:"id_code"`
+		}
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return "", fmt.Errorf("invalid arguments: %w", err)
+		}
+		if args.IDCode == "" {
+			return "", fmt.Errorf("id_code is required")
+		}
+		c, err := health.Open("health")
+		if err != nil {
+			return "", err
+		}
+		if err := c.Switch(ctx, args.IDCode); err != nil {
+			return "", err
+		}
+		user, err := c.CurrentUser(ctx)
+		if err != nil {
+			return "", err
+		}
+		var who struct {
+			Name                string   `json:"name"`
+			IDCode              string   `json:"idCode"`
+			RepresentationTypes []string `json:"representationTypes"`
+		}
+		_ = json.Unmarshal(user, &who)
+		return fmt.Sprintf("active person: %s (%s), representation=%v\n%s",
+			who.Name, who.IDCode, who.RepresentationTypes, pretty(user)), nil
 	}
 	return "", fmt.Errorf("unknown tool %q", name)
 }

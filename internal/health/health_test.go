@@ -2,6 +2,7 @@ package health
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,15 @@ type fakeProber struct {
 	responses map[string]resp // key: URL substring
 	seen      []string
 	headers   []map[string]string
+
+	lastMethod string
+	lastHdr    map[string]string
+	lastBody   []byte
+}
+
+func (f *fakeProber) Do(ctx context.Context, method, raw string, hdr map[string]string, body []byte) (int, []byte, string, error) {
+	f.lastMethod, f.lastHdr, f.lastBody = method, hdr, body
+	return f.ProbeH(ctx, raw, hdr)
 }
 
 type resp struct {
@@ -126,6 +136,33 @@ func TestPrescriptionsUsesVendorMediaType(t *testing.T) {
 	}
 	if last["Accept"] != PrescriptionAccept {
 		t.Errorf("Accept = %q, want %q", last["Accept"], PrescriptionAccept)
+	}
+}
+
+func TestSwitchSendsTheRepresentativeObject(t *testing.T) {
+	f := newFake()
+	c := &Client{Base: "https://x", Do: f}
+	if err := c.Switch(context.Background(), "00000000003"); err != nil {
+		t.Fatal(err)
+	}
+	if f.lastMethod != "PUT" {
+		t.Errorf("method = %s, want PUT", f.lastMethod)
+	}
+	if got := f.lastHdr["Content-Type"]; got != currentUserPut {
+		t.Errorf("Content-Type = %q", got)
+	}
+	var body struct {
+		ID struct{ Root, Extension string } `json:"id"`
+	}
+	if err := json.Unmarshal(f.lastBody, &body); err != nil {
+		t.Fatalf("body %q: %v", f.lastBody, err)
+	}
+	if body.ID.Root != RepresentativeRoot || body.ID.Extension != "00000000003" {
+		t.Errorf("body = %s", f.lastBody)
+	}
+	// Switching invalidates the cached personal code.
+	if c.personCode != "" {
+		t.Errorf("personCode still %q after switch", c.personCode)
 	}
 }
 

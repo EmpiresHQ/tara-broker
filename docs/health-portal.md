@@ -56,6 +56,7 @@ All are `GET`, all require the cookie + `x-upp-personal-code`.
 | endpoint | params | Accept | returns (observed) |
 |---|---|---|---|
 | `/api/auth/current-user` | — | `*/*` | idCode, name, gender, permissions, representationTypes, roles |
+| `/api/auth/current-user` | **PUT** body `{"id":{"root":"1.3.6.1.4.1.28284.6.2.2.1","extension":"<isikukood>"}}` | request: `application/vnd.health-portal.current-user.put-request+json;version=1.0` | 200; switches the session's active person |
 | `/api/auth/representatives` | `type=TRUST,GRD,CHILD,TRUSTEE,GUARDIAN,MOTHER,FATHER` | `*/*` | persons you may act for |
 | `/api/appointments` | — | `*/*` | `{result:[…]}` upcoming appointments (empty for this account) |
 | `/api/referrals` | — | `*/*` | `{result:[…]}` saatekirjad: dateCreated, serviceCode, displayName, validFrom/Until |
@@ -91,6 +92,30 @@ All are `GET`, all require the cookie + `x-upp-personal-code`.
 | `/sso/token-info` | — | `*/*` | `{expiresAt:<unix>, amr:"smartid"}` |
 | `/sso/refresh` | — | `*/*` | 200, empty body, expiry := now + 15 min |
 
+## Acting for a represented person (children)
+
+The portal keeps the active person **server-side**, per session. The dashboard's
+"Rolli valik" switcher fires:
+
+```
+PUT /api/auth/current-user
+Content-Type: application/vnd.health-portal.current-user.put-request+json;version=1.0;charset=utf-8
+
+{"id":{"root":"1.3.6.1.4.1.28284.6.2.2.1","extension":"00000000003"}}
+```
+
+A plain `application/json` body is answered `415`, and a bare `personalCode`
+field is answered `400`; the body must be the representative object above.
+After a 200 every `/api` call resolves to the child (`representationTypes:
+["CHILD1"]`, dental benefit becomes `FREE_CHILD`, the family doctor may differ),
+and the switch persists for the whole session — including other processes that
+share the cookie jar — until switched back with the adult's own code.
+
+The list of people you may act for is `GET /api/auth/representatives?type=TRUST,GRD,CHILD,TRUSTEE,GUARDIAN,MOTHER,FATHER`
+(`id.{root,extension}` + `types:["CHILD1"]`). `x-upp-personal-code` still has to
+be set, but the server ignores it for this endpoint; the subject comes from the
+session.
+
 ## Blocked / not implemented
 
 - `digital-registry/*` search answers `400` for every header/param combination
@@ -118,3 +143,5 @@ All are `GET`, all require the cookie + `x-upp-personal-code`.
 | `health_dental` | /api/dental, /api/dental/visit, dental + prosthesis benefits |
 | `health_certificates` | /api/dashboard/quicklinks or /api/health-certificates/<id> |
 | `health_profile` | contact, doctor, EHIC, voluntary, bank, representatives, consents, related persons |
+| `health_representatives` | /api/auth/representatives |
+| `health_switch` | PUT /api/auth/current-user |
