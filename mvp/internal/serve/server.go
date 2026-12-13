@@ -15,7 +15,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/EmpiresHQ/tara-broker/internal/tara"
+	"github.com/EmpiresHQ/tara-broker/mvp/internal/tara"
 )
 
 // Live keeps one QR login warm and reports its state.

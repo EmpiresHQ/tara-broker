@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/EmpiresHQ/tara-broker/internal/actors"
-	"github.com/EmpiresHQ/tara-broker/internal/health"
-	"github.com/EmpiresHQ/tara-broker/internal/tara"
+	"github.com/EmpiresHQ/tara-broker/mvp/internal/actors"
+	"github.com/EmpiresHQ/tara-broker/mvp/internal/health"
+	"github.com/EmpiresHQ/tara-broker/mvp/internal/tara"
 )
 
 // Request is one JSON-RPC call from the client.

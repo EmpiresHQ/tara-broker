@@ -19,7 +19,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/EmpiresHQ/tara-broker/internal/tara"
+	"github.com/EmpiresHQ/tara-broker/mvp/internal/tara"
 )
 
 // Base is the portal origin.
