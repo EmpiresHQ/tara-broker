@@ -5,6 +5,10 @@ package router
 import (
 	"errors"
 	"log/slog"
+	"net/http"
+	"sync/atomic"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/store"
@@ -28,6 +32,14 @@ type Options struct {
 // a session: everything goes through tara.Broker.
 type Router struct {
 	opt Options
+
+	// server holds the MCP tools; mcpHTTP is the transport that serves them.
+	server  *mcp.Server
+	mcpHTTP http.Handler
+
+	// unauthenticated counts the requests refused for their bearer token. It
+	// is a counter and not a log line, so that a stranger cannot fill the log.
+	unauthenticated atomic.Int64
 }
 
 // New checks the options the router cannot work without and returns it. A
@@ -44,7 +56,14 @@ func New(opt Options) (*Router, error) {
 	case len(opt.Hosts) == 0:
 		return nil, errors.New("router.New: no hosts; the endpoint answers no Host header")
 	}
-	return &Router{opt: opt}, nil
+
+	r := &Router{opt: opt}
+	r.server = mcp.NewServer(&mcp.Implementation{Name: "tara-broker", Version: "1"}, nil)
+	r.mcpHTTP = mcp.NewStreamableHTTPHandler(
+		func(*http.Request) *mcp.Server { return r.server },
+		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true},
+	)
+	return r, nil
 }
 
 // agent is who a request comes from, resolved from its token.
