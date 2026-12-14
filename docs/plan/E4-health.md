@@ -231,3 +231,28 @@ Rules for all of these tasks:
 **Do:** build a `tara.Core` with `health.New(health.Options{Origin: portal.URL})`, `Transport: portal.Transport()`, `TARABase: portal.TARAURL`, `GovSSOHost: "govsso.test"`, `Clock: portal.Clock`, and a store in a temporary directory. Tests: `TestLoginAndDiscovery` (log in on the fake; the principal, the expiry and the discovered children are right), `TestToolAsPrincipal` and `TestToolAsChild` (`Run` the `whoami` handler; the fake's subject and the `x-upp-personal-code` header are the child's in the second), `TestExpiredSession` (`Expire` on the fake; a `Run` ends `not_connected`).
 
 **Accept:** `go test -race -count=1 ./services/health/`
+
+## E4-T13. `history` hands `record` its arguments ready-made
+
+**Needs E4-T12.**
+
+**Why:** a live agent listed the history and then failed five times in a row to read one entry. `history` gave the id as an object with `root` and `extension`, and `record` wanted the standard padded Base64 of `root_extension`. A language model cannot be trusted to encode Base64. Any slip went to the portal, which answered 400, and the agent saw `upstream_failure`. The description of `record` also named the kind for three themes only, while the real portal has more (`ANALYSIS`, `OPERATION`, `HOSPITAL_TREATMENT`, `IMMUNIZATION`).
+
+**Goal:** an agent copies two strings from a `history` item into `record` and never builds or encodes anything.
+
+**Files:** `services/health/tools_history.go`, `services/health/tools_record.go`, their tests, `services/health/testdata/expected/history.json`, `docs/plan/E4-projections.md`. Other tests that read ids from `history` are updated to match.
+
+**Do:**
+
+1. In every `history` item, after the projection, replace the `id` object with two strings:
+   - `record_id`: standard padded Base64 (`base64.StdEncoding`) of `id.root + "_" + id.extension`;
+   - `record_kind`: `examination` for the theme `DIAGNOSTIC_REPORTS`, `ambulance` for `AMBULANCE`, `epicrisis` for every other theme, including themes this code has never seen.
+
+   The `id` object itself is not returned. An item whose `id` is missing, or whose `root` or `extension` is not a non-empty string, gets neither field and is still listed.
+2. `record`: when the portal answers 400 to `health-history-item`, the tool ends with `bad_request` and the text `unknown id: pass record_id of a history item unchanged`. Every other status keeps its present code. Do this in the record tool only; `fetch` and the other tools are not changed. The id is never put into the error text.
+3. Descriptions and schemas: `history` says that `record_id` and `record_kind` of an item are the arguments of `record`. The `id` and `kind` properties of `record` say "the `record_id` (the `record_kind`) of a history item, unchanged"; the Base64 recipe and the theme table leave the description.
+4. `docs/plan/E4-projections.md`: the `history` and `record` sections say the same; regenerate `expected/history.json` by hand from the fixture.
+
+**Tests:** `TestHistoryRecordArguments` (the three fixture items carry the exact `record_id` and the kinds `examination`, `epicrisis`, `ambulance` according to their themes; no item has an `id` key); `TestHistoryUnknownTheme` (an item with the theme `ANALYSIS` gets `epicrisis`); `TestHistoryItemWithoutID` (missing `id`, empty `root`, numeric `extension`: the item is listed without both fields); `TestRecordFromHistory` (the `record_id` and `record_kind` of a history item, passed unchanged, make the fake client see the right path and Accept header); `TestRecordUnknownID` (a 400 from the portal ends `bad_request` with the text above, and the id is not in the error); `TestRecordOtherStatus` (a 500 still ends `upstream_failure`).
+
+**Accept:** `go test -race -count=1 ./...`
