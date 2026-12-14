@@ -115,6 +115,32 @@ func conformanceCases() []taratest.ToolCase {
 					`"Dropped":true}}`,
 			},
 		},
+		{
+			Name: "dental",
+			Tool: "dental",
+			Responses: map[string]string{
+				"dental": `{"result":[{"code":"73","statuses":[],` +
+					`"toothType":"MOLAR","toothPlacement":"LOWER_LEFT",` +
+					`"Dropped":"x"}]}`,
+				"dental-visits": `{"result":[{"effectiveTime":` +
+					`"2024-05-28T10:30:00","doctor":"Peeter Pärn",` +
+					`"organizationName":"Clinic","visitRefId":{"root":"1.2.3",` +
+					`"extension":"4"},"Dropped":true}]}`,
+			},
+		},
+		{
+			Name: "work",
+			Tool: "work",
+			Args: `{"since":"2021-06-15"}`,
+			Responses: map[string]string{
+				"work-incapacity": `{"result":{"metadata":null,` +
+					`"workIncapacities":[{"id":"1566070110",` +
+					`"periodStart":"2021-08-03","periodInDays":4,` +
+					`"primaryDocumentId":"Dropped","benefit":{"paymentAccount":` +
+					`"Dropped","compensatedDays":null}}]}}`,
+				"work-ability": `{"result":[]}`,
+			},
+		},
 	}
 }
 
