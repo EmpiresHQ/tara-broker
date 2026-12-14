@@ -1,0 +1,9 @@
+{
+  "result": {
+    "insurance": true,
+    "benefitLevel": "NORMAL",
+    "balance": 18.4,
+    "validFrom": "2024-04-03",
+    "validUntil": "2024-05-04"
+  }
+}

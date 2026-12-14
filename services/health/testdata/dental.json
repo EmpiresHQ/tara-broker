@@ -1,0 +1,46 @@
+{
+  "result": [
+    {
+      "code": "73",
+      "statuses": [
+        {
+          "status": {
+            "code": "L",
+            "displayName": "Lorem ips",
+            "surfaces": [
+              "9"
+            ]
+          },
+          "materialType": {
+            "code": "1729285",
+            "displayName": "Lore"
+          },
+          "materialUsedInDentistry": null
+        }
+      ],
+      "toothType": "MOLAR",
+      "toothPlacement": "LOWER_LEFT"
+    },
+    {
+      "code": "47",
+      "statuses": [
+        {
+          "status": {
+            "code": "L",
+            "displayName": "Lorem ips",
+            "surfaces": [
+              "8"
+            ]
+          },
+          "materialType": {
+            "code": "1729285",
+            "displayName": "Lore"
+          },
+          "materialUsedInDentistry": null
+        }
+      ],
+      "toothType": "MOLAR",
+      "toothPlacement": "LOWER_RIGHT"
+    }
+  ]
+}

@@ -1,0 +1,397 @@
+{
+  "result": [
+    {
+      "personalCode": "48001010001",
+      "prescriptionMeta": {
+        "id": "7197170168",
+        "status": "SOLD",
+        "type": "REGULAR",
+        "created": "2020-09-19",
+        "validFrom": "2020-09-19",
+        "validUntil": "2019-04-04",
+        "frequency": 1,
+        "mandate": "PUBLIC",
+        "cancellationReasonCode": null,
+        "cancellationDate": null
+      },
+      "creator": {
+        "name": "Lorem ipsum d",
+        "specialityCode": "W724",
+        "phone": "8145596",
+        "email": "mari.maasikas@example.com",
+        "legalEntityName": "Lorem ipsum dolor sit amet c"
+      },
+      "buyer": {
+        "personalCode": "48001010001",
+        "firstName": null,
+        "lastName": null
+      },
+      "treatment": {
+        "activeIngredients": [
+          {
+            "index": 1,
+            "code": "7297",
+            "ingredientName": "lorem ipsum d",
+            "amount": {
+              "value": 3.3,
+              "unit": "MG"
+            }
+          },
+          {
+            "index": 2,
+            "code": "22928",
+            "ingredientName": "lorem ipsum",
+            "amount": {
+              "value": 5.5,
+              "unit": "MG"
+            }
+          }
+        ],
+        "diagnosis": "R45.2",
+        "thirdLevelRhkDiagnosis": "Lorem ipsum dolor sit amet consec",
+        "explanations": "",
+        "pharmaceuticalForm": "1240",
+        "pharmaceuticalFormName": "lorem ipsum dolor sit am",
+        "issuedMedication": null,
+        "usageInfo": {
+          "type": "L",
+          "amount": 1,
+          "amountUnit": "AN",
+          "frequency": 3,
+          "timeUnit": "PV",
+          "usagePeriod": null,
+          "lengthOfTreatmentCourse": 4,
+          "isMorning": false,
+          "isAfternoon": false,
+          "isEvening": false,
+          "isNight": false
+        },
+        "medicalDeviceCard": null,
+        "issued": null,
+        "discountRate": null,
+        "atcCode": "A35ZL43"
+      },
+      "issued": {
+        "issuedMedicationExtended": [
+          {
+            "medicationCode": "2403969",
+            "medicationName": "LOREMIPS",
+            "medicationAmount": {
+              "medicationCount": 3.3,
+              "medicationUnit": "TK",
+              "leftOverCount": 4.1,
+              "leftOverUnit": "ML",
+              "extemporaneousCompoundingDescription": null
+            },
+            "medicalDeviceGroup": null,
+            "medicalDeviceGroupName": null,
+            "risks": null
+          }
+        ],
+        "medicalDeviceGroup": "1240",
+        "medicalDeviceGroupName": "lorem ipsum dolor sit am",
+        "issuedDate": "2020-09-19"
+      },
+      "sellPermission": {
+        "reasonForPermission": null,
+        "decisionReasonCode": null,
+        "decisionCode": null,
+        "decisionDate": null,
+        "dispensedDiscount": [
+          {
+            "discountDispenseRate": 24,
+            "discountDispenseSum": {
+              "price": 7.34,
+              "currency": "EUR"
+            }
+          }
+        ]
+      },
+      "patient": {
+        "firstName": "MARI",
+        "lastName": "MAASIKAS",
+        "personalCode": "48001010001"
+      },
+      "treatmentLength": 4,
+      "prescribedAmount": {
+        "amount": 3.3,
+        "unit": "TK"
+      },
+      "medicineType": {
+        "isIndividuallyPrepared": false,
+        "description": null
+      },
+      "medicine": {
+        "price": 2.29,
+        "currency": "EUR"
+      },
+      "prescriber": {
+        "name": "Lorem ipsum dolor si",
+        "registerCode": "85660706"
+      },
+      "relatedPrescriptions": null
+    },
+    {
+      "personalCode": "48001010001",
+      "prescriptionMeta": {
+        "id": "3824443799",
+        "status": "SOLD",
+        "type": "REGULAR",
+        "created": "2019-06-27",
+        "validFrom": "2019-06-27",
+        "validUntil": "2024-11-06",
+        "frequency": 1,
+        "mandate": "PUBLIC",
+        "cancellationReasonCode": null,
+        "cancellationDate": null
+      },
+      "creator": {
+        "name": "Lorem ips",
+        "specialityCode": "W724",
+        "phone": "3771812",
+        "email": "mari.maasikas@example.com",
+        "legalEntityName": "Lorem ipsum dolor"
+      },
+      "buyer": {
+        "personalCode": "48001010001",
+        "firstName": null,
+        "lastName": null
+      },
+      "treatment": {
+        "activeIngredients": [
+          {
+            "index": 1,
+            "code": "7297",
+            "ingredientName": "lorem ipsum d",
+            "amount": {
+              "value": 3.3,
+              "unit": "MG"
+            }
+          },
+          {
+            "index": 2,
+            "code": "8297",
+            "ingredientName": "lorem ipsu",
+            "amount": {
+              "value": 9297.2,
+              "unit": "RÜ"
+            }
+          },
+          {
+            "index": 3,
+            "code": "7771",
+            "ingredientName": "lorem ipsum d",
+            "amount": {
+              "value": 4982.1,
+              "unit": "RÜ"
+            }
+          }
+        ],
+        "diagnosis": "T30.1",
+        "thirdLevelRhkDiagnosis": "Lorem ipsum dolor sit amet co",
+        "explanations": "lorem ipsum dolor sit amet consectetu",
+        "pharmaceuticalForm": "1240",
+        "pharmaceuticalFormName": "lorem ipsum dolor sit am",
+        "issuedMedication": null,
+        "usageInfo": {
+          "type": "L",
+          "amount": 2,
+          "amountUnit": "TI",
+          "frequency": 3,
+          "timeUnit": "PV",
+          "usagePeriod": null,
+          "lengthOfTreatmentCourse": 2,
+          "isMorning": false,
+          "isAfternoon": false,
+          "isEvening": false,
+          "isNight": false
+        },
+        "medicalDeviceCard": null,
+        "issued": null,
+        "discountRate": null,
+        "atcCode": "S35LE75"
+      },
+      "issued": {
+        "issuedMedicationExtended": [
+          {
+            "medicationCode": "2403448",
+            "medicationName": "LOREMIPS",
+            "medicationAmount": {
+              "medicationCount": 3.3,
+              "medicationUnit": "TK",
+              "leftOverCount": 4.1,
+              "leftOverUnit": "ML",
+              "extemporaneousCompoundingDescription": null
+            },
+            "medicalDeviceGroup": null,
+            "medicalDeviceGroupName": null,
+            "risks": null
+          }
+        ],
+        "medicalDeviceGroup": "1240",
+        "medicalDeviceGroupName": "lorem ipsum dolor sit am",
+        "issuedDate": "2019-06-27"
+      },
+      "sellPermission": {
+        "reasonForPermission": null,
+        "decisionReasonCode": null,
+        "decisionCode": null,
+        "decisionDate": null,
+        "dispensedDiscount": [
+          {
+            "discountDispenseRate": 24,
+            "discountDispenseSum": {
+              "price": 9.76,
+              "currency": "EUR"
+            }
+          }
+        ]
+      },
+      "patient": {
+        "firstName": "MARI",
+        "lastName": "MAASIKAS",
+        "personalCode": "48001010001"
+      },
+      "treatmentLength": 2,
+      "prescribedAmount": {
+        "amount": 3.3,
+        "unit": "TK"
+      },
+      "medicineType": {
+        "isIndividuallyPrepared": false,
+        "description": null
+      },
+      "medicine": {
+        "price": 5.5,
+        "currency": "EUR"
+      },
+      "prescriber": {
+        "name": "Lorem ipsum dolor sit ame",
+        "registerCode": "70823332"
+      },
+      "relatedPrescriptions": null
+    },
+    {
+      "personalCode": "48001010001",
+      "prescriptionMeta": {
+        "id": "2987654842",
+        "status": "SOLD",
+        "type": "REGULAR",
+        "created": "2022-11-10",
+        "validFrom": "2022-11-10",
+        "validUntil": "2019-01-25",
+        "frequency": 1,
+        "mandate": "PUBLIC",
+        "cancellationReasonCode": null,
+        "cancellationDate": null
+      },
+      "creator": {
+        "name": "Lorem ipsum",
+        "specialityCode": "P613",
+        "phone": "9939701",
+        "email": "mari.maasikas@example.com",
+        "legalEntityName": "Lorem ipsum dolor sit amet consecte"
+      },
+      "buyer": {
+        "personalCode": "48001010001",
+        "firstName": null,
+        "lastName": null
+      },
+      "treatment": {
+        "activeIngredients": [
+          {
+            "index": 1,
+            "code": "23039",
+            "ingredientName": "lorem ipsum",
+            "amount": {
+              "value": 64.0,
+              "unit": "MG"
+            }
+          }
+        ],
+        "diagnosis": "A51",
+        "thirdLevelRhkDiagnosis": "Lore",
+        "explanations": "",
+        "pharmaceuticalForm": "2939",
+        "pharmaceuticalFormName": "lorem ipsum dolor sit amet conse",
+        "issuedMedication": null,
+        "usageInfo": {
+          "type": "L",
+          "amount": 1,
+          "amountUnit": "AN",
+          "frequency": 1,
+          "timeUnit": "PV",
+          "usagePeriod": 77,
+          "lengthOfTreatmentCourse": 77,
+          "isMorning": false,
+          "isAfternoon": false,
+          "isEvening": false,
+          "isNight": false
+        },
+        "medicalDeviceCard": null,
+        "issued": null,
+        "discountRate": null,
+        "atcCode": "S40IC54"
+      },
+      "issued": {
+        "issuedMedicationExtended": [
+          {
+            "medicationCode": "2192864",
+            "medicationName": "Lorem ipsum dolo",
+            "medicationAmount": {
+              "medicationCount": 64.8,
+              "medicationUnit": "TK",
+              "leftOverCount": 8.5,
+              "leftOverUnit": "",
+              "extemporaneousCompoundingDescription": null
+            },
+            "medicalDeviceGroup": null,
+            "medicalDeviceGroupName": null,
+            "risks": null
+          }
+        ],
+        "medicalDeviceGroup": "2939",
+        "medicalDeviceGroupName": "lorem ipsum dolor sit amet conse",
+        "issuedDate": "2022-11-10"
+      },
+      "sellPermission": {
+        "reasonForPermission": null,
+        "decisionReasonCode": null,
+        "decisionCode": null,
+        "decisionDate": null,
+        "dispensedDiscount": [
+          {
+            "discountDispenseRate": 24,
+            "discountDispenseSum": {
+              "price": 5.71,
+              "currency": "EUR"
+            }
+          }
+        ]
+      },
+      "patient": {
+        "firstName": "MARI",
+        "lastName": "MAASIKAS",
+        "personalCode": "48001010001"
+      },
+      "treatmentLength": 77,
+      "prescribedAmount": {
+        "amount": 64.8,
+        "unit": "TK"
+      },
+      "medicineType": {
+        "isIndividuallyPrepared": false,
+        "description": null
+      },
+      "medicine": {
+        "price": 4.61,
+        "currency": "EUR"
+      },
+      "prescriber": {
+        "name": "Lorem ipsum dolor sit amet cons",
+        "registerCode": "23507548"
+      },
+      "relatedPrescriptions": null
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "result": {
+    "insuranceValidUntil": "2019-08-17",
+    "cards": [
+      {
+        "number": "14555969009308175373",
+        "validFrom": "2021-05-17",
+        "validUntil": "2024-02-16",
+        "status": "INVALID",
+        "orderedToAddress": {
+          "country": "EE",
+          "ehakCode": "5308",
+          "county": null,
+          "city": null,
+          "street": "Lorem ip",
+          "house": "4",
+          "apartment": "92",
+          "postalCode": "61450"
+        },
+        "addressString": "Lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod"
+      },
+      {
+        "number": "25134480578308122268",
+        "validFrom": "2025-01-01",
+        "validUntil": "2022-02-17",
+        "status": "INVALID",
+        "orderedToAddress": {
+          "country": "EE",
+          "ehakCode": "7297",
+          "county": null,
+          "city": null,
+          "street": "Lorem ips",
+          "house": "419",
+          "apartment": "8",
+          "postalCode": "66134"
+        },
+        "addressString": "Lorem ipsum dolor sit amet consectetur adipisc"
+      }
+    ],
+    "canModifyCard": true,
+    "euInsurance": false
+  }
+}

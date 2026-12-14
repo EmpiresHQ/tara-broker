@@ -1,0 +1,14 @@
+{
+  "idCode": "48001010001",
+  "name": "MARI MAASIKAS",
+  "firstName": "MARI",
+  "lastName": "MAASIKAS",
+  "gender": "MALE",
+  "permissions": [
+    "FULL_ACCESS"
+  ],
+  "representationTypes": [
+    "SELF"
+  ],
+  "roles": []
+}

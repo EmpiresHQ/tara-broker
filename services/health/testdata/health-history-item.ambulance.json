@@ -1,0 +1,317 @@
+{
+  "result": {
+    "emergencyMessageTime": "2019-08-06T10:30:00",
+    "emergencyArrivalTime": "2019-08-06T10:30:00",
+    "eventPlace": {
+      "address": "Lorem ipsum dolor sit amet consectetur adi",
+      "gps": "5308659.36,724964.21"
+    },
+    "mainCause": {
+      "code": "J30.9",
+      "displayName": "Lorem ipsum dolor sit amet consectetu",
+      "originalText": null
+    },
+    "outerCauses": [
+      {
+        "code": "N66.5",
+        "displayName": "Lorem ipsum dolor sit amet consectetur adipiscing"
+      }
+    ],
+    "visitResult": {
+      "result": "lorem ipsum dolo",
+      "acts": [
+        {
+          "type": {
+            "code": "Lorem ipsum dolor",
+            "displayName": "Lorem ipsum dolor sit amet co"
+          },
+          "originalText": null,
+          "effectiveTime": "2019-08-06T10:30:00",
+          "identifier": null,
+          "organizationName": "Lorem ipsum dolor sit amet"
+        }
+      ]
+    },
+    "rejection": null,
+    "anamneses": [
+      {
+        "caption": "Lorem ip",
+        "content": "Lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore et dolore magna aliqua ut enim ad minim veniam quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat Lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labor"
+      },
+      {
+        "caption": "Lorem ipsum",
+        "content": "Lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore et dolore magna aliqua ut enim ad minim veniam quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat Lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore et dolore magna aliqua ut enim ad minim veniam quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat Lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore et dolore magna aliqua ut enim ad minim veniam quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat Lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore et dolore magna aliqua ut enim ad minim veniam quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat Lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididu"
+      },
+      {
+        "caption": "Lorem ipsum dolor sit amet consectetur adip",
+        "content": "Lorem ipsu"
+      }
+    ],
+    "injury": {
+      "anamnesis": "Lorem ipsum dolo",
+      "effectiveTime": "2019-08-06T10:30:00",
+      "place": {
+        "displayName": "lorem ipsum dolor sit",
+        "originalText": "Lorem ipsu"
+      },
+      "injuries": [
+        {
+          "type": {
+            "code": "47.9",
+            "displayName": "Lorem ipsum"
+          },
+          "negation": null,
+          "values": [
+            {
+              "value": null,
+              "unit": null,
+              "displayName": "lorem i",
+              "originalText": null,
+              "freeText": null
+            }
+          ]
+        },
+        {
+          "type": {
+            "code": "59.4",
+            "displayName": "Lorem ipsum dolo"
+          },
+          "negation": null,
+          "values": [
+            {
+              "value": null,
+              "unit": null,
+              "displayName": "lorem ipsum do",
+              "originalText": null,
+              "freeText": null
+            }
+          ]
+        },
+        {
+          "type": {
+            "code": "15.1.1.7",
+            "displayName": "Lorem ipsum dolor sit amet consectetur"
+          },
+          "negation": null,
+          "values": [
+            {
+              "value": null,
+              "unit": null,
+              "displayName": "lorem ipsum dolor",
+              "originalText": null,
+              "freeText": null
+            }
+          ]
+        }
+      ],
+      "areaAndNature": [
+        {
+          "type": {
+            "code": "73.0",
+            "displayName": "Lorem ipsum dolor sit amet co"
+          },
+          "negation": null,
+          "values": [
+            {
+              "value": null,
+              "unit": null,
+              "displayName": "lorem i",
+              "originalText": null,
+              "freeText": null
+            },
+            {
+              "value": null,
+              "unit": null,
+              "displayName": "lorem ipsum dolor",
+              "originalText": null,
+              "freeText": null
+            }
+          ]
+        }
+      ]
+    },
+    "timeCritical": null,
+    "patientObjectiveStates": [
+      {
+        "type": {
+          "code": "40.2.8",
+          "displayName": "Lorem i"
+        },
+        "effectiveTime": "2019-08-06T10:30:00",
+        "negation": null,
+        "values": [
+          {
+            "value": null,
+            "unit": null,
+            "displayName": "lorem",
+            "originalText": null,
+            "freeText": null
+          }
+        ]
+      },
+      {
+        "type": {
+          "code": "40.9.8",
+          "displayName": "Lorem ipsum do"
+        },
+        "effectiveTime": "2019-08-06T10:30:00",
+        "negation": null,
+        "values": [
+          {
+            "value": null,
+            "unit": null,
+            "displayName": "lorem ipsum",
+            "originalText": null,
+            "freeText": null
+          }
+        ]
+      },
+      {
+        "type": {
+          "code": "89.9.8",
+          "displayName": "Lorem ipsum dolor sit amet"
+        },
+        "effectiveTime": "2019-08-06T10:30:00",
+        "negation": null,
+        "values": [
+          {
+            "value": "88",
+            "unit": null,
+            "displayName": null,
+            "originalText": null,
+            "freeText": null
+          }
+        ]
+      }
+    ],
+    "ambulanceDrugs": [
+      {
+        "effectiveTime": "2019-08-06T10:30:00",
+        "effectiveTimeLow": null,
+        "effectiveTimeHigh": null,
+        "type": {
+          "code": "C98QG69",
+          "displayName": "C98QG69"
+        },
+        "name": null,
+        "originalText": "lorem ipsum d",
+        "dose": {
+          "value": "7403",
+          "unit": "mg"
+        },
+        "administration": {
+          "unit": null,
+          "value": null,
+          "route": {
+            "displayName": "lorem ipsum dolor sit amet consect",
+            "originalText": null
+          }
+        }
+      }
+    ],
+    "hasBeenRevived": false,
+    "performedProcedures": [
+      {
+        "type": {
+          "code": "45.6",
+          "displayName": "Lorem ipsum dolor s"
+        },
+        "targetSites": [
+          {
+            "displayName": "lorem ipsum dol",
+            "originalText": null
+          }
+        ],
+        "procedures": [
+          {
+            "type": {
+              "code": "20.2.6",
+              "displayName": "Lorem ipsum do"
+            },
+            "negation": null,
+            "values": [
+              {
+                "value": null,
+                "unit": null,
+                "displayName": "T93",
+                "originalText": null,
+                "freeText": null
+              }
+            ]
+          },
+          {
+            "type": {
+              "code": "33.0.8",
+              "displayName": "Lorem ipsum"
+            },
+            "negation": null,
+            "values": [
+              {
+                "value": "8",
+                "unit": null,
+                "displayName": null,
+                "originalText": null,
+                "freeText": null
+              }
+            ]
+          },
+          {
+            "type": {
+              "code": "52.5.4",
+              "displayName": "Lorem ipsum dolor sit a"
+            },
+            "negation": null,
+            "values": [
+              {
+                "value": "lore",
+                "unit": null,
+                "displayName": null,
+                "originalText": null,
+                "freeText": null
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "type": {
+          "code": "85.3",
+          "displayName": "Lorem ips"
+        },
+        "targetSites": [],
+        "procedures": []
+      },
+      {
+        "type": {
+          "code": "39.49",
+          "displayName": "Lorem ipsum dolo"
+        },
+        "targetSites": [],
+        "procedures": []
+      }
+    ],
+    "poison": null,
+    "author": {
+      "name": "Lorem ipsum do",
+      "speciality": "lorem ipsum dolo",
+      "organization": {
+        "name": "Lorem ipsum dolo",
+        "registerCode": "87760279",
+        "licenseCode": null,
+        "email": "mari.maasikas@example.com",
+        "phone": "2297601",
+        "address": "Lorem ipsum dolor sit amet cons"
+      }
+    },
+    "generalInfo": {
+      "openForPatient": true,
+      "openForDoctor": true,
+      "openForGuardian": true,
+      "effectiveTime": "2019-08-06T10:30:00",
+      "id": {
+        "root": "1.3.6.1.4.1.28284.6.2.4.56",
+        "extension": "99823337DYDNN92332157292338000"
+      }
+    }
+  }
+}

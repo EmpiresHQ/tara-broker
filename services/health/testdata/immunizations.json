@@ -1,0 +1,136 @@
+{
+  "result": [
+    {
+      "diseases": [
+        {
+          "code": "408",
+          "codeSystem": "1.3.6.1.4.1.28284.6.2.1.278.4",
+          "displayName": "XAJVJ-90"
+        }
+      ],
+      "immunizationDate": "2021-07-15",
+      "preparation": "LOREMIPSU",
+      "lotNumber": "AC9765",
+      "doseQuantity": "lorem",
+      "sequenceNumber": 1,
+      "nextImmunizationFrom": "2023-11-27",
+      "performerName": "Juhan Tamm",
+      "doctorName": "Juhan Tamm",
+      "organizationName": "Lorem ipsum dolor sit amet",
+      "organizationCode": "28765964",
+      "documentCreated": "2021-07-15T10:30:00",
+      "sourceDocuments": [
+        {
+          "id": {
+            "root": "1.3.6.1.4.1.28284.8.26.6.6",
+            "extension": "LHA-81226"
+          },
+          "type": {
+            "code": "15",
+            "displayName": "Lorem ipsum dolor sit"
+          },
+          "version": 1,
+          "author": {
+            "name": "Lorem ipsum dolo",
+            "code": "B29712",
+            "speciality": null,
+            "organization": "Lorem ipsum dolor sit amet"
+          }
+        }
+      ],
+      "repeatedImmunization": {
+        "type": "NEXT_IMMUNIZATION_SET",
+        "date": "2023-11-27"
+      },
+      "calculatedNextImmunizationFrom": null
+    },
+    {
+      "diseases": [
+        {
+          "code": "408",
+          "codeSystem": "1.3.6.1.4.1.28284.6.2.1.278.4",
+          "displayName": "XAJVJ-90"
+        }
+      ],
+      "immunizationDate": "2023-11-27",
+      "preparation": "LOREMIPSU",
+      "lotNumber": "ZB5502",
+      "doseQuantity": "lorem",
+      "sequenceNumber": 2,
+      "nextImmunizationFrom": "Lorem ipsum dolor sit ame",
+      "performerName": "Kati Kask",
+      "doctorName": "Kati Kask",
+      "organizationName": "Lorem ipsum dolor sit amet",
+      "organizationCode": "28765964",
+      "documentCreated": "2023-11-27T10:30:00",
+      "sourceDocuments": [
+        {
+          "id": {
+            "root": "1.3.6.1.4.1.28284.8.26.6.6",
+            "extension": "YOQ-75953"
+          },
+          "type": {
+            "code": "15",
+            "displayName": "Lorem ipsum dolor sit"
+          },
+          "version": 1,
+          "author": {
+            "name": "Lorem ipsum dol",
+            "code": "P45028",
+            "speciality": null,
+            "organization": "Lorem ipsum dolor sit amet"
+          }
+        }
+      ],
+      "repeatedImmunization": {
+        "type": "IMMUNIZATION_ENDED",
+        "date": null
+      },
+      "calculatedNextImmunizationFrom": null
+    },
+    {
+      "diseases": [
+        {
+          "code": "408",
+          "codeSystem": "1.3.6.1.4.1.28284.6.2.1.278.4",
+          "displayName": "XAJVJ-90"
+        }
+      ],
+      "immunizationDate": "2022-11-13",
+      "preparation": "LOREMIPSU",
+      "lotNumber": "WA5559",
+      "doseQuantity": "lorem ips",
+      "sequenceNumber": 3,
+      "nextImmunizationFrom": "Lorem ipsum dolor sit ame",
+      "performerName": "Peeter Pärn",
+      "doctorName": "Peeter Pärn",
+      "organizationName": "Lorem ipsum dolor sit",
+      "organizationCode": "31971227",
+      "documentCreated": "2022-11-13T10:30:00",
+      "sourceDocuments": [
+        {
+          "id": {
+            "root": "1.3.6.1.4.1.28284.4.2.6.6.4",
+            "extension": "51971701.AR03496"
+          },
+          "type": {
+            "code": "15",
+            "displayName": "Lorem ipsum dolor sit"
+          },
+          "version": 1,
+          "author": {
+            "name": "Lorem ipsum d",
+            "code": "R82496",
+            "speciality": null,
+            "organization": "Lorem ipsum dolor sit"
+          }
+        }
+      ],
+      "repeatedImmunization": {
+        "type": "IMMUNIZATION_ENDED",
+        "date": null
+      },
+      "calculatedNextImmunizationFrom": null
+    }
+  ]
+}
