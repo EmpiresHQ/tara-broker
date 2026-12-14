@@ -59,6 +59,7 @@ func New(opt Options) (*Router, error) {
 
 	r := &Router{opt: opt}
 	r.server = mcp.NewServer(&mcp.Implementation{Name: "tara-broker", Version: "1"}, nil)
+	r.registerTools()
 	r.mcpHTTP = mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server { return r.server },
 		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true},
