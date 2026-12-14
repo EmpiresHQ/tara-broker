@@ -90,8 +90,10 @@ row services/health        tara service
 row router                 tara service store
 row dashboard              tara store
 row daemon                 tara service store services/health router dashboard
-row cmd/tara-brokerd       daemon store dashboard tara
+row cmd/tara-brokerd       daemon store dashboard tara agents
 row testutil/fakeportal    # may import no package of this module
+row skills                 # may import no package of this module
+row agents                 skills
 
 # No file outside mvp/, tests included, imports the old code.
 for f in $(go_files . all); do
