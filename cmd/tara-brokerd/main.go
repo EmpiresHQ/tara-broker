@@ -37,6 +37,7 @@ const usageText = `usage: tara-brokerd <command> [flags]
 commands:
   run                  run the daemon
   admin set-password   set the dashboard's administrator password
+  agents install       connect the AI agents installed on this machine
   version              print the version
 
 "tara-brokerd <command> -h" prints the flags of a command.
@@ -58,6 +59,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runDaemon(args[1:], stdout, stderr)
 	case "admin":
 		return runAdmin(args[1:], stdout, stderr)
+	case "agents":
+		return runAgents(args[1:], os.Stdin, stdout, stderr)
 	case "version":
 		if len(args) != 1 {
 			usage(stderr)
