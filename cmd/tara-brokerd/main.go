@@ -1,12 +1,283 @@
-// Command tara-brokerd is the singleton daemon.
+// Command tara-brokerd is the singleton daemon: it serves the MCP endpoint and
+// the dashboard over one state directory, and keeps the portal sessions alive.
 package main
 
 import (
+	"bufio"
+	"context"
+	"errors"
+	"flag"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+
+	"golang.org/x/term"
+
+	"github.com/EmpiresHQ/tara-broker/daemon"
+	"github.com/EmpiresHQ/tara-broker/dashboard"
+	"github.com/EmpiresHQ/tara-broker/store"
+	"github.com/EmpiresHQ/tara-broker/tara"
 )
 
+// version is the command's version. A release build sets it with
+// -ldflags "-X main.version=<version>".
+var version = "dev"
+
+// lockedMessage is what an operator sees when a state directory is already
+// held by a running daemon. The same message is used by every subcommand that
+// opens the store, so that the answer does not depend on what was asked.
+const lockedMessage = "tara-brokerd is already running on this state directory"
+
+const usageText = `usage: tara-brokerd <command> [flags]
+
+commands:
+  run                  run the daemon
+  admin set-password   set the dashboard's administrator password
+  version              print the version
+
+"tara-brokerd <command> -h" prints the flags of a command.
+`
+
 func main() {
-	fmt.Fprintln(os.Stderr, "tara-brokerd: not implemented yet")
-	os.Exit(1)
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+// run dispatches the subcommands and returns the process exit code: 0 for a
+// normal stop, 1 for an error, 2 for a usage mistake.
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		usage(stderr)
+		return 2
+	}
+	switch args[0] {
+	case "run":
+		return runDaemon(args[1:], stdout, stderr)
+	case "admin":
+		return runAdmin(args[1:], stdout, stderr)
+	case "version":
+		if len(args) != 1 {
+			usage(stderr)
+			return 2
+		}
+		fmt.Fprintf(stdout, "tara-brokerd %s\n", version)
+		return 0
+	default:
+		// "help", "-h" and an unknown word all get the usage on standard error.
+		usage(stderr)
+		return 2
+	}
+}
+
+// usage writes the usage text.
+func usage(w io.Writer) {
+	fmt.Fprint(w, usageText)
+}
+
+// fail reports err to the operator and returns the exit code of a failed
+// command. The error text is written by us, never read from a portal.
+func fail(stderr io.Writer, err error) int {
+	fmt.Fprintf(stderr, "tara-brokerd: %v\n", err)
+	return 1
+}
+
+// runDaemon implements "tara-brokerd run". It returns when the daemon has
+// stopped: nil from daemon.Run means the context ended.
+func runDaemon(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("tara-brokerd run", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	stateDir := fs.String("state-dir", "", "state directory (default: the user's state directory)")
+	mcpAddr := fs.String("mcp-addr", "", "address of the MCP endpoint (default 127.0.0.1:8787)")
+	dashAddr := fs.String("dashboard-addr", "", "address of the dashboard (default 127.0.0.1:8788)")
+	var extraHosts stringList
+	fs.Var(&extraHosts, "extra-host", "an extra Host header the daemon answers to; repeatable")
+	logLevel := fs.String("log-level", "info", "log level: debug, info, warn or error")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		usage(stderr)
+		return 2
+	}
+
+	level, err := parseLevel(*logLevel)
+	if err != nil {
+		fmt.Fprintf(stderr, "tara-brokerd: %v\n", err)
+		return 2
+	}
+	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: level}))
+
+	cfg := daemon.Config{
+		StateDir:      flagOrEnv(*stateDir, "TARA_BROKERD_STATE_DIR"),
+		MCPAddr:       flagOrEnv(*mcpAddr, "TARA_BROKERD_MCP_ADDR"),
+		DashboardAddr: flagOrEnv(*dashAddr, "TARA_BROKERD_DASHBOARD_ADDR"),
+		ExtraHosts:    extraHosts.hosts("TARA_BROKERD_EXTRA_HOSTS"),
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	logger.Info("starting")
+	err = daemon.Run(ctx, cfg, func(info daemon.Info) {
+		fmt.Fprintf(stdout, "mcp: %s\n", info.MCPURL)
+		fmt.Fprintf(stdout, "dashboard: %s\n", info.DashboardURL)
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrLocked) {
+			fmt.Fprintln(stderr, lockedMessage)
+			return 1
+		}
+		return fail(stderr, err)
+	}
+	logger.Info("stopped")
+	return 0
+}
+
+// runAdmin implements "tara-brokerd admin set-password".
+func runAdmin(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 || args[0] != "set-password" {
+		usage(stderr)
+		return 2
+	}
+	fs := flag.NewFlagSet("tara-brokerd admin set-password", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	stateDir := fs.String("state-dir", "", "state directory (default: the user's state directory)")
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		usage(stderr)
+		return 2
+	}
+
+	dir := *stateDir
+	if dir == "" {
+		// The daemon fills in the same default, so the command and the daemon
+		// always agree on which file holds the password.
+		d, err := daemon.DefaultStateDir()
+		if err != nil {
+			return fail(stderr, err)
+		}
+		dir = d
+	}
+
+	password, err := readPassword(stderr)
+	if err != nil {
+		return fail(stderr, err)
+	}
+
+	st, err := store.Open(dir)
+	if err != nil {
+		if errors.Is(err, store.ErrLocked) {
+			fmt.Fprintln(stderr, lockedMessage)
+			return 1
+		}
+		return fail(stderr, err)
+	}
+	defer st.Close()
+
+	hash, err := dashboard.HashPassword(password)
+	if err != nil {
+		return fail(stderr, err)
+	}
+	now := tara.RealClock{}.Now().Unix()
+	if err := st.SetAdminHash(hash, now, &store.AuditRow{
+		Kind:    "admin",
+		Agent:   "cli",
+		Tool:    "set-password",
+		Outcome: "ok",
+		At:      now,
+	}); err != nil {
+		return fail(stderr, err)
+	}
+	fmt.Fprintln(stdout, "password set")
+	return 0
+}
+
+// readPassword reads the password from standard input. On a terminal it is
+// read twice without echo and the two reads must match; from a pipe one line
+// is read. Neither the password nor the hash is ever written to a stream.
+func readPassword(stderr io.Writer) (string, error) {
+	fd := int(os.Stdin.Fd())
+	if term.IsTerminal(fd) {
+		first, err := readPasswordOnce(stderr, fd, "New password: ")
+		if err != nil {
+			return "", err
+		}
+		second, err := readPasswordOnce(stderr, fd, "Repeat password: ")
+		if err != nil {
+			return "", err
+		}
+		if first != second {
+			return "", errors.New("the passwords do not match")
+		}
+		return first, nil
+	}
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", fmt.Errorf("cannot read the password: %w", err)
+	}
+	return strings.TrimRight(line, "\r\n"), nil
+}
+
+// readPasswordOnce prompts, reads one line without echo and ends the prompt.
+func readPasswordOnce(stderr io.Writer, fd int, prompt string) (string, error) {
+	fmt.Fprint(stderr, prompt)
+	raw, err := term.ReadPassword(fd)
+	fmt.Fprintln(stderr)
+	if err != nil {
+		return "", fmt.Errorf("cannot read the password: %w", err)
+	}
+	return string(raw), nil
+}
+
+// stringList collects the values of a repeatable flag.
+type stringList []string
+
+func (l *stringList) String() string { return strings.Join(*l, ",") }
+
+// Set appends one value. An empty value is refused: a Host header of "" would
+// never match a request.
+func (l *stringList) Set(v string) error {
+	if v == "" {
+		return errors.New("a value is required")
+	}
+	*l = append(*l, v)
+	return nil
+}
+
+// hosts returns the flag values, or the comma-separated environment variable
+// when the flag was not given: a flag overrides the variable.
+func (l stringList) hosts(env string) []string {
+	if len(l) > 0 {
+		return []string(l)
+	}
+	var hosts []string
+	for _, h := range strings.Split(os.Getenv(env), ",") {
+		if h = strings.TrimSpace(h); h != "" {
+			hosts = append(hosts, h)
+		}
+	}
+	return hosts
+}
+
+// flagOrEnv returns the flag value, or the environment variable when the flag
+// was not given: a flag overrides the variable.
+func flagOrEnv(flagValue, env string) string {
+	if flagValue != "" {
+		return flagValue
+	}
+	return os.Getenv(env)
+}
+
+// parseLevel turns the --log-level value into a slog level.
+func parseLevel(s string) (slog.Level, error) {
+	var level slog.Level
+	if err := level.UnmarshalText([]byte(s)); err != nil {
+		return 0, fmt.Errorf("unknown log level %q: use debug, info, warn or error", s)
+	}
+	return level, nil
 }

@@ -1,0 +1,19 @@
+[Unit]
+Description=tara-brokerd: sessions with Estonian state portals for agents
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/tara-brokerd run
+Restart=on-failure
+RestartSec=5
+# Environment=TARA_BROKERD_MCP_ADDR=100.x.y.z:8787
+# Environment=TARA_BROKERD_DASHBOARD_ADDR=100.x.y.z:8788
+# Environment=TARA_BROKERD_EXTRA_HOSTS=box.tailnet.ts.net:8787,box.tailnet.ts.net:8788
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=%h/.local/state/tara-brokerd
+
+[Install]
+WantedBy=default.target
