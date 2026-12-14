@@ -18,15 +18,32 @@ A tool that makes several calls returns one object with one key per call, named 
 
 ## `appointments`
 
-Fixture: `appointments.json`. One item is one element of `result`.
+Result: one object with these keys. Arguments: `months_back` (0 to 60, default 12) and `months_ahead` (0 to 24, default 12).
 
-The fixture is empty: no appointment was available when the fixtures were taken. Until one is seen, an item is returned as the portal sent it, without `pick`.
+### key `appointments`
 
-Paths kept in every item:
+Fixture: `appointments.json`. The value of `result`, unprojected. The fixture holds no data (`[]`): the value is returned as the portal sent it, without `pick`.
 
-- (none: the value is kept as it is)
+### key `digital-registry-appointments`
 
-Expected: `expected/appointments.json`. `OutputSchema`: the list schema above.
+Fixture: `digital-registry-appointments.json`. The query parameters `dateFrom` and `dateTo` are `today - months_back` and `today + months_ahead` in `YYYY-MM-DD` form, from `op.Now`.
+
+One item is one element of `result`:
+
+- `time`: `effectiveTime`
+- `practitioner`: `performerNameGiven` + " " + `performerNameFamily`
+- `place`: `locationName`
+- `address`: `address.streetAddressLine` + ", " + `address.city`; parts that are null or empty are left out
+- `service`: `serviceDefinition`
+- `status`: `status`
+
+`idRoot`, `idExtension`, `patientId` and the priority fields are not returned.
+
+Expected: `expected/appointments.json`. `OutputSchema`:
+
+```json
+{"type": "object", "properties": {"appointments": {}, "digital-registry-appointments": {}}, "required": ["appointments", "digital-registry-appointments"]}
+```
 
 ## `referrals`
 
@@ -544,3 +561,53 @@ Expected: `expected/overview.json`. `OutputSchema`:
 
 `appointments`, `referrals` and `prescriptions` hold the projected array of items, not a list envelope; nothing is paged. `prescriptions` is read for 12 months and keeps fewer fields than the `prescriptions` tool, so that the whole result fits.
 
+
+## `services`
+
+Arguments: `query` (string, optional; shorter than 3 or longer than 64 characters after trimming is `bad_request`; no query lists everything) and `offset` (integer, optional, default 0). Fixture: `digital-registry-services.json`. One item is one element of `result.services`.
+
+Paths kept in every item:
+
+- `code`
+- `name`
+
+Expected: `expected/services.json`. `OutputSchema`: the list schema above.
+
+## `providers`
+
+Arguments: `service` (required, `^[A-Z0-9]{3,12}$`) and `offset` (integer, optional, default 0). Fixture: `digital-registry-providers.json`. One item is one element of `result`. A missing or non-boolean `service.referralRequired` is an unreadable answer (`upstream_failure`).
+
+An item is:
+
+- `provider.reg_code`: `provider.regCode`
+- `provider.name`: `provider.names.et`
+- `county.code`: `county.ehak`
+- `county.name`: `county.names.et`
+- `referral_required`: `service.referralRequired`
+
+Expected: `expected/providers.json`. `OutputSchema`: the list schema above.
+
+## `slots`
+
+Arguments: `service` (required, `^[A-Z0-9]{3,12}$`), `from` and `to` (`YYYY-MM-DD`; defaults today and today plus 4 months by `op.Now`; `from` not before today, `to` not before `from`, the window at most 12 months), `counties` (up to 20 of `^[0-9]{1,4}$`), `providers` (up to 20 of `^[0-9]{8}$`), `include_paid` (bool, default false), `time_of_day` (`any`, `morning`, `afternoon` or `evening`), `only_bookable` (bool, default false), `weekdays` (up to 7 of `MONDAY` to `SUNDAY`, sent as given), `page` (integer from 1, default 1).
+
+Fixture: `digital-registry-slots.json`; the empty fixture is `digital-registry-slots.empty.json`. Result: one object with `items`, `total` (`pageable.totalSize`), `page` (`pageable.pageNumber`), `has_next` (`pageable.hasNext`) and `result_type` (`resultType`).
+
+One item is one element of `result`:
+
+- `time`: `effectiveTime`
+- `practitioner`: `practitioner.givenName` + " " + `practitioner.familyName`
+- `provider.reg_code`: `organization.regCode`
+- `provider.name`: `organization.name`
+- `place`: `location.displayName`
+- `payor`: `payor.code`
+- `cost`: `payor.cost`, as the portal sent it, null included
+- `bookable`: `isBookable`
+
+The slot id and the practitioner id are not returned. A missing or non-boolean `isBookable` on an item, and a missing, null or invalid `pageable` (`pageNumber` below 1, `totalSize` below 0, missing `hasNext`), or `resultType`, is an unreadable answer (`upstream_failure`). If the projected result is larger than the list limit, items are dropped from the end and `has_next` is true.
+
+Expected: `expected/slots.json`. `OutputSchema`:
+
+```json
+{"type": "object", "properties": {"items": {"type": "array", "items": {"type": "object"}}, "total": {"type": "integer"}, "page": {"type": "integer"}, "has_next": {"type": "boolean"}, "result_type": {"type": "string"}}, "required": ["items", "total", "page", "has_next", "result_type"]}
+```

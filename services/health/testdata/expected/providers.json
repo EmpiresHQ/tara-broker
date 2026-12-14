@@ -1,0 +1,40 @@
+{
+  "items": [
+    {
+      "provider": {
+        "reg_code": "90000001",
+        "name": "Näidishaigla SA"
+      },
+      "county": {
+        "code": "37",
+        "name": "Harju maakond"
+      },
+      "referral_required": false
+    },
+    {
+      "provider": {
+        "reg_code": "90000001",
+        "name": "Näidishaigla SA"
+      },
+      "county": {
+        "code": "79",
+        "name": "Tartu maakond"
+      },
+      "referral_required": false
+    },
+    {
+      "provider": {
+        "reg_code": "10000002",
+        "name": "Näidiskliinik OÜ"
+      },
+      "county": {
+        "code": "37",
+        "name": "Harju maakond"
+      },
+      "referral_required": false
+    }
+  ],
+  "total": 3,
+  "offset": 0,
+  "complete": true
+}

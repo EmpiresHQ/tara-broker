@@ -54,6 +54,9 @@ func (s *Service) Tools() []service.Tool {
 		profileTool(),
 		certificatesTool(),
 		overviewTool(),
+		servicesTool(),
+		providersTool(),
+		slotsTool(),
 	}
 }
 
@@ -227,15 +230,19 @@ func window(now time.Time, months int) (from, to string) {
 	return firstOfMonthBack(now, months).Format(dateLayout), now.Format(dateLayout)
 }
 
-// firstOfMonthBack returns the day months months before now. Months are
-// counted from the first of the month and the day is then clamped to the last
-// day of the month it lands on, so that 31 March minus one month is 28 February
-// and not 3 March.
+// firstOfMonthBack returns the day months months before now.
 func firstOfMonthBack(now time.Time, months int) time.Time {
-	target := time.Date(now.Year(), now.Month()-time.Month(months), 1, 0, 0, 0, 0, now.Location())
+	return addMonths(now, -months)
+}
+
+// addMonths returns the day months months after t, or before it when months is
+// negative. The day is clamped to the last day of the month it lands on, so
+// that 31 March minus one month is 28 February and not 3 March.
+func addMonths(t time.Time, months int) time.Time {
+	target := time.Date(t.Year(), t.Month()+time.Month(months), 1, 0, 0, 0, 0, t.Location())
 	// The zero day of the next month is the last day of this one.
 	last := time.Date(target.Year(), target.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day()
-	return time.Date(target.Year(), target.Month(), min(now.Day(), last), 0, 0, 0, 0, now.Location())
+	return time.Date(target.Year(), target.Month(), min(t.Day(), last), 0, 0, 0, 0, t.Location())
 }
 
 // listResult builds the list envelope: items[offset:], as many whole items

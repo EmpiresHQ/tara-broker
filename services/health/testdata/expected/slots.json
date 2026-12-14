@@ -1,0 +1,50 @@
+{
+  "items": [
+    {
+      "time": "2026-12-15T08:30:00",
+      "practitioner": "MARI MAASIKAS",
+      "provider": {
+        "reg_code": "90000001",
+        "name": "Näidishaigla SA"
+      },
+      "place": "Harju maakond, Tallinn, Näidise tn 1",
+      "payor": "PAT",
+      "cost": {
+        "currency": "EUR",
+        "value": "100"
+      },
+      "bookable": true
+    },
+    {
+      "time": "2026-12-15T09:00:00",
+      "practitioner": "JAAN TAMM",
+      "provider": {
+        "reg_code": "10000002",
+        "name": "Näidiskliinik OÜ"
+      },
+      "place": "Harju maakond, Tallinn, Proovi tn 2",
+      "payor": "PAT",
+      "cost": {
+        "currency": "EUR",
+        "value": "75"
+      },
+      "bookable": true
+    },
+    {
+      "time": "2027-01-20T13:15:00",
+      "practitioner": "MARI MAASIKAS",
+      "provider": {
+        "reg_code": "90000001",
+        "name": "Näidishaigla SA"
+      },
+      "place": "Harju maakond, Tallinn, Näidise tn 1",
+      "payor": "ORG",
+      "cost": null,
+      "bookable": true
+    }
+  ],
+  "total": 250,
+  "page": 1,
+  "has_next": true,
+  "result_type": "ORIGINAL_QUERY"
+}
