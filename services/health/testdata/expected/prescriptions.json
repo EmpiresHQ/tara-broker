@@ -1,0 +1,235 @@
+{
+  "items": [
+    {
+      "prescriptionMeta": {
+        "id": "7197170168",
+        "status": "SOLD",
+        "type": "REGULAR",
+        "created": "2020-09-19",
+        "validFrom": "2020-09-19",
+        "validUntil": "2019-04-04",
+        "frequency": 1,
+        "mandate": "PUBLIC"
+      },
+      "creator": {
+        "name": "Lorem ipsum d",
+        "specialityCode": "W724",
+        "legalEntityName": "Lorem ipsum dolor sit amet c"
+      },
+      "treatment": {
+        "activeIngredients": [
+          {
+            "ingredientName": "lorem ipsum d",
+            "amount": {
+              "value": 3.3,
+              "unit": "MG"
+            }
+          },
+          {
+            "ingredientName": "lorem ipsum",
+            "amount": {
+              "value": 5.5,
+              "unit": "MG"
+            }
+          }
+        ],
+        "diagnosis": "R45.2",
+        "thirdLevelRhkDiagnosis": "Lorem ipsum dolor sit amet consec",
+        "explanations": "",
+        "pharmaceuticalFormName": "lorem ipsum dolor sit am",
+        "usageInfo": {
+          "type": "L",
+          "amount": 1,
+          "amountUnit": "AN",
+          "frequency": 3,
+          "timeUnit": "PV",
+          "usagePeriod": null,
+          "lengthOfTreatmentCourse": 4,
+          "isMorning": false,
+          "isAfternoon": false,
+          "isEvening": false,
+          "isNight": false
+        },
+        "atcCode": "A35ZL43"
+      },
+      "issued": {
+        "issuedMedicationExtended": [
+          {
+            "medicationName": "LOREMIPS",
+            "medicationAmount": {
+              "medicationCount": 3.3,
+              "medicationUnit": "TK",
+              "leftOverCount": 4.1,
+              "leftOverUnit": "ML"
+            }
+          }
+        ],
+        "issuedDate": "2020-09-19"
+      },
+      "treatmentLength": 4,
+      "prescribedAmount": {
+        "amount": 3.3,
+        "unit": "TK"
+      },
+      "medicine": {
+        "price": 2.29,
+        "currency": "EUR"
+      }
+    },
+    {
+      "prescriptionMeta": {
+        "id": "3824443799",
+        "status": "SOLD",
+        "type": "REGULAR",
+        "created": "2019-06-27",
+        "validFrom": "2019-06-27",
+        "validUntil": "2024-11-06",
+        "frequency": 1,
+        "mandate": "PUBLIC"
+      },
+      "creator": {
+        "name": "Lorem ips",
+        "specialityCode": "W724",
+        "legalEntityName": "Lorem ipsum dolor"
+      },
+      "treatment": {
+        "activeIngredients": [
+          {
+            "ingredientName": "lorem ipsum d",
+            "amount": {
+              "value": 3.3,
+              "unit": "MG"
+            }
+          },
+          {
+            "ingredientName": "lorem ipsu",
+            "amount": {
+              "value": 9297.2,
+              "unit": "RÜ"
+            }
+          },
+          {
+            "ingredientName": "lorem ipsum d",
+            "amount": {
+              "value": 4982.1,
+              "unit": "RÜ"
+            }
+          }
+        ],
+        "diagnosis": "T30.1",
+        "thirdLevelRhkDiagnosis": "Lorem ipsum dolor sit amet co",
+        "explanations": "lorem ipsum dolor sit amet consectetu",
+        "pharmaceuticalFormName": "lorem ipsum dolor sit am",
+        "usageInfo": {
+          "type": "L",
+          "amount": 2,
+          "amountUnit": "TI",
+          "frequency": 3,
+          "timeUnit": "PV",
+          "usagePeriod": null,
+          "lengthOfTreatmentCourse": 2,
+          "isMorning": false,
+          "isAfternoon": false,
+          "isEvening": false,
+          "isNight": false
+        },
+        "atcCode": "S35LE75"
+      },
+      "issued": {
+        "issuedMedicationExtended": [
+          {
+            "medicationName": "LOREMIPS",
+            "medicationAmount": {
+              "medicationCount": 3.3,
+              "medicationUnit": "TK",
+              "leftOverCount": 4.1,
+              "leftOverUnit": "ML"
+            }
+          }
+        ],
+        "issuedDate": "2019-06-27"
+      },
+      "treatmentLength": 2,
+      "prescribedAmount": {
+        "amount": 3.3,
+        "unit": "TK"
+      },
+      "medicine": {
+        "price": 5.5,
+        "currency": "EUR"
+      }
+    },
+    {
+      "prescriptionMeta": {
+        "id": "2987654842",
+        "status": "SOLD",
+        "type": "REGULAR",
+        "created": "2022-11-10",
+        "validFrom": "2022-11-10",
+        "validUntil": "2019-01-25",
+        "frequency": 1,
+        "mandate": "PUBLIC"
+      },
+      "creator": {
+        "name": "Lorem ipsum",
+        "specialityCode": "P613",
+        "legalEntityName": "Lorem ipsum dolor sit amet consecte"
+      },
+      "treatment": {
+        "activeIngredients": [
+          {
+            "ingredientName": "lorem ipsum",
+            "amount": {
+              "value": 64.0,
+              "unit": "MG"
+            }
+          }
+        ],
+        "diagnosis": "A51",
+        "thirdLevelRhkDiagnosis": "Lore",
+        "explanations": "",
+        "pharmaceuticalFormName": "lorem ipsum dolor sit amet conse",
+        "usageInfo": {
+          "type": "L",
+          "amount": 1,
+          "amountUnit": "AN",
+          "frequency": 1,
+          "timeUnit": "PV",
+          "usagePeriod": 77,
+          "lengthOfTreatmentCourse": 77,
+          "isMorning": false,
+          "isAfternoon": false,
+          "isEvening": false,
+          "isNight": false
+        },
+        "atcCode": "S40IC54"
+      },
+      "issued": {
+        "issuedMedicationExtended": [
+          {
+            "medicationName": "Lorem ipsum dolo",
+            "medicationAmount": {
+              "medicationCount": 64.8,
+              "medicationUnit": "TK",
+              "leftOverCount": 8.5,
+              "leftOverUnit": ""
+            }
+          }
+        ],
+        "issuedDate": "2022-11-10"
+      },
+      "treatmentLength": 77,
+      "prescribedAmount": {
+        "amount": 64.8,
+        "unit": "TK"
+      },
+      "medicine": {
+        "price": 4.61,
+        "currency": "EUR"
+      }
+    }
+  ],
+  "total": 3,
+  "offset": 0,
+  "complete": true
+}

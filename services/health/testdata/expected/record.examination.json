@@ -1,0 +1,37 @@
+{
+  "examinationReports": [
+    {
+      "effectiveTime": "2021-06-30",
+      "type": {
+        "code": "LORE",
+        "displayName": "Lorem ipsum dolor sit am"
+      },
+      "name": "Lorem ipsum dolo",
+      "resultDescriptions": [
+        "Lorem ipsum dolor sit amet consectetur adipiscing elit se",
+        "Lorem ipsum dolor sit amet consectetur adipiscing elit se"
+      ]
+    }
+  ],
+  "decision": {
+    "type": [],
+    "text": [
+      "Lorem ipsum dolor sit amet consectetur adipisc"
+    ]
+  },
+  "comments": [],
+  "author": {
+    "name": "Lorem ipsum",
+    "speciality": "lorem ipsum dolor si",
+    "organization": {
+      "name": "Lorem ipsum dolor sit amet c"
+    }
+  },
+  "generalInfo": {
+    "effectiveTime": "2021-06-30T10:30:00",
+    "id": {
+      "root": "1.3.6.1.4.1.28284.8.8.6.6.6",
+      "extension": "50823337"
+    }
+  }
+}

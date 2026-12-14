@@ -1,0 +1,104 @@
+{
+  "immunizations": [
+    {
+      "diseases": [
+        {
+          "code": "408",
+          "displayName": "XAJVJ-90"
+        }
+      ],
+      "immunizationDate": "2021-07-15",
+      "preparation": "LOREMIPSU",
+      "doseQuantity": "lorem",
+      "sequenceNumber": 1,
+      "nextImmunizationFrom": "2023-11-27",
+      "performerName": "Juhan Tamm",
+      "doctorName": "Juhan Tamm",
+      "organizationName": "Lorem ipsum dolor sit amet",
+      "repeatedImmunization": {
+        "type": "NEXT_IMMUNIZATION_SET",
+        "date": "2023-11-27"
+      }
+    },
+    {
+      "diseases": [
+        {
+          "code": "408",
+          "displayName": "XAJVJ-90"
+        }
+      ],
+      "immunizationDate": "2023-11-27",
+      "preparation": "LOREMIPSU",
+      "doseQuantity": "lorem",
+      "sequenceNumber": 2,
+      "nextImmunizationFrom": "Lorem ipsum dolor sit ame",
+      "performerName": "Kati Kask",
+      "doctorName": "Kati Kask",
+      "organizationName": "Lorem ipsum dolor sit amet",
+      "repeatedImmunization": {
+        "type": "IMMUNIZATION_ENDED",
+        "date": null
+      }
+    },
+    {
+      "diseases": [
+        {
+          "code": "408",
+          "displayName": "XAJVJ-90"
+        }
+      ],
+      "immunizationDate": "2022-11-13",
+      "preparation": "LOREMIPSU",
+      "doseQuantity": "lorem ips",
+      "sequenceNumber": 3,
+      "nextImmunizationFrom": "Lorem ipsum dolor sit ame",
+      "performerName": "Peeter Pärn",
+      "doctorName": "Peeter Pärn",
+      "organizationName": "Lorem ipsum dolor sit",
+      "repeatedImmunization": {
+        "type": "IMMUNIZATION_ENDED",
+        "date": null
+      }
+    }
+  ],
+  "immunization-recommendations": [
+    {
+      "diseases": [
+        {
+          "code": "740",
+          "displayName": "lorem ips"
+        },
+        {
+          "code": "924",
+          "displayName": "lorem ip"
+        }
+      ],
+      "nextImmunizationDate": null,
+      "reasonCode": "TETANUS_DIPHTHERIA_10_YEAR_REMINDER",
+      "diagnoses": null
+    },
+    {
+      "diseases": [
+        {
+          "code": "408",
+          "displayName": "XAJVJ-90"
+        }
+      ],
+      "nextImmunizationDate": null,
+      "reasonCode": "TETANUS_DIPHTHERIA_10_YEAR_REMINDER",
+      "diagnoses": [
+        {
+          "code": "D45",
+          "name": "Lorem ip",
+          "diagnoses": [
+            {
+              "code": "L29.6",
+              "name": "Lorem ipsum dolor sit amet consectetur",
+              "diagnoses": null
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
