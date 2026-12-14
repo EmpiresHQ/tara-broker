@@ -1,4 +1,6 @@
+{{define "section"}}services{{end}}
 {{define "content"}}
+<section class="panel">
 <h1>Connect {{.Data.Title}} <code>{{.Data.Name}}</code></h1>
 {{if .Data.Progress}}<p class="state">Login in progress</p>
 <div class="progress" data-status-url="{{.Data.StatusURL}}">
@@ -15,6 +17,7 @@
 <input type="hidden" name="method" value="smartid-qr">
 <p><button type="submit">Smart-ID (QR code)</button></p>
 </form>
+<h2 class="divider">Or use Mobile-ID</h2>
 <form method="post" action="/services/{{.Data.Name}}/login">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <input type="hidden" name="method" value="mobile-id">
@@ -22,4 +25,5 @@
 <p><label>Identity code <input type="text" name="id_code" autocomplete="off" required></label></p>
 <p><button type="submit">Mobile-ID</button></p>
 </form>
-{{end}}{{end}}
+{{end}}</section>
+{{end}}
