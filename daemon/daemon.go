@@ -225,22 +225,17 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 		DashboardURL: "http://" + dashLn.Addr().String() + "/",
 	})
 
-	// housekeeping is the background pass of E7-T3. In this task it has nothing
-	// to do but wait for the daemon to stop, and it never reports. It starts
-	// after ready, which is the order the daemon is documented in.
-	stopHousekeeping := make(chan struct{})
-	housekeepingDone := make(chan struct{})
-	var housekeepingFatal <-chan error // nil: a receive on it never happens
-	go func() {
-		defer close(housekeepingDone)
-		<-stopHousekeeping
-	}()
+	// housekeeping is the daemon's background pass: it trims the audit and
+	// checks the store's health. It starts after ready, which is the order the
+	// daemon is documented in, and it reports a store that is gone for good,
+	// which stops the daemon with that error.
+	hk := startHousekeeping(st, d.clock)
 
 	var runErr error
 	select {
 	case <-ctx.Done():
 	case runErr = <-fatal:
-	case runErr = <-housekeepingFatal:
+	case runErr = <-hk.fatal():
 	}
 
 	// The core stops admitting operations first and waits for the ones that run,
@@ -275,8 +270,7 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	_ = dashSrv.Close()
 	gate.close()
 
-	close(stopHousekeeping)
-	<-housekeepingDone
+	hk.stop()
 
 	// The store is closed last, and its own error does not change the answer: the
 	// result was decided by the signal that started the shutdown, and replacing
