@@ -25,8 +25,8 @@ func ValidateService(def Service, allowInsecureHTTP bool) error {
 			return Errf(CodeBadRequest, "duplicate endpoint name %q", ep.Name)
 		}
 		names[ep.Name] = true
-		if ep.Method != "GET" && ep.Method != "PUT" {
-			return Errf(CodeBadRequest, "endpoint %q: method must be GET or PUT", ep.Name)
+		if ep.Method != "GET" && ep.Method != "PUT" && ep.Method != "POST" {
+			return Errf(CodeBadRequest, "endpoint %q: method must be GET, PUT or POST", ep.Name)
 		}
 		if !strings.HasPrefix(ep.Path, "/") {
 			return Errf(CodeBadRequest, "endpoint %q: path must start with /", ep.Name)
