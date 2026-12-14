@@ -1,0 +1,733 @@
+package router
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/EmpiresHQ/tara-broker/service"
+	"github.com/EmpiresHQ/tara-broker/store"
+	"github.com/EmpiresHQ/tara-broker/tara"
+	"github.com/EmpiresHQ/tara-broker/tara/taratest"
+	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+)
+
+// The identities the tools tests use: the principal P the fake service is
+// logged in as, and its children A and B. The tests name them "P", "A" and
+// "B", as the plan does.
+const (
+	metaPrincipal = "P"
+	metaChildA    = "A"
+	metaChildB    = "B"
+)
+
+// metaActors are the identities the fake service knows, in the portal's order,
+// which is the order list_services must keep.
+var metaActors = []tara.KnownActor{
+	{Actor: tara.Actor{ID: metaPrincipal, Name: "Mari", Kind: "person", Relation: "SELF"}, Switchable: tara.SwitchYes},
+	{Actor: tara.Actor{ID: metaChildA, Name: "Jaan", Kind: "person", Relation: "CHILD1"}, Switchable: tara.SwitchYes},
+	{Actor: tara.Actor{ID: metaChildB, Name: "Kadi", Kind: "person", Relation: "CHILD2"}, Switchable: tara.SwitchYes},
+}
+
+// metaFixture is a router over a store and a fake broker with one connected
+// service, plus an MCP client connected to the router's own handler. The token
+// string never appears in a failure message: it is a secret.
+type metaFixture struct {
+	t     *testing.T
+	r     *Router
+	s     *store.Store
+	sess  *mcp.ClientSession
+	token string
+}
+
+// newMetaFixture builds the standard fixture: one connected service called
+// health, whose provider is testProvider. The token's label is "laptop" and it
+// carries the given grants.
+func newMetaFixture(t *testing.T, grants []store.Grant) *metaFixture {
+	t.Helper()
+	return newMetaFixtureWith(t, newMetaBroker(), []service.Provider{testProvider{}}, grants)
+}
+
+// newMetaBroker is the fake broker of the standard fixture: one connected
+// service, logged in as the principal P, knowing the principal and its two
+// children.
+func newMetaBroker() *taratest.FakeBroker {
+	return taratest.NewFakeBroker(taratest.FakeService{
+		Name:      testProviderName,
+		Title:     "Terviseportaal",
+		State:     tara.StateConnected,
+		Principal: &tara.Actor{ID: metaPrincipal, Name: "Mari", Kind: "person", Relation: "SELF"},
+		Actors:    metaActors,
+	})
+}
+
+// newMetaFixtureWith builds a fixture over the given broker and providers, for
+// the tests that need another shape of either.
+func newMetaFixtureWith(t *testing.T, broker tara.Broker, providers []service.Provider, grants []store.Grant) *metaFixture {
+	t.Helper()
+	s := openTestStore(t)
+
+	srv := httptest.NewUnstartedServer(nil)
+	host := srv.Listener.Addr().String()
+	r, err := New(Options{
+		Broker:   broker,
+		Store:    s,
+		Services: providers,
+		Clock:    fakeportal.NewFakeClock(tokenTestNow),
+		Hosts:    []string{host},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	srv.Config.Handler = r.Handler()
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	token, _ := storeToken(t, s, "laptop", grants)
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "router-tools-test", Version: "1"}, nil)
+	sess, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{
+		Endpoint:   srv.URL + "/mcp",
+		HTTPClient: &http.Client{Transport: bearerTransport{token: token, base: http.DefaultTransport}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { _ = sess.Close() })
+
+	return &metaFixture{t: t, r: r, s: s, sess: sess, token: token}
+}
+
+// metaGrants are grants for the given identities, all under the principal P.
+func metaGrants(actors ...string) []store.Grant {
+	grants := make([]store.Grant, 0, len(actors))
+	for _, id := range actors {
+		grants = append(grants, store.Grant{Service: testProviderName, PrincipalID: metaPrincipal, ActorID: id})
+	}
+	return grants
+}
+
+// call calls one tool through the MCP client. A call the protocol itself
+// refuses fails the test: these tests are about the answers of this package.
+func (f *metaFixture) call(name string, args any) *mcp.CallToolResult {
+	f.t.Helper()
+	res, err := f.sess.CallTool(context.Background(), &mcp.CallToolParams{Name: name, Arguments: args})
+	if err != nil {
+		f.t.Fatalf("CallTool(%s): %v", name, err)
+	}
+	if res == nil {
+		f.t.Fatalf("CallTool(%s) returned no result", name)
+	}
+	return res
+}
+
+// auditRows returns every audit row, newest first.
+func (f *metaFixture) auditRows() []store.AuditRow {
+	f.t.Helper()
+	rows, err := f.s.AuditList(0, 50)
+	if err != nil {
+		f.t.Fatalf("AuditList: %v", err)
+	}
+	return rows
+}
+
+// resultText is the one text content of a tool result: every answer of this
+// package carries exactly one.
+func resultText(t *testing.T, res *mcp.CallToolResult) string {
+	t.Helper()
+	if len(res.Content) != 1 {
+		t.Fatalf("the answer has %d content items, want exactly 1", len(res.Content))
+	}
+	text, ok := res.Content[0].(*mcp.TextContent)
+	if !ok {
+		t.Fatalf("the answer's content is %T, want *mcp.TextContent", res.Content[0])
+	}
+	return text.Text
+}
+
+// callRequest builds the request the MCP server hands a tool handler.
+func callRequest(name, args string) *mcp.CallToolRequest {
+	return &mcp.CallToolRequest{
+		Params: &mcp.CallToolParamsRaw{Name: name, Arguments: json.RawMessage(args)},
+	}
+}
+
+// toolHandler is the handler this package registered for a tool. A test that
+// has to reach a handler without a transport - which is how a store can fail
+// between authentication and the call - uses it.
+func toolHandler(t *testing.T, r *Router, name string) mcp.ToolHandler {
+	t.Helper()
+	switch name {
+	case toolListServices:
+		return r.handleListServices
+	case toolDescribeService:
+		return r.handleDescribe
+	case toolCall:
+		return r.handleCall
+	}
+	t.Fatalf("no handler for tool %q", name)
+	return nil
+}
+
+// TestListServicesFiltersByGrant: a token granted one child sees the service
+// and that child alone, with the fields of contracts section 11 and no others.
+func TestListServicesFiltersByGrant(t *testing.T) {
+	f := newMetaFixture(t, metaGrants(metaChildA))
+
+	res := f.call(toolListServices, nil)
+	if res.IsError {
+		t.Fatalf("list_services answered an error: %s", resultText(t, res))
+	}
+	want := `{"services":[{"name":"health","title":"Terviseportaal","state":"connected",` +
+		`"actors":[{"id":"A","name":"Jaan","relation":"CHILD1"}]}]}`
+	if got := resultText(t, res); got != want {
+		t.Errorf("list_services = %s, want %s", got, want)
+	}
+}
+
+// TestListServicesHidesUngranted: a grant made under another principal is no
+// grant at all here: the token sees no service.
+func TestListServicesHidesUngranted(t *testing.T) {
+	f := newMetaFixture(t, []store.Grant{
+		{Service: testProviderName, PrincipalID: "another-principal", ActorID: metaChildA},
+	})
+
+	res := f.call(toolListServices, nil)
+	if res.IsError {
+		t.Fatalf("list_services answered an error: %s", resultText(t, res))
+	}
+	if got, want := resultText(t, res), `{"services":[]}`; got != want {
+		t.Errorf("list_services = %s, want %s", got, want)
+	}
+}
+
+// TestListServicesWritesAudit: the call leaves one finished row of kind call
+// with the token's label, the tool's name and outcome ok - and nothing else.
+func TestListServicesWritesAudit(t *testing.T) {
+	f := newMetaFixture(t, metaGrants(metaPrincipal))
+
+	f.call(toolListServices, nil)
+
+	rows := f.auditRows()
+	if len(rows) != 1 {
+		t.Fatalf("the audit table has %d rows, want 1", len(rows))
+	}
+	row := rows[0]
+	if row.Kind != "call" {
+		t.Errorf("kind = %q, want %q", row.Kind, "call")
+	}
+	if row.Agent != "laptop" {
+		t.Errorf("agent = %q, want the token's label %q", row.Agent, "laptop")
+	}
+	if row.Service != "" {
+		t.Errorf("service = %q, want the empty service of a meta-tool", row.Service)
+	}
+	if row.Tool != toolListServices {
+		t.Errorf("tool = %q, want %q", row.Tool, toolListServices)
+	}
+	if row.RequestedActor != "" || row.VerifiedActor != "" {
+		t.Errorf("actors = {%q, %q}, want both empty: no identity was asked for",
+			row.RequestedActor, row.VerifiedActor)
+	}
+	if row.Outcome != "ok" {
+		t.Errorf("outcome = %q, want %q", row.Outcome, "ok")
+	}
+	if row.At != tokenTestNow.Unix() {
+		t.Errorf("at = %d, want the clock's %d", row.At, tokenTestNow.Unix())
+	}
+	if row.FinishedAt != tokenTestNow.Unix() {
+		t.Errorf("finished_at = %d, want the clock's %d", row.FinishedAt, tokenTestNow.Unix())
+	}
+}
+
+// TestDescribeService: the service is described by its provider, and each
+// tool's input schema is a JSON object in the answer, not a string.
+func TestDescribeService(t *testing.T) {
+	f := newMetaFixture(t, metaGrants(metaPrincipal))
+
+	res := f.call(toolDescribeService, map[string]any{"service": testProviderName})
+	if res.IsError {
+		t.Fatalf("describe_service answered an error: %s", resultText(t, res))
+	}
+	text := resultText(t, res)
+	if strings.Contains(text, `"input_schema":"`) {
+		t.Errorf("input_schema is embedded as a string in %s, want a JSON object", text)
+	}
+
+	var out struct {
+		Name  string `json:"name"`
+		Title string `json:"title"`
+		Tools []struct {
+			Name         string          `json:"name"`
+			Description  string          `json:"description"`
+			InputSchema  map[string]any  `json:"input_schema"`
+			OutputSchema json.RawMessage `json:"output_schema"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		t.Fatalf("the answer is not the described shape: %v", err)
+	}
+	if out.Name != testProviderName {
+		t.Errorf("name = %q, want %q", out.Name, testProviderName)
+	}
+	if out.Title != "Terviseportaal" {
+		t.Errorf("title = %q, want %q", out.Title, "Terviseportaal")
+	}
+	if len(out.Tools) != 2 {
+		t.Fatalf("the answer has %d tools, want the provider's 2", len(out.Tools))
+	}
+
+	echo := out.Tools[0]
+	if echo.Name != "echo" {
+		t.Errorf("first tool = %q, want %q", echo.Name, "echo")
+	}
+	if echo.Description != "returns the given text and the identity of the subject" {
+		t.Errorf("description = %q, want the provider's own text", echo.Description)
+	}
+	if got := echo.InputSchema["type"]; got != "object" {
+		t.Errorf("input_schema type = %v, want %q", got, "object")
+	}
+	props, ok := echo.InputSchema["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("input_schema properties = %v, want an object", echo.InputSchema["properties"])
+	}
+	if _, ok := props["text"]; !ok {
+		t.Errorf("input_schema properties = %v, want them to name the argument %q", props, "text")
+	}
+	if echo.OutputSchema != nil {
+		t.Errorf("output_schema = %s, want it omitted for a tool without one", echo.OutputSchema)
+	}
+	if strings.Contains(text, "output_schema") {
+		t.Errorf("the answer mentions output_schema although no tool has one: %s", text)
+	}
+
+	if big := out.Tools[1]; big.Name != "big" {
+		t.Errorf("second tool = %q, want %q", big.Name, "big")
+	}
+}
+
+// TestDescribeUnknownEqualsDenied: a service that does not exist and one the
+// token may not use are answered with the same words, so that the answer does
+// not disclose which names exist.
+func TestDescribeUnknownEqualsDenied(t *testing.T) {
+	granted := newMetaFixture(t, metaGrants(metaPrincipal))
+	unknown := granted.call(toolDescribeService, map[string]any{"service": "nosuchservice"})
+	if !unknown.IsError {
+		t.Fatalf("describe_service of an unknown service succeeded: %s", resultText(t, unknown))
+	}
+
+	ungranted := newMetaFixture(t, []store.Grant{
+		{Service: testProviderName, PrincipalID: "another-principal", ActorID: metaChildA},
+	})
+	denied := ungranted.call(toolDescribeService, map[string]any{"service": testProviderName})
+	if !denied.IsError {
+		t.Fatalf("describe_service of an ungranted service succeeded: %s", resultText(t, denied))
+	}
+
+	want := "denied: no access to this service"
+	if got := resultText(t, unknown); got != want {
+		t.Errorf("the answer for an unknown service = %q, want %q", got, want)
+	}
+	if got := resultText(t, denied); got != want {
+		t.Errorf("the answer for an ungranted service = %q, want %q", got, want)
+	}
+}
+
+// TestDescribeBadArguments: arguments our own code does not accept are a
+// bad_request, and every one of them leaves one denied row saying so.
+func TestDescribeBadArguments(t *testing.T) {
+	cases := []struct {
+		name string
+		args json.RawMessage
+	}{
+		{"a number for the service", json.RawMessage(`{"service":1}`)},
+		{"an unknown member", json.RawMessage(`{"zz":1}`)},
+		{"a member in the wrong case", json.RawMessage(`{"Service":"health"}`)},
+		{"a null member", json.RawMessage(`{"service":null}`)},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newMetaFixture(t, metaGrants(metaPrincipal))
+
+			res := f.call(toolDescribeService, c.args)
+			if !res.IsError {
+				t.Fatalf("describe_service accepted the arguments %s", c.args)
+			}
+			text := resultText(t, res)
+			if !strings.HasPrefix(text, "bad_request: ") {
+				t.Errorf("the answer = %q, want it to start with %q", text, "bad_request: ")
+			}
+
+			rows := f.auditRows()
+			if len(rows) != 1 {
+				t.Fatalf("the audit table has %d rows, want 1", len(rows))
+			}
+			if rows[0].Kind != "denied" {
+				t.Errorf("kind = %q, want %q", rows[0].Kind, "denied")
+			}
+			if rows[0].Outcome != "bad_request" {
+				t.Errorf("outcome = %q, want %q", rows[0].Outcome, "bad_request")
+			}
+			if rows[0].Tool != toolDescribeService {
+				t.Errorf("tool = %q, want %q", rows[0].Tool, toolDescribeService)
+			}
+		})
+	}
+}
+
+// TestStorageFailureRefusesAllTools: a store that cannot be used costs every
+// tool its work. No handler reaches the broker or the providers, and each
+// answers the storage failure.
+func TestStorageFailureRefusesAllTools(t *testing.T) {
+	f := newMetaFixture(t, metaGrants(metaPrincipal))
+	a, ok, err := f.r.resolve(f.token)
+	if err != nil || !ok {
+		t.Fatalf("resolve of the fixture's own token: ok = %v, err = %v", ok, err)
+	}
+	if err := f.s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	ctx := context.WithValue(context.Background(), agentKey{}, a)
+
+	cases := []struct{ tool, args string }{
+		{toolListServices, `{}`},
+		{toolDescribeService, `{"service":"health"}`},
+		{toolCall, `{"service":"health","tool":"echo","args":{"text":"hi"}}`},
+	}
+	for _, c := range cases {
+		t.Run(c.tool, func(t *testing.T) {
+			res, err := toolHandler(t, f.r, c.tool)(ctx, callRequest(c.tool, c.args))
+			if err != nil {
+				t.Fatalf("the handler returned the Go error %v, want a tool error", err)
+			}
+			if res == nil || !res.IsError {
+				t.Fatalf("the answer over a closed store is not a tool error")
+			}
+			if got, want := resultText(t, res), "storage_failed: storage unavailable"; got != want {
+				t.Errorf("the answer = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// TestHandlerNeverReturnsGoError: a handler answers its failures in the result,
+// never as a Go error, which the SDK would turn into a protocol error the
+// agent cannot read as one of our codes.
+func TestHandlerNeverReturnsGoError(t *testing.T) {
+	f := newMetaFixture(t, metaGrants(metaPrincipal))
+	a, ok, err := f.r.resolve(f.token)
+	if err != nil || !ok {
+		t.Fatalf("resolve of the fixture's own token: ok = %v, err = %v", ok, err)
+	}
+	noAgent := context.Background()
+	withAgent := context.WithValue(context.Background(), agentKey{}, a)
+
+	cases := []struct {
+		name string
+		tool string
+		ctx  context.Context
+		req  *mcp.CallToolRequest
+	}{
+		{"list_services without an agent", toolListServices, noAgent, callRequest(toolListServices, `{}`)},
+		{"list_services with a nil request", toolListServices, noAgent, nil},
+		{"describe_service with bad arguments", toolDescribeService, withAgent, callRequest(toolDescribeService, `{"zz":1}`)},
+		{"describe_service of an unknown service", toolDescribeService, withAgent, callRequest(toolDescribeService, `{"service":"nosuchservice"}`)},
+		{"call without an agent", toolCall, noAgent, callRequest(toolCall, `{"service":"health","tool":"echo"}`)},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			res, err := toolHandler(t, f.r, c.tool)(c.ctx, c.req)
+			if err != nil {
+				t.Fatalf("the handler returned the Go error %v, want a tool error", err)
+			}
+			if res == nil || !res.IsError {
+				t.Fatalf("the answer is not a tool error")
+			}
+		})
+	}
+
+	t.Run("every tool over a closed store", func(t *testing.T) {
+		if err := f.s.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		for _, tool := range []string{toolListServices, toolDescribeService, toolCall} {
+			res, err := toolHandler(t, f.r, tool)(withAgent, callRequest(tool, `{}`))
+			if err != nil {
+				t.Errorf("%s returned the Go error %v, want a tool error", tool, err)
+			}
+			if res == nil || !res.IsError {
+				t.Errorf("%s over a closed store is not a tool error", tool)
+			}
+		}
+	})
+}
+
+// switchingBroker is the fake broker with one trick: the first read of a
+// service's identities replaces its session first, which is what a login in
+// another window looks like between the two status reads of one list_services
+// call.
+type switchingBroker struct {
+	*taratest.FakeBroker
+	service string
+	next    tara.Status
+	actors  []tara.KnownActor
+	once    sync.Once
+}
+
+func (b *switchingBroker) Actors(service string) ([]tara.KnownActor, error) {
+	b.once.Do(func() {
+		b.FakeBroker.SetStatus(b.next)
+		b.FakeBroker.SetActors(b.service, b.actors)
+	})
+	return b.FakeBroker.Actors(service)
+}
+
+// TestListServicesDropsServiceWhenPrincipalChanges: the status and the
+// identities are two reads, and the session can be replaced between them. The
+// identities of the new principal - whose actor id overlaps the one the old
+// grant names - must not be reported under the grant of the principal that is
+// gone.
+func TestListServicesDropsServiceWhenPrincipalChanges(t *testing.T) {
+	broker := &switchingBroker{
+		FakeBroker: newMetaBroker(),
+		service:    testProviderName,
+		next: tara.Status{
+			Service:   testProviderName,
+			Title:     "Terviseportaal",
+			State:     tara.StateConnected,
+			Principal: &tara.Actor{ID: "another-principal", Name: "Someone else", Kind: "person", Relation: "SELF"},
+		},
+		actors: []tara.KnownActor{
+			{
+				Actor:      tara.Actor{ID: "another-principal", Name: "Someone else", Kind: "person", Relation: "SELF"},
+				Switchable: tara.SwitchYes,
+			},
+			{
+				// The very actor id the old grant names, with the child of the
+				// new principal behind it.
+				Actor:      tara.Actor{ID: metaChildA, Name: "Impostor", Kind: "person", Relation: "CHILD1"},
+				Switchable: tara.SwitchYes,
+			},
+		},
+	}
+	f := newMetaFixtureWith(t, broker, []service.Provider{testProvider{}}, metaGrants(metaChildA))
+
+	res := f.call(toolListServices, nil)
+	if res.IsError {
+		t.Fatalf("list_services answered an error: %s", resultText(t, res))
+	}
+	if got, want := resultText(t, res), `{"services":[]}`; got != want {
+		t.Errorf("list_services = %s, want %s: the service's principal changed between its two reads", got, want)
+	}
+}
+
+// TestListServicesBadArguments: list_services takes no arguments, so any member
+// of its argument object - and any argument that is not an object - is refused
+// and audited as a denial.
+func TestListServicesBadArguments(t *testing.T) {
+	cases := []struct {
+		name string
+		args json.RawMessage
+	}{
+		{"an unknown member", json.RawMessage(`{"zz":1}`)},
+		{"not an object", json.RawMessage(`[1]`)},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newMetaFixture(t, metaGrants(metaPrincipal))
+
+			res := f.call(toolListServices, c.args)
+			if !res.IsError {
+				t.Fatalf("list_services accepted the arguments %s", c.args)
+			}
+			text := resultText(t, res)
+			if !strings.HasPrefix(text, "bad_request: ") {
+				t.Errorf("the answer = %q, want it to start with %q", text, "bad_request: ")
+			}
+
+			rows := f.auditRows()
+			if len(rows) != 1 {
+				t.Fatalf("the audit table has %d rows, want 1", len(rows))
+			}
+			if rows[0].Kind != "denied" || rows[0].Outcome != "bad_request" {
+				t.Errorf("audit row = kind %q outcome %q, want kind %q outcome %q",
+					rows[0].Kind, rows[0].Outcome, "denied", "bad_request")
+			}
+			if rows[0].Tool != toolListServices {
+				t.Errorf("tool = %q, want %q", rows[0].Tool, toolListServices)
+			}
+		})
+	}
+}
+
+// TestDescribeServiceRequiresService: the service argument is required by the
+// schema and by us. A call without it is a bad_request, not the denial of a
+// service the agent never named.
+func TestDescribeServiceRequiresService(t *testing.T) {
+	f := newMetaFixture(t, metaGrants(metaPrincipal))
+
+	res := f.call(toolDescribeService, map[string]any{})
+	if !res.IsError {
+		t.Fatalf("describe_service without a service succeeded: %s", resultText(t, res))
+	}
+	if got, want := resultText(t, res), "bad_request: service is required"; got != want {
+		t.Errorf("the answer = %q, want %q", got, want)
+	}
+
+	rows := f.auditRows()
+	if len(rows) != 1 {
+		t.Fatalf("the audit table has %d rows, want 1", len(rows))
+	}
+	if rows[0].Kind != "denied" || rows[0].Outcome != "bad_request" {
+		t.Errorf("audit row = kind %q outcome %q, want kind %q outcome %q",
+			rows[0].Kind, rows[0].Outcome, "denied", "bad_request")
+	}
+	if rows[0].Tool != toolDescribeService {
+		t.Errorf("tool = %q, want %q", rows[0].Tool, toolDescribeService)
+	}
+}
+
+// bigProvider is testProvider whose only tool has a description longer than the
+// result limit: describing it cannot be answered in one call.
+type bigProvider struct{ testProvider }
+
+func (bigProvider) Tools() []service.Tool {
+	return []service.Tool{{
+		Name:        "big",
+		Description: strings.Repeat("d", tara.ResultLimit),
+		InputSchema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`),
+	}}
+}
+
+// brokenProvider is testProvider whose only tool carries a schema that is not
+// JSON: the one way a provider can make describe_service fail to encode its
+// answer.
+type brokenProvider struct{ testProvider }
+
+func (brokenProvider) Tools() []service.Tool {
+	return []service.Tool{{
+		Name:        "broken",
+		Description: "a tool whose schema is not JSON",
+		InputSchema: json.RawMessage(`{`),
+	}}
+}
+
+// requireUpstreamFailure checks that a handler answered an upstream failure
+// and recorded it as one, never as a successful call.
+func requireUpstreamFailure(t *testing.T, res *mcp.CallToolResult, rows []store.AuditRow, tool, want string) {
+	t.Helper()
+	if !res.IsError {
+		// The answer is not quoted: it may be the oversized result itself.
+		t.Fatal("the call succeeded, want an upstream failure")
+	}
+	if got := resultText(t, res); got != want {
+		t.Errorf("the answer = %q, want %q", got, want)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("the audit table has %d rows, want 1", len(rows))
+	}
+	if rows[0].Kind != "call" {
+		t.Errorf("kind = %q, want %q", rows[0].Kind, "call")
+	}
+	if rows[0].Tool != tool {
+		t.Errorf("tool = %q, want %q", rows[0].Tool, tool)
+	}
+	if rows[0].Outcome != "upstream_failure" {
+		t.Errorf("outcome = %q, want %q: a result that could not be handed out is not ok",
+			rows[0].Outcome, "upstream_failure")
+	}
+}
+
+// TestListServicesResultTooLarge: an answer above the result limit is not sent
+// and not recorded as ok.
+func TestListServicesResultTooLarge(t *testing.T) {
+	broker := taratest.NewFakeBroker(taratest.FakeService{
+		Name:      testProviderName,
+		Title:     "Terviseportaal",
+		State:     tara.StateConnected,
+		Principal: &tara.Actor{ID: metaPrincipal, Name: "Mari", Kind: "person", Relation: "SELF"},
+		Actors: []tara.KnownActor{{
+			Actor:      tara.Actor{ID: metaChildA, Name: strings.Repeat("n", tara.ResultLimit), Kind: "person", Relation: "CHILD1"},
+			Switchable: tara.SwitchYes,
+		}},
+	})
+	f := newMetaFixtureWith(t, broker, []service.Provider{testProvider{}}, metaGrants(metaChildA))
+
+	requireUpstreamFailure(t, f.call(toolListServices, nil), f.auditRows(),
+		toolListServices, "upstream_failure: result too large")
+}
+
+// TestDescribeServiceResultTooLarge: the same limit holds for the description
+// of a service.
+func TestDescribeServiceResultTooLarge(t *testing.T) {
+	f := newMetaFixtureWith(t, newMetaBroker(), []service.Provider{bigProvider{}}, metaGrants(metaPrincipal))
+
+	requireUpstreamFailure(t, f.call(toolDescribeService, map[string]any{"service": testProviderName}),
+		f.auditRows(), toolDescribeService, "upstream_failure: result too large")
+}
+
+// TestDescribeServiceUnencodableResult: an answer that cannot be marshalled is
+// an upstream failure, and the audit says so instead of ok.
+func TestDescribeServiceUnencodableResult(t *testing.T) {
+	f := newMetaFixtureWith(t, newMetaBroker(), []service.Provider{brokenProvider{}}, metaGrants(metaPrincipal))
+
+	requireUpstreamFailure(t, f.call(toolDescribeService, map[string]any{"service": testProviderName}),
+		f.auditRows(), toolDescribeService, "upstream_failure: result could not be encoded")
+}
+
+// TestOkResultNeverReturnsGoError: okResult hands its own failures back inside
+// the result as upstream failures, and never as a Go error that a handler would
+// return to the SDK as a protocol error.
+func TestOkResultNeverReturnsGoError(t *testing.T) {
+	cases := []struct {
+		name string
+		v    any
+		want string
+	}{
+		{
+			name: "a value that cannot be marshalled",
+			v: struct {
+				S json.RawMessage `json:"s"`
+			}{S: json.RawMessage(`{`)},
+			want: "upstream_failure: result could not be encoded",
+		},
+		{
+			name: "a value above the result limit",
+			v:    strings.Repeat("x", tara.ResultLimit),
+			want: "upstream_failure: result too large",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			res, err := okResult(c.v)
+			if err != nil {
+				t.Fatalf("okResult returned the Go error %v, want a nil error and a tool error", err)
+			}
+			if res == nil || !res.IsError {
+				t.Fatal("okResult answered no tool error")
+			}
+			if got := resultText(t, res); got != c.want {
+				t.Errorf("the answer = %q, want %q", got, c.want)
+			}
+		})
+	}
+
+	t.Run("a value that fits", func(t *testing.T) {
+		res, err := okResult(map[string]string{"text": "hi"})
+		if err != nil {
+			t.Fatalf("okResult returned the Go error %v, want a nil error", err)
+		}
+		if res == nil || res.IsError {
+			t.Fatal("okResult refused a value that fits")
+		}
+		if got, want := resultText(t, res), `{"text":"hi"}`; got != want {
+			t.Errorf("the answer = %q, want %q", got, want)
+		}
+	})
+}

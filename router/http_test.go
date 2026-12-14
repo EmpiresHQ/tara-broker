@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 
@@ -355,8 +357,8 @@ func (t bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 // TestInitializeWithToken: the SDK's own client, given a valid token, connects
-// to the endpoint and finds the server of this task: no tools are registered
-// yet, and it lists none.
+// to the endpoint and finds the server of this package: exactly the three
+// meta-tools of contracts section 11, and none of the services' own tools.
 func TestInitializeWithToken(t *testing.T) {
 	_, s, srv, _ := newHTTPFixture(t)
 	token, _ := storeToken(t, s, "laptop", principalGrants())
@@ -378,8 +380,14 @@ func TestInitializeWithToken(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(res.Tools) != 0 {
-		t.Errorf("ListTools returned %d tools, want none in this task", len(res.Tools))
+	names := make([]string, 0, len(res.Tools))
+	for _, tool := range res.Tools {
+		names = append(names, tool.Name)
+	}
+	sort.Strings(names)
+	want := []string{"call", "describe_service", "list_services"}
+	if !slices.Equal(names, want) {
+		t.Errorf("ListTools returned %v, want exactly %v", names, want)
 	}
 }
 
