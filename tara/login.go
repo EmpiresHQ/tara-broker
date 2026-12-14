@@ -1,0 +1,493 @@
+package tara
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// The messages a failed login attempt shows. The dashboard draws them, and none
+// of them holds text from TARA (contracts sections 3 and 8).
+const (
+	loginMsgUnreachable   = "could not reach the login page"
+	loginMsgLeftHosts     = "the login chain left the allowed hosts"
+	loginMsgNotUnderstood = "the login page was not understood"
+	loginMsgRejected      = "the login was rejected"
+	loginMsgSessionGone   = "the TARA session expired"
+	loginMsgTimedOut      = "the login timed out"
+	loginMsgNotCompleted  = "the login could not be completed"
+	loginMsgNotSaved      = "could not save the session"
+)
+
+// The states a login view reports while this task owns the attempt; "done" is
+// reached only by the completion that E3-T18 adds.
+const (
+	loginStatePending   = "pending"
+	loginStateVerifying = "verifying"
+	loginStateFailed    = "failed"
+)
+
+// The answers TARA's QR poll reports.
+const (
+	loginStatusPending   = "PENDING"
+	loginStatusCompleted = "COMPLETED"
+)
+
+// loginAccept is the Accept header TARA's AJAX endpoints require: a bare
+// request without it gets the HTML page instead of an answer.
+const loginAccept = "application/json, text/plain, */*"
+
+// errLoginStopped is what do returns when it refused to send a request and has
+// already recorded why. The caller has nothing left to do but stop.
+var errLoginStopped = errors.New("login stopped")
+
+// loginRun is one attempt's own work: its own cookie jar and HTTP client, so
+// that nothing it does can touch the service's live session.
+type loginRun struct {
+	c        *Core
+	s        *svc
+	a        *loginAttempt
+	jar      *Jar
+	httpc    *http.Client
+	deadline time.Time
+}
+
+// BeginLogin starts a login attempt on the service and returns its id. The
+// attempt walks the service's login chain to TARA on its own goroutine, with
+// its own cookie jar, and polls until TARA reports COMPLETED (E3-T18) or it
+// fails. The service is StateLoggingIn from the moment this returns.
+func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
+	s, ok := c.svcs[service]
+	if !ok || s == nil {
+		return "", Errf(CodeBadRequest, "unknown service")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.closing {
+		return "", Errf(CodeNotConnected, "shutting down")
+	}
+	if s.state != StateNotConnected && s.state != StateLoggingIn {
+		return "", Errf(CodeBadRequest, "service is not waiting for a login")
+	}
+	switch opt.Method {
+	case LoginSmartIDQR:
+		// The QR exchange is the only one this task builds.
+	case LoginMobileID:
+		return "", Errf(CodeBadRequest, "mobile-id is not available yet")
+	default:
+		return "", Errf(CodeBadRequest, "unknown login method")
+	}
+
+	id, err := newLoginID()
+	if err != nil {
+		return "", Errf(CodeUpstream, "could not start a login")
+	}
+	if s.login != nil {
+		s.login.cancel()
+	}
+
+	ctx, cancel := context.WithCancel(c.workCtx)
+	a := &loginAttempt{
+		id:     id,
+		gen:    s.gen,
+		cancel: cancel,
+		view:   LoginView{AttemptID: id, Method: opt.Method, State: loginStatePending},
+	}
+	s.login = a
+	s.state = StateLoggingIn
+
+	jar := NewJar(c.clock.Now, c.opts.AllowInsecureHTTP)
+	l := &loginRun{
+		c:   c,
+		s:   s,
+		a:   a,
+		jar: jar,
+		httpc: &http.Client{
+			Transport:     c.opts.Transport,
+			Jar:           jar,
+			Timeout:       RequestTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		// The whole attempt, from this moment to publication, must finish
+		// before the deadline.
+		deadline: c.clock.Now().Add(LoginTimeout),
+	}
+	c.wg.Add(1)
+	go l.run(ctx, opt)
+	return id, nil
+}
+
+// Login returns what the dashboard draws for the service's current attempt: a
+// copy of what the attempt's goroutine last published, or the zero view when
+// there is no attempt.
+func (c *Core) Login(service string) LoginView {
+	s, ok := c.svcs[service]
+	if !ok || s == nil {
+		return LoginView{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.login == nil {
+		return LoginView{}
+	}
+	return s.login.view
+}
+
+// CancelLogin gives up on the current attempt and puts the service back to not
+// connected. In any other state it does nothing: there is nothing to give up.
+func (c *Core) CancelLogin(service string) {
+	s, ok := c.svcs[service]
+	if !ok || s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != StateLoggingIn || s.login == nil {
+		return
+	}
+	s.login.cancel()
+	s.login = nil
+	s.state = StateNotConnected
+}
+
+// loginUpdate runs fn under the state mutex, and only while the attempt is
+// still the service's own: a replaced or cancelled attempt, a service that was
+// disabled, and a daemon that is shutting down all change nothing.
+func (c *Core) loginUpdate(s *svc, a *loginAttempt, fn func()) bool {
+	if s == nil || a == nil || fn == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing || s.state != StateLoggingIn || s.login != a || s.gen != a.gen {
+		return false
+	}
+	fn()
+	return true
+}
+
+// loginFail marks the attempt failed with one of the fixed messages and puts
+// the service back to not connected. It does not lock the state mutex itself.
+func (c *Core) loginFail(s *svc, a *loginAttempt, msg string) {
+	c.loginUpdate(s, a, func() {
+		a.view.State = loginStateFailed
+		a.view.Error = msg
+		s.state = StateNotConnected
+	})
+}
+
+// newLoginID returns the id of one attempt: 16 random bytes as hex.
+func newLoginID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// run walks one attempt from the service's login start to the QR poll loop. opt
+// carries the fields the Mobile-ID exchange needs; BeginLogin refuses that
+// method before an attempt is made, so every attempt here is the QR one.
+func (l *loginRun) run(ctx context.Context, opt LoginOptions) {
+	defer l.c.wg.Done()
+	// A plugin that panics ends its attempt and not the daemon: the worker and
+	// everything else must survive a fault of one plugin.
+	defer func() {
+		if r := recover(); r != nil {
+			l.fail(loginMsgUnreachable)
+		}
+	}()
+
+	final, ans, ok := l.follow(ctx, l.s.def.LoginStart())
+	if !ok {
+		return
+	}
+	csrf, ok := l.loginPage(final, ans)
+	if !ok {
+		return
+	}
+	if !l.initQR(ctx, csrf) {
+		return
+	}
+	l.poll(ctx, csrf)
+}
+
+// fail records the attempt's failure and goes no further.
+func (l *loginRun) fail(msg string) {
+	l.c.loginFail(l.s, l.a, msg)
+}
+
+// loginAnswer is the part of one answer of the login that the login needs.
+type loginAnswer struct {
+	status int
+	header http.Header
+	body   []byte
+}
+
+// do sends one request of the login, and it is the only way a request of the
+// login is ever sent: a URL outside the allowed hosts and a spent deadline are
+// refused here, before anything leaves the process.
+func (l *loginRun) do(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		l.fail(loginMsgUnreachable)
+		return nil, errLoginStopped
+	}
+	if !l.allowedHop(req.URL) {
+		l.fail(loginMsgLeftHosts)
+		return nil, errLoginStopped
+	}
+	if !l.c.clock.Now().Before(l.deadline) {
+		l.fail(loginMsgTimedOut)
+		return nil, errLoginStopped
+	}
+	req.Header.Set("User-Agent", DefaultUserAgent)
+	return l.httpc.Do(req)
+}
+
+// send performs one request of the login and reads its answer. A request do
+// refused to send has already recorded the attempt's failure.
+func (l *loginRun) send(req *http.Request) (*loginAnswer, bool) {
+	resp, err := l.do(req)
+	if err != nil {
+		if !errors.Is(err, errLoginStopped) {
+			l.fail(loginMsgUnreachable)
+		}
+		return nil, false
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		l.fail(loginMsgUnreachable)
+		return nil, false
+	}
+	return &loginAnswer{status: resp.StatusCode, header: resp.Header, body: body}, true
+}
+
+// allowedHop reports whether the login may request u: https (http in a test
+// core) on a host of the service, a host the service names for its login, the
+// TARA host or the GovSSO host.
+func (l *loginRun) allowedHop(u *url.URL) bool {
+	if u == nil || u.Hostname() == "" {
+		return false
+	}
+	if u.Scheme != "https" && !(l.c.opts.AllowInsecureHTTP && u.Scheme == "http") {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	for _, allowed := range l.allowedHosts() {
+		if host == strings.ToLower(allowed) {
+			return true
+		}
+	}
+	return false
+}
+
+// allowedHosts returns the host names the login chain may pass through.
+func (l *loginRun) allowedHosts() []string {
+	hosts := append([]string(nil), l.s.def.LoginHosts()...)
+	return append(hosts, hostOf(l.s.def.Origin()), hostOf(l.c.opts.TARABase), l.c.opts.GovSSOHost)
+}
+
+// hostOf returns the host name of an absolute URL, or "" when it has none.
+func hostOf(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
+}
+
+// originOf returns the scheme and host of an absolute URL, or "" when it has
+// none.
+func originOf(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+// taraBase is the TARA base URL the login builds its endpoints on.
+func (l *loginRun) taraBase() string {
+	return strings.TrimSuffix(l.c.opts.TARABase, "/")
+}
+
+// follow walks the redirect chain from start to the page it ends on. It stops at
+// the first answer that is not a redirect and hands back where it ended and what
+// the portal said there: which page that has to be is the caller's business, so
+// that the completion (E3-T18) can follow the same chain back to the service.
+func (l *loginRun) follow(ctx context.Context, start string) (*url.URL, *loginAnswer, bool) {
+	current, err := url.Parse(start)
+	if err != nil || current.Host == "" {
+		l.fail(loginMsgUnreachable)
+		return nil, nil, false
+	}
+	for hops := 0; hops < MaxLoginHops; hops++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, current.String(), nil)
+		if err != nil {
+			l.fail(loginMsgUnreachable)
+			return nil, nil, false
+		}
+		ans, ok := l.send(req)
+		if !ok {
+			return nil, nil, false
+		}
+		if ans.status < 300 || ans.status >= 400 {
+			return current, ans, true
+		}
+		location := ans.header.Get("Location")
+		if location == "" {
+			l.fail(loginMsgUnreachable)
+			return nil, nil, false
+		}
+		next, err := current.Parse(location)
+		if err != nil {
+			l.fail(loginMsgUnreachable)
+			return nil, nil, false
+		}
+		current = next
+	}
+	l.fail(loginMsgUnreachable)
+	return nil, nil, false
+}
+
+// loginPage checks that the chain ended on TARA's login page and reads the CSRF
+// token the page renders.
+func (l *loginRun) loginPage(at *url.URL, ans *loginAnswer) (string, bool) {
+	if !strings.EqualFold(at.Hostname(), hostOf(l.c.opts.TARABase)) || ans.status != http.StatusOK {
+		l.fail(loginMsgUnreachable)
+		return "", false
+	}
+	csrf := extractCSRF(ans.body)
+	if csrf == "" {
+		l.fail(loginMsgNotUnderstood)
+		return "", false
+	}
+	return csrf, true
+}
+
+// initQR starts the QR exchange on TARA's login page.
+func (l *loginRun) initQR(ctx context.Context, csrf string) bool {
+	base := l.taraBase()
+	form := url.Values{"_csrf": {csrf}, "remember": {"on"}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		base+"/auth/sid/qr-code/init", strings.NewReader(form.Encode()))
+	if err != nil {
+		l.fail(loginMsgNotUnderstood)
+		return false
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", loginAccept)
+	req.Header.Set("X-Requested-With", "XMLHttpRequest")
+	req.Header.Set("Origin", originOf(base))
+	req.Header.Set("Referer", base+"/auth/init")
+	ans, ok := l.send(req)
+	if !ok {
+		return false
+	}
+	if ans.status >= 400 {
+		l.fail(loginMsgNotUnderstood)
+		return false
+	}
+	return true
+}
+
+// poll asks TARA what became of the QR code until the attempt ends. Every poll
+// is a GET, never a POST: TARA treats a POST as a duplicate request and ends
+// the whole login session.
+func (l *loginRun) poll(ctx context.Context, csrf string) {
+	base := l.taraBase()
+	referer := base + "/auth/sid/qr-code/init"
+	sessionToken := ""
+
+	for {
+		// There is no separate deadline timer: two timers that are ready at once
+		// would make the outcome random. The deadline is compared after waking.
+		select {
+		case <-ctx.Done():
+			return // the attempt was cancelled or replaced
+		case <-l.c.clock.After(LoginPoll):
+		}
+		if !l.c.clock.Now().Before(l.deadline) {
+			l.fail(loginMsgTimedOut)
+			return
+		}
+
+		target := base + "/auth/sid/qr-code/poll"
+		if sessionToken != "" {
+			target += "?sessionToken=" + url.QueryEscape(sessionToken)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+		if err != nil {
+			l.fail(loginMsgNotUnderstood)
+			return
+		}
+		req.Header.Set("Accept", loginAccept)
+		req.Header.Set("X-Requested-With", "XMLHttpRequest")
+		req.Header.Set("Referer", referer)
+		ans, ok := l.send(req)
+		if !ok {
+			return
+		}
+		// The answer may have taken long enough for the deadline to pass while it
+		// was on its way; such an answer is not ours to believe.
+		if !l.c.clock.Now().Before(l.deadline) {
+			l.fail(loginMsgTimedOut)
+			return
+		}
+		if strings.HasPrefix(strings.TrimSpace(string(ans.body)), "<") {
+			l.fail(loginMsgSessionGone)
+			return
+		}
+
+		// The message TARA sends with an error is ours to ignore: it may hold
+		// anything, and none of it may reach the view.
+		var body struct {
+			Status     string `json:"status"`
+			DeviceLink string `json:"deviceLink"`
+			Error      string `json:"error"`
+		}
+		if err := json.Unmarshal(ans.body, &body); err != nil {
+			l.fail(loginMsgNotUnderstood)
+			return
+		}
+		if body.DeviceLink != "" {
+			if token := linkParam(body.DeviceLink, "sessionToken"); token != "" {
+				sessionToken = token
+			}
+			link := body.DeviceLink
+			l.c.loginUpdate(l.s, l.a, func() { l.a.view.DeviceLink = link })
+		}
+		if body.Error != "" {
+			l.fail(loginMsgRejected)
+			return
+		}
+		switch body.Status {
+		case loginStatusPending, "":
+			// The human has not confirmed yet.
+		case loginStatusCompleted:
+			l.c.loginUpdate(l.s, l.a, func() { l.a.view.State = loginStateVerifying })
+			l.finishLogin(ctx, csrf)
+			return
+		default:
+			l.fail(loginMsgNotUnderstood)
+			return
+		}
+	}
+}
+
+// finishLogin completes the login once TARA reports COMPLETED. E3-T18 accepts
+// the login on TARA's side and publishes the session; until then the attempt
+// fails with the fixed message for a completion we cannot finish.
+func (l *loginRun) finishLogin(ctx context.Context, csrf string) {
+	l.fail(loginMsgNotCompleted)
+}
