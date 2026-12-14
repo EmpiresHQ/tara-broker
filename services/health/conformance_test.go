@@ -142,6 +142,29 @@ func conformanceCases() []taratest.ToolCase {
 			},
 		},
 		{
+			Name: "certificates",
+			Tool: "certificates",
+			Responses: map[string]string{
+				"quicklinks": `{"result":[{"type":"ACTIVE_DRIVER_HEALTH_CERTIFICATE",` +
+					`"healthCertificate":{"id":{"root":"1.2.3","extension":"4"},` +
+					`"type":"DRIVER"},"workAbility":null,"workIncapacity":null,` +
+					`"healthHistory":null,"europeanHealthInsuranceCard":null,` +
+					`"voluntaryInsurance":null,"advancedHealthcareDirective":null}],` +
+					`"sourceType":"GROWNUP_FOR_SELF"}`,
+			},
+		},
+		{
+			Name: "certificate",
+			Tool: "certificates",
+			Args: `{"id":"` + certificateID + `"}`,
+			Responses: map[string]string{
+				"health-certificate": `{"result":{"certificate":{"id":` +
+					`{"root":"1.2.3","extension":"4"},"status":"COMPLETED",` +
+					`"person":{"personalCode":"Dropped","name":"Person"},` +
+					`"summary":["Kept"]},"decisions":[]}}`,
+			},
+		},
+		{
 			Name: "profile",
 			Tool: "profile",
 			Responses: map[string]string{

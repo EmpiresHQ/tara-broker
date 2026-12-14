@@ -52,6 +52,7 @@ func (s *Service) Tools() []service.Tool {
 		dentalTool(),
 		workTool(),
 		profileTool(),
+		certificatesTool(),
 	}
 }
 
