@@ -570,6 +570,20 @@ type Info struct {
 func Run(ctx context.Context, cfg Config, ready func(Info)) error
 ```
 
+The dashboard takes these options:
+
+```go
+// package dashboard
+type Options struct {
+	Broker tara.Broker
+	Store  *store.Store
+	Clock  tara.Clock
+	Hosts  []string // Host header values the dashboard answers to
+	MCPURL string   // the address agents connect to, as daemon.Info reports it; "" is allowed
+	Logger *slog.Logger
+}
+```
+
 A listen address must be a loopback IP address or a Tailscale address (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`). Anything else — an empty host, a host name, `0.0.0.0`, `::`, a LAN or public address — is rejected at start: the daemon has no TLS.
 
 Flags of `tara-brokerd run`: `--state-dir`, `--mcp-addr`, `--dashboard-addr`, `--extra-host` (repeatable), `--log-level`. Environment variables with the same meaning: `TARA_BROKERD_STATE_DIR`, `TARA_BROKERD_MCP_ADDR`, `TARA_BROKERD_DASHBOARD_ADDR`, `TARA_BROKERD_EXTRA_HOSTS` (comma-separated). A flag overrides the variable.

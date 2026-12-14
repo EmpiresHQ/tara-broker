@@ -173,11 +173,13 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	if err != nil {
 		return err
 	}
+	mcpURL := "http://" + mcpLn.Addr().String() + "/mcp"
 	box, err := dashboard.New(dashboard.Options{
 		Broker: core,
 		Store:  st,
 		Clock:  d.clock,
 		Hosts:  allowedHosts(dashLn, cfg.ExtraHosts),
+		MCPURL: mcpURL,
 	})
 	if err != nil {
 		return err
@@ -221,7 +223,7 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	cleanup = nil
 
 	ready(Info{
-		MCPURL:       "http://" + mcpLn.Addr().String() + "/mcp",
+		MCPURL:       mcpURL,
 		DashboardURL: "http://" + dashLn.Addr().String() + "/",
 	})
 
