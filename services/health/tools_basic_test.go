@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -270,16 +272,20 @@ func TestLargeNumbersPreserved(t *testing.T) {
 
 func TestReferrals(t *testing.T) {
 	fc := newToolClient(t)
-	fc.On("referrals", 200, `{"result":[{"id":"referral-1","displayName":"Cardiology",`+
-		`"validFrom":"2026-01-05","validUntil":"2026-07-05"}]}`)
+	// openForDoctor is the portal's own flag and is not kept, so the answer
+	// below has one field more than the result.
+	fc.On("referrals", 200, `{"result":[{"idRoot":"1.2.3","idExtension":"777",`+
+		`"displayName":"Cardiology","validFrom":"2026-01-05","validUntil":"2026-07-05",`+
+		`"openForDoctor":true}]}`)
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 	got, err := callTool(t, op, "referrals", "")
 	if err != nil {
 		t.Fatalf("referrals returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "referrals", got, `{"items":[{"id":"referral-1","displayName":"Cardiology",`+
-		`"validFrom":"2026-01-05","validUntil":"2026-07-05"}],"total":1,"offset":0,"complete":true}`)
+	requireJSON(t, "referrals", got, `{"items":[{"idRoot":"1.2.3","idExtension":"777",`+
+		`"displayName":"Cardiology","validFrom":"2026-01-05","validUntil":"2026-07-05"}],`+
+		`"total":1,"offset":0,"complete":true}`)
 
 	reqs := fc.Requests()
 	if len(reqs) != 1 {
@@ -295,8 +301,11 @@ func TestReferrals(t *testing.T) {
 
 func TestPrescriptions(t *testing.T) {
 	fc := newToolClient(t)
-	fc.On("prescriptions", 200, `{"result":[{"id":"prescription-1","name":"Amoxicillin",`+
-		`"writtenDate":"2026-01-05"}]}`)
+	// The answer holds fields the tool does not keep, so the result below is
+	// the projection and not the answer.
+	fc.On("prescriptions", 200, `{"result":[{"prescriptionMeta":{"id":"7197170168",`+
+		`"status":"SOLD","cancellationDate":null},"treatment":{"diagnosis":"R45.2",`+
+		`"usageInfo":{"type":"L"}},"medicine":{"price":2.29,"currency":"EUR"}}]}`)
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 	op.Now = time.Date(2026, time.March, 15, 12, 0, 0, 0, time.UTC)
@@ -304,8 +313,9 @@ func TestPrescriptions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prescriptions returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "prescriptions", got, `{"items":[{"id":"prescription-1","name":"Amoxicillin",`+
-		`"writtenDate":"2026-01-05"}],"total":1,"offset":0,"complete":true}`)
+	requireJSON(t, "prescriptions", got, `{"items":[{"prescriptionMeta":{"id":"7197170168",`+
+		`"status":"SOLD"},"treatment":{"diagnosis":"R45.2","usageInfo":{"type":"L"}},`+
+		`"medicine":{"price":2.29,"currency":"EUR"}}],"total":1,"offset":0,"complete":true}`)
 
 	reqs := fc.Requests()
 	if len(reqs) != 1 {
@@ -573,4 +583,57 @@ func TestListResultSingleItemTooLarge(t *testing.T) {
 	if got != nil {
 		t.Errorf("listResult returned an envelope together with an error")
 	}
+}
+
+// wantListSchema is the OutputSchema docs/plan/E4-projections.md prescribes for
+// every list tool. It is written out in full here, so that a change in the
+// plugin's own copy cannot pass unnoticed.
+const wantListSchema = `{"type": "object", "properties": {"items": {"type": "array", "items": {"type": "object"}}, "total": {"type": "integer"}, "offset": {"type": "integer"}, "complete": {"type": "boolean"}, "next_offset": {"type": "integer"}}, "required": ["items", "total", "offset", "complete"]}`
+
+// testdata returns the contents of a file in services/health/testdata.
+func testdata(t *testing.T, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", filepath.FromSlash(name)))
+	if err != nil {
+		t.Fatalf("cannot read testdata/%s", name)
+	}
+	return string(data)
+}
+
+// requireMatchesExpected runs the named list tool on its fixture and compares
+// the envelope with the expected file of E4-S1. Neither side is printed on a
+// mismatch: the fixture is a portal answer and never belongs in test output.
+func requireMatchesExpected(t *testing.T, tool, fixture, args string) {
+	t.Helper()
+	expected := testdata(t, "expected/"+tool+".json")
+
+	fc := newToolClient(t)
+	fc.On(tool, 200, testdata(t, fixture))
+
+	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+	// A fixed now keeps the prescriptions window out of the comparison.
+	op.Now = time.Date(2026, time.March, 15, 12, 0, 0, 0, time.UTC)
+	got, err := callTool(t, op, tool, args)
+	if err != nil {
+		t.Fatalf("%s returned an error (code %q)", tool, tara.CodeOf(err))
+	}
+	if got == nil {
+		t.Fatalf("%s returned no result", tool)
+	}
+	if !reflect.DeepEqual(decodeJSON(t, jsonText(t, got)), decodeJSON(t, expected)) {
+		t.Errorf("%s does not match testdata/expected/%s.json", tool, tool)
+	}
+	requireJSON(t, "the output schema of "+tool, toolNamed(t, tool).OutputSchema, wantListSchema)
+}
+
+func TestAppointmentsMatchesExpected(t *testing.T) {
+	requireMatchesExpected(t, "appointments", "appointments.json", "")
+}
+
+func TestReferralsMatchesExpected(t *testing.T) {
+	requireMatchesExpected(t, "referrals", "referrals.json", "")
+}
+
+func TestPrescriptionsMatchesExpected(t *testing.T) {
+	requireMatchesExpected(t, "prescriptions", "prescriptions.json", `{"months":12,"offset":0}`)
 }
