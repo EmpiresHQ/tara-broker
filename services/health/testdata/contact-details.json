@@ -1,0 +1,9 @@
+{
+  "result": [
+    {
+      "id": "d9yq8174-1i40-654t-f514-7d4321yf3j75",
+      "redirectEmailAddress": "mari.maasikas@example.com",
+      "status": "CONFIRMATION_REQUIRED"
+    }
+  ]
+}

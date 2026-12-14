@@ -1,0 +1,50 @@
+{
+  "result": {
+    "examinationReports": [
+      {
+        "effectiveTime": "2021-06-30",
+        "type": {
+          "code": "LORE",
+          "displayName": "Lorem ipsum dolor sit am"
+        },
+        "name": "Lorem ipsum dolo",
+        "resultDescriptions": [
+          "Lorem ipsum dolor sit amet consectetur adipiscing elit se",
+          "Lorem ipsum dolor sit amet consectetur adipiscing elit se"
+        ]
+      }
+    ],
+    "referrer": null,
+    "decision": {
+      "type": [],
+      "text": [
+        "Lorem ipsum dolor sit amet consectetur adipisc"
+      ]
+    },
+    "subject": null,
+    "comments": [],
+    "author": {
+      "name": "Lorem ipsum",
+      "speciality": "lorem ipsum dolor si",
+      "organization": {
+        "name": "Lorem ipsum dolor sit amet c",
+        "registerCode": "49344485",
+        "licenseCode": null,
+        "email": "mari.maasikas@example.com",
+        "phone": "+776 758 4145",
+        "address": "Lorem ipsum dolor sit amet consectetur adipisc"
+      }
+    },
+    "generalInfo": {
+      "openForPatient": true,
+      "openForDoctor": true,
+      "openForGuardian": true,
+      "effectiveTime": "2021-06-30T10:30:00",
+      "id": {
+        "root": "1.3.6.1.4.1.28284.8.8.6.6.6",
+        "extension": "50823337"
+      }
+    },
+    "accessionNumber": null
+  }
+}

@@ -1,0 +1,769 @@
+{
+  "result": {
+    "certificate": {
+      "id": {
+        "root": "1.3.6.1.4.1.28284.6.2.4.79",
+        "extension": "37718174731939759"
+      },
+      "status": "COMPLETED",
+      "validFrom": "2020-03-17T10:30:00",
+      "validUntil": "2019-10-29",
+      "creationTime": "2020-03-17T10:30:00",
+      "person": {
+        "personalCode": "48001010001",
+        "name": "MARI MAASIKAS",
+        "address": "Lorem ipsum dolor sit amet consectetur adipis",
+        "organization": null
+      },
+      "declarationStatus": "COMPLETED",
+      "declarationId": {
+        "root": "1.3.6.1.4.1.28284.6.2.4.78",
+        "extension": "69876069057292812"
+      },
+      "declarationFilledCode": "LO",
+      "diagnoses": [
+        {
+          "date": "2022-12-09",
+          "code": "T98",
+          "name": "Lorem ipsum dolor sit amet consectetur adipiscing elit sed do ei",
+          "contraindications": [],
+          "sourceDocuments": [
+            {
+              "id": {
+                "root": "1.3.6.1.4.1.28284.8.187.6.6.1",
+                "extension": "24039"
+              },
+              "type": {
+                "code": "6",
+                "displayName": "Lorem ipsum dolor sit"
+              },
+              "version": 1,
+              "author": {
+                "name": "Lorem ipsum dolor",
+                "code": "K51344",
+                "speciality": null,
+                "organization": "Lorem ipsum dolor sit amet c"
+              }
+            }
+          ]
+        },
+        {
+          "date": "2020-05-20",
+          "code": "K61.4",
+          "name": "Lorem ipsum dolor sit amet consectetur",
+          "contraindications": [],
+          "sourceDocuments": [
+            {
+              "id": {
+                "root": "1.3.6.1.4.1.28284.8.766.6.6.1",
+                "extension": "2613"
+              },
+              "type": {
+                "code": "6",
+                "displayName": "Lorem ipsum dolor sit"
+              },
+              "version": 1,
+              "author": {
+                "name": "Lorem ipsum do",
+                "code": "F82491",
+                "speciality": null,
+                "organization": "Lorem ipsum"
+              }
+            }
+          ]
+        },
+        {
+          "date": "2024-06-21",
+          "code": "X30.6",
+          "name": "Lorem ipsum dolor sit amet consectetur",
+          "contraindications": [],
+          "sourceDocuments": [
+            {
+              "id": {
+                "root": "1.3.6.1.4.1.28284.8.187.6.6.1",
+                "extension": "78765"
+              },
+              "type": {
+                "code": "6",
+                "displayName": "Lorem ipsum dolor sit"
+              },
+              "version": 1,
+              "author": {
+                "name": "Lorem ips",
+                "code": "P66607",
+                "speciality": null,
+                "organization": "Lorem ipsum dolor sit amet c"
+              }
+            }
+          ]
+        }
+      ],
+      "prescriptions": [],
+      "operations": [],
+      "analyses": {
+        "findings": [
+          {
+            "date": "2021-04-27",
+            "name": "Lorem ipsum dolor s",
+            "description": null,
+            "result": {
+              "description": "lorem",
+              "evaluations": [],
+              "value": null,
+              "booleanValue": null,
+              "unit": null
+            },
+            "areasOfUse": [
+              "DRIVER"
+            ],
+            "sourceDocuments": [
+              {
+                "id": {
+                  "root": "1.3.6.1.4.1.28284.8.2982.6.6.1",
+                  "extension": "930391"
+                },
+                "type": {
+                  "code": "6",
+                  "displayName": "Lorem ipsum dolor sit"
+                },
+                "version": 1,
+                "author": {
+                  "name": "Lorem ipsu",
+                  "code": "P30391",
+                  "speciality": null,
+                  "organization": "Lorem ipsum dolor sit amet c"
+                }
+              }
+            ],
+            "subAnalyses": [
+              {
+                "date": null,
+                "name": "Lorem ipsum dolor sit amet consectetur adipiscing elit sed d",
+                "description": null,
+                "result": {
+                  "description": null,
+                  "evaluations": [],
+                  "value": "3.3",
+                  "booleanValue": null,
+                  "unit": "1"
+                },
+                "areasOfUse": [],
+                "sourceDocuments": [],
+                "subAnalyses": []
+              },
+              {
+                "date": null,
+                "name": "Lorem ipsum dolor sit amet consectetur adipiscing elit sed d",
+                "description": null,
+                "result": {
+                  "description": null,
+                  "evaluations": [],
+                  "value": "3.3",
+                  "booleanValue": null,
+                  "unit": "1"
+                },
+                "areasOfUse": [],
+                "sourceDocuments": [],
+                "subAnalyses": []
+              },
+              {
+                "date": null,
+                "name": "Lorem ipsum dolor sit amet consectetur adipisci",
+                "description": null,
+                "result": {
+                  "description": null,
+                  "evaluations": [],
+                  "value": "3.3",
+                  "booleanValue": null,
+                  "unit": "1"
+                },
+                "areasOfUse": [],
+                "sourceDocuments": [],
+                "subAnalyses": []
+              }
+            ]
+          },
+          {
+            "date": "2021-04-27",
+            "name": "Lorem ip",
+            "description": null,
+            "result": {
+              "description": null,
+              "evaluations": [],
+              "value": null,
+              "booleanValue": null,
+              "unit": null
+            },
+            "areasOfUse": [
+              "DRIVER"
+            ],
+            "sourceDocuments": [
+              {
+                "id": {
+                  "root": "1.3.6.1.4.1.28284.8.2982.6.6.1",
+                  "extension": "930391"
+                },
+                "type": {
+                  "code": "6",
+                  "displayName": "Lorem ipsum dolor sit"
+                },
+                "version": 1,
+                "author": {
+                  "name": "Lorem ipsu",
+                  "code": "P30391",
+                  "speciality": null,
+                  "organization": "Lorem ipsum dolor sit amet c"
+                }
+              }
+            ],
+            "subAnalyses": [
+              {
+                "date": null,
+                "name": "Lorem ips",
+                "description": null,
+                "result": {
+                  "description": null,
+                  "evaluations": [],
+                  "value": "230",
+                  "booleanValue": null,
+                  "unit": "mmHg"
+                },
+                "areasOfUse": [],
+                "sourceDocuments": [],
+                "subAnalyses": []
+              },
+              {
+                "date": null,
+                "name": "Lorem ipsu",
+                "description": null,
+                "result": {
+                  "description": null,
+                  "evaluations": [],
+                  "value": "52",
+                  "booleanValue": null,
+                  "unit": "mmHg"
+                },
+                "areasOfUse": [],
+                "sourceDocuments": [],
+                "subAnalyses": []
+              }
+            ]
+          },
+          {
+            "date": null,
+            "name": "Lorem ipsu",
+            "description": null,
+            "result": {
+              "description": null,
+              "evaluations": [],
+              "value": null,
+              "booleanValue": null,
+              "unit": null
+            },
+            "areasOfUse": [
+              "DRIVER"
+            ],
+            "sourceDocuments": [],
+            "subAnalyses": []
+          }
+        ],
+        "indicators": [
+          {
+            "date": "2021-04-27",
+            "name": "Lorem ip",
+            "description": null,
+            "result": {
+              "description": null,
+              "evaluations": [],
+              "value": "87",
+              "booleanValue": null,
+              "unit": "kg"
+            },
+            "areasOfUse": [
+              "DRIVER"
+            ],
+            "sourceDocuments": [
+              {
+                "id": {
+                  "root": "1.3.6.1.4.1.28284.8.2982.6.6.1",
+                  "extension": "930391"
+                },
+                "type": {
+                  "code": "6",
+                  "displayName": "Lorem ipsum dolor sit"
+                },
+                "version": 1,
+                "author": {
+                  "name": "Lorem ipsu",
+                  "code": "P30391",
+                  "speciality": null,
+                  "organization": "Lorem ipsum dolor sit amet c"
+                }
+              }
+            ],
+            "subAnalyses": []
+          },
+          {
+            "date": "2021-04-27",
+            "name": "Lorem",
+            "description": null,
+            "result": {
+              "description": null,
+              "evaluations": [],
+              "value": "919",
+              "booleanValue": null,
+              "unit": "cm"
+            },
+            "areasOfUse": [
+              "DRIVER"
+            ],
+            "sourceDocuments": [
+              {
+                "id": {
+                  "root": "1.3.6.1.4.1.28284.8.2982.6.6.1",
+                  "extension": "930391"
+                },
+                "type": {
+                  "code": "6",
+                  "displayName": "Lorem ipsum dolor sit"
+                },
+                "version": 1,
+                "author": {
+                  "name": "Lorem ipsu",
+                  "code": "P30391",
+                  "speciality": null,
+                  "organization": "Lorem ipsum dolor sit amet c"
+                }
+              }
+            ],
+            "subAnalyses": []
+          },
+          {
+            "date": "2021-04-27",
+            "name": "Lorem ipsum dol",
+            "description": null,
+            "result": {
+              "description": null,
+              "evaluations": [],
+              "value": "63.39",
+              "booleanValue": null,
+              "unit": "kg/m2"
+            },
+            "areasOfUse": [
+              "DRIVER"
+            ],
+            "sourceDocuments": [
+              {
+                "id": {
+                  "root": "1.3.6.1.4.1.28284.8.2982.6.6.1",
+                  "extension": "930391"
+                },
+                "type": {
+                  "code": "6",
+                  "displayName": "Lorem ipsum dolor sit"
+                },
+                "version": 1,
+                "author": {
+                  "name": "Lorem ipsu",
+                  "code": "P30391",
+                  "speciality": null,
+                  "organization": "Lorem ipsum dolor sit amet c"
+                }
+              }
+            ],
+            "subAnalyses": []
+          }
+        ]
+      },
+      "objectiveFindings": [
+        {
+          "date": "2021-04-27",
+          "name": "Lorem ipsu",
+          "description": null,
+          "result": {
+            "description": "lorem",
+            "evaluations": [],
+            "value": null,
+            "booleanValue": null,
+            "unit": null
+          },
+          "areasOfUse": [
+            "DRIVER"
+          ],
+          "sourceDocuments": [
+            {
+              "id": {
+                "root": "1.3.6.1.4.1.28284.8.2982.6.6.1",
+                "extension": "930391"
+              },
+              "type": {
+                "code": "6",
+                "displayName": "Lorem ipsum dolor sit"
+              },
+              "version": 1,
+              "author": {
+                "name": "Lorem ipsu",
+                "code": "P30391",
+                "speciality": null,
+                "organization": "Lorem ipsum dolor sit amet c"
+              }
+            }
+          ],
+          "subAnalyses": []
+        },
+        {
+          "date": null,
+          "name": "Lore",
+          "description": null,
+          "result": {
+            "description": null,
+            "evaluations": [],
+            "value": null,
+            "booleanValue": null,
+            "unit": null
+          },
+          "areasOfUse": [
+            "DRIVER"
+          ],
+          "sourceDocuments": [],
+          "subAnalyses": []
+        },
+        {
+          "date": null,
+          "name": "Lorem ipsum",
+          "description": null,
+          "result": {
+            "description": null,
+            "evaluations": [],
+            "value": null,
+            "booleanValue": null,
+            "unit": null
+          },
+          "areasOfUse": [
+            "DRIVER"
+          ],
+          "sourceDocuments": [],
+          "subAnalyses": []
+        }
+      ],
+      "functions": [
+        {
+          "date": null,
+          "name": "lorem ip",
+          "description": null,
+          "result": {
+            "description": null,
+            "evaluations": [],
+            "value": null,
+            "booleanValue": null,
+            "unit": null
+          },
+          "areasOfUse": [
+            "DRIVER"
+          ],
+          "sourceDocuments": [],
+          "subAnalyses": []
+        },
+        {
+          "date": null,
+          "name": "lorem ip",
+          "description": null,
+          "result": {
+            "description": null,
+            "evaluations": [],
+            "value": null,
+            "booleanValue": null,
+            "unit": null
+          },
+          "areasOfUse": [
+            "DRIVER"
+          ],
+          "sourceDocuments": [],
+          "subAnalyses": []
+        },
+        {
+          "date": null,
+          "name": "lore",
+          "description": null,
+          "result": {
+            "description": null,
+            "evaluations": [],
+            "value": null,
+            "booleanValue": null,
+            "unit": null
+          },
+          "areasOfUse": [
+            "DRIVER"
+          ],
+          "sourceDocuments": [],
+          "subAnalyses": []
+        }
+      ],
+      "openForGuardian": true,
+      "openForDoctor": true
+    },
+    "decisions": [
+      {
+        "id": {
+          "root": "1.3.6.1.4.1.28284.6.2.4.86",
+          "extension": "80344480057245027"
+        },
+        "status": "COMPLETED",
+        "areaOfUse": "DRIVER",
+        "decision": {
+          "type": "POSITIVE",
+          "text": null,
+          "limitations": []
+        },
+        "validFrom": "2020-03-17",
+        "validUntil": "2019-10-29",
+        "patient": {
+          "personalCode": "48001010001",
+          "name": "MARI MAASIKAS",
+          "address": "Lorem ipsum dolor sit amet consectetur adipis",
+          "organization": null
+        },
+        "author": {
+          "name": "Lorem ipsum dolor sit amet",
+          "code": "P29286",
+          "speciality": "lorem ipsum d",
+          "organization": "Lorem ipsum dolor sit amet c"
+        },
+        "organization": {
+          "name": "Lorem ipsum dolor sit amet c",
+          "registerCode": "25139174",
+          "licenseCode": "T45028",
+          "email": "mari.maasikas@example.com",
+          "phone": null,
+          "address": "Lorem ipsum dolor sit amet consectetur adipiscing eli"
+        }
+      }
+    ],
+    "declaration": {
+      "id": {
+        "root": "1.3.6.1.4.1.28284.6.2.4.78",
+        "extension": "69876069057292812"
+      },
+      "status": "OBSOLETE",
+      "validFrom": "2020-05-04T10:30:00",
+      "validUntil": "2021-06-18",
+      "person": {
+        "personalCode": "48001010001",
+        "name": "MARI MAASIKAS",
+        "address": null,
+        "organization": null
+      },
+      "dataEnterer": {
+        "personalCode": "48001010001",
+        "name": "MARI MAASIKAS",
+        "address": null,
+        "organization": "Lorem ipsum dolor sit amet consectetur"
+      },
+      "author": {
+        "personalCode": "48001010001",
+        "name": "MARI MAASIKAS",
+        "address": null,
+        "organization": "Lorem ipsum dolor sit amet consectetur"
+      },
+      "sections": [
+        {
+          "code": "8",
+          "name": "Lorem ipsum",
+          "answers": [
+            {
+              "questionCode": "7.0",
+              "question": "Lorem ipsum dolor sit ame",
+              "booleanResult": false,
+              "textResult": null,
+              "relatedProcedures": [],
+              "presentation": {
+                "choice": "RADIO",
+                "comment": "NONE"
+              },
+              "subAnswers": [
+                {
+                  "questionCode": "7.5.5",
+                  "question": "Lorem ipsum dolor sit amet consectetur adipiscing elit sed",
+                  "booleanResult": null,
+                  "textResult": null,
+                  "relatedProcedures": [],
+                  "presentation": {
+                    "choice": "INPUT",
+                    "comment": "NONE"
+                  },
+                  "subAnswers": []
+                }
+              ]
+            },
+            {
+              "questionCode": "6.6",
+              "question": "Lorem ipsu",
+              "booleanResult": true,
+              "textResult": null,
+              "relatedProcedures": [],
+              "presentation": {
+                "choice": "RADIO",
+                "comment": "NONE"
+              },
+              "subAnswers": [
+                {
+                  "questionCode": "9.8.3",
+                  "question": "Lorem ipsum dolor sit amet consect",
+                  "booleanResult": null,
+                  "textResult": "46",
+                  "relatedProcedures": [],
+                  "presentation": {
+                    "choice": "INPUT",
+                    "comment": "NONE"
+                  },
+                  "subAnswers": []
+                },
+                {
+                  "questionCode": "2.2.2",
+                  "question": "Lorem ipsum dolor sit a",
+                  "booleanResult": null,
+                  "textResult": "46",
+                  "relatedProcedures": [],
+                  "presentation": {
+                    "choice": "INPUT",
+                    "comment": "NONE"
+                  },
+                  "subAnswers": []
+                }
+              ]
+            },
+            {
+              "questionCode": "5.4",
+              "question": "Lorem ipsum dolor sit amet consectetur adipiscin",
+              "booleanResult": false,
+              "textResult": null,
+              "relatedProcedures": [],
+              "presentation": {
+                "choice": "RADIO",
+                "comment": "NONE"
+              },
+              "subAnswers": [
+                {
+                  "questionCode": "4.9.1",
+                  "question": "Lorem ipsum dolor sit amet c",
+                  "booleanResult": null,
+                  "textResult": null,
+                  "relatedProcedures": [],
+                  "presentation": {
+                    "choice": "INPUT",
+                    "comment": "NONE"
+                  },
+                  "subAnswers": []
+                }
+              ]
+            }
+          ],
+          "relatedProcedures": []
+        },
+        {
+          "code": "6",
+          "name": "Lorem ipsum do",
+          "answers": [
+            {
+              "questionCode": "8.7",
+              "question": "Lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore et d",
+              "booleanResult": false,
+              "textResult": null,
+              "relatedProcedures": [],
+              "presentation": {
+                "choice": "RADIO",
+                "comment": "INPUT"
+              },
+              "subAnswers": []
+            },
+            {
+              "questionCode": "2.4",
+              "question": "Lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore et dolore magna aliqua ut enim ad mi",
+              "booleanResult": false,
+              "textResult": null,
+              "relatedProcedures": [],
+              "presentation": {
+                "choice": "RADIO",
+                "comment": "INPUT"
+              },
+              "subAnswers": []
+            }
+          ],
+          "relatedProcedures": []
+        },
+        {
+          "code": "1",
+          "name": "Lorem ip",
+          "answers": [
+            {
+              "questionCode": "7.4",
+              "question": "Lorem ipsum",
+              "booleanResult": true,
+              "textResult": null,
+              "relatedProcedures": [],
+              "presentation": {
+                "choice": "CHECKBOX",
+                "comment": "NONE"
+              },
+              "subAnswers": []
+            },
+            {
+              "questionCode": "4.6",
+              "question": "Lorem ipsum dolor sit amet consecte",
+              "booleanResult": false,
+              "textResult": null,
+              "relatedProcedures": [],
+              "presentation": {
+                "choice": "CHECKBOX",
+                "comment": "INPUT"
+              },
+              "subAnswers": []
+            },
+            {
+              "questionCode": "3.0",
+              "question": "Lorem ipsum dolor sit amet consectetur adi",
+              "booleanResult": false,
+              "textResult": null,
+              "relatedProcedures": [],
+              "presentation": {
+                "choice": "CHECKBOX",
+                "comment": "INPUT"
+              },
+              "subAnswers": []
+            }
+          ],
+          "relatedProcedures": [
+            {
+              "type": "DISEASE",
+              "code": "S56.3",
+              "name": "Lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididun",
+              "start": null,
+              "end": null,
+              "sourceDocuments": [
+                {
+                  "id": {
+                    "root": "1.3.6.1.4.1.28284.6.2.4.4",
+                    "extension": "6876070684"
+                  },
+                  "type": {
+                    "code": "8",
+                    "displayName": "Lorem ipsum"
+                  },
+                  "version": 1,
+                  "author": {
+                    "name": "Lorem ipsum dol",
+                    "code": "W35075",
+                    "speciality": null,
+                    "organization": "Lorem ipsum dolor sit amet co"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "openForGuardian": true,
+      "openForDoctor": true
+    }
+  }
+}

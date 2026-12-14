@@ -1,0 +1,71 @@
+{
+  "result": {
+    "metadata": {
+      "activeWorkIncapacityType": null,
+      "activeWorkIncapacityNrOfDays": null,
+      "activeWorkIncapacityCountOfDocuments": null
+    },
+    "workIncapacities": [
+      {
+        "id": "1566070110",
+        "periodStart": "2021-08-03",
+        "periodEnd": "2024-04-21",
+        "periodInDays": 4,
+        "closedAt": "2021-08-03",
+        "type": "SICKNESS",
+        "reason": "SICKNESS",
+        "status": "INELIGIBLE_FOR_PAYMENT",
+        "benefit": {
+          "compensatedDays": null,
+          "compensatedPayDifferenceDays": null,
+          "compensationRate": null,
+          "dailyBenefit": null,
+          "dailyIncomeWithCompensation": null,
+          "monthlyIncome": null,
+          "paymentAccount": null,
+          "paymentAmount": null,
+          "paymentDate": null,
+          "totalAmountWithIncomeTax": null,
+          "incomeTaxAmount": null,
+          "withheldCorrectionAmount": null
+        },
+        "easierWork": null,
+        "primaryDocumentId": "1566070110",
+        "healthCareProviderName": "lorem ipsum dolor sit amet consectetur",
+        "doctorName": "JUHAN TAMM",
+        "documentOrderNumber": "8",
+        "countOfDocuments": 1
+      },
+      {
+        "id": "5824496905",
+        "periodStart": "2020-10-12",
+        "periodEnd": "2019-11-30",
+        "periodInDays": 2,
+        "closedAt": "2021-10-02",
+        "type": "SICKNESS",
+        "reason": "SICKNESS_LEGACY",
+        "status": "INELIGIBLE_FOR_PAYMENT",
+        "benefit": {
+          "compensatedDays": null,
+          "compensatedPayDifferenceDays": null,
+          "compensationRate": null,
+          "dailyBenefit": null,
+          "dailyIncomeWithCompensation": null,
+          "monthlyIncome": null,
+          "paymentAccount": null,
+          "paymentAmount": null,
+          "paymentDate": null,
+          "totalAmountWithIncomeTax": null,
+          "incomeTaxAmount": null,
+          "withheldCorrectionAmount": null
+        },
+        "easierWork": null,
+        "primaryDocumentId": "5824496905",
+        "healthCareProviderName": "Lorem ipsum dolor sit amet c",
+        "doctorName": "KATI KASK",
+        "documentOrderNumber": "8",
+        "countOfDocuments": 1
+      }
+    ]
+  }
+}

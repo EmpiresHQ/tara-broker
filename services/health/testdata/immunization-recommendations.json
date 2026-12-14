@@ -1,0 +1,45 @@
+{
+  "result": [
+    {
+      "diseases": [
+        {
+          "code": "740",
+          "codeSystem": "1.3.6.1.4.1.28284.6.2.1.278.4",
+          "displayName": "lorem ips"
+        },
+        {
+          "code": "924",
+          "codeSystem": "1.3.6.1.4.1.28284.6.2.1.278.4",
+          "displayName": "lorem ip"
+        }
+      ],
+      "nextImmunizationDate": null,
+      "reasonCode": "TETANUS_DIPHTHERIA_10_YEAR_REMINDER",
+      "diagnoses": null
+    },
+    {
+      "diseases": [
+        {
+          "code": "408",
+          "codeSystem": "1.3.6.1.4.1.28284.6.2.1.278.7",
+          "displayName": "XAJVJ-90"
+        }
+      ],
+      "nextImmunizationDate": null,
+      "reasonCode": "TETANUS_DIPHTHERIA_10_YEAR_REMINDER",
+      "diagnoses": [
+        {
+          "code": "D45",
+          "name": "Lorem ip",
+          "diagnoses": [
+            {
+              "code": "L29.6",
+              "name": "Lorem ipsum dolor sit amet consectetur",
+              "diagnoses": null
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
