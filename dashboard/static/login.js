@@ -1,8 +1,5 @@
-/* login.js is the only script of the dashboard. It polls the status of the
-   login whose progress area carries a data-status-url attribute, shows what
-   came back, and stops as soon as the attempt is over. No framework, no build
-   step, no inline code: the content security policy allows this file and
-   nothing else. */
+/* login.js polls the status of the login identified by data-status-url.
+   It stops when the attempt ends. */
 (function () {
 	"use strict";
 

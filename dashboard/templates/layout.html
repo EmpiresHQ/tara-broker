@@ -6,9 +6,16 @@
 <title>tara-brokerd</title>
 <link rel="stylesheet" href="/static/style.css">
 </head>
-<body>
+<body data-page="{{block "section" .}}{{end}}">
 {{if .StorageFailure}}<p class="failure" role="alert">{{.StorageFailure}}</p>
 {{end}}<header class="bar">
+<div class="brand">
+<svg aria-hidden="true" width="32" height="34" viewBox="0 0 32 34" fill="none">
+<path d="M16 2 30 9v16l-14 7L2 25V9Z" fill="#928aff"/>
+<path d="m2 9 14 7 14-7v16l-14 7L2 25Z" fill="#6554d9"/>
+<path d="M16 16 30 9v16l-14 7Z" fill="#57cde8"/>
+<path d="m7 11 9 5 9-5M16 16v10" stroke="white" stroke-width="3"/>
+</svg>tara-brokerd</div>
 <nav class="nav">
 <a href="/">Services</a>
 <a href="/tokens">Tokens</a>
