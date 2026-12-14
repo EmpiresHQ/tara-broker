@@ -59,6 +59,36 @@ func conformanceCases() []taratest.ToolCase {
 					`"diagnoses":[],"permedServiceType":null}]}`,
 			},
 		},
+		{
+			Name: "record-examination",
+			Tool: "record",
+			Args: `{"id":"` + recordID + `","kind":"examination"}`,
+			Responses: map[string]string{
+				"health-history-item": `{"result":{"examinationReports":[{"name":"Report"}],` +
+					`"referrer":{"name":"Dropped"},"comments":[],"accessionNumber":"Dropped",` +
+					`"generalInfo":{"id":{"root":"1.2.3","extension":"4"},` +
+					`"effectiveTime":"2026-01-02T10:00:00"}}}`,
+			},
+		},
+		{
+			Name: "record-ambulance",
+			Tool: "record",
+			Args: `{"id":"` + recordID + `","kind":"ambulance"}`,
+			Responses: map[string]string{
+				"health-history-item": `{"result":{"mainCause":{"code":"J30.9"},` +
+					`"eventPlace":{"displayName":"Dropped"},"hasBeenRevived":false}}`,
+			},
+		},
+		{
+			Name: "record-epicrisis",
+			Tool: "record",
+			Args: `{"id":"` + recordID + `","kind":"epicrisis"}`,
+			Responses: map[string]string{
+				"health-history-item": `{"result":{"visitStatus":"plaaniline",` +
+					`"referrer":{"name":"Dropped"},"summary":{"content":"Summary",` +
+					`"items":[]}}}`,
+			},
+		},
 	}
 }
 
