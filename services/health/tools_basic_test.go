@@ -130,9 +130,12 @@ func requireNoQuery(t *testing.T, what string, req tara.Request) {
 }
 
 func TestToolsInFixedOrder(t *testing.T) {
-	// Later tasks append their tools, so this test checks the order of the
-	// tools it knows and not that there are no others.
-	want := []string{"whoami", "appointments", "referrals", "prescriptions"}
+	// This test checks the order of every tool the plugin offers.
+	want := []string{
+		"whoami", "appointments", "referrals", "prescriptions",
+		"history", "record", "immunizations", "benefits", "dental", "work",
+		"profile", "certificates", "overview", "services", "providers", "slots",
+	}
 	tools := newTestService().Tools()
 	if len(tools) < len(want) {
 		t.Fatalf("Tools() has %d tools, want at least %d", len(tools), len(want))
@@ -229,21 +232,31 @@ func TestWhoami(t *testing.T) {
 
 func TestAppointments(t *testing.T) {
 	fc := newToolClient(t)
-	body := `{"result":[{"id":"appointment-1","time":"2026-04-01T09:00:00"},` +
-		`{"id":"appointment-2","time":"2026-04-02T10:30:00"}]}`
-	fc.On("appointments", 200, body)
+	fc.On("appointments", 200, `{"result":[{"id":"appointment-1","time":"2026-04-01T09:00:00"}]}`)
+	on(t, fc, "digital-registry-appointments", 200,
+		`{"result":[{"idRoot":"Dropped","idExtension":"Dropped",`+
+			`"patientId":{"root":"r","extension":"c"},`+
+			`"effectiveTime":"2026-04-01T09:00:00","performerNameGiven":"MARI",`+
+			`"performerNameFamily":"MAASIKAS","locationName":"Clinic",`+
+			`"address":{"streetAddressLine":"Näidise tn 1","city":"Tallinn"},`+
+			`"serviceDefinition":"silmaarsti vastuvõtt","priorityCode":"R",`+
+			`"status":"new"}]}`)
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 	got, err := callTool(t, op, "appointments", "")
 	if err != nil {
 		t.Fatalf("appointments returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "appointments", got, `{"items":[{"id":"appointment-1","time":"2026-04-01T09:00:00"},`+
-		`{"id":"appointment-2","time":"2026-04-02T10:30:00"}],"total":2,"offset":0,"complete":true}`)
+	requireJSON(t, "appointments", got,
+		`{"appointments":[{"id":"appointment-1","time":"2026-04-01T09:00:00"}],`+
+			`"digital-registry-appointments":[{"time":"2026-04-01T09:00:00",`+
+			`"practitioner":"MARI MAASIKAS","place":"Clinic",`+
+			`"address":"Näidise tn 1, Tallinn","service":"silmaarsti vastuvõtt",`+
+			`"status":"new"}]}`)
 
 	reqs := fc.Requests()
-	if len(reqs) != 1 {
-		t.Fatalf("appointments made %d request(s), want 1", len(reqs))
+	if len(reqs) != 2 {
+		t.Fatalf("appointments made %d request(s), want 2", len(reqs))
 	}
 	if reqs[0].Endpoint != "appointments" {
 		t.Errorf("appointments asked for %q, want %q", reqs[0].Endpoint, "appointments")
@@ -251,6 +264,12 @@ func TestAppointments(t *testing.T) {
 	requireAccept(t, "appointments", reqs[0], "*/*")
 	requirePersonalCode(t, "appointments", reqs[0], testSubject)
 	requireNoQuery(t, "appointments", reqs[0])
+	if reqs[1].Endpoint != "digital-registry-appointments" {
+		t.Errorf("appointments asked for %q, want %q", reqs[1].Endpoint,
+			"digital-registry-appointments")
+	}
+	requireAccept(t, "appointments digital-registry", reqs[1], registryAcceptAppointments)
+	requirePersonalCode(t, "appointments digital-registry", reqs[1], testSubject)
 }
 
 // TestLargeNumbersPreserved checks that an identifier a float64 cannot hold
@@ -261,13 +280,15 @@ func TestLargeNumbersPreserved(t *testing.T) {
 
 	fc := newToolClient(t)
 	fc.On("appointments", 200, `{"result":[{"id":`+id+`}]}`)
+	on(t, fc, "digital-registry-appointments", 200, `{"result":[]}`)
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 	got, err := callTool(t, op, "appointments", "")
 	if err != nil {
 		t.Fatalf("appointments returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "appointments", got, `{"items":[{"id":`+id+`}],"total":1,"offset":0,"complete":true}`)
+	requireJSON(t, "appointments", got,
+		`{"appointments":[{"id":`+id+`}],"digital-registry-appointments":[]}`)
 }
 
 func TestReferrals(t *testing.T) {
@@ -407,7 +428,8 @@ func TestPrescriptionsWindow(t *testing.T) {
 }
 
 func TestUnknownArgumentRejected(t *testing.T) {
-	for _, name := range []string{"whoami", "appointments", "referrals", "prescriptions"} {
+	for _, name := range []string{"whoami", "appointments", "referrals", "prescriptions",
+		"services", "providers", "slots"} {
 		t.Run(name, func(t *testing.T) {
 			fc := newToolClient(t)
 			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
@@ -451,6 +473,9 @@ func TestToolUsesSubjectNotPrincipal(t *testing.T) {
 		t.Run(tc.tool, func(t *testing.T) {
 			fc := newToolClient(t)
 			fc.On(tc.endpoint, 200, tc.body)
+			if tc.tool == "appointments" {
+				on(t, fc, "digital-registry-appointments", 200, `{"result":[]}`)
+			}
 
 			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 			got, err := callTool(t, op, tc.tool, "")
@@ -627,7 +652,154 @@ func requireMatchesExpected(t *testing.T, tool, fixture, args string) {
 }
 
 func TestAppointmentsMatchesExpected(t *testing.T) {
-	requireMatchesExpected(t, "appointments", "appointments.json", "")
+	fc := newToolClient(t)
+	fc.On("appointments", 200, testdata(t, "appointments.json"))
+	on(t, fc, "digital-registry-appointments", 200, testdata(t, "digital-registry-appointments.json"))
+
+	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+	op.Now = time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	got, err := callTool(t, op, "appointments", "")
+	if err != nil {
+		t.Fatalf("appointments returned an error (code %q)", tara.CodeOf(err))
+	}
+	requireMatchesExpectedFile(t, "appointments", got, "expected/appointments.json")
+	requireJSON(t, "the output schema of appointments", toolNamed(t, "appointments").OutputSchema,
+		`{"type":"object","properties":{"appointments":{},"digital-registry-appointments":{}},`+
+			`"required":["appointments","digital-registry-appointments"]}`)
+}
+
+// TestAppointmentsBoth checks that the appointments tool reads both the
+// classical appointments endpoint and the national registry appointments, and
+// that the window of the registry call follows the months_back and months_ahead
+// arguments around op.Now.
+func TestAppointmentsBoth(t *testing.T) {
+	fixed := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name string
+		args string
+		from string
+		to   string
+	}{
+		{name: "defaults", args: "", from: "2025-12-14", to: "2027-12-14"},
+		{
+			name: "explicit window",
+			args: `{"months_back":6,"months_ahead":3}`,
+			from: "2026-06-14", to: "2027-03-14",
+		},
+		{
+			name: "no window around today",
+			args: `{"months_back":0,"months_ahead":0}`,
+			from: "2026-12-14", to: "2026-12-14",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := newToolClient(t)
+			fc.On("appointments", 200, testdata(t, "appointments.json"))
+			on(t, fc, "digital-registry-appointments", 200,
+				testdata(t, "digital-registry-appointments.json"))
+
+			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+			op.Now = fixed
+			got, err := callTool(t, op, "appointments", tc.args)
+			if err != nil {
+				t.Fatalf("appointments returned an error (code %q)", tara.CodeOf(err))
+			}
+			requireMatchesExpectedFile(t, "appointments", got, "expected/appointments.json")
+
+			reqs := fc.Requests()
+			if len(reqs) != 2 {
+				t.Fatalf("appointments made %d request(s), want 2", len(reqs))
+			}
+			if reqs[0].Endpoint != "appointments" {
+				t.Errorf("appointments request 0 asked for %q, want %q", reqs[0].Endpoint,
+					"appointments")
+			}
+			requireAccept(t, "appointments", reqs[0], "*/*")
+			requirePersonalCode(t, "appointments", reqs[0], testSubject)
+			requireNoQuery(t, "appointments", reqs[0])
+
+			if reqs[1].Endpoint != "digital-registry-appointments" {
+				t.Errorf("appointments request 1 asked for %q, want %q", reqs[1].Endpoint,
+					"digital-registry-appointments")
+			}
+			requireAccept(t, "appointments digital-registry", reqs[1], registryAcceptAppointments)
+			requirePersonalCode(t, "appointments digital-registry", reqs[1], testSubject)
+			if len(reqs[1].Query) != 2 {
+				t.Errorf("digital-registry-appointments sent %d query parameter(s), want 2",
+					len(reqs[1].Query))
+			}
+			if got := reqs[1].Query.Get("dateFrom"); got != tc.from {
+				t.Errorf("digital-registry-appointments dateFrom = %q, want %q", got, tc.from)
+			}
+			if got := reqs[1].Query.Get("dateTo"); got != tc.to {
+				t.Errorf("digital-registry-appointments dateTo = %q, want %q", got, tc.to)
+			}
+			if n := len(fc.Refused()); n != 0 {
+				t.Errorf("appointments attempted %d refused request(s), want 0", n)
+			}
+		})
+	}
+}
+
+// TestAppointmentsRejects checks that the months_back and months_ahead
+// arguments are bounded and that no other argument is accepted.
+func TestAppointmentsRejects(t *testing.T) {
+	cases := []struct {
+		name string
+		args string
+		want string
+	}{
+		{
+			name: "months_back below zero",
+			args: `{"months_back":-1}`,
+			want: "bad_request: months_back must be between 0 and 60",
+		},
+		{
+			name: "months_back too large",
+			args: `{"months_back":61}`,
+			want: "bad_request: months_back must be between 0 and 60",
+		},
+		{
+			name: "months_ahead below zero",
+			args: `{"months_ahead":-1}`,
+			want: "bad_request: months_ahead must be between 0 and 24",
+		},
+		{
+			name: "months_ahead too large",
+			args: `{"months_ahead":25}`,
+			want: "bad_request: months_ahead must be between 0 and 24",
+		},
+		{
+			name: "wrong type",
+			args: `{"months_back":"12"}`,
+			want: "bad_request: invalid arguments",
+		},
+		{
+			name: "old offset argument is gone",
+			args: `{"offset":0}`,
+			want: "bad_request: invalid arguments",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := newToolClient(t)
+			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+			got, err := callTool(t, op, "appointments", tc.args)
+			if tara.CodeOf(err) != tara.CodeBadRequest {
+				t.Fatalf("appointments returned code %q, want %q", tara.CodeOf(err), tara.CodeBadRequest)
+			}
+			if err.Error() != tc.want {
+				t.Errorf("appointments error text = %q, want %q", err.Error(), tc.want)
+			}
+			if got != nil {
+				t.Errorf("appointments returned a result together with an error")
+			}
+			if n := len(fc.Requests()); n != 0 {
+				t.Errorf("appointments sent %d request(s), want 0", n)
+			}
+		})
+	}
 }
 
 func TestReferralsMatchesExpected(t *testing.T) {

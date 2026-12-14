@@ -1,6 +1,21 @@
 {
-  "items": [],
-  "total": 0,
-  "offset": 0,
-  "complete": true
+  "appointments": [],
+  "digital-registry-appointments": [
+    {
+      "time": "2027-01-20T13:15:00",
+      "practitioner": "MARI MAASIKAS",
+      "place": "Näidishaigla SA",
+      "address": "Näidise tn 1, Tallinn",
+      "service": "silmaarsti vastuvõtt",
+      "status": "new"
+    },
+    {
+      "time": "2025-10-02T10:00:00",
+      "practitioner": "JAAN TAMM",
+      "place": "Näidiskliinik OÜ",
+      "address": "Näidise tn 1, Tallinn",
+      "service": "kardioloogi vastuvõtt",
+      "status": "new"
+    }
+  ]
 }

@@ -21,14 +21,36 @@ const (
 	appointmentsSchema = `{
 		"type": "object",
 		"properties": {
-			"offset": {
+			"months_back": {
 				"type": "integer",
-				"description": "How many appointments to skip; 0 starts at the first."
+				"description": "How many months back to read registry bookings from, 0 to 60; the default is 12."
+			},
+			"months_ahead": {
+				"type": "integer",
+				"description": "How many months ahead to read registry bookings to, 0 to 24; the default is 12."
 			}
 		},
 		"additionalProperties": false
 	}`
-	referralsSchema = `{
+	// appointmentsOutputSchema is the result of the appointments tool: one
+	// key per portal call.
+	appointmentsOutputSchema = `{
+		"type": "object",
+		"properties": {
+			"appointments": {},
+			"digital-registry-appointments": {}
+		},
+		"required": ["appointments", "digital-registry-appointments"]
+	}`
+	// defaultAppointmentsBack and defaultAppointmentsAhead are how far around
+	// today the appointments tool reads registry bookings when the agent names
+	// no window.
+	defaultAppointmentsBack  = 12
+	defaultAppointmentsAhead = 12
+	// maxAppointmentsBack and maxAppointmentsAhead bound that window.
+	maxAppointmentsBack  = 60
+	maxAppointmentsAhead = 24
+	referralsSchema      = `{
 		"type": "object",
 		"properties": {
 			"offset": {
@@ -134,9 +156,10 @@ func appointmentsTool() service.Tool {
 	return service.Tool{
 		Name: "appointments",
 		Description: "Lists the appointments booked for the person the call is made as, " +
-			"with the time, the place and the practitioner.",
+			"with the time, the place and the practitioner. Bookings made through the national " +
+			"registry are in the second list, past and future.",
 		InputSchema:  json.RawMessage(appointmentsSchema),
-		OutputSchema: json.RawMessage(listOutputSchema),
+		OutputSchema: json.RawMessage(appointmentsOutputSchema),
 		Handler:      handleAppointments,
 	}
 }
@@ -233,15 +256,93 @@ func handleWhoami(ctx context.Context, op *tara.Op, args json.RawMessage) (any, 
 	return res, nil
 }
 
-// handleAppointments lists the appointments of the operation's subject.
+// appointmentsArgs are the arguments of the appointments tool. Pointers tell
+// "not given" from a value that happens to be zero.
+type appointmentsArgs struct {
+	MonthsBack  *int `json:"months_back"`
+	MonthsAhead *int `json:"months_ahead"`
+}
+
+// handleAppointments lists the appointments of the operation's subject from
+// both the classical appointments endpoint and the national registry, over a
+// window around op.Now.
 func handleAppointments(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
-	var in listArgs
+	var in appointmentsArgs
 	if err := service.DecodeArgs(args, &in); err != nil {
 		return nil, err
 	}
-	// No paths: the fixture of E4-S1 holds no appointment yet, so until one has
-	// been seen an item is returned as the portal sent it.
-	return fetchList(ctx, op, "appointments", nil, in.offsetOrZero(), nil)
+	if err := checkOp(op); err != nil {
+		return nil, err
+	}
+	back := defaultAppointmentsBack
+	if in.MonthsBack != nil {
+		if *in.MonthsBack < 0 || *in.MonthsBack > maxAppointmentsBack {
+			return nil, tara.Errf(tara.CodeBadRequest, "months_back must be between 0 and 60")
+		}
+		back = *in.MonthsBack
+	}
+	ahead := defaultAppointmentsAhead
+	if in.MonthsAhead != nil {
+		if *in.MonthsAhead < 0 || *in.MonthsAhead > maxAppointmentsAhead {
+			return nil, tara.Errf(tara.CodeBadRequest, "months_ahead must be between 0 and 24")
+		}
+		ahead = *in.MonthsAhead
+	}
+	from := addMonths(op.Now, -back).Format(dateLayout)
+	to := addMonths(op.Now, ahead).Format(dateLayout)
+	return collectAppointments(ctx, op, from, to)
+}
+
+// collectAppointments reads both appointment lists of the operation's subject
+// and returns one object with one key per endpoint. The classical appointments
+// are returned as the portal sent them; the registry bookings are projected. A
+// 404 of one call keeps its key with an error and the other list is still
+// returned. Any other error fails the whole tool.
+func collectAppointments(ctx context.Context, op *tara.Op, from, to string) (any, error) {
+	result := make(map[string]any, 2)
+
+	appts, present, err := fetchResult(ctx, op, "appointments", nil)
+	if err != nil {
+		if tara.CodeOf(err) != tara.CodeResourceDenied {
+			return nil, err
+		}
+		result["appointments"] = map[string]any{"error": string(tara.CodeResourceDenied)}
+	} else {
+		list, ok := appts.([]any)
+		if !present || !ok {
+			return nil, errUnreadableAnswer()
+		}
+		result["appointments"] = list
+	}
+
+	q := url.Values{"dateFrom": []string{from}, "dateTo": []string{to}}
+	registry, present, err := fetchResult(ctx, op, "digital-registry-appointments", q)
+	if err != nil {
+		if tara.CodeOf(err) != tara.CodeResourceDenied {
+			return nil, err
+		}
+		result["digital-registry-appointments"] =
+			map[string]any{"error": string(tara.CodeResourceDenied)}
+	} else {
+		list, ok := registry.([]any)
+		if !present || !ok {
+			return nil, errUnreadableAnswer()
+		}
+		items := make([]any, len(list))
+		for i, item := range list {
+			items[i] = projectRegistryAppointment(item)
+		}
+		result["digital-registry-appointments"] = items
+	}
+
+	size, err := jsonSize(result)
+	if err != nil {
+		return nil, err
+	}
+	if size > listLimit {
+		return nil, tara.Errf(tara.CodeUpstream, "result too large")
+	}
+	return result, nil
 }
 
 // handleReferrals lists the referrals of the operation's subject.

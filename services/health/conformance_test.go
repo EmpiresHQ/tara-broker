@@ -26,9 +26,15 @@ func conformanceCases() []taratest.ToolCase {
 		{
 			Name: "appointments",
 			Tool: "appointments",
-			Args: `{"offset":0}`,
 			Responses: map[string]string{
 				"appointments": `{"result":[{"id":"appointment-1","time":"2026-04-01T09:00:00"}]}`,
+				"digital-registry-appointments": `{"result":[{"idRoot":"Dropped",` +
+					`"idExtension":"Dropped","patientId":null,` +
+					`"effectiveTime":"2026-04-01T09:00:00",` +
+					`"performerNameGiven":"Mari","performerNameFamily":"Maasikas",` +
+					`"locationName":"Clinic","address":{"streetAddressLine":` +
+					`"Street 1","city":"Tallinn"},"serviceDefinition":"Visit",` +
+					`"priorityCode":"Dropped","status":"new"}]}`,
 			},
 		},
 		{
@@ -214,6 +220,47 @@ func conformanceCases() []taratest.ToolCase {
 					`"validUntil":"2027-01-01","status":"VALID",` +
 					`"addressString":"Dropped"}],"canModifyCard":true,` +
 					`"euInsurance":true}}`,
+			},
+		},
+		{
+			Name: "services",
+			Tool: "services",
+			Args: `{"query":"silm"}`,
+			Responses: map[string]string{
+				"digital-registry-services": `{"result":{"error":null,` +
+					`"services":[{"code":"AOF001",` +
+					`"name":"silmaarsti vastuvõtt","referralId":null}],` +
+					`"metadata":{"counts":{"ALL":1}}}}`,
+			},
+		},
+		{
+			Name: "providers",
+			Tool: "providers",
+			Args: `{"service":"AOF001"}`,
+			Responses: map[string]string{
+				"digital-registry-providers": `{"result":[{"service":` +
+					`{"code":"AOF001","referralRequired":false},` +
+					`"provider":{"regCode":"90000001",` +
+					`"names":{"et":"Näidishaigla SA"}},` +
+					`"county":{"ehak":"37",` +
+					`"names":{"et":"Harju maakond"}}}]}`,
+			},
+		},
+		{
+			Name: "slots",
+			Tool: "slots",
+			Args: `{"service":"AOF001"}`,
+			Responses: map[string]string{
+				"digital-registry-slots": `{"result":[{"id":{"root":"Dropped",` +
+					`"extension":"Dropped"},"effectiveTime":` +
+					`"2026-01-05T09:00:00","practitioner":{"givenName":` +
+					`"Mari","familyName":"Maasikas"},"organization":` +
+					`{"regCode":"90000001","name":"Clinic"},"payor":` +
+					`{"code":"ORG","cost":null},"location":` +
+					`{"displayName":"Tallinn"},"isBookable":true}],` +
+					`"pageable":{"hasNext":false,"pageNumber":1,` +
+					`"pageSize":100,"totalSize":1},"resultType":` +
+					`"ORIGINAL_QUERY"}`,
 			},
 		},
 	}

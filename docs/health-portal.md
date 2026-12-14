@@ -132,11 +132,48 @@ mutex: `Client.As(ctx, idCode, fn)`.
   subject the session has.
 - `health_switch` remains for pinning the session deliberately.
 
+## Digital registry (measured 2026-12-14)
+
+The search endpoints work once the query and the filter carry every key the
+portal expects:
+
+| endpoint | request | Accept |
+|---|---|---|
+| `/api/digital-registry/services` | `GET`, query `requestType=ALL`, `excludePaid=false`, optional `searchTerm` | `application/vnd.health-portal.digital-registry.service.list+json; version=2.0; charset=utf-8` |
+| `/api/digital-registry/service-provider-county` | `GET`, query `serviceCodeContains=<code>` | `*/*` |
+| `/api/digital-registry/slots/search` | `POST`, `Content-Type: application/json`, JSON body below | `application/vnd.health-portal.slots.search.response+json; version=5.0; charset=utf-8` |
+| `/api/digital-registry/appointments` | `GET`, query `dateFrom`, `dateTo` (`YYYY-MM-DD`) | `application/vnd.health-portal.digital-registry.appointments-history+json; version=1.0; charset=utf-8` |
+
+The three GET requests carry `x-upp-personal-code` like every other `/api`
+endpoint. The POST carries no such header; the person is in the body:
+
+```json
+{
+  "personalCode": "<isikukood>",
+  "filter": {
+    "providerRegCodes": [], "practitionerNames": [], "countyCodes": [],
+    "serviceCode": "AOF001",
+    "dateFrom": "2026-12-14", "dateTo": "2027-04-14",
+    "payorCode": "ORG",
+    "timeRange": "RANGE_ALL", "onlyBookableSlots": false, "weekdays": []
+  },
+  "pageable": {"pageNumber": 1, "pageSize": 100}
+}
+```
+
+The portal answers `400` when a slot-search filter lacks `timeRange`,
+`onlyBookableSlots` or `weekdays`, so all ten filter keys are always sent.
+`payorCode` is `ORG` (free of charge only) or `ALL` (paid too); `timeRange` is
+`RANGE_ALL`, `RANGE_7_12`, `RANGE_12_17` or `RANGE_17_22`. The portal's page
+double-encodes the search term of the services request: it applies
+`encodeURIComponent` and then encodes the query, so `silma arst` is sent as
+`silma%20arst` as the value of `searchTerm`. The slot search is the only POST
+the broker declares; booking endpoints (`create`, `create-held`, `change`,
+`appointments/cancel`) are not declared and no tool can reach them.
+
 ## Blocked / not implemented
 
-- `digital-registry/*` search answers `400` for every header/param combination
-  we tried; the SPA presumably sends something we have not pinned down (extra
-  header or a POST). Booking (`/digiregistratuur`) is out of scope anyway —
+- Booking through the digital registry (`/digiregistratuur`) is out of scope —
   the broker is read-only.
 - `mailbox` is a separate host (`terviseportaal.pk2-client.eesti.ee`).
 - There are POST endpoints behind the settings pages (consents, contact e-mail,

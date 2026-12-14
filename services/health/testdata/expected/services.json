@@ -1,0 +1,31 @@
+{
+  "items": [
+    {
+      "code": "ASG001",
+      "name": "günekoloogi vastuvõtt"
+    },
+    {
+      "code": "AKA001",
+      "name": "kardioloogi vastuvõtt"
+    },
+    {
+      "code": "APM001",
+      "name": "perearsti vastuvõtt"
+    },
+    {
+      "code": "AOF001",
+      "name": "silmaarsti vastuvõtt"
+    },
+    {
+      "code": "AOF002",
+      "name": "silmaarsti vastuvõtt (silmakirurg)"
+    },
+    {
+      "code": "ATT001",
+      "name": "töötervishoiuarsti vastuvõtt"
+    }
+  ],
+  "total": 6,
+  "offset": 0,
+  "complete": true
+}
