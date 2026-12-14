@@ -50,6 +50,7 @@ type Options struct {
 	Store  *store.Store
 	Clock  tara.Clock
 	Hosts  []string // Host header values the dashboard answers to
+	MCPURL string   // the address agents connect to, as daemon.Info reports it; "" is allowed
 	Logger *slog.Logger
 }
 
@@ -60,6 +61,7 @@ type Dashboard struct {
 	store  *store.Store
 	clock  tara.Clock
 	hosts  []string // lower case, for the host check
+	mcpURL string   // the address agents connect to, as the daemon reports it
 	logger *slog.Logger
 
 	pages  map[string]*template.Template // by page name, without the suffix
@@ -73,6 +75,13 @@ type Dashboard struct {
 	// and pruned against the sessions themselves, because a code that outlives
 	// its session is garbage and no session may lose one to another.
 	flash map[string]tara.Code
+
+	// apiPrincipals keeps, per admin session, the principal every service was
+	// connected as when GET /api/grants last answered. POST /api/tokens
+	// validates its grants against these, so a session that switched principal
+	// after the owner read the list cannot grant under the new identity. It is
+	// guarded by auth.mu and pruned against the sessions, like flash.
+	apiPrincipals map[string]map[string]string
 }
 
 // New builds a Dashboard. It refuses options that would leave a page without
@@ -114,15 +123,17 @@ func New(opt Options) (*Dashboard, error) {
 	}
 
 	d := &Dashboard{
-		broker: opt.Broker,
-		store:  opt.Store,
-		clock:  opt.Clock,
-		hosts:  hosts,
-		logger: logger,
-		pages:  pages,
-		static: static,
-		auth:   newAdminAuth(opt.Clock),
-		flash:  make(map[string]tara.Code),
+		broker:        opt.Broker,
+		store:         opt.Store,
+		clock:         opt.Clock,
+		hosts:         hosts,
+		mcpURL:        opt.MCPURL,
+		logger:        logger,
+		pages:         pages,
+		static:        static,
+		auth:          newAdminAuth(opt.Clock),
+		flash:         make(map[string]tara.Code),
+		apiPrincipals: make(map[string]map[string]string),
 	}
 	d.mux = http.NewServeMux()
 	d.routes()
@@ -137,11 +148,25 @@ func (d *Dashboard) Handler() http.Handler {
 // handler wraps inner with the guards of the dashboard. The layers are wrapped
 // innermost first: the security headers are added last so that they are on the
 // outside of the chain and cover every response, including the refusals of the
-// layers below.
+// layers below. The JSON routes of the installer share the outer guards but
+// answer in JSON where the pages redirect or render: they have their own
+// session and CSRF layers, built on the same session store and cookie.
 func (d *Dashboard) handler(inner http.Handler) http.Handler {
-	var h http.Handler = inner
-	h = d.withCSRF(h)
-	h = d.withSession(h)
+	var pages http.Handler = inner
+	pages = d.withCSRF(pages)
+	pages = d.withSession(pages)
+
+	var api http.Handler = inner
+	api = d.withAPICSRF(api)
+	api = d.withAPISession(api)
+
+	var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			api.ServeHTTP(w, r)
+			return
+		}
+		pages.ServeHTTP(w, r)
+	})
 	h = d.withSetup(h)
 	h = d.withOriginCheck(h)
 	h = d.withHostCheck(h)
@@ -175,6 +200,11 @@ func (d *Dashboard) routes() {
 	d.mux.HandleFunc("POST /tokens/{id}/revoke", d.postRevokeToken)
 
 	d.mux.HandleFunc("GET /audit", d.getAudit)
+
+	// The JSON routes of the agents installer.
+	d.mux.HandleFunc("POST /api/login", d.postAPILogin)
+	d.mux.HandleFunc("GET /api/grants", d.getAPIGrants)
+	d.mux.HandleFunc("POST /api/tokens", d.postAPITokens)
 }
 
 // staticFiles serves the embedded stylesheet and, later, the login script.
