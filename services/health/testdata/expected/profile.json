@@ -1,0 +1,42 @@
+{
+  "practitioner": {
+    "insured": true,
+    "insuredUntil": "2019-08-17",
+    "practitionerName": "MARI MAASIKAS",
+    "organizationName": "Lorem ipsum dolor",
+    "platform": {
+      "name": "Lorem ipsum",
+      "url": "min.qbbvnqms76.jp"
+    },
+    "contacts": [
+      {
+        "phone": "3771812",
+        "address": "Lorem ipsum dolor sit amet consectetur adipiscing elit sed"
+      }
+    ]
+  },
+  "contact-details": [
+    {
+      "redirectEmailAddress": "mari.maasikas@example.com",
+      "status": "CONFIRMATION_REQUIRED"
+    }
+  ],
+  "ehic": {
+    "insuranceValidUntil": "2019-08-17",
+    "cards": [
+      {
+        "number": "14555969009308175373",
+        "validFrom": "2021-05-17",
+        "validUntil": "2024-02-16",
+        "status": "INVALID"
+      },
+      {
+        "number": "25134480578308122268",
+        "validFrom": "2025-01-01",
+        "validUntil": "2022-02-17",
+        "status": "INVALID"
+      }
+    ],
+    "euInsurance": false
+  }
+}

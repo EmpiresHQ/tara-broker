@@ -1,0 +1,63 @@
+{
+  "dental": [
+    {
+      "code": "73",
+      "statuses": [
+        {
+          "status": {
+            "code": "L",
+            "displayName": "Lorem ips",
+            "surfaces": [
+              "9"
+            ]
+          },
+          "materialType": {
+            "code": "1729285",
+            "displayName": "Lore"
+          },
+          "materialUsedInDentistry": null
+        }
+      ],
+      "toothType": "MOLAR",
+      "toothPlacement": "LOWER_LEFT"
+    },
+    {
+      "code": "47",
+      "statuses": [
+        {
+          "status": {
+            "code": "L",
+            "displayName": "Lorem ips",
+            "surfaces": [
+              "8"
+            ]
+          },
+          "materialType": {
+            "code": "1729285",
+            "displayName": "Lore"
+          },
+          "materialUsedInDentistry": null
+        }
+      ],
+      "toothType": "MOLAR",
+      "toothPlacement": "LOWER_RIGHT"
+    }
+  ],
+  "dental-visits": [
+    {
+      "effectiveTime": "2024-05-28T10:30:00",
+      "doctor": "Peeter Pärn",
+      "organizationName": "Lorem ipsum dolor sit amet conse"
+    },
+    {
+      "effectiveTime": "2024-05-28T10:30:00",
+      "doctor": "Peeter Pärn",
+      "organizationName": "Lorem ipsum dolor sit amet conse"
+    },
+    {
+      "effectiveTime": "2023-04-22T10:30:00",
+      "doctor": "Peeter Pärn",
+      "organizationName": "Lorem ipsum dolor sit amet cons"
+    }
+  ]
+}

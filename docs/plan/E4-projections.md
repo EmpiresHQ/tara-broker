@@ -1,0 +1,540 @@
+# E4 projections
+
+Written by SENIOR for E4-S1. The CODER copies from this file and does not choose fields.
+
+Every fixture is `services/health/testdata/<name>.json`; every portal body is `{"result": ...}` except `current-user`, which is the object itself. A tool works on the value of `result`.
+
+`pick(v, paths...)` keeps only the listed paths. A path is dot-separated keys; `a[].b` means key `b` of every element of array `a`. A path that names an object or an array keeps all of it. A key that is absent is skipped; a key that is present with `null` is kept as `null`. When `v` itself is an array, the paths apply to every element.
+
+The expected files in `services/health/testdata/expected/` were produced with exactly these paths. A test compares JSON values, not bytes.
+
+List tools return the list envelope of contracts section 7; their `OutputSchema` is the same for all of them:
+
+```json
+{"type": "object", "properties": {"items": {"type": "array", "items": {"type": "object"}}, "total": {"type": "integer"}, "offset": {"type": "integer"}, "complete": {"type": "boolean"}, "next_offset": {"type": "integer"}}, "required": ["items", "total", "offset", "complete"]}
+```
+
+A tool that makes several calls returns one object with one key per call, named after the endpoint; the value is the projected `result` of that call.
+
+## `appointments`
+
+Fixture: `appointments.json`. One item is one element of `result`.
+
+The fixture is empty: no appointment was available when the fixtures were taken. Until one is seen, an item is returned as the portal sent it, without `pick`.
+
+Paths kept in every item:
+
+- (none: the value is kept as it is)
+
+Expected: `expected/appointments.json`. `OutputSchema`: the list schema above.
+
+## `referrals`
+
+Fixture: `referrals.json`. One item is one element of `result`.
+
+Paths kept in every item:
+
+- `idRoot`
+- `idExtension`
+- `documentCode`
+- `dateCreated`
+- `serviceCode`
+- `displayName`
+- `validFrom`
+- `validUntil`
+- `status`
+- `performer`
+- `isBookableReferral`
+- `isExpired`
+
+Expected: `expected/referrals.json`. `OutputSchema`: the list schema above.
+
+## `prescriptions`
+
+Fixture: `prescriptions.json`. One item is one element of `result`.
+
+Paths kept in every item:
+
+- `prescriptionMeta.id`
+- `prescriptionMeta.status`
+- `prescriptionMeta.type`
+- `prescriptionMeta.created`
+- `prescriptionMeta.validFrom`
+- `prescriptionMeta.validUntil`
+- `prescriptionMeta.frequency`
+- `prescriptionMeta.mandate`
+- `creator.name`
+- `creator.specialityCode`
+- `creator.legalEntityName`
+- `treatment.activeIngredients[].ingredientName`
+- `treatment.activeIngredients[].amount`
+- `treatment.diagnosis`
+- `treatment.thirdLevelRhkDiagnosis`
+- `treatment.explanations`
+- `treatment.pharmaceuticalFormName`
+- `treatment.usageInfo`
+- `treatment.atcCode`
+- `issued.issuedMedicationExtended[].medicationName`
+- `issued.issuedMedicationExtended[].medicationAmount.medicationCount`
+- `issued.issuedMedicationExtended[].medicationAmount.medicationUnit`
+- `issued.issuedMedicationExtended[].medicationAmount.leftOverCount`
+- `issued.issuedMedicationExtended[].medicationAmount.leftOverUnit`
+- `issued.issuedDate`
+- `treatmentLength`
+- `prescribedAmount`
+- `medicine`
+
+Expected: `expected/prescriptions.json`. `OutputSchema`: the list schema above.
+
+## `history`
+
+Fixture: `health-history.json`. One item is one element of `result`.
+
+Paths kept in every item:
+
+- `theme`
+- `id`
+- `code`
+- `organizationName`
+- `effectiveTime`
+- `diseases`
+- `repeatedImmunization`
+- `analyses`
+- `diagnosticReportResults`
+- `diagnosticReportResults`
+- `operations`
+- `diagnoses`
+- `diseases[].code`
+- `diseases[].displayName`
+- `diagnoses`
+
+Expected: `expected/history.json`. `OutputSchema`: the list schema above.
+
+## `record`
+
+One document. Arguments `id` and `kind`. The value projected is `result`.
+
+### kind `examination`
+
+Fixture: `health-history-item.examination.json`. Expected: `expected/record.examination.json`. Paths kept:
+
+- `examinationReports`
+- `decision`
+- `comments`
+- `author.name`
+- `author.speciality`
+- `author.organization.name`
+- `generalInfo.effectiveTime`
+- `generalInfo.id`
+
+### kind `ambulance`
+
+Fixture: `health-history-item.ambulance.json`. Expected: `expected/record.ambulance.json`. Paths kept:
+
+- `emergencyMessageTime`
+- `emergencyArrivalTime`
+- `mainCause`
+- `outerCauses`
+- `visitResult`
+- `rejection`
+- `anamneses`
+- `injury`
+- `timeCritical`
+- `patientObjectiveStates`
+- `ambulanceDrugs`
+- `hasBeenRevived`
+- `performedProcedures`
+- `poison`
+- `author.name`
+- `author.speciality`
+- `author.organization.name`
+- `generalInfo.effectiveTime`
+- `generalInfo.id`
+
+### kind `epicrisis`
+
+Fixture: `health-history-item.epicrisis.json`. Expected: `expected/record.epicrisis.json`. Paths kept:
+
+- `illnessType`
+- `hospitalPeriod`
+- `visitStatus`
+- `mainDiagnoses`
+- `outerCauses`
+- `hospitalDepartment`
+- `summary`
+- `anamneses`
+- `treatmentRecommendations`
+- `dischargeCondition`
+- `objectiveFinds`
+- `metrics`
+- `healthBehaviors`
+- `healthOverviews`
+- `tools`
+- `fallInjuries`
+- `safetyMeasures`
+- `allergies`
+- `surgeries`
+- `procedures`
+- `analyses`
+- `immunizations`
+- `drugs`
+- `drugSchemas`
+- `sickLeaves`
+- `author.name`
+- `author.speciality`
+- `author.organization.name`
+- `generalInfo.effectiveTime`
+- `generalInfo.id`
+
+The id of a document is `base64(root + "_" + extension)` of the `id` of a `history` item (standard base64, with padding). The three entries of `health-history.json` have the themes `DIAGNOSTIC_REPORTS`, `AMBULANCE` and `RECEPTION`; they are read with the kinds `examination`, `ambulance` and `epicrisis`. The portal answers 200 to any of the three media types for any document, so a wrong `kind` is not an error: it returns a different, mostly empty, document.
+
+`OutputSchema`: `{"type":"object"}`.
+
+## `immunizations`
+
+Result: one object with these keys.
+
+### key `immunizations`
+
+Fixture: `immunizations.json`. Paths kept:
+
+- `diseases[].code`
+- `diseases[].displayName`
+- `immunizationDate`
+- `preparation`
+- `doseQuantity`
+- `sequenceNumber`
+- `nextImmunizationFrom`
+- `performerName`
+- `doctorName`
+- `organizationName`
+- `repeatedImmunization`
+
+### key `immunization-recommendations`
+
+Fixture: `immunization-recommendations.json`. Paths kept:
+
+- `diseases[].code`
+- `diseases[].displayName`
+- `nextImmunizationDate`
+- `reasonCode`
+- `diagnoses`
+- `diagnoses`
+
+Expected: `expected/immunizations.json`. `OutputSchema`:
+
+```json
+{"type": "object", "properties": {"immunizations": {}, "immunization-recommendations": {}}, "required": ["immunizations", "immunization-recommendations"]}
+```
+
+## `benefits`
+
+Result: one object with these keys.
+
+### key `dental-benefit`
+
+Fixture: `dental-benefit.json`. Paths kept:
+
+- `insurance`
+- `benefitLevel`
+- `balance`
+- `validFrom`
+- `validUntil`
+
+### key `dental-prosthesis-benefit`
+
+Fixture: `dental-prosthesis-benefit.json`. The fixture holds no data (`null`): the value is returned as the portal sent it, without `pick`.
+
+### key `blood-type`
+
+Fixture: `blood-type.json`. Paths kept:
+
+- `bloodType`
+- `rhd`
+
+Expected: `expected/benefits.json`. `OutputSchema`:
+
+```json
+{"type": "object", "properties": {"dental-benefit": {}, "dental-prosthesis-benefit": {}, "blood-type": {}}, "required": ["dental-benefit", "dental-prosthesis-benefit", "blood-type"]}
+```
+
+## `dental`
+
+Result: one object with these keys.
+
+### key `dental`
+
+Fixture: `dental.json`. Paths kept:
+
+- `code`
+- `statuses`
+- `toothType`
+- `toothPlacement`
+
+### key `dental-visits`
+
+Fixture: `dental-visits.json`. Paths kept:
+
+- `effectiveTime`
+- `doctor`
+- `organizationName`
+
+Expected: `expected/dental.json`. `OutputSchema`:
+
+```json
+{"type": "object", "properties": {"dental": {}, "dental-visits": {}}, "required": ["dental", "dental-visits"]}
+```
+
+## `work`
+
+Result: one object with these keys.
+
+### key `work-incapacity`
+
+Fixture: `work-incapacity.json`. Paths kept:
+
+- `metadata`
+- `workIncapacities[].id`
+- `workIncapacities[].periodStart`
+- `workIncapacities[].periodEnd`
+- `workIncapacities[].periodInDays`
+- `workIncapacities[].closedAt`
+- `workIncapacities[].type`
+- `workIncapacities[].reason`
+- `workIncapacities[].status`
+- `workIncapacities[].benefit.compensatedDays`
+- `workIncapacities[].benefit.compensatedPayDifferenceDays`
+- `workIncapacities[].benefit.compensationRate`
+- `workIncapacities[].benefit.dailyBenefit`
+- `workIncapacities[].benefit.dailyIncomeWithCompensation`
+- `workIncapacities[].benefit.monthlyIncome`
+- `workIncapacities[].benefit.paymentAmount`
+- `workIncapacities[].benefit.paymentDate`
+- `workIncapacities[].benefit.totalAmountWithIncomeTax`
+- `workIncapacities[].benefit.incomeTaxAmount`
+- `workIncapacities[].benefit.withheldCorrectionAmount`
+- `workIncapacities[].easierWork`
+- `workIncapacities[].healthCareProviderName`
+- `workIncapacities[].doctorName`
+- `workIncapacities[].countOfDocuments`
+
+### key `work-ability`
+
+Fixture: `work-ability.json`. The fixture holds no data (`[]`): the value is returned as the portal sent it, without `pick`.
+
+Expected: `expected/work.json`. `OutputSchema`:
+
+```json
+{"type": "object", "properties": {"work-incapacity": {}, "work-ability": {}}, "required": ["work-incapacity", "work-ability"]}
+```
+
+## `profile`
+
+Result: one object with these keys.
+
+### key `practitioner`
+
+Fixture: `practitioner.json`. Paths kept:
+
+- `insured`
+- `insuredUntil`
+- `practitionerName`
+- `organizationName`
+- `platform.name`
+- `platform.url`
+- `contacts`
+
+### key `contact-details`
+
+Fixture: `contact-details.json`. Paths kept:
+
+- `redirectEmailAddress`
+- `status`
+
+### key `ehic`
+
+Fixture: `ehic.json`. Paths kept:
+
+- `insuranceValidUntil`
+- `cards[].number`
+- `cards[].validFrom`
+- `cards[].validUntil`
+- `cards[].status`
+- `euInsurance`
+
+Expected: `expected/profile.json`. `OutputSchema`:
+
+```json
+{"type": "object", "properties": {"practitioner": {}, "contact-details": {}, "ehic": {}}, "required": ["practitioner", "contact-details", "ehic"]}
+```
+
+`practitioner.contacts` is the family doctor's public phone and address and is kept. `contact-details` answers 403 when the subject is a represented child: that is `tara.ErrMaybeExpired` by the general rule, so `profile` for a child fails as a whole. Report it in `QUESTIONS.md` only if the conformance suite objects.
+
+## `certificates`
+
+Without `id`: the cards of `quicklinks`. Fixture: `quicklinks.json`. The result is `{"cards": [...]}` with the projected cards. Expected: `expected/certificates.json`. Paths kept in every card:
+
+- `type`
+- `healthCertificate`
+- `workAbility`
+- `workIncapacity`
+- `healthHistory`
+- `europeanHealthInsuranceCard`
+- `voluntaryInsurance`
+- `advancedHealthcareDirective`
+
+The id to pass back is `root + "_" + extension` of `healthCertificate.id` of the card whose `healthCertificate` is not null.
+
+With `id`: one document. Fixture: `health-certificate.json`. Expected: `expected/certificates.id.json`. Paths kept in `result`:
+
+- `certificate.id`
+- `certificate.status`
+- `certificate.validFrom`
+- `certificate.validUntil`
+- `certificate.creationTime`
+- `certificate.person.name`
+- `certificate.person.organization`
+- `certificate.declarationStatus`
+- `certificate.declarationId`
+- `certificate.declarationFilledCode`
+- `certificate.diagnoses[].date`
+- `certificate.diagnoses[].code`
+- `certificate.diagnoses[].name`
+- `certificate.diagnoses[].contraindications`
+- `certificate.prescriptions`
+- `certificate.operations`
+- `certificate.analyses.findings[].date`
+- `certificate.analyses.findings[].name`
+- `certificate.analyses.findings[].description`
+- `certificate.analyses.findings[].result`
+- `certificate.analyses.findings[].areasOfUse`
+- `certificate.analyses.findings[].subAnalyses[].date`
+- `certificate.analyses.findings[].subAnalyses`
+- `certificate.analyses.findings[].subAnalyses[].name`
+- `certificate.analyses.findings[].subAnalyses[].description`
+- `certificate.analyses.findings[].subAnalyses[].result`
+- `certificate.analyses.findings[].subAnalyses[].areasOfUse`
+- `certificate.analyses.findings[].subAnalyses[].subAnalyses`
+- `certificate.analyses.indicators[].date`
+- `certificate.analyses.indicators[].name`
+- `certificate.analyses.indicators[].description`
+- `certificate.analyses.indicators[].result`
+- `certificate.analyses.indicators[].areasOfUse`
+- `certificate.analyses.indicators[].subAnalyses`
+- `certificate.objectiveFindings[].date`
+- `certificate.objectiveFindings[].name`
+- `certificate.objectiveFindings[].description`
+- `certificate.objectiveFindings[].result`
+- `certificate.objectiveFindings[].areasOfUse`
+- `certificate.objectiveFindings[].subAnalyses`
+- `certificate.functions[].date`
+- `certificate.functions[].name`
+- `certificate.functions[].description`
+- `certificate.functions[].result`
+- `certificate.functions[].areasOfUse`
+- `certificate.functions[].subAnalyses`
+- `decisions[].id`
+- `decisions[].status`
+- `decisions[].areaOfUse`
+- `decisions[].decision`
+- `decisions[].validFrom`
+- `decisions[].validUntil`
+- `decisions[].patient.name`
+- `decisions[].patient.organization`
+- `decisions[].author`
+- `decisions[].organization.name`
+- `declaration.id`
+- `declaration.status`
+- `declaration.validFrom`
+- `declaration.validUntil`
+- `declaration.person.name`
+- `declaration.person.organization`
+- `declaration.dataEnterer.name`
+- `declaration.dataEnterer.organization`
+- `declaration.author.name`
+- `declaration.author.organization`
+- `declaration.sections[].code`
+- `declaration.sections[].name`
+- `declaration.sections[].answers`
+- `declaration.sections[].relatedProcedures`
+- `declaration.sections[].relatedProcedures[].type`
+- `declaration.sections[].relatedProcedures[].code`
+- `declaration.sections[].relatedProcedures[].name`
+- `declaration.sections[].relatedProcedures[].start`
+- `declaration.sections[].relatedProcedures[].end`
+
+`OutputSchema`: `{"type":"object"}`.
+
+The fixture is smaller than `tara.ResultLimit`. For the "document too large" rule, the test builds its own oversized body (for example the fixture with one text field padded past the limit); it does not need a bigger fixture.
+
+## `overview`
+
+Result: one object with these keys.
+
+### key `current-user`
+
+Fixture: `current-user.json`. Paths kept:
+
+- `name`
+- `permissions`
+- `representationTypes`
+- `roles`
+
+### key `practitioner`
+
+Fixture: `practitioner.json`. Paths kept:
+
+- `insured`
+- `insuredUntil`
+- `practitionerName`
+- `organizationName`
+
+### key `dental-benefit`
+
+Fixture: `dental-benefit.json`. Paths kept:
+
+- `insurance`
+- `benefitLevel`
+- `balance`
+- `validFrom`
+- `validUntil`
+
+### key `appointments`
+
+Fixture: `appointments.json`. The fixture holds no data (`[]`): the value is returned as the portal sent it, without `pick`.
+
+### key `referrals`
+
+Fixture: `referrals.json`. Paths kept:
+
+- `idRoot`
+- `idExtension`
+- `documentCode`
+- `dateCreated`
+- `serviceCode`
+- `displayName`
+- `validFrom`
+- `validUntil`
+- `status`
+- `performer`
+- `isBookableReferral`
+- `isExpired`
+
+### key `prescriptions`
+
+Fixture: `prescriptions.json`. Paths kept:
+
+- `prescriptionMeta.status`
+- `prescriptionMeta.created`
+- `prescriptionMeta.validUntil`
+- `treatment.activeIngredients[].ingredientName`
+- `issued.issuedMedicationExtended[].medicationName`
+
+Expected: `expected/overview.json`. `OutputSchema`:
+
+```json
+{"type": "object", "properties": {"current-user": {}, "practitioner": {}, "dental-benefit": {}, "appointments": {}, "referrals": {}, "prescriptions": {}}, "required": ["current-user", "practitioner", "dental-benefit", "appointments", "referrals", "prescriptions"]}
+```
+
+`appointments`, `referrals` and `prescriptions` hold the projected array of items, not a list envelope; nothing is paged. `prescriptions` is read for 12 months and keeps fewer fields than the `prescriptions` tool, so that the whole result fits.
+

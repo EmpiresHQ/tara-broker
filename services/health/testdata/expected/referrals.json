@@ -1,0 +1,26 @@
+{
+  "items": [
+    {
+      "idRoot": "1.3.6.1.4.1.28284.8.8934.6.6.9",
+      "idExtension": "88765485.R09876",
+      "documentCode": "55.8",
+      "dateCreated": "2024-08-30",
+      "serviceCode": "IGM186",
+      "displayName": "lorem ipsum dolor sit amet consectetur adip",
+      "validFrom": "2024-08-30",
+      "validUntil": "2019-09-05",
+      "status": "lorem ips",
+      "performer": {
+        "name": null,
+        "personName": null,
+        "speciality": null,
+        "organization": null
+      },
+      "isBookableReferral": true,
+      "isExpired": false
+    }
+  ],
+  "total": 1,
+  "offset": 0,
+  "complete": true
+}
