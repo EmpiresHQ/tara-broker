@@ -30,11 +30,17 @@ const (
 	layoutFile = "layout.html"
 	// pageSuffix is the ending of a page template in dashboard/templates.
 	pageSuffix = ".html"
-)
 
-// indexPage is the temporary root page of this task. E6-T4 replaces it with
-// templates/services.html, its own page data and its own route.
-const indexPage = `{{define "content"}}<p>ok</p>{{end}}`
+	// flashMarkup is the line every page shows for a failed state change. It
+	// belongs to the layout and not to a page: any page may be the next one the
+	// owner opens, and a code only one page displays is a code the others
+	// silently lose.
+	flashMarkup = `{{if .Flash}}<p class="failure" role="alert">Error: {{.Flash}}</p>
+{{end}}`
+	// layoutAnchor is the line of layout.html the flash markup goes in front
+	// of: the first line of the page body.
+	layoutAnchor = `<header class="bar">`
+)
 
 // Options is what the daemon hands the dashboard: the broker for everything
 // that changes state, the store for tokens and the audit, the clock for
@@ -60,6 +66,13 @@ type Dashboard struct {
 	static fs.FS
 	auth   *adminAuth
 	mux    *http.ServeMux
+
+	// flash keeps one code per admin session until the next page of that
+	// session renders it: a state change answers with a redirect, and the page
+	// the owner lands on is where a failure is read. It is guarded by auth.mu
+	// and pruned against the sessions themselves, because a code that outlives
+	// its session is garbage and no session may lose one to another.
+	flash map[string]tara.Code
 }
 
 // New builds a Dashboard. It refuses options that would leave a page without
@@ -109,6 +122,7 @@ func New(opt Options) (*Dashboard, error) {
 		pages:  pages,
 		static: static,
 		auth:   newAdminAuth(opt.Clock),
+		flash:  make(map[string]tara.Code),
 	}
 	d.mux = http.NewServeMux()
 	d.routes()
@@ -144,11 +158,12 @@ func (d *Dashboard) routes() {
 	d.mux.HandleFunc("POST /login", d.postLogin)
 	d.mux.HandleFunc("POST /logout", d.postLogout)
 
-	// The temporary root page of this task: the pattern is "/{$}" and not
-	// "/", which would match every unknown path and leave no 404.
-	d.mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-		d.render(w, r, http.StatusOK, "index", nil)
-	})
+	// The root page: the pattern is "/{$}" and not "/", which would match
+	// every unknown path and leave no 404.
+	d.mux.HandleFunc("GET /{$}", d.getServices)
+	d.mux.HandleFunc("POST /services/{name}/enable", d.postEnable)
+	d.mux.HandleFunc("POST /services/{name}/disable", d.postDisable)
+	d.mux.HandleFunc("POST /services/{name}/rediscover", d.postRediscover)
 }
 
 // staticFiles serves the embedded stylesheet and, later, the login script.
@@ -203,6 +218,9 @@ type pageData struct {
 	// behind the request. It is empty on the login page, which has no session
 	// yet and whose POST is exempt from the CSRF check.
 	CSRF string
+	// Flash is the code of a failed state change, shown by the next page this
+	// session renders and by no page after it. It is empty when nothing failed.
+	Flash tara.Code
 }
 
 // render writes one page through its template. The page is executed into a
@@ -219,6 +237,7 @@ func (d *Dashboard) render(w http.ResponseWriter, r *http.Request, status int, p
 	pd := pageData{Data: data}
 	if sess, ok := sessionFrom(r.Context()); ok {
 		pd.CSRF = sess.csrf
+		pd.Flash = d.takeFlash(sess.id)
 	}
 	if !d.store.Healthy() {
 		pd.StorageFailure = storageFailureText
@@ -248,7 +267,11 @@ func parsePages(fsys fs.FS) (map[string]*template.Template, error) {
 	if err != nil {
 		return nil, fmt.Errorf("dashboard: reading %s: %w", layoutFile, err)
 	}
-	base, err := template.New("layout").Parse(string(layout))
+	text, err := withFlashMarkup(string(layout))
+	if err != nil {
+		return nil, err
+	}
+	base, err := template.New("layout").Parse(text)
 	if err != nil {
 		return nil, fmt.Errorf("dashboard: parsing %s: %w", layoutFile, err)
 	}
@@ -272,10 +295,19 @@ func parsePages(fsys fs.FS) (map[string]*template.Template, error) {
 	return pages, nil
 }
 
-// pageSources reads the text of every page template, keyed by page name, and
-// adds the temporary index page that has no file yet.
+// withFlashMarkup puts the flash line into the layout source, in front of the
+// navigation bar. A layout without the anchor is a broken file and therefore a
+// start-up error, like every other template fault.
+func withFlashMarkup(layout string) (string, error) {
+	if !strings.Contains(layout, layoutAnchor) {
+		return "", fmt.Errorf("dashboard: %s has no %q to put the flash line in front of", layoutFile, layoutAnchor)
+	}
+	return strings.Replace(layout, layoutAnchor, flashMarkup+layoutAnchor, 1), nil
+}
+
+// pageSources reads the text of every page template, keyed by page name.
 func pageSources(fsys fs.FS) (map[string]string, error) {
-	sources := map[string]string{"index": indexPage}
+	sources := make(map[string]string)
 	entries, err := fs.ReadDir(fsys, "templates")
 	if err != nil {
 		return nil, fmt.Errorf("dashboard: reading templates: %w", err)

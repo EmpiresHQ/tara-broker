@@ -1,0 +1,30 @@
+{{define "content"}}
+<h1>Services</h1>
+{{range .Data.Services}}
+<section class="service">
+<h2>{{.Title}} <code>{{.Name}}</code></h2>
+<p class="state">{{.StateText}}{{if .ReasonText}}: {{.ReasonText}}{{end}}</p>
+{{if .Connected}}<dl class="details">
+<dt>Identity</dt><dd>{{.PrincipalName}}</dd>
+<dt>Valid until</dt><dd>{{.ExpiresAt}}</dd>
+<dt>Last refresh</dt><dd>{{.RefreshedAt}}</dd>
+</dl>
+{{if .Unsettled}}<p class="unsettled">Identity check pending</p>
+{{end}}{{if .LastError}}<p class="last-error">Last error: {{.LastError}}</p>
+{{end}}{{end}}
+{{if .Actors}}<table class="actors">
+<thead><tr><th>Identity</th><th>Relation</th><th>Switch</th></tr></thead>
+<tbody>
+{{range .Actors}}<tr><td>{{.Name}}</td><td>{{.Relation}}</td><td class="switch">{{.Switchable}}</td></tr>
+{{end}}</tbody>
+</table>
+{{end}}{{if .ActorsError}}<p class="actors-error">Identities unavailable: {{.ActorsError}}</p>
+{{end}}<div class="actions">
+{{if .Disabled}}<form method="post" action="/services/{{.Name}}/enable"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Enable</button></form>
+{{else}}<form method="post" action="/services/{{.Name}}/disable"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Disable</button></form>
+{{end}}{{if .NotConnected}}<a class="connect" href="/services/{{.Name}}/login">Connect</a>
+{{end}}{{if .Connected}}<form method="post" action="/services/{{.Name}}/rediscover"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Rediscover identities</button></form>
+{{end}}</div>
+</section>
+{{end}}
+{{end}}
