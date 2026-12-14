@@ -1,0 +1,746 @@
+package taratest
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"regexp"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/EmpiresHQ/tara-broker/service"
+	"github.com/EmpiresHQ/tara-broker/tara"
+)
+
+// The synthetic identities the suite runs a plugin as. They are not personal
+// codes and never appear in a failure message.
+const (
+	conformanceSubject      = "SUBJ-7c1e9a44"
+	conformanceOtherSubject = "SUBJ-e5a20b17"
+	conformancePrincipal    = "PRIN-3b8f0d52"
+	conformanceChild        = "CHLD-4b5a6978"
+	conformanceMarker       = "CONFORMANCE-MARKER-7f3a"
+	// conformanceMarkerPrefix is what a leaked body is recognised by: a plugin
+	// may repeat the beginning of the marker alone.
+	conformanceMarkerPrefix = "CONFORMANCE-MARKER"
+)
+
+const (
+	// resultHeadroom is the room the suite insists on below tara.ResultLimit:
+	// a plugin that only just fits is one field away from being refused.
+	resultHeadroom = 2048
+	// maxDescription is the longest tool description the suite accepts.
+	maxDescription = 400
+)
+
+var (
+	serviceNamePattern = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
+	toolNamePattern    = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+)
+
+// ToolCase gives the suite what it needs to run one tool successfully.
+// A tool with several branches (for example one per document kind) has
+// several cases with different names.
+type ToolCase struct {
+	Name      string            // unique among the cases; used in subtest names
+	Tool      string            // tool name
+	Args      string            // valid JSON arguments, "" for none
+	Responses map[string]string // endpoint name -> body of a 200 answer
+}
+
+// IdentityCase lets the suite exercise the service methods. Responses hold
+// 200 answers for the endpoints those methods use, for a session whose
+// principal and current subject is the person with id PrincipalID.
+type IdentityCase struct {
+	PrincipalID string
+	ChildID     string            // an id the principal may switch to; "" if none
+	Responses   map[string]string // endpoint name -> body of a 200 answer
+}
+
+// Failure is one problem the suite found, in the subtest it belongs to.
+type Failure struct {
+	Subtest string
+	Msg     string
+}
+
+// CheckProvider runs the conformance checks as subtests of t.
+// Every tool of p must have at least one ToolCase.
+func CheckProvider(t *testing.T, p service.Provider, cases []ToolCase, id IdentityCase) {
+	t.Helper()
+	failures, names := runChecks(p, cases, id)
+
+	byName := make(map[string][]Failure, len(failures))
+	for _, f := range failures {
+		byName[f.Subtest] = append(byName[f.Subtest], f)
+	}
+	for _, name := range names {
+		name := name
+		t.Run(name, func(t *testing.T) {
+			for _, f := range byName[name] {
+				t.Error(f.Msg)
+			}
+		})
+	}
+}
+
+// check runs the same suite as CheckProvider and returns what it found. It is
+// the suite's own test seam: *testing.T cannot be faked.
+func check(p service.Provider, cases []ToolCase, id IdentityCase) []Failure {
+	failures, _ := runChecks(p, cases, id)
+	return failures
+}
+
+// runChecks runs the suite and reports both what it found and every subtest it
+// ran, so a test can tell a row that passed from a row that never ran.
+func runChecks(p service.Provider, cases []ToolCase, id IdentityCase) ([]Failure, []string) {
+	s := newSuite(p, cases, id)
+	s.runAll()
+	return s.failures, s.names
+}
+
+// suite runs the checks of one provider and remembers the subtests it ran.
+type suite struct {
+	p        service.Provider
+	cases    []ToolCase
+	id       IdentityCase
+	names    []string // every subtest, in the order the suite ran it
+	failures []Failure
+}
+
+func newSuite(p service.Provider, cases []ToolCase, id IdentityCase) *suite {
+	return &suite{p: p, cases: cases, id: id}
+}
+
+// run executes one subtest and records what it found.
+func (s *suite) run(name string, fn func() []string) {
+	s.names = append(s.names, name)
+	for _, msg := range s.safely(fn) {
+		s.failures = append(s.failures, Failure{Subtest: name, Msg: msg})
+	}
+}
+
+// safely runs one subtest. A panic is a failure of that subtest, not of the
+// suite. The panic value is not repeated: it may carry a portal body.
+func (s *suite) safely(fn func() []string) (msgs []string) {
+	defer func() {
+		if r := recover(); r != nil {
+			msgs = append(msgs, fmt.Sprintf("panicked while running this check (%T)", r))
+		}
+	}()
+	return fn()
+}
+
+// runAll runs the subtests of the table in docs/plan/EM-mocks.md, EM-T3.
+func (s *suite) runAll() {
+	s.run("declarations", s.checkDeclarations)
+	s.run("tools/names", s.checkToolNames)
+
+	for _, tool := range s.tools() {
+		if tool.Name == "" {
+			continue // tools/names reports the unnamed tool
+		}
+		tool := tool
+		s.run("tools/"+tool.Name+"/schema", func() []string { return s.checkToolSchema(tool) })
+	}
+
+	for _, c := range s.cases {
+		c := c
+		s.run("cases/"+c.Name+"/ok", func() []string { return s.checkCaseOK(c) })
+		s.run("cases/"+c.Name+"/unknown-argument", func() []string { return s.checkCaseUnknown(c) })
+		s.run("cases/"+c.Name+"/unauthorized", func() []string { return s.checkCaseStatus(c, 401) })
+		s.run("cases/"+c.Name+"/forbidden", func() []string { return s.checkCaseStatus(c, 403) })
+		s.run("cases/"+c.Name+"/server-error", func() []string { return s.checkCaseServerError(c) })
+		s.run("cases/"+c.Name+"/transport", func() []string { return s.checkCaseTransport(c) })
+		s.run("cases/"+c.Name+"/garbage", func() []string { return s.checkCaseGarbage(c) })
+		s.run("cases/"+c.Name+"/subject", func() []string { return s.checkCaseSubject(c) })
+	}
+
+	s.run("stateless", s.checkStateless)
+	s.run("service/liveness", s.checkLiveness)
+	s.run("service/refresh", s.checkRefresh)
+	s.run("service/complete-login", s.checkCompleteLogin)
+	if identity, ok := s.p.(tara.IdentityService); ok {
+		s.run("service/current", func() []string { return s.checkCurrent(identity) })
+		if s.id.ChildID != "" {
+			s.run("service/switch", func() []string { return s.checkSwitch(identity) })
+		}
+		s.run("service/list-actors", func() []string { return s.checkListActors(identity) })
+	}
+}
+
+// findings collects the problems of one subtest. A message names what was
+// wrong; it never repeats a value that could be a secret.
+type findings struct {
+	msgs []string
+}
+
+func (f *findings) add(format string, args ...any) {
+	f.msgs = append(f.msgs, fmt.Sprintf(format, args...))
+}
+
+func (f *findings) want(ok bool, format string, args ...any) {
+	if !ok {
+		f.add(format, args...)
+	}
+}
+
+// tools returns the provider's tools, or nil when Tools panicked. The panic is
+// reported by the tools/names subtest, which calls Tools itself.
+func (s *suite) tools() (tools []service.Tool) {
+	defer func() {
+		if recover() != nil {
+			tools = nil
+		}
+	}()
+	return s.p.Tools()
+}
+
+// caseHandler finds the handler of the tool a case names.
+func (s *suite) caseHandler(c ToolCase) (service.Handler, bool) {
+	for _, tool := range s.tools() {
+		if tool.Name == c.Tool && tool.Handler != nil {
+			return tool.Handler, true
+		}
+	}
+	return nil, false
+}
+
+// handlerOf returns the handler a case names. When the provider does not
+// offer that tool with a handler, it records a failure and the case is skipped.
+func (s *suite) handlerOf(c ToolCase, r *findings) (service.Handler, bool) {
+	h, ok := s.caseHandler(c)
+	if !ok {
+		r.add("case %q names tool %q, which the provider does not offer with a handler", c.Name, c.Tool)
+	}
+	return h, ok
+}
+
+// runToolCase runs one tool handler as the core would: an agent-mode client
+// and the Op of taratest.NewOp.
+func runToolCase(h service.Handler, client *FakeClient, subject, principal tara.Actor, args string) (any, error) {
+	op := NewOp(client, subject, principal)
+	return h(context.Background(), op, json.RawMessage(args))
+}
+
+// caseClient is the agent-mode client of one case: the case's endpoints answer
+// 200 with the case's bodies.
+func (s *suite) caseClient(c ToolCase) *FakeClient {
+	client := NewFakeClient(s.p, true)
+	for endpoint, body := range c.Responses {
+		client.On(endpoint, 200, body)
+	}
+	return client
+}
+
+// identityClient is the service-mode client of the identity case.
+func (s *suite) identityClient() *FakeClient {
+	client := NewFakeClient(s.p, false)
+	for endpoint, body := range s.id.Responses {
+		client.On(endpoint, 200, body)
+	}
+	return client
+}
+
+// suiteActors are the subject and the principal every tool case runs as.
+func suiteActors() (subject, principal tara.Actor) {
+	return tara.Actor{ID: conformanceSubject, Name: "Subject Person", Kind: "person", Relation: "SELF"},
+		tara.Actor{ID: conformancePrincipal, Name: "Principal Person", Kind: "person", Relation: "SELF"}
+}
+
+// --- declarations and tools ---
+
+func (s *suite) checkDeclarations() []string {
+	r := &findings{}
+	if err := tara.ValidateService(s.p, false); err != nil {
+		r.add("tara.ValidateService: %s", err)
+	}
+	r.want(serviceNamePattern.MatchString(s.p.Name()),
+		"Name() = %q, want a name matching %s", s.p.Name(), serviceNamePattern)
+	r.want(s.p.Title() != "", "Title() is empty")
+	return r.msgs
+}
+
+func (s *suite) checkToolNames() []string {
+	r := &findings{}
+	tools := s.p.Tools()
+	if len(tools) == 0 {
+		r.add("the provider offers no tool")
+		return r.msgs
+	}
+
+	seenCase := make(map[string]bool, len(s.cases))
+	casesPerTool := make(map[string]int, len(tools))
+	for _, c := range s.cases {
+		r.want(!seenCase[c.Name], "two cases are named %q", c.Name)
+		seenCase[c.Name] = true
+		casesPerTool[c.Tool]++
+	}
+
+	toolNames := make(map[string]bool, len(tools))
+	for _, tool := range tools {
+		r.want(toolNamePattern.MatchString(tool.Name),
+			"tool name %q does not match %s", tool.Name, toolNamePattern)
+		r.want(!toolNames[tool.Name], "two tools are named %q", tool.Name)
+		toolNames[tool.Name] = true
+		r.want(casesPerTool[tool.Name] > 0, "tool %q has no conformance case", tool.Name)
+	}
+
+	for _, c := range s.cases {
+		r.want(toolNames[c.Tool], "case %q names tool %q, which the provider does not offer", c.Name, c.Tool)
+	}
+	return r.msgs
+}
+
+func (s *suite) checkToolSchema(tool service.Tool) []string {
+	r := &findings{}
+
+	var input map[string]any
+	if err := json.Unmarshal(tool.InputSchema, &input); err != nil || input == nil {
+		r.add("tool %q: InputSchema is not a JSON object", tool.Name)
+	} else {
+		r.want(input["type"] == "object", `tool %q: InputSchema "type" is not "object"`, tool.Name)
+		additional, isBool := input["additionalProperties"].(bool)
+		r.want(isBool && !additional,
+			`tool %q: InputSchema does not set "additionalProperties": false`, tool.Name)
+		if properties, present := input["properties"]; present {
+			propertyMap, ok := properties.(map[string]any)
+			if !ok {
+				r.add(`tool %q: InputSchema "properties" is not an object`, tool.Name)
+			}
+			for name, property := range propertyMap {
+				described := false
+				if object, ok := property.(map[string]any); ok {
+					description, _ := object["description"].(string)
+					described = description != ""
+				}
+				r.want(described, "tool %q: input property %q has no description", tool.Name, name)
+			}
+		}
+	}
+
+	if tool.OutputSchema != nil {
+		var output map[string]any
+		if err := json.Unmarshal(tool.OutputSchema, &output); err != nil || output == nil {
+			r.add("tool %q: OutputSchema is not a JSON object", tool.Name)
+		} else {
+			r.want(output["type"] == "object", `tool %q: OutputSchema "type" is not "object"`, tool.Name)
+		}
+	}
+
+	if n := utf8.RuneCountInString(tool.Description); n < 1 || n > maxDescription {
+		r.add("tool %q: Description is %d characters, want 1 to %d", tool.Name, n, maxDescription)
+	}
+	r.want(tool.Handler != nil, "tool %q: Handler is nil", tool.Name)
+	return r.msgs
+}
+
+// --- one tool case ---
+
+func (s *suite) checkCaseOK(c ToolCase) []string {
+	r := &findings{}
+	h, ok := s.handlerOf(c, r)
+	if !ok {
+		return r.msgs
+	}
+	subject, _ := suiteActors()
+	msgs, _ := s.runOK(c, h, subject)
+	return msgs
+}
+
+// runOK runs one case with the handler of the tool it names and applies every
+// rule of the ok row. It returns the client as well, so the stateless check can
+// inspect the requests of a run.
+func (s *suite) runOK(c ToolCase, h service.Handler, subject tara.Actor) ([]string, *FakeClient) {
+	r := &findings{}
+	_, principal := suiteActors()
+	client := s.caseClient(c)
+	result, err := runToolCase(h, client, subject, principal, c.Args)
+	if err != nil {
+		r.add("the handler returned an error: code %q", tara.CodeOf(err))
+		return r.msgs, client
+	}
+
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		r.add("the result does not marshal to JSON")
+		return r.msgs, client
+	}
+	if limit := tara.ResultLimit - resultHeadroom; len(encoded) > limit {
+		r.add("the marshalled result is %d bytes, want at most %d", len(encoded), limit)
+	}
+	r.want(len(client.Refused()) == 0, "the handler made %d refused request(s), want 0", len(client.Refused()))
+	r.want(len(client.Requests()) > 0, "the handler made no request")
+
+	// The result must be the plugin's projection, not a portal answer.
+	var decoded any
+	if err := json.Unmarshal(encoded, &decoded); err == nil {
+		for endpoint, body := range c.Responses {
+			var answer any
+			if err := json.Unmarshal([]byte(body), &answer); err != nil {
+				continue // not JSON: there is nothing to compare
+			}
+			r.want(!reflect.DeepEqual(decoded, answer),
+				"the result is the answer of endpoint %q unchanged, want a projection", endpoint)
+		}
+	}
+	return r.msgs, client
+}
+
+func (s *suite) checkCaseUnknown(c ToolCase) []string {
+	r := &findings{}
+	h, ok := s.handlerOf(c, r)
+	if !ok {
+		return r.msgs
+	}
+	args, ok := withUnknownArgument(c.Args)
+	if !ok {
+		r.add("the case arguments are not a JSON object")
+		return r.msgs
+	}
+
+	client := s.caseClient(c)
+	subject, principal := suiteActors()
+	_, err := runToolCase(h, client, subject, principal, args)
+	var te *tara.Error
+	r.want(errors.As(err, &te) && te.Code == tara.CodeBadRequest,
+		"an unknown argument was not refused with code %q (got %q)", tara.CodeBadRequest, tara.CodeOf(err))
+	r.want(len(client.Requests()) == 0, "an unknown argument still sent %d request(s)", len(client.Requests()))
+	r.want(len(client.Refused()) == 0, "an unknown argument still attempted %d request(s)", len(client.Refused()))
+	return r.msgs
+}
+
+// withUnknownArgument merges {"zz_unknown":1} into args. Empty args are the
+// empty object.
+func withUnknownArgument(args string) (string, bool) {
+	members := make(map[string]json.RawMessage)
+	if body := strings.TrimSpace(args); body != "" && body != "null" {
+		if err := json.Unmarshal([]byte(body), &members); err != nil || members == nil {
+			return "", false
+		}
+	}
+	members["zz_unknown"] = json.RawMessage("1")
+	merged, err := json.Marshal(members)
+	if err != nil {
+		return "", false
+	}
+	return string(merged), true
+}
+
+func (s *suite) checkCaseStatus(c ToolCase, status int) []string {
+	r := &findings{}
+	h, ok := s.handlerOf(c, r)
+	if !ok {
+		return r.msgs
+	}
+
+	client := NewFakeClient(s.p, true).Default(status, "")
+	subject, principal := suiteActors()
+	_, err := runToolCase(h, client, subject, principal, c.Args)
+	r.want(errors.Is(err, tara.ErrMaybeExpired),
+		"a %d answer did not become %v (got code %q)", status, tara.ErrMaybeExpired, tara.CodeOf(err))
+	return r.msgs
+}
+
+func (s *suite) checkCaseServerError(c ToolCase) []string {
+	r := &findings{}
+	h, ok := s.handlerOf(c, r)
+	if !ok {
+		return r.msgs
+	}
+
+	client := NewFakeClient(s.p, true).Default(500, conformanceMarker)
+	subject, principal := suiteActors()
+	_, err := runToolCase(h, client, subject, principal, c.Args)
+	if err == nil {
+		r.add("a 500 answer did not become an error")
+		return r.msgs
+	}
+	r.want(!strings.Contains(err.Error(), conformanceMarkerPrefix),
+		"the error repeats the portal body")
+	var te *tara.Error
+	r.want(errors.As(err, &te) && te.Code == tara.CodeUpstream,
+		"a 500 answer did not become code %q (got %q)", tara.CodeUpstream, tara.CodeOf(err))
+	return r.msgs
+}
+
+func (s *suite) checkCaseTransport(c ToolCase) []string {
+	r := &findings{}
+	h, ok := s.handlerOf(c, r)
+	if !ok {
+		return r.msgs
+	}
+
+	client := NewFakeClient(s.p, true)
+	for _, ep := range s.p.Endpoints() {
+		client.FailTransport(ep.Name)
+	}
+	subject, principal := suiteActors()
+	_, err := runToolCase(h, client, subject, principal, c.Args)
+	r.want(errors.Is(err, tara.ErrTransport),
+		"a broken connection did not reach the caller unchanged (got code %q)", tara.CodeOf(err))
+	return r.msgs
+}
+
+func (s *suite) checkCaseGarbage(c ToolCase) []string {
+	r := &findings{}
+	h, ok := s.handlerOf(c, r)
+	if !ok {
+		return r.msgs
+	}
+
+	client := NewFakeClient(s.p, true).Default(200, "not json")
+	subject, principal := suiteActors()
+	_, err := runToolCase(h, client, subject, principal, c.Args)
+	var te *tara.Error
+	r.want(errors.As(err, &te) && te.Code == tara.CodeUpstream,
+		"a 200 answer that is not JSON did not become code %q (got %q)", tara.CodeUpstream, tara.CodeOf(err))
+	return r.msgs
+}
+
+func (s *suite) checkCaseSubject(c ToolCase) []string {
+	r := &findings{}
+	h, ok := s.handlerOf(c, r)
+	if !ok {
+		return r.msgs
+	}
+
+	client := s.caseClient(c)
+	subject, principal := suiteActors()
+	runToolCase(h, client, subject, principal, c.Args)
+	requests := client.Requests()
+	if len(requests) == 0 {
+		r.add("the run as a subject made no request")
+		return r.msgs
+	}
+	for _, req := range requests {
+		r.want(!requestMentions(req, conformancePrincipal),
+			"a request to endpoint %q names the principal", req.Endpoint)
+	}
+	return r.msgs
+}
+
+// requestMentions reports whether req carries id in its path, its query or its
+// headers.
+func requestMentions(req tara.Request, id string) bool {
+	for _, value := range req.PathArgs {
+		if strings.Contains(value, id) {
+			return true
+		}
+	}
+	for name, values := range req.Query {
+		if strings.Contains(name, id) {
+			return true
+		}
+		for _, value := range values {
+			if strings.Contains(value, id) {
+				return true
+			}
+		}
+	}
+	for name, values := range req.Header {
+		if strings.Contains(name, id) {
+			return true
+		}
+		for _, value := range values {
+			if strings.Contains(value, id) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *suite) checkStateless() []string {
+	r := &findings{}
+	subjects := []tara.Actor{
+		{ID: conformanceSubject, Name: "Subject Person", Kind: "person", Relation: "SELF"},
+		{ID: conformanceOtherSubject, Name: "Other Person", Kind: "person", Relation: "SELF"},
+	}
+
+	for _, c := range s.cases {
+		// One handler for both runs: a plugin that keeps state in the closure
+		// Tools builds would otherwise look stateless, because asking Tools
+		// again hands the second run a fresh closure.
+		h, ok := s.handlerOf(c, r)
+		if !ok {
+			continue
+		}
+		var second *FakeClient
+		for i, subject := range subjects {
+			// A run that already breaks the ok row cannot prove anything
+			// about state, so both runs are held to it in full.
+			msgs, client := s.runOK(c, h, subject)
+			run := "first"
+			if i == 1 {
+				run = "second"
+				second = client
+			}
+			for _, msg := range msgs {
+				r.add("the %s run of case %q: %s", run, c.Name, msg)
+			}
+		}
+		if second == nil {
+			continue
+		}
+		for _, req := range second.Requests() {
+			if requestMentions(req, conformanceSubject) {
+				r.add("the second run of case %q still names the first subject", c.Name)
+				break
+			}
+		}
+	}
+	return r.msgs
+}
+
+// --- service methods ---
+
+func (s *suite) checkLiveness() []string {
+	r := &findings{}
+	ctx := context.Background()
+
+	expiry, err := s.p.Liveness(ctx, s.identityClient())
+	if err != nil {
+		r.add("Liveness returned an error: code %q", tara.CodeOf(err))
+	} else {
+		r.want(expiry.After(fakeNow), "Liveness returned an expiry that is not in the future of the fixed now")
+	}
+
+	_, err = s.p.Liveness(ctx, NewFakeClient(s.p, false).Default(401, ""))
+	r.want(errors.Is(err, tara.ErrExpired),
+		"a 401 answer did not become %v (got code %q)", tara.ErrExpired, tara.CodeOf(err))
+
+	_, err = s.p.Liveness(ctx, NewFakeClient(s.p, false).Default(403, ""))
+	r.want(errors.Is(err, tara.ErrMaybeExpired),
+		"a 403 answer did not become %v (got code %q)", tara.ErrMaybeExpired, tara.CodeOf(err))
+
+	_, err = s.p.Liveness(ctx, NewFakeClient(s.p, false).Default(500, ""))
+	var te *tara.Error
+	r.want(errors.As(err, &te) && te.Code == tara.CodeUpstream,
+		"a 500 answer did not become code %q (got %q)", tara.CodeUpstream, tara.CodeOf(err))
+	return r.msgs
+}
+
+func (s *suite) checkRefresh() []string {
+	r := &findings{}
+	client := s.identityClient()
+	_, err := s.p.Refresh(context.Background(), client)
+	if err != nil {
+		r.add("Refresh returned an error: code %q", tara.CodeOf(err))
+	}
+
+	stateChanging := make(map[string]bool, len(s.p.Endpoints()))
+	for _, ep := range s.p.Endpoints() {
+		stateChanging[ep.Name] = stateChanging[ep.Name] || ep.StateChanging
+	}
+	touched := false
+	for _, req := range client.Requests() {
+		touched = touched || stateChanging[req.Endpoint]
+	}
+	r.want(touched, "Refresh sent no request to a state-changing endpoint")
+	return r.msgs
+}
+
+func (s *suite) checkCompleteLogin() []string {
+	r := &findings{}
+	principal, _, err := s.p.CompleteLogin(context.Background(), s.identityClient())
+	if err != nil {
+		r.add("CompleteLogin returned an error: code %q", tara.CodeOf(err))
+	}
+	r.want(principal.ID == s.id.PrincipalID,
+		"CompleteLogin reported a principal that is not the one of the identity case")
+	return r.msgs
+}
+
+func (s *suite) checkCurrent(identity tara.IdentityService) []string {
+	r := &findings{}
+	ctx := context.Background()
+
+	actor, err := identity.Current(ctx, s.identityClient())
+	if err != nil {
+		r.add("Current returned an error: code %q", tara.CodeOf(err))
+	}
+	r.want(actor.ID == s.id.PrincipalID,
+		"Current reported an actor that is not the principal of the identity case")
+
+	_, err = identity.Current(ctx, NewFakeClient(s.p, false).Default(401, ""))
+	r.want(errors.Is(err, tara.ErrMaybeExpired),
+		"a 401 answer did not become %v (got code %q)", tara.ErrMaybeExpired, tara.CodeOf(err))
+	return r.msgs
+}
+
+func (s *suite) checkSwitch(identity tara.IdentityService) []string {
+	r := &findings{}
+	ctx := context.Background()
+
+	accepted := NewFakeClient(s.p, false).Default(200, "{}")
+	result, err := identity.Switch(ctx, accepted, s.id.ChildID)
+	r.want(result == tara.SwitchApplied && err == nil,
+		"an accepted switch gave result %d and code %q, want SwitchApplied and no error",
+		int(result), tara.CodeOf(err))
+	s.wantOneSwitchRequest(r, accepted, "an accepted switch")
+
+	var te *tara.Error
+	failing := NewFakeClient(s.p, false).Default(500, "")
+	result, err = identity.Switch(ctx, failing, s.id.ChildID)
+	r.want(result == tara.SwitchAmbiguous,
+		"a 500 answer gave result %d, want SwitchAmbiguous", int(result))
+	r.want(errors.As(err, &te) && te.Code == tara.CodeUpstream,
+		"a 500 answer gave code %q, want %q", tara.CodeOf(err), tara.CodeUpstream)
+	s.wantOneSwitchRequest(r, failing, "a switch answered with 500")
+
+	broken := NewFakeClient(s.p, false)
+	for _, ep := range s.p.Endpoints() {
+		broken.FailTransport(ep.Name)
+	}
+	result, err = identity.Switch(ctx, broken, s.id.ChildID)
+	r.want(result == tara.SwitchAmbiguous,
+		"a broken connection gave result %d, want SwitchAmbiguous", int(result))
+	r.want(errors.Is(err, tara.ErrTransport),
+		"a broken connection gave code %q, want an error wrapping %v", tara.CodeOf(err), tara.ErrTransport)
+	s.wantOneSwitchRequest(r, broken, "a switch on a broken connection")
+
+	refused := NewFakeClient(s.p, false).Default(401, "")
+	result, err = identity.Switch(ctx, refused, s.id.ChildID)
+	r.want(result == tara.SwitchAmbiguous && errors.Is(err, tara.ErrMaybeExpired),
+		"a 401 answer gave result %d and code %q, want SwitchAmbiguous and %v",
+		int(result), tara.CodeOf(err), tara.ErrMaybeExpired)
+	s.wantOneSwitchRequest(r, refused, "a switch answered with 401")
+
+	return r.msgs
+}
+
+// wantOneSwitchRequest checks the rule of the switch row: exactly one request,
+// to a state-changing endpoint.
+func (s *suite) wantOneSwitchRequest(r *findings, client *FakeClient, situation string) {
+	requests := client.Requests()
+	if len(requests) != 1 {
+		r.add("%s made %d request(s), want exactly 1", situation, len(requests))
+		return
+	}
+	stateChanging := false
+	for _, ep := range s.p.Endpoints() {
+		if ep.Name == requests[0].Endpoint && ep.StateChanging {
+			stateChanging = true
+		}
+	}
+	r.want(stateChanging, "%s sent its one request to endpoint %q, which is not state-changing",
+		situation, requests[0].Endpoint)
+}
+
+func (s *suite) checkListActors(identity tara.IdentityService) []string {
+	r := &findings{}
+	actors, err := identity.ListActors(context.Background(), s.identityClient())
+	if err != nil {
+		r.add("ListActors returned an error: code %q", tara.CodeOf(err))
+	}
+	if len(actors) == 0 {
+		r.add("ListActors returned no actor")
+		return r.msgs
+	}
+	r.want(actors[0].ID == s.id.PrincipalID,
+		"ListActors did not put the principal of the identity case first")
+	return r.msgs
+}
