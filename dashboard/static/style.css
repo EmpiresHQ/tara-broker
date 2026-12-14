@@ -1,0 +1,73 @@
+/* style.css is the whole look of the dashboard: no external fonts, no images,
+   no framework. System fonts only, so the page needs no network at all. */
+
+:root {
+	color-scheme: light dark;
+}
+
+body {
+	font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+	line-height: 1.5;
+	margin: 0 auto;
+	max-width: 60rem;
+	padding: 1rem;
+}
+
+.bar {
+	align-items: center;
+	border-bottom: 1px solid currentColor;
+	display: flex;
+	flex-wrap: wrap;
+	gap: 1rem;
+	margin-bottom: 1rem;
+	padding-bottom: 0.5rem;
+}
+
+.nav {
+	display: flex;
+	gap: 1rem;
+}
+
+.logout {
+	margin-left: auto;
+}
+
+.failure {
+	background: #fee;
+	border: 1px solid #a00;
+	color: #500;
+	font-weight: bold;
+	padding: 0.5rem;
+}
+
+h1 {
+	font-size: 1.4rem;
+}
+
+table {
+	border-collapse: collapse;
+	width: 100%;
+}
+
+th,
+td {
+	border-bottom: 1px solid currentColor;
+	padding: 0.25rem 0.5rem;
+	text-align: left;
+	vertical-align: top;
+}
+
+form {
+	margin: 0.25rem 0;
+}
+
+button {
+	font: inherit;
+	padding: 0.25rem 0.75rem;
+}
+
+pre,
+code {
+	font-family: ui-monospace, "SFMono-Regular", "Consolas", monospace;
+	overflow-wrap: anywhere;
+}
