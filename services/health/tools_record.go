@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"strings"
 
 	"github.com/EmpiresHQ/tara-broker/service"
@@ -26,12 +27,12 @@ const (
 		"properties": {
 			"id": {
 				"type": "string",
-				"description": "The id of the entry as the history tool listed it: standard padded Base64 of id.root and id.extension, joined by an underscore."
+				"description": "The record_id of a history item, unchanged."
 			},
 			"kind": {
 				"type": "string",
 				"enum": ["examination", "ambulance", "epicrisis"],
-				"description": "Which document to read. The theme of a history entry names the kind: DIAGNOSTIC_REPORTS is examination, AMBULANCE is ambulance and RECEPTION is epicrisis."
+				"description": "The record_kind of a history item, unchanged."
 			}
 		},
 		"required": ["id", "kind"],
@@ -180,15 +181,42 @@ func handleRecord(ctx context.Context, op *tara.Op, args json.RawMessage) (any, 
 // fetchWithAccept is fetch with an Accept header chosen by the caller instead
 // of the endpoint table, because the record endpoint serves one media type per
 // kind of document. Like fetch it keeps every number as the portal wrote it.
+// Here a 400 means the portal did not recognise the id, which is the agent's
+// mistake rather than an upstream failure.
 func fetchWithAccept(ctx context.Context, op *tara.Op, endpoint string, pathArgs map[string]string, accept string, v any) error {
 	if err := checkOp(op); err != nil {
 		return err
 	}
-	body, err := getWithAccept(ctx, op.Client, endpoint, pathArgs, nil, op.Subject.ID, accept)
+	header := make(http.Header, 2)
+	if accept != "" {
+		header.Set("Accept", accept)
+	}
+	header.Set(personalCodeHeader, op.Subject.ID)
+	resp, err := op.Client.Do(ctx, tara.Request{
+		Endpoint: endpoint,
+		PathArgs: pathArgs,
+		Header:   header,
+	})
 	if err != nil {
 		return err
 	}
-	dec := json.NewDecoder(bytes.NewReader(body))
+	if resp == nil {
+		return errNoResponse
+	}
+	switch status := resp.Status; {
+	case status >= 200 && status < 300:
+	case status == http.StatusBadRequest:
+		return tara.Errf(tara.CodeBadRequest, "unknown id: pass record_id of a history item unchanged")
+	case status == http.StatusUnauthorized, status == http.StatusForbidden:
+		return tara.ErrMaybeExpired
+	case status == http.StatusNotFound:
+		return tara.Errf(tara.CodeResourceDenied, "not found")
+	case status == http.StatusTooManyRequests:
+		return tara.Errf(tara.CodeUpstream, "rate limited")
+	default:
+		return tara.Errf(tara.CodeUpstream, "unexpected status %d", status)
+	}
+	dec := json.NewDecoder(bytes.NewReader(resp.Body))
 	dec.UseNumber()
 	if err := dec.Decode(v); err != nil {
 		return tara.Errf(tara.CodeUpstream, "unreadable answer")
