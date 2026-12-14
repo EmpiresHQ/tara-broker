@@ -146,7 +146,7 @@ A service declares every endpoint it will ever call.
 // package tara
 type Endpoint struct {
 	Name          string   // unique within the service, e.g. "prescriptions"
-	Method        string   // "GET" or "PUT"
+	Method        string   // "GET", "PUT" or "POST"
 	Path          string   // "/api/health-history/{id}": {name} is one path segment
 	Query         []string // names of the query parameters that may be sent
 	AgentReadable bool     // may be requested from inside a tool handler
@@ -180,7 +180,7 @@ func ValidateService(def Service, allowInsecureHTTP bool) error
 func CheckRequest(endpoints []Endpoint, agentMode bool, req Request) (ep Endpoint, path string, err error)
 ```
 
-**Declaration rules** (`ValidateService`): the origin parses and has no path, query or fragment; its scheme is `https` (or `http` when `allowInsecureHTTP`, tests only); endpoint names are unique and non-empty; methods are `GET` or `PUT`; every path starts with `/`; every `{name}` is a whole segment and names are unique within a path; an endpoint is never both `AgentReadable` and `StateChanging`; a `PUT` endpoint is never `AgentReadable`.
+**Declaration rules** (`ValidateService`): the origin parses and has no path, query or fragment; its scheme is `https` (or `http` when `allowInsecureHTTP`, tests only); endpoint names are unique and non-empty; methods are `GET`, `PUT` or `POST`; every path starts with `/`; every `{name}` is a whole segment and names are unique within a path; an endpoint is never both `AgentReadable` and `StateChanging`; a `PUT` endpoint is never `AgentReadable`.
 
 **Request rules** (`CheckRequest`), checked in this order; each violation is `Errf(CodeBadRequest, <message>)` and nothing is sent:
 

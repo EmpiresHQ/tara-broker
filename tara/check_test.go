@@ -2,8 +2,12 @@ package tara
 
 import (
 	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -62,9 +66,156 @@ func TestValidateServiceGoodDeclaration(t *testing.T) {
 	}
 
 	bad := goodDeclaration()
-	bad.endpoints[0].Method = "POST"
+	bad.endpoints[0].Method = "DELETE"
 	if err := ValidateService(bad, false); err == nil {
-		t.Fatalf("ValidateService(declaration with a POST endpoint) = nil, want an error")
+		t.Fatalf("ValidateService(declaration with a DELETE endpoint) = nil, want an error")
+	}
+}
+
+func TestValidateAcceptsPOST(t *testing.T) {
+	def := goodDeclaration()
+	def.endpoints = append(def.endpoints, Endpoint{
+		Name:          "search",
+		Method:        "POST",
+		Path:          "/api/search",
+		AgentReadable: true,
+	})
+	if err := ValidateService(def, false); err != nil {
+		t.Fatalf("ValidateService() with an agent-readable POST endpoint returned an error, want nil")
+	}
+}
+
+func TestValidateRejectsOtherMethods(t *testing.T) {
+	valid := goodDeclaration()
+	valid.endpoints[0].Method = "POST"
+	if err := ValidateService(valid, false); err != nil {
+		t.Fatalf("ValidateService() with a POST endpoint returned an error, want nil")
+	}
+
+	for _, method := range []string{"DELETE", "PATCH", "post", ""} {
+		t.Run(method, func(t *testing.T) {
+			def := goodDeclaration()
+			def.endpoints[0].Method = method
+			err := ValidateService(def, false)
+			if err == nil {
+				t.Fatalf("ValidateService() with method %q = nil, want an error", method)
+			}
+			if got := CodeOf(err); got != CodeBadRequest {
+				t.Fatalf("CodeOf(ValidateService() error) = %q, want %q", got, CodeBadRequest)
+			}
+			want := "bad_request: endpoint \"session\": method must be GET, PUT or POST"
+			if got := err.Error(); got != want {
+				t.Errorf("ValidateService() error = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestValidateRejectsStateChangingAgentReadablePOST(t *testing.T) {
+	def := goodDeclaration()
+	def.endpoints = append(def.endpoints, Endpoint{
+		Name:          "search",
+		Method:        "POST",
+		Path:          "/api/search",
+		AgentReadable: true,
+	})
+	if err := ValidateService(def, false); err != nil {
+		t.Fatalf("ValidateService() with an agent-readable, read-only POST endpoint returned an error, want nil")
+	}
+
+	def.endpoints[len(def.endpoints)-1].StateChanging = true
+	err := ValidateService(def, false)
+	if err == nil {
+		t.Fatalf("ValidateService() with a state-changing, agent-readable POST endpoint = nil, want an error")
+	}
+	if got := CodeOf(err); got != CodeBadRequest {
+		t.Fatalf("CodeOf(ValidateService() error) = %q, want %q", got, CodeBadRequest)
+	}
+	want := "bad_request: endpoint \"search\": endpoint is both agent-readable and state-changing"
+	if got := err.Error(); got != want {
+		t.Errorf("ValidateService() error = %q, want %q", got, want)
+	}
+}
+
+func TestClientSendsPOSTBody(t *testing.T) {
+	type receivedRequest struct {
+		method      string
+		contentType string
+		personal    string
+		body        string
+	}
+	got := make(chan receivedRequest, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		got <- receivedRequest{
+			method:      r.Method,
+			contentType: r.Header.Get("Content-Type"),
+			personal:    r.Header.Get("x-upp-personal-code"),
+			body:        string(body),
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	def := declService{
+		name:   "post-test",
+		title:  "POST test",
+		origin: srv.URL,
+		endpoints: []Endpoint{
+			{Name: "search", Method: "POST", Path: "/api/search", AgentReadable: true},
+		},
+	}
+	if err := ValidateService(def, true); err != nil {
+		t.Fatalf("ValidateService() with an agent-readable POST endpoint returned an error, want nil")
+	}
+
+	sess := newSession(1, DefaultUserAgent, nil, nil, nil, true)
+	cl := &client{sess: sess, def: def, agent: true, closed: &atomic.Bool{}}
+	payload := []byte(`{"filter":{"serviceCode":"AOF001"}}`)
+	resp, err := cl.Do(context.Background(), Request{
+		Endpoint: "search",
+		Header: http.Header{
+			"Content-Type":        {"application/json"},
+			"Accept":              {"application/json"},
+			"x-upp-personal-code": {"P"},
+		},
+		Body: payload,
+	})
+	if err != nil {
+		t.Fatalf("Do() POST request returned an error: %v", err)
+	}
+	if resp.Status != http.StatusOK || string(resp.Body) != `{"ok":true}` {
+		t.Fatalf("Do() POST response has status %d and body %q, want 200 and %q", resp.Status, resp.Body, `{"ok":true}`)
+	}
+	rec := <-got
+	if rec.method != "POST" {
+		t.Errorf("server received method %q, want POST", rec.method)
+	}
+	if rec.contentType != "application/json" {
+		t.Errorf("server received Content-Type %q, want application/json", rec.contentType)
+	}
+	if rec.personal != "P" {
+		t.Errorf("server received personal-code header %q, want %q", rec.personal, "P")
+	}
+	if rec.body != string(payload) {
+		t.Errorf("server received body %q, want %q", rec.body, payload)
+	}
+
+	_, err = cl.Do(context.Background(), Request{Endpoint: "create"})
+	if err == nil {
+		t.Fatalf("Do() for an undeclared endpoint = no error, want %q", "bad_request: undeclared endpoint")
+	}
+	if got, want := err.Error(), "bad_request: undeclared endpoint"; got != want {
+		t.Fatalf("Do() for an undeclared endpoint error = %q, want %q", got, want)
+	}
+	if CodeOf(err) != CodeBadRequest {
+		t.Fatalf("CodeOf(undeclared endpoint error) = %q, want %q", CodeOf(err), CodeBadRequest)
+	}
+	select {
+	case extra := <-got:
+		t.Fatalf("server received %s %s for an undeclared endpoint, want none", extra.method, extra.body)
+	default:
 	}
 }
 
@@ -135,18 +286,18 @@ func TestValidateService(t *testing.T) {
 			wantInMsg: "duplicate endpoint name",
 		},
 		{
-			name: "method is not GET or PUT",
+			name: "method is not GET, PUT or POST",
 			mutate: func(s *declService) {
-				s.endpoints[0].Method = "POST"
+				s.endpoints[0].Method = "DELETE"
 			},
-			wantInMsg: "GET or PUT",
+			wantInMsg: "GET, PUT or POST",
 		},
 		{
 			name: "method is lower case",
 			mutate: func(s *declService) {
 				s.endpoints[0].Method = "get"
 			},
-			wantInMsg: "GET or PUT",
+			wantInMsg: "GET, PUT or POST",
 		},
 		{
 			name: "path does not start with a slash",

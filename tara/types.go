@@ -36,7 +36,7 @@ type KnownActor struct {
 // Endpoint is one request a service will ever make.
 type Endpoint struct {
 	Name          string   // unique within the service, e.g. "prescriptions"
-	Method        string   // "GET" or "PUT"
+	Method        string   // "GET", "PUT" or "POST"
 	Path          string   // "/api/health-history/{id}": {name} is one path segment
 	Query         []string // names of the query parameters that may be sent
 	AgentReadable bool     // may be requested from inside a tool handler
