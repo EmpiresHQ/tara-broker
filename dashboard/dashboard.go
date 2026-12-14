@@ -58,6 +58,7 @@ type Dashboard struct {
 
 	pages  map[string]*template.Template // by page name, without the suffix
 	static fs.FS
+	auth   *adminAuth
 	mux    *http.ServeMux
 }
 
@@ -107,6 +108,7 @@ func New(opt Options) (*Dashboard, error) {
 		logger: logger,
 		pages:  pages,
 		static: static,
+		auth:   newAdminAuth(opt.Clock),
 	}
 	d.mux = http.NewServeMux()
 	d.routes()
@@ -124,6 +126,8 @@ func (d *Dashboard) Handler() http.Handler {
 // layers below.
 func (d *Dashboard) handler(inner http.Handler) http.Handler {
 	var h http.Handler = inner
+	h = d.withCSRF(h)
+	h = d.withSession(h)
 	h = d.withSetup(h)
 	h = d.withOriginCheck(h)
 	h = d.withHostCheck(h)
@@ -135,6 +139,10 @@ func (d *Dashboard) handler(inner http.Handler) http.Handler {
 // nothing is registered anywhere else.
 func (d *Dashboard) routes() {
 	d.mux.Handle("GET /static/", d.staticFiles())
+
+	d.mux.HandleFunc("GET /login", d.getLogin)
+	d.mux.HandleFunc("POST /login", d.postLogin)
+	d.mux.HandleFunc("POST /logout", d.postLogout)
 
 	// The temporary root page of this task: the pattern is "/{$}" and not
 	// "/", which would match every unknown path and leave no 404.
@@ -191,8 +199,9 @@ type pageData struct {
 	// StorageFailure is the line the layout shows at the top of the page. It
 	// is empty when the store is healthy.
 	StorageFailure string
-	// CSRF is the token every form of the page carries. It is empty here
-	// until E6-T3 has an admin session to take it from.
+	// CSRF is the token every form of the page carries, taken from the session
+	// behind the request. It is empty on the login page, which has no session
+	// yet and whose POST is exempt from the CSRF check.
 	CSRF string
 }
 
@@ -208,6 +217,9 @@ func (d *Dashboard) render(w http.ResponseWriter, r *http.Request, status int, p
 	}
 
 	pd := pageData{Data: data}
+	if sess, ok := sessionFrom(r.Context()); ok {
+		pd.CSRF = sess.csrf
+	}
 	if !d.store.Healthy() {
 		pd.StorageFailure = storageFailureText
 	}

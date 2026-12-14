@@ -1,0 +1,385 @@
+package dashboard
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/EmpiresHQ/tara-broker/store"
+	"github.com/EmpiresHQ/tara-broker/tara"
+)
+
+// The admin login of the dashboard: an in-memory session per logged-in owner,
+// a CSRF token for every form, the login throttle, and the two routes that
+// start and end a session. The dashboard has no TLS and listens on localhost or
+// a Tailscale address, so the admin password is only as safe as that socket.
+// Sessions live in this process only: a restart of the daemon logs the owner
+// out, which is intended.
+
+const (
+	// adminCookieName is the cookie that carries the admin session id.
+	adminCookieName = "tb_admin"
+	// sessionIdle is how long a session lives without a request.
+	sessionIdle = 30 * time.Minute
+	// throttleWindow and throttleLimit bound the login attempts: five failures
+	// within a minute and the password is not checked at all for a while.
+	throttleWindow = 60 * time.Second
+	throttleLimit  = 5
+	// sessionTokenLen is the number of random bytes in a session id and in a
+	// CSRF token.
+	sessionTokenLen = 32
+)
+
+// Texts the login writes itself. They never carry the password or anything the
+// owner typed.
+const (
+	wrongPasswordText = "Wrong password"
+	tooManyText       = "Too many failed attempts. Wait a minute and try again."
+)
+
+// adminSession is one logged-in owner: the two secrets the browser holds and
+// when the session was last used.
+type adminSession struct {
+	id       string
+	csrf     string
+	lastSeen time.Time
+}
+
+// sessionInfo is the part of a session a handler may read.
+type sessionInfo struct {
+	id   string
+	csrf string
+}
+
+// sessionKey is the context key of the session of the current request.
+type sessionKey struct{}
+
+// sessionFrom returns the session of the request behind ctx, if it has one.
+func sessionFrom(ctx context.Context) (sessionInfo, bool) {
+	s, ok := ctx.Value(sessionKey{}).(sessionInfo)
+	return s, ok
+}
+
+// loginResult is what one POST /login led to.
+type loginResult int
+
+const (
+	// loginFailed: the password was checked and did not match.
+	loginFailed loginResult = iota
+	// loginThrottled: too many failures lately; the password was not checked.
+	loginThrottled
+	// loginAccepted: a session was started.
+	loginAccepted
+)
+
+// adminAuth holds the admin sessions and the login throttle. One mutex guards
+// both, so that a login attempt's "read the throttle, check the password,
+// record the failure" cannot interleave with another attempt. The clock is read
+// under that mutex, never by the handler: a failure is stamped when it was
+// decided, not when the request arrived.
+type adminAuth struct {
+	mu       sync.Mutex
+	clock    tara.Clock
+	check    func(hash, password string) bool
+	sessions map[string]*adminSession
+	failures []time.Time // the times of the recent wrong passwords
+}
+
+// newAdminAuth returns an auth store with no sessions and the real password
+// check.
+func newAdminAuth(clock tara.Clock) *adminAuth {
+	return &adminAuth{clock: clock, sessions: make(map[string]*adminSession), check: CheckPassword}
+}
+
+// setPasswordCheck replaces the password check; nil restores CheckPassword.
+// Tests use it to count the checks without deriving a PBKDF2 key every time.
+func (a *adminAuth) setPasswordCheck(fn func(hash, password string) bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if fn == nil {
+		a.check = CheckPassword
+		return
+	}
+	a.check = fn
+}
+
+// touch returns the session named id and renews it. A session that has not been
+// used for longer than sessionIdle is dropped and reported as gone.
+func (a *adminAuth) touch(now time.Time, id string) (sessionInfo, bool) {
+	if id == "" {
+		return sessionInfo{}, false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	s, ok := a.sessions[id]
+	if !ok {
+		return sessionInfo{}, false
+	}
+	if now.Sub(s.lastSeen) > sessionIdle {
+		delete(a.sessions, id)
+		return sessionInfo{}, false
+	}
+	s.lastSeen = now
+	return sessionInfo{id: s.id, csrf: s.csrf}, true
+}
+
+// remove forgets the session named id. Logging out an unknown session is not an
+// error: the cookie may be stale.
+func (a *adminAuth) remove(id string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.sessions, id)
+}
+
+// attempt runs one login: the throttle, then the password, then the failure.
+// The whole sequence is under the lock, so parallel attempts are counted one
+// after another. A throttled attempt does not call the password check at all.
+// It returns the time the decision was taken, for the audit row and the
+// session: the clock is read again after the check, so that a slow check is not
+// backdated.
+func (a *adminAuth) attempt(hash, password string) (sessionInfo, loginResult, time.Time, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	now := a.clock.Now()
+	a.pruneLocked(now)
+	if len(a.failures) >= throttleLimit {
+		return sessionInfo{}, loginThrottled, now, nil
+	}
+	if !a.check(hash, password) {
+		at := a.clock.Now()
+		a.failures = append(a.failures, at)
+		return sessionInfo{}, loginFailed, at, nil
+	}
+
+	at := a.clock.Now()
+	id, err := randomToken()
+	if err != nil {
+		return sessionInfo{}, loginFailed, at, err
+	}
+	csrf, err := randomToken()
+	if err != nil {
+		return sessionInfo{}, loginFailed, at, err
+	}
+	s := &adminSession{id: id, csrf: csrf, lastSeen: at}
+	a.dropExpiredLocked(at)
+	a.sessions[id] = s
+	return sessionInfo{id: id, csrf: csrf}, loginAccepted, at, nil
+}
+
+// pruneLocked drops the failures that are older than the throttle window.
+func (a *adminAuth) pruneLocked(now time.Time) {
+	kept := a.failures[:0]
+	for _, at := range a.failures {
+		if now.Sub(at) <= throttleWindow {
+			kept = append(kept, at)
+		}
+	}
+	a.failures = kept
+}
+
+// dropExpiredLocked forgets the sessions nobody is using any more. A session is
+// only checked when a request brings its cookie, so one the owner abandons is
+// never looked at again: without this sweep it would sit in the map until the
+// process ends.
+func (a *adminAuth) dropExpiredLocked(now time.Time) {
+	for id, s := range a.sessions {
+		if now.Sub(s.lastSeen) > sessionIdle {
+			delete(a.sessions, id)
+		}
+	}
+}
+
+// randomToken returns 32 random bytes in base64url: the shape of a session id
+// and of a CSRF token.
+func randomToken() (string, error) {
+	b := make([]byte, sessionTokenLen)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// withSession attaches the session a request brings and refuses every request
+// that needs one and has none. Every request that carries a live session renews
+// it, the exempt ones included: a stylesheet fetched by a logged-in browser is
+// still the owner at work. What the exemption decides is only whether a missing
+// session is a refusal.
+func (d *Dashboard) withSession(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sess, ok := d.auth.touch(d.clock.Now(), sessionCookie(r))
+		if !ok && !sessionExempt(r) {
+			redirect(w, "/login")
+			return
+		}
+		ctx := r.Context()
+		if ok {
+			ctx = context.WithValue(ctx, sessionKey{}, sess)
+		}
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// sessionExempt reports whether a request reaches the mux without a session.
+// Only three things do: the login form, the login POST itself (there is no
+// session yet) and the static files (a stylesheet is no state).
+func sessionExempt(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet:
+		return r.URL.Path == "/login" || strings.HasPrefix(r.URL.Path, "/static/")
+	case http.MethodPost:
+		return r.URL.Path == "/login"
+	default:
+		return false
+	}
+}
+
+// sessionCookie returns the value of the session cookie, or "" when the request
+// carries none.
+func sessionCookie(r *http.Request) string {
+	c, err := r.Cookie(adminCookieName)
+	if err != nil {
+		return ""
+	}
+	return c.Value
+}
+
+// withCSRF refuses a POST that does not carry the CSRF token of its session.
+// The login POST is exempt: it has no session to take a token from, and the
+// origin guard of E6-T2 already refuses a form from another site.
+func (d *Dashboard) withCSRF(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path != "/login" {
+			sess, ok := sessionFrom(r.Context())
+			if !ok {
+				// The session guard runs before this one, so this is a route
+				// outside the chain. Refuse rather than trust.
+				writeText(w, http.StatusForbidden, forbiddenText)
+				return
+			}
+			got := r.PostFormValue("csrf")
+			if subtle.ConstantTimeCompare([]byte(got), []byte(sess.csrf)) != 1 {
+				writeText(w, http.StatusForbidden, forbiddenText)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// loginPage is what login.html renders.
+type loginPage struct {
+	// Error is the sentence shown above the form: "Wrong password" or the
+	// throttle's message. It is written by us and never quotes what was typed.
+	Error string
+}
+
+// getLogin shows the login form. It changes nothing: the form asks for the
+// password, and only its POST does anything.
+func (d *Dashboard) getLogin(w http.ResponseWriter, r *http.Request) {
+	d.render(w, r, http.StatusOK, "login", loginPage{})
+}
+
+// postLogin checks the admin password and starts a session, or explains why not.
+// The audit gets one "admin" row for the attempt: an outcome of "ok" for the
+// login and "denied" for a wrong password. A throttled request never checked a
+// password, so it is audited as neither: nothing was authenticated.
+func (d *Dashboard) postLogin(w http.ResponseWriter, r *http.Request) {
+	// The password is read first: everything after it is slow, and the throttle
+	// must measure when the owner tried, not how long the store took to answer.
+	password := r.PostFormValue("password")
+	hash, err := d.store.AdminHash()
+	if err != nil {
+		d.logger.Error("dashboard: cannot read the admin password", "error", err)
+		writeText(w, http.StatusServiceUnavailable, storageFailureText)
+		return
+	}
+
+	sess, result, at, err := d.auth.attempt(hash, password)
+	if err != nil {
+		// The only failure here is the random source; the password is not in
+		// the log, and neither is the error's own text, which cannot say more.
+		d.logger.Error("dashboard: cannot start an admin session", "error", err)
+		writeText(w, http.StatusInternalServerError, "Internal Server Error")
+		return
+	}
+
+	switch result {
+	case loginThrottled:
+		d.render(w, r, http.StatusTooManyRequests, "login", loginPage{Error: tooManyText})
+	case loginFailed:
+		d.auditLogin(at, "denied")
+		d.render(w, r, http.StatusUnauthorized, "login", loginPage{Error: wrongPasswordText})
+	default:
+		d.auditLogin(at, "ok")
+		setSessionCookie(w, sess.id)
+		redirect(w, "/")
+	}
+}
+
+// postLogout forgets the session, clears the cookie and sends the owner to the
+// login page.
+func (d *Dashboard) postLogout(w http.ResponseWriter, r *http.Request) {
+	if sess, ok := sessionFrom(r.Context()); ok {
+		d.auth.remove(sess.id)
+	}
+	clearSessionCookie(w)
+	redirect(w, "/login")
+}
+
+// auditLogin records one login attempt. A store that cannot take the row is
+// logged: the owner's login already succeeded or already failed, and throwing
+// the answer away would not help.
+func (d *Dashboard) auditLogin(now time.Time, outcome string) {
+	err := d.store.AuditEvent(store.AuditRow{
+		At:      now.Unix(),
+		Kind:    "admin",
+		Agent:   "admin",
+		Tool:    "login",
+		Outcome: outcome,
+	})
+	if err != nil {
+		d.logger.Error("dashboard: cannot write the audit row", "tool", "login", "error", err)
+	}
+}
+
+// setSessionCookie hands the browser the session id. There is no Max-Age: a
+// cookie without one dies with the browser, and the session dies with this
+// process. SameSite=Strict keeps the cookie off every cross-site request, and
+// HttpOnly keeps it from any script.
+func setSessionCookie(w http.ResponseWriter, id string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     adminCookieName,
+		Value:    id,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+// clearSessionCookie overwrites the session cookie with one that has already
+// expired, in the same attributes as setSessionCookie: a browser ignores a
+// clearing cookie whose attributes differ from the one it holds.
+func clearSessionCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     adminCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   -1,
+	})
+}
+
+// redirect answers with a 303 to path: after a POST that changed something the
+// browser fetches the next page with a GET, so a reload repeats nothing.
+func redirect(w http.ResponseWriter, path string) {
+	w.Header().Set("Location", path)
+	w.WriteHeader(http.StatusSeeOther)
+}
