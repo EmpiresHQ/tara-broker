@@ -49,6 +49,8 @@ func (s *Service) Tools() []service.Tool {
 		recordTool(),
 		immunizationsTool(),
 		benefitsTool(),
+		dentalTool(),
+		workTool(),
 	}
 }
 
@@ -108,6 +110,7 @@ const (
 // every call under the endpoint's name.
 type portalCall struct {
 	endpoint string
+	query    url.Values  // nil: no query parameters
 	paths    []string    // nil: keep the answer as the portal sent it
 	shape    answerShape // the shape the answer must have to be usable
 }
@@ -122,7 +125,7 @@ type portalCall struct {
 func collectResults(ctx context.Context, op *tara.Op, calls ...portalCall) (any, error) {
 	result := make(map[string]any, len(calls))
 	for _, call := range calls {
-		value, present, err := fetchResult(ctx, op, call.endpoint)
+		value, present, err := fetchResult(ctx, op, call.endpoint, call.query)
 		if err != nil {
 			if tara.CodeOf(err) != tara.CodeResourceDenied {
 				return nil, err
@@ -180,9 +183,9 @@ func errUnreadableAnswer() error {
 // holds no result key at all: a missing result names nothing, while a result
 // that is there and null is a value the portal chose to send. Numbers keep the
 // digits the portal wrote.
-func fetchResult(ctx context.Context, op *tara.Op, endpoint string) (any, bool, error) {
+func fetchResult(ctx context.Context, op *tara.Op, endpoint string, q url.Values) (any, bool, error) {
 	var answer map[string]any
-	if err := fetch(ctx, op, endpoint, nil, nil, &answer); err != nil {
+	if err := fetch(ctx, op, endpoint, nil, q, &answer); err != nil {
 		return nil, false, err
 	}
 	value, present := answer["result"]
