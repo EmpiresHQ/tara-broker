@@ -1,0 +1,67 @@
+package health
+
+import (
+	"testing"
+
+	"github.com/EmpiresHQ/tara-broker/tara/taratest"
+)
+
+// TestConformance runs the suite every service plugin must pass.
+func TestConformance(t *testing.T) {
+	taratest.CheckProvider(t, New(Options{}), conformanceCases(), conformanceIdentity())
+}
+
+// conformanceCases has one case per tool. Every task that adds a tool adds its
+// cases here.
+func conformanceCases() []taratest.ToolCase {
+	return []taratest.ToolCase{
+		{
+			Name: "whoami",
+			Tool: "whoami",
+			Responses: map[string]string{
+				"current-user": `{"idCode":"` + testSubject + `","name":"` + testSubjectName +
+					`","representationTypes":["SELF"],"roles":["PATIENT"]}`,
+			},
+		},
+		{
+			Name: "appointments",
+			Tool: "appointments",
+			Args: `{"offset":0}`,
+			Responses: map[string]string{
+				"appointments": `{"result":[{"id":"appointment-1","time":"2026-04-01T09:00:00"}]}`,
+			},
+		},
+		{
+			Name: "referrals",
+			Tool: "referrals",
+			Responses: map[string]string{
+				"referrals": `{"result":[{"id":"referral-1","displayName":"Cardiology"}]}`,
+			},
+		},
+		{
+			Name: "prescriptions",
+			Tool: "prescriptions",
+			Args: `{"months":12,"offset":0}`,
+			Responses: map[string]string{
+				"prescriptions": `{"result":[{"id":"prescription-1","name":"Amoxicillin"}]}`,
+			},
+		},
+	}
+}
+
+// conformanceIdentity is the session the suite runs the service methods on: a
+// principal who may act for one child.
+func conformanceIdentity() taratest.IdentityCase {
+	return taratest.IdentityCase{
+		PrincipalID: testPrincipal,
+		ChildID:     testChild,
+		Responses: map[string]string{
+			"token-info": `{"expiresAt":1900000000,"amr":"smartid"}`,
+			"refresh":    "",
+			"current-user": `{"idCode":"` + testPrincipal + `","name":"Principal Person",` +
+				`"representationTypes":["SELF"]}`,
+			"representatives": `{"result":[{"id":{"root":"1.3.6.1.4.1.28284.6.2.2.1","extension":"` +
+				testChild + `"},"givenName":"Child","familyName":"Person","types":["CHILD1"]}]}`,
+		},
+	}
+}
