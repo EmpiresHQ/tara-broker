@@ -357,14 +357,3 @@ func (c *Core) Disable(service, by string) error {
 	s.signal()
 	return nil
 }
-
-// Actors returns the cached identities of the service's principal. E3-T20
-// fills this in.
-func (c *Core) Actors(service string) ([]KnownActor, error) {
-	return nil, Errf(CodeBadRequest, "not implemented")
-}
-
-// Rediscover re-reads the actor list of the service. E3-T20 fills this in.
-func (c *Core) Rediscover(ctx context.Context, service string) error {
-	return Errf(CodeBadRequest, "not implemented")
-}
