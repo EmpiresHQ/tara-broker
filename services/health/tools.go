@@ -53,6 +53,7 @@ func (s *Service) Tools() []service.Tool {
 		workTool(),
 		profileTool(),
 		certificatesTool(),
+		overviewTool(),
 	}
 }
 
@@ -115,6 +116,9 @@ type portalCall struct {
 	query    url.Values  // nil: no query parameters
 	paths    []string    // nil: keep the answer as the portal sent it
 	shape    answerShape // the shape the answer must have to be usable
+	// whole is true for an endpoint whose answer is the object itself and
+	// not wrapped in a result key, like current-user.
+	whole bool
 }
 
 // collectResults runs the portal calls of one tool and returns one object with
@@ -127,7 +131,14 @@ type portalCall struct {
 func collectResults(ctx context.Context, op *tara.Op, calls ...portalCall) (any, error) {
 	result := make(map[string]any, len(calls))
 	for _, call := range calls {
-		value, present, err := fetchResult(ctx, op, call.endpoint, call.query)
+		var value any
+		var present bool
+		var err error
+		if call.whole {
+			value, present, err = fetchBody(ctx, op, call.endpoint, call.query)
+		} else {
+			value, present, err = fetchResult(ctx, op, call.endpoint, call.query)
+		}
 		if err != nil {
 			if tara.CodeOf(err) != tara.CodeResourceDenied {
 				return nil, err
@@ -192,6 +203,21 @@ func fetchResult(ctx context.Context, op *tara.Op, endpoint string, q url.Values
 	}
 	value, present := answer["result"]
 	return value, present, nil
+}
+
+// fetchBody GETs a declared endpoint as the operation's subject and returns the
+// whole answer object. It is for the endpoints whose answer is the object
+// itself and not wrapped in a result key, like current-user. The second result
+// is false when the answer is null: a null body names no object.
+func fetchBody(ctx context.Context, op *tara.Op, endpoint string, q url.Values) (any, bool, error) {
+	var answer map[string]any
+	if err := fetch(ctx, op, endpoint, nil, q, &answer); err != nil {
+		return nil, false, err
+	}
+	if answer == nil {
+		return nil, false, nil
+	}
+	return answer, true, nil
 }
 
 // window returns [now - months, now] as "2006-01-02" strings.

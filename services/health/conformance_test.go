@@ -165,6 +165,38 @@ func conformanceCases() []taratest.ToolCase {
 			},
 		},
 		{
+			Name: "overview",
+			Tool: "overview",
+			Responses: map[string]string{
+				"current-user": `{"idCode":"` + testSubject + `",` +
+					`"name":"Subject Person","gender":"FEMALE",` +
+					`"permissions":["FULL_ACCESS"],` +
+					`"representationTypes":["SELF"],"roles":["PATIENT"],` +
+					`"Dropped":"x"}`,
+				"practitioner": `{"result":{"insured":true,` +
+					`"insuredUntil":"2027-01-01","practitionerName":"Mari Maasikas",` +
+					`"organizationName":"Clinic","practitionerCode":"Dropped",` +
+					`"platform":{"code":"Dropped","name":"Platform"},` +
+					`"contacts":[{"phone":"123"}]}}`,
+				"dental-benefit": `{"result":{"insurance":true,` +
+					`"benefitLevel":"NORMAL","balance":18.4,` +
+					`"validFrom":"2026-01-01","validUntil":"2026-12-31",` +
+					`"Dropped":1}}`,
+				"appointments": `{"result":[]}`,
+				"referrals": `{"result":[{"idRoot":"1.2.3",` +
+					`"idExtension":"4","displayName":"Cardiology",` +
+					`"performer":{"name":"Dr"},"isExpired":false,` +
+					`"Dropped":"x"}]}`,
+				"prescriptions": `{"result":[{"prescriptionMeta":` +
+					`{"status":"SOLD","created":"2026-01-02",` +
+					`"validUntil":"2026-02-02","id":"Dropped"},` +
+					`"treatment":{"activeIngredients":[{"ingredientName":` +
+					`"Amoxicillin","amount":"Dropped"}]},` +
+					`"issued":{"issuedMedicationExtended":[{"medicationName":` +
+					`"Amoxicillin 500 mg"}]},"creator":{"name":"Dropped"}}]}`,
+			},
+		},
+		{
 			Name: "profile",
 			Tool: "profile",
 			Responses: map[string]string{
