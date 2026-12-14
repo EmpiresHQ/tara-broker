@@ -81,9 +81,14 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 	}
 	switch opt.Method {
 	case LoginSmartIDQR:
-		// The QR exchange is the only one this task builds.
+		// The QR exchange needs nothing but the method: the device link names
+		// the Smart-ID session once TARA hands one out.
 	case LoginMobileID:
-		return "", Errf(CodeBadRequest, "mobile-id is not available yet")
+		// The exchange is bound to one phone and one personal code; TARA cannot
+		// start it without both, so neither can we.
+		if opt.Phone == "" || opt.IDCode == "" {
+			return "", Errf(CodeBadRequest, "phone number and personal code are required")
+		}
 	default:
 		return "", Errf(CodeBadRequest, "unknown login method")
 	}
@@ -195,9 +200,9 @@ func newLoginID() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-// run walks one attempt from the service's login start to the QR poll loop. opt
-// carries the fields the Mobile-ID exchange needs; BeginLogin refuses that
-// method before an attempt is made, so every attempt here is the QR one.
+// run walks one attempt from the service's login start to its poll loop. opt
+// carries what the Mobile-ID exchange needs and never leaves this call: neither
+// the phone number nor the personal code is kept anywhere else.
 func (l *loginRun) run(ctx context.Context, opt LoginOptions) {
 	defer l.c.wg.Done()
 	// A plugin that panics ends its attempt and not the daemon: the worker and
@@ -214,6 +219,14 @@ func (l *loginRun) run(ctx context.Context, opt LoginOptions) {
 	}
 	csrf, ok := l.loginPage(final, ans)
 	if !ok {
+		return
+	}
+	if opt.Method == LoginMobileID {
+		next, ok := l.initMID(ctx, csrf, opt)
+		if !ok {
+			return
+		}
+		l.pollMID(ctx, next)
 		return
 	}
 	if !l.initQR(ctx, csrf) {
@@ -376,8 +389,8 @@ func (l *loginRun) loginPage(at *url.URL, ans *loginAnswer) (string, bool) {
 	return csrf, true
 }
 
-// ajaxHeaders sets the headers TARA's AJAX endpoints demand: the QR init and
-// the accept request are the same kind of form post.
+// ajaxHeaders sets the headers TARA's AJAX endpoints demand: the QR and
+// Mobile-ID inits and the accept request are the same kind of form post.
 func ajaxHeaders(req *http.Request, taraBase, referer string) {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", loginAccept)
@@ -408,12 +421,58 @@ func (l *loginRun) initQR(ctx context.Context, csrf string) bool {
 	return true
 }
 
-// poll asks TARA what became of the QR code until the attempt ends. Every poll
-// is a GET, never a POST: TARA treats a POST as a duplicate request and ends
-// the whole login session.
+// pollAnswer is what one of TARA's poll exchanges answers. The QR exchange
+// reports a device link and a status; the Mobile-ID exchange reports its status
+// under "name". The message that comes with an error is never used.
+type pollAnswer struct {
+	Status     string `json:"status"`
+	Name       string `json:"name"`
+	DeviceLink string `json:"deviceLink"`
+	Error      string `json:"error"`
+}
+
+// pollExchange is one of the two exchanges a login follows to its end: the QR
+// code a human scans and the Mobile-ID prompt a phone answers. They differ only
+// in where they are polled, which page a poll belongs to, how the answer spells
+// its status, and whether the poll names a Smart-ID session.
+type pollExchange struct {
+	path    string // endpoint path on TARA
+	referer string // the page a poll belongs to
+	// nameStatus is set for the Mobile-ID exchange: it reports its status in
+	// "name" and only falls back to "status" when that is empty.
+	nameStatus bool
+	// deviceSession is set for the QR exchange: once a device link has been seen,
+	// every poll names the Smart-ID session it carried.
+	deviceSession bool
+}
+
+// statusOf returns the status an answer to this exchange reports.
+func (ex pollExchange) statusOf(a pollAnswer) string {
+	if ex.nameStatus && a.Name != "" {
+		return a.Name
+	}
+	return a.Status
+}
+
+// qrExchange is the QR exchange of TARA's login page.
+func qrExchange(base string) pollExchange {
+	return pollExchange{
+		path:          "/auth/sid/qr-code/poll",
+		referer:       base + "/auth/sid/qr-code/init",
+		deviceSession: true,
+	}
+}
+
+// poll asks TARA what became of the QR code until the attempt ends.
 func (l *loginRun) poll(ctx context.Context, csrf string) {
+	l.pollUntil(ctx, csrf, qrExchange(l.taraBase()))
+}
+
+// pollUntil asks TARA what became of one exchange until the attempt ends. Every
+// poll is a GET, never a POST: TARA treats a POST as a duplicate request and
+// ends the whole login session.
+func (l *loginRun) pollUntil(ctx context.Context, csrf string, ex pollExchange) {
 	base := l.taraBase()
-	referer := base + "/auth/sid/qr-code/init"
 	sessionToken := ""
 
 	for {
@@ -429,8 +488,8 @@ func (l *loginRun) poll(ctx context.Context, csrf string) {
 			return
 		}
 
-		target := base + "/auth/sid/qr-code/poll"
-		if sessionToken != "" {
+		target := base + ex.path
+		if ex.deviceSession && sessionToken != "" {
 			target += "?sessionToken=" + url.QueryEscape(sessionToken)
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
@@ -440,7 +499,7 @@ func (l *loginRun) poll(ctx context.Context, csrf string) {
 		}
 		req.Header.Set("Accept", loginAccept)
 		req.Header.Set("X-Requested-With", "XMLHttpRequest")
-		req.Header.Set("Referer", referer)
+		req.Header.Set("Referer", ex.referer)
 		ans, ok := l.send(req)
 		if !ok {
 			return
@@ -458,16 +517,14 @@ func (l *loginRun) poll(ctx context.Context, csrf string) {
 
 		// The message TARA sends with an error is ours to ignore: it may hold
 		// anything, and none of it may reach the view.
-		var body struct {
-			Status     string `json:"status"`
-			DeviceLink string `json:"deviceLink"`
-			Error      string `json:"error"`
-		}
+		var body pollAnswer
 		if err := json.Unmarshal(ans.body, &body); err != nil {
 			l.fail(loginMsgNotUnderstood)
 			return
 		}
-		if body.DeviceLink != "" {
+		// Only the QR exchange has a device link: a Mobile-ID answer that carries one
+		// anyway is not the view's to show.
+		if ex.deviceSession && body.DeviceLink != "" {
 			if token := linkParam(body.DeviceLink, "sessionToken"); token != "" {
 				sessionToken = token
 			}
@@ -478,7 +535,7 @@ func (l *loginRun) poll(ctx context.Context, csrf string) {
 			l.fail(loginMsgRejected)
 			return
 		}
-		switch body.Status {
+		switch ex.statusOf(body) {
 		case loginStatusPending, "":
 			// The human has not confirmed yet.
 		case loginStatusCompleted:
