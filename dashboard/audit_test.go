@@ -1,0 +1,325 @@
+package dashboard
+
+import (
+	"fmt"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/EmpiresHQ/tara-broker/store"
+	"github.com/EmpiresHQ/tara-broker/tara"
+)
+
+// The audit page: the newest rows of the audit table, paged by row id, with the
+// name of every identity the broker knows next to its id. Every assertion here
+// reads one row cell by cell, in order: a column that is blank, or two columns
+// that carry each other's value, must fail a test rather than pass a search of
+// the whole page.
+
+// newAuditFixture is a dashboard with a logged-in owner over a connected health
+// service. The login itself writes one audit row, so every page of this file
+// holds the "login" row of kind "admin" last.
+func newAuditFixture(t *testing.T) *servicesFixture {
+	t.Helper()
+	return newServicesFixture(t, healthService(tara.StateConnected))
+}
+
+// auditRow writes one finished row of the audit table.
+func (fx *servicesFixture) auditRow(t *testing.T, row store.AuditRow) {
+	t.Helper()
+	if err := fx.store.AuditEvent(row); err != nil {
+		t.Fatalf("AuditEvent: %v", err)
+	}
+}
+
+// getAuditPage fetches a page of the audit and returns its text.
+func (fx *servicesFixture) getAuditPage(t *testing.T, target string) string {
+	t.Helper()
+	rec := fx.send(t, http.MethodGet, target, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s: status %d, want 200", target, rec.Code)
+	}
+	return body(t, rec)
+}
+
+// auditTable is the part of the page that lists the rows.
+func auditTable(t *testing.T, page string) string {
+	t.Helper()
+	at := strings.Index(page, `<table class="audit">`)
+	if at < 0 {
+		t.Fatal("the page has no table of audit rows")
+	}
+	end := strings.Index(page[at:], "</table>")
+	if end < 0 {
+		t.Fatal("the table of audit rows is not closed")
+	}
+	return page[at : at+end+len("</table>")]
+}
+
+// auditCell matches one cell of an audit row, contents and all.
+var auditCell = regexp.MustCompile(`(?s)<td>(.*?)</td>`)
+
+// auditPageRows reads the body of the audit table as rows of eight cell texts in
+// the order the table shows them: time, kind, agent, service, tool, requested
+// actor, verified actor, outcome.
+func auditPageRows(t *testing.T, page string) [][]string {
+	t.Helper()
+	table := auditTable(t, page)
+	body := strings.Index(table, "<tbody>")
+	end := strings.Index(table, "</tbody>")
+	if body < 0 || end < body {
+		t.Fatal("the table of audit rows has no body")
+	}
+
+	var rows [][]string
+	for _, chunk := range strings.Split(table[body+len("<tbody>"):end], "<tr>")[1:] {
+		cells := auditCell.FindAllStringSubmatch(chunk, -1)
+		row := make([]string, 0, len(cells))
+		for _, cell := range cells {
+			row = append(row, cell[1])
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+// checkAuditRows fails unless the page shows exactly want, row for row and cell
+// for cell, in this order.
+func checkAuditPageRows(t *testing.T, page string, want [][]string) {
+	t.Helper()
+	got := auditPageRows(t, page)
+	if len(got) != len(want) {
+		t.Fatalf("the page shows %d rows, want %d", len(got), len(want))
+	}
+	for i := range want {
+		checkAuditPageRow(t, got, i, want[i])
+	}
+}
+
+// checkAuditRow fails unless row i of rows is want cell for cell.
+func checkAuditPageRow(t *testing.T, rows [][]string, i int, want []string) {
+	t.Helper()
+	if i >= len(rows) {
+		t.Fatalf("the page shows %d rows, so it has no row %d", len(rows), i)
+	}
+	got := rows[i]
+	if len(got) != len(want) {
+		t.Fatalf("row %d has %d cells, want %d", i, len(got), len(want))
+	}
+	for j := range want {
+		if got[j] != want[j] {
+			t.Errorf("row %d (%q) cell %d is %q, want %q", i, got[4], j, got[j], want[j])
+		}
+	}
+}
+
+func TestAuditPageLists(t *testing.T) {
+	fx := newAuditFixture(t)
+
+	first := testStart.Add(-2 * time.Hour)
+	second := first.Add(time.Minute)
+	fx.auditRow(t, store.AuditRow{
+		At: first.Unix(), Kind: "call", Agent: "laptop", Service: "health",
+		Tool: "prescriptions", RequestedActor: "actor-jaan", VerifiedActor: "actor-jaan",
+		Outcome: "ok",
+	})
+	fx.auditRow(t, store.AuditRow{
+		At: second.Unix(), Kind: "denied", Agent: "phone", Service: "health",
+		Tool: "referrals", RequestedActor: "actor-jaan", Outcome: "denied",
+	})
+
+	page := fx.getAuditPage(t, "/audit")
+
+	// One column per fact the row holds.
+	for _, want := range []string{
+		"<th>Time</th>",
+		"<th>Kind</th>",
+		"<th>Agent</th>",
+		"<th>Service</th>",
+		"<th>Tool</th>",
+		"<th>Requested actor</th>",
+		"<th>Verified actor</th>",
+		"<th>Outcome</th>",
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the page has no column header %q", want)
+		}
+	}
+
+	// Every cell of every row, newest first, the denied row's empty verified
+	// actor and the fixture's own login row included.
+	checkAuditPageRows(t, page, [][]string{
+		{localTimeText(second), "denied", "phone", "health", "referrals", "actor-jaan", "", "denied"},
+		{localTimeText(first), "call", "laptop", "health", "prescriptions", "actor-jaan", "actor-jaan", "ok"},
+		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "ok"},
+	})
+
+	// A page that is not full has nothing older behind it.
+	if strings.Contains(page, ">Older<") {
+		t.Error("a page of two rows shows a link to an older page")
+	}
+}
+
+func TestAuditShowsActorNames(t *testing.T) {
+	fx := newAuditFixture(t)
+	fx.broker.SetActors("health", []tara.KnownActor{
+		{Actor: tara.Actor{ID: "actor-mari", Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
+			Switchable: tara.SwitchYes},
+		{Actor: tara.Actor{ID: "actor-jaan", Name: "Jaan Tamm", Kind: "person", Relation: "CHILD1"},
+			Switchable: tara.SwitchYes},
+	})
+
+	fx.auditRow(t, store.AuditRow{
+		At: testStart.Unix(), Kind: "call", Agent: "laptop", Service: "health",
+		Tool: "prescriptions", RequestedActor: "actor-jaan", VerifiedActor: "actor-mari",
+		Outcome: "ok",
+	})
+	fx.auditRow(t, store.AuditRow{
+		At: testStart.Unix(), Kind: "call", Agent: "laptop", Service: "health",
+		Tool: "referrals", RequestedActor: "actor-gone", VerifiedActor: "actor-gone",
+		Outcome: "ok",
+	})
+
+	page := fx.getAuditPage(t, "/audit")
+
+	// A known identity is shown with its name and its id, requested and
+	// verified each in its own column; an id the broker does not know is shown
+	// as the id it is, without a name that belongs to nobody.
+	checkAuditPageRows(t, page, [][]string{
+		{localTimeText(testStart), "call", "laptop", "health", "referrals", "actor-gone", "actor-gone", "ok"},
+		{localTimeText(testStart), "call", "laptop", "health", "prescriptions",
+			"Jaan Tamm (actor-jaan)", "Mari Tamm (actor-mari)", "ok"},
+		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "ok"},
+	})
+}
+
+func TestAuditEscapes(t *testing.T) {
+	fx := newAuditFixture(t)
+	fx.broker.SetActors("health", []tara.KnownActor{
+		{Actor: tara.Actor{
+			ID: "actor-mari", Name: `Mari <script>alert(1)</script> Tamm`,
+			Kind: "person", Relation: "SELF",
+		}, Switchable: tara.SwitchYes},
+	})
+	fx.auditRow(t, store.AuditRow{
+		At: testStart.Unix(), Kind: "call",
+		Agent:          `<script>alert("agent")</script>`,
+		Service:        "health",
+		Tool:           `<img src=x onerror="alert(1)">`,
+		RequestedActor: "actor-mari", VerifiedActor: "actor-mari",
+		Outcome: "ok",
+	})
+
+	page := fx.getAuditPage(t, "/audit")
+
+	for _, raw := range []string{"<script>", "<img src=x"} {
+		if strings.Contains(page, raw) {
+			t.Errorf("the page carries %q unescaped", raw)
+		}
+	}
+
+	// The escaped text of every cell that carries markup.
+	const escapedName = `Mari &lt;script&gt;alert(1)&lt;/script&gt; Tamm (actor-mari)`
+	checkAuditPageRows(t, page, [][]string{
+		{localTimeText(testStart), "call",
+			`&lt;script&gt;alert(&#34;agent&#34;)&lt;/script&gt;`,
+			"health",
+			`&lt;img src=x onerror=&#34;alert(1)&#34;&gt;`,
+			escapedName, escapedName, "ok"},
+		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "ok"},
+	})
+}
+
+func TestAuditPaging(t *testing.T) {
+	fx := newAuditFixture(t)
+
+	// 101 rows of our own on top of the login row: the first page is a full
+	// hundred and there is more behind it.
+	const rows = 101
+	for i := 1; i <= rows; i++ {
+		fx.auditRow(t, store.AuditRow{
+			At:      testStart.Add(time.Duration(i) * time.Minute).Unix(),
+			Kind:    "call",
+			Agent:   "laptop",
+			Service: "health",
+			Tool:    fmt.Sprintf("tool-%03d", i),
+			Outcome: "ok",
+		})
+	}
+
+	page := fx.getAuditPage(t, "/audit")
+
+	if n := strings.Count(auditTable(t, page), "<tr>") - 1; n != 100 {
+		t.Fatalf("the first page holds %d rows, want 100", n)
+	}
+
+	// Every row of the page is complete: eight cells, no blank kind, agent or
+	// outcome, and the tool of row i is the i-th newest row and no other. The
+	// last check is what makes a page a run of rows: a row of the next page,
+	// or one row repeated in place of another, is a row out of place.
+	shown := auditPageRows(t, page)
+	if len(shown) != 100 {
+		t.Fatalf("the first page shows %d rows, want 100", len(shown))
+	}
+	for i, row := range shown {
+		if len(row) != 8 {
+			t.Fatalf("row %d has %d cells, want 8", i, len(row))
+		}
+		if want := fmt.Sprintf("tool-%03d", rows-i); row[4] != want {
+			t.Errorf("row %d holds %q, want %q: the page is not one unbroken run of rows", i, row[4], want)
+		}
+		for _, column := range []int{0, 1, 2, 7} {
+			if row[column] == "" {
+				t.Errorf("row %d (%q) has an empty cell in column %d", i, row[4], column)
+			}
+		}
+	}
+
+	// The page runs from the newest row down, and the rows at its two ends are
+	// whole rows, not just a tool name somewhere in the page.
+	checkAuditPageRow(t, shown, 0, []string{
+		localTimeText(testStart.Add(time.Duration(rows) * time.Minute)),
+		"call", "laptop", "health", fmt.Sprintf("tool-%03d", rows), "", "", "ok",
+	})
+	checkAuditPageRow(t, shown, 99, []string{
+		localTimeText(testStart.Add(2 * time.Minute)),
+		"call", "laptop", "health", "tool-002", "", "", "ok",
+	})
+
+	all, err := fx.store.AuditList(0, 200)
+	if err != nil {
+		t.Fatalf("AuditList: %v", err)
+	}
+	if len(all) != rows+1 {
+		t.Fatalf("the audit holds %d rows, want %d", len(all), rows+1)
+	}
+	// The link names the last row of the page, so the next page starts below it.
+	last := all[99]
+	if link := `href="/audit?before=` + strconv.FormatInt(last.ID, 10) + `"`; !strings.Contains(page, link) {
+		t.Errorf("the first page has no link to the older rows (%q)", link)
+	}
+	if !strings.Contains(page, ">Older<") {
+		t.Error("a full page shows no link to an older page")
+	}
+
+	older := fx.getAuditPage(t, "/audit?before="+strconv.FormatInt(last.ID, 10))
+	if strings.Contains(older, ">Older<") {
+		t.Error("a page that is not full shows a link to an older page")
+	}
+	// The second page holds the row below the link and the login row, whole.
+	checkAuditPageRows(t, older, [][]string{
+		{localTimeText(testStart.Add(time.Minute)), "call", "laptop", "health", "tool-001", "", "", "ok"},
+		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "ok"},
+	})
+
+	// A before that is not a row id is refused, never read as the newest page.
+	for _, target := range []string{"/audit?before=abc", "/audit?before=-1", "/audit?before=0x10", "/audit?before=%20"} {
+		rec := fx.send(t, http.MethodGet, target, nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("GET %s: status %d, want 400", target, rec.Code)
+		}
+	}
+}

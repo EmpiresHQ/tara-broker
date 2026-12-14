@@ -1,0 +1,21 @@
+{{define "content"}}
+<h1>Audit</h1>
+{{if .Data.Rows}}<table class="audit">
+<thead><tr><th>Time</th><th>Kind</th><th>Agent</th><th>Service</th><th>Tool</th><th>Requested actor</th><th>Verified actor</th><th>Outcome</th></tr></thead>
+<tbody>
+{{range .Data.Rows}}<tr>
+<td>{{.At}}</td>
+<td>{{.Kind}}</td>
+<td>{{.Agent}}</td>
+<td>{{.Service}}</td>
+<td>{{.Tool}}</td>
+<td>{{.RequestedActor}}</td>
+<td>{{.VerifiedActor}}</td>
+<td>{{.Outcome}}</td>
+</tr>
+{{end}}</tbody>
+</table>
+{{if .Data.OlderBefore}}<p class="older"><a href="/audit?before={{.Data.OlderBefore}}">Older</a></p>
+{{end}}{{else}}<p class="empty">No audit rows yet.</p>
+{{end}}
+{{end}}

@@ -173,6 +173,8 @@ func (d *Dashboard) routes() {
 	d.mux.HandleFunc("GET /tokens", d.getTokens)
 	d.mux.HandleFunc("POST /tokens", d.postTokens)
 	d.mux.HandleFunc("POST /tokens/{id}/revoke", d.postRevokeToken)
+
+	d.mux.HandleFunc("GET /audit", d.getAudit)
 }
 
 // staticFiles serves the embedded stylesheet and, later, the login script.
