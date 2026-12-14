@@ -1,0 +1,57 @@
+{
+  "result": {
+    "error": null,
+    "services": [
+      {
+        "code": "ASG001",
+        "name": "günekoloogi vastuvõtt",
+        "referralId": null
+      },
+      {
+        "code": "AKA001",
+        "name": "kardioloogi vastuvõtt",
+        "referralId": null
+      },
+      {
+        "code": "APM001",
+        "name": "perearsti vastuvõtt",
+        "referralId": null
+      },
+      {
+        "code": "AOF001",
+        "name": "silmaarsti vastuvõtt",
+        "referralId": null
+      },
+      {
+        "code": "AOF002",
+        "name": "silmaarsti vastuvõtt (silmakirurg)",
+        "referralId": null
+      },
+      {
+        "code": "ATT001",
+        "name": "töötervishoiuarsti vastuvõtt",
+        "referralId": null
+      }
+    ],
+    "metadata": {
+      "counts": {
+        "ALL": 6,
+        "WITHOUT_REFERRAL_REQUIREMENT": 3,
+        "PROVIDED_BY_FAMILY_MEDICAL_CENTER": 0,
+        "WITH_ACTIVE_REFERRAL": 0
+      },
+      "serviceFields": [
+        {
+          "code": "TT"
+        },
+        {
+          "code": "PR"
+        },
+        {
+          "code": "LP"
+        }
+      ],
+      "excludePaidFilterAllowed": true
+    }
+  }
+}

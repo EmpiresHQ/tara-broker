@@ -1,0 +1,91 @@
+{
+  "result": [
+    {
+      "service": {
+        "code": "AOF001",
+        "names": {
+          "en": "visit to an ophthalmologist",
+          "et": "silmaarsti vastuvõtt",
+          "ru": "приём окулиста"
+        },
+        "referralRequired": false,
+        "enabled": true
+      },
+      "provider": {
+        "regCode": "90000001",
+        "names": {
+          "et": "Näidishaigla SA"
+        },
+        "providerType": "ERI"
+      },
+      "county": {
+        "id": 10,
+        "ehak": "37",
+        "names": {
+          "en": "Harju maakond",
+          "et": "Harju maakond",
+          "ru": "Harju maakond"
+        }
+      },
+      "pakOpenService": false
+    },
+    {
+      "service": {
+        "code": "AOF001",
+        "names": {
+          "en": "visit to an ophthalmologist",
+          "et": "silmaarsti vastuvõtt",
+          "ru": "приём окулиста"
+        },
+        "referralRequired": false,
+        "enabled": true
+      },
+      "provider": {
+        "regCode": "90000001",
+        "names": {
+          "et": "Näidishaigla SA"
+        },
+        "providerType": "ERI"
+      },
+      "county": {
+        "id": 14,
+        "ehak": "79",
+        "names": {
+          "en": "Tartu maakond",
+          "et": "Tartu maakond",
+          "ru": "Tartu maakond"
+        }
+      },
+      "pakOpenService": false
+    },
+    {
+      "service": {
+        "code": "AOF001",
+        "names": {
+          "en": "visit to an ophthalmologist",
+          "et": "silmaarsti vastuvõtt",
+          "ru": "приём окулиста"
+        },
+        "referralRequired": false,
+        "enabled": true
+      },
+      "provider": {
+        "regCode": "10000002",
+        "names": {
+          "et": "Näidiskliinik OÜ"
+        },
+        "providerType": "ERI"
+      },
+      "county": {
+        "id": 10,
+        "ehak": "37",
+        "names": {
+          "en": "Harju maakond",
+          "et": "Harju maakond",
+          "ru": "Harju maakond"
+        }
+      },
+      "pakOpenService": false
+    }
+  ]
+}
