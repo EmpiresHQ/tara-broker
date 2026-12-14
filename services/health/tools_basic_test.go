@@ -1,0 +1,576 @@
+package health
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/EmpiresHQ/tara-broker/service"
+	"github.com/EmpiresHQ/tara-broker/tara"
+	"github.com/EmpiresHQ/tara-broker/tara/taratest"
+)
+
+// The synthetic identity the tool tests run as. It is not a personal code and
+// no failure message prints the personal-code header.
+const (
+	testSubject     = "TEST-SUBJECT"
+	testSubjectName = "Subject Person"
+	// testOtherSubject is the identity the portal's answer names when a test
+	// checks that a tool reports the subject and not that answer.
+	testOtherSubject = "TEST-OTHER-SUBJECT"
+)
+
+// testSubjectActor is the verified subject of a tool call.
+func testSubjectActor() tara.Actor {
+	return tara.Actor{ID: testSubject, Name: testSubjectName, Kind: "person", Relation: "SELF"}
+}
+
+// testPrincipalActor is the identity the session logged in as. A tool never
+// acts for it unless it is also the subject.
+func testPrincipalActor() tara.Actor {
+	return tara.Actor{ID: testPrincipal, Name: "Principal Person", Kind: "person", Relation: "SELF"}
+}
+
+// toolNamed returns the tool the plugin offers under name.
+func toolNamed(t *testing.T, name string) service.Tool {
+	t.Helper()
+	for _, tool := range newTestService().Tools() {
+		if tool.Name == name {
+			return tool
+		}
+	}
+	t.Fatalf("the plugin offers no tool named %q", name)
+	return service.Tool{}
+}
+
+// newToolClient is the agent-mode fake the core hands a tool handler.
+func newToolClient(t *testing.T) *taratest.FakeClient {
+	t.Helper()
+	return taratest.NewFakeClient(newTestService(), true)
+}
+
+// callTool runs the named tool of op. A missing tool fails the test instead of
+// panicking on a nil handler.
+func callTool(t *testing.T, op *tara.Op, name, args string) (any, error) {
+	t.Helper()
+	return toolNamed(t, name).Handler(context.Background(), op, json.RawMessage(args))
+}
+
+// jsonText marshals v the way the wire sees it and fails when it cannot.
+func jsonText(t *testing.T, v any) string {
+	t.Helper()
+	encoded, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("a test value does not marshal to JSON (%T)", err)
+	}
+	return string(encoded)
+}
+
+// decodeJSON decodes one JSON value without rounding numbers, so that a test
+// can tell 9007199254740993 from 9007199254740992.
+func decodeJSON(t *testing.T, text string) any {
+	t.Helper()
+	dec := json.NewDecoder(strings.NewReader(text))
+	dec.UseNumber()
+	var value any
+	if err := dec.Decode(&value); err != nil {
+		t.Fatalf("a test value is not JSON")
+	}
+	// One value and nothing after it.
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		t.Fatalf("a test value is not exactly one JSON value")
+	}
+	return value
+}
+
+// requireJSON fails unless got marshals to the JSON want describes. Both sides
+// are written by the tests; no portal answer is printed.
+func requireJSON(t *testing.T, what string, got any, want string) {
+	t.Helper()
+	if got == nil {
+		t.Fatalf("%s = nil, want %s", what, want)
+	}
+	if !reflect.DeepEqual(decodeJSON(t, jsonText(t, got)), decodeJSON(t, want)) {
+		t.Errorf("%s = %s, want %s", what, jsonText(t, got), want)
+	}
+}
+
+// requirePersonalCode fails unless req carries exactly the code of the person
+// it is made for. The header is never printed: in a real run it is a personal
+// code, and in these tests it is still the value the plugin chose.
+func requirePersonalCode(t *testing.T, what string, req tara.Request, want string) {
+	t.Helper()
+	if got := req.Header.Get(personalCodeHeader); got != want {
+		t.Errorf("%s did not carry the code of the person the call is made for", what)
+	}
+}
+
+// requireAccept fails unless req was sent with the Accept header want.
+func requireAccept(t *testing.T, what string, req tara.Request, want string) {
+	t.Helper()
+	if got := req.Header.Get("Accept"); got != want {
+		t.Errorf("%s Accept = %q, want %q", what, got, want)
+	}
+}
+
+// requireNoQuery fails unless req was sent without query parameters.
+func requireNoQuery(t *testing.T, what string, req tara.Request) {
+	t.Helper()
+	if len(req.Query) != 0 {
+		t.Errorf("%s sent %d query parameter(s), want none", what, len(req.Query))
+	}
+}
+
+func TestToolsInFixedOrder(t *testing.T) {
+	// Later tasks append their tools, so this test checks the order of the
+	// tools it knows and not that there are no others.
+	want := []string{"whoami", "appointments", "referrals", "prescriptions"}
+	tools := newTestService().Tools()
+	if len(tools) < len(want) {
+		t.Fatalf("Tools() has %d tools, want at least %d", len(tools), len(want))
+	}
+	for i, name := range want {
+		if tools[i].Name != name {
+			t.Errorf("Tools()[%d] is %q, want %q", i, tools[i].Name, name)
+			continue
+		}
+		if tools[i].Handler == nil {
+			t.Errorf("tool %q has no handler", name)
+		}
+		if tools[i].Description == "" {
+			t.Errorf("tool %q has no description", name)
+		}
+	}
+}
+
+func TestWhoami(t *testing.T) {
+	t.Run("with permissions and roles", func(t *testing.T) {
+		fc := newToolClient(t)
+		fc.On("current-user", 200, `{"idCode":"`+testSubject+`","name":"`+testSubjectName+
+			`","representationTypes":["SELF"],"permissions":["READ_HEALTH_DATA"],"roles":["PATIENT"]}`)
+
+		op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+		got, err := callTool(t, op, "whoami", "")
+		if err != nil {
+			t.Fatalf("whoami returned an error (code %q)", tara.CodeOf(err))
+		}
+		requireJSON(t, "whoami", got, `{"id":"`+testSubject+`","name":"`+testSubjectName+
+			`","relation":"SELF","permissions":["READ_HEALTH_DATA"],"roles":["PATIENT"]}`)
+
+		reqs := fc.Requests()
+		if len(reqs) != 1 {
+			t.Fatalf("whoami made %d request(s), want 1", len(reqs))
+		}
+		if reqs[0].Endpoint != "current-user" {
+			t.Errorf("whoami asked for %q, want %q", reqs[0].Endpoint, "current-user")
+		}
+		requireAccept(t, "whoami", reqs[0], "*/*")
+		requirePersonalCode(t, "whoami", reqs[0], testSubject)
+		requireNoQuery(t, "whoami", reqs[0])
+	})
+
+	t.Run("without permissions and roles", func(t *testing.T) {
+		fc := newToolClient(t)
+		fc.On("current-user", 200, `{"idCode":"`+testSubject+`","name":"`+testSubjectName+
+			`","representationTypes":["SELF"]}`)
+
+		op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+		got, err := callTool(t, op, "whoami", "")
+		if err != nil {
+			t.Fatalf("whoami returned an error (code %q)", tara.CodeOf(err))
+		}
+		// A field the answer does not hold is left out, not set to null.
+		requireJSON(t, "whoami", got, `{"id":"`+testSubject+`","name":"`+testSubjectName+
+			`","relation":"SELF"}`)
+	})
+
+	t.Run("keeps null permissions and roles", func(t *testing.T) {
+		fc := newToolClient(t)
+		fc.On("current-user", 200, `{"idCode":"`+testSubject+`","name":"`+testSubjectName+
+			`","representationTypes":["SELF"],"permissions":null,"roles":null}`)
+
+		op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+		got, err := callTool(t, op, "whoami", "")
+		if err != nil {
+			t.Fatalf("whoami returned an error (code %q)", tara.CodeOf(err))
+		}
+		// A field the answer does hold is copied as it is, null included.
+		requireJSON(t, "whoami", got, `{"id":"`+testSubject+`","name":"`+testSubjectName+
+			`","relation":"SELF","permissions":null,"roles":null}`)
+	})
+
+	t.Run("refuses a result that is too large", func(t *testing.T) {
+		fc := newToolClient(t)
+		fc.On("current-user", 200, `{"idCode":"`+testSubject+`","name":"`+testSubjectName+
+			`","representationTypes":["SELF"],"permissions":["`+strings.Repeat("x", listLimit)+`"]}`)
+
+		op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+		got, err := callTool(t, op, "whoami", "")
+		if tara.CodeOf(err) != tara.CodeUpstream {
+			t.Fatalf("whoami returned code %q for an oversized result, want %q",
+				tara.CodeOf(err), tara.CodeUpstream)
+		}
+		if want := "upstream_failure: result too large"; err.Error() != want {
+			t.Errorf("whoami error text = %q, want %q", err.Error(), want)
+		}
+		if got != nil {
+			t.Errorf("whoami returned a result together with an error")
+		}
+	})
+}
+
+func TestAppointments(t *testing.T) {
+	fc := newToolClient(t)
+	body := `{"result":[{"id":"appointment-1","time":"2026-04-01T09:00:00"},` +
+		`{"id":"appointment-2","time":"2026-04-02T10:30:00"}]}`
+	fc.On("appointments", 200, body)
+
+	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+	got, err := callTool(t, op, "appointments", "")
+	if err != nil {
+		t.Fatalf("appointments returned an error (code %q)", tara.CodeOf(err))
+	}
+	requireJSON(t, "appointments", got, `{"items":[{"id":"appointment-1","time":"2026-04-01T09:00:00"},`+
+		`{"id":"appointment-2","time":"2026-04-02T10:30:00"}],"total":2,"offset":0,"complete":true}`)
+
+	reqs := fc.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("appointments made %d request(s), want 1", len(reqs))
+	}
+	if reqs[0].Endpoint != "appointments" {
+		t.Errorf("appointments asked for %q, want %q", reqs[0].Endpoint, "appointments")
+	}
+	requireAccept(t, "appointments", reqs[0], "*/*")
+	requirePersonalCode(t, "appointments", reqs[0], testSubject)
+	requireNoQuery(t, "appointments", reqs[0])
+}
+
+// TestLargeNumbersPreserved checks that an identifier a float64 cannot hold
+// comes back digit for digit: a rounded id names a different document.
+func TestLargeNumbersPreserved(t *testing.T) {
+	// 2^53 + 1, the first integer a float64 rounds.
+	const id = "9007199254740993"
+
+	fc := newToolClient(t)
+	fc.On("appointments", 200, `{"result":[{"id":`+id+`}]}`)
+
+	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+	got, err := callTool(t, op, "appointments", "")
+	if err != nil {
+		t.Fatalf("appointments returned an error (code %q)", tara.CodeOf(err))
+	}
+	requireJSON(t, "appointments", got, `{"items":[{"id":`+id+`}],"total":1,"offset":0,"complete":true}`)
+}
+
+func TestReferrals(t *testing.T) {
+	fc := newToolClient(t)
+	fc.On("referrals", 200, `{"result":[{"id":"referral-1","displayName":"Cardiology",`+
+		`"validFrom":"2026-01-05","validUntil":"2026-07-05"}]}`)
+
+	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+	got, err := callTool(t, op, "referrals", "")
+	if err != nil {
+		t.Fatalf("referrals returned an error (code %q)", tara.CodeOf(err))
+	}
+	requireJSON(t, "referrals", got, `{"items":[{"id":"referral-1","displayName":"Cardiology",`+
+		`"validFrom":"2026-01-05","validUntil":"2026-07-05"}],"total":1,"offset":0,"complete":true}`)
+
+	reqs := fc.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("referrals made %d request(s), want 1", len(reqs))
+	}
+	if reqs[0].Endpoint != "referrals" {
+		t.Errorf("referrals asked for %q, want %q", reqs[0].Endpoint, "referrals")
+	}
+	requireAccept(t, "referrals", reqs[0], "*/*")
+	requirePersonalCode(t, "referrals", reqs[0], testSubject)
+	requireNoQuery(t, "referrals", reqs[0])
+}
+
+func TestPrescriptions(t *testing.T) {
+	fc := newToolClient(t)
+	fc.On("prescriptions", 200, `{"result":[{"id":"prescription-1","name":"Amoxicillin",`+
+		`"writtenDate":"2026-01-05"}]}`)
+
+	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+	op.Now = time.Date(2026, time.March, 15, 12, 0, 0, 0, time.UTC)
+	got, err := callTool(t, op, "prescriptions", `{"months":12,"offset":0}`)
+	if err != nil {
+		t.Fatalf("prescriptions returned an error (code %q)", tara.CodeOf(err))
+	}
+	requireJSON(t, "prescriptions", got, `{"items":[{"id":"prescription-1","name":"Amoxicillin",`+
+		`"writtenDate":"2026-01-05"}],"total":1,"offset":0,"complete":true}`)
+
+	reqs := fc.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("prescriptions made %d request(s), want 1", len(reqs))
+	}
+	req := reqs[0]
+	if req.Endpoint != "prescriptions" {
+		t.Errorf("prescriptions asked for %q, want %q", req.Endpoint, "prescriptions")
+	}
+	requireAccept(t, "prescriptions", req, acceptPrescriptions)
+	requirePersonalCode(t, "prescriptions", req, testSubject)
+	if got, want := req.Query.Get("startDate"), "2025-03-15"; got != want {
+		t.Errorf("prescriptions startDate = %q, want %q", got, want)
+	}
+	if got, want := req.Query.Get("endDate"), "2026-03-15"; got != want {
+		t.Errorf("prescriptions endDate = %q, want %q", got, want)
+	}
+	if got, want := req.Query.Get("requestTypes"), "SOLD,WRITTEN"; got != want {
+		t.Errorf("prescriptions requestTypes = %q, want %q", got, want)
+	}
+	if len(req.Query) != 3 {
+		t.Errorf("prescriptions sent %d query parameters, want 3", len(req.Query))
+	}
+}
+
+// TestPrescriptionsWindow checks the three query parameters the tool builds
+// from op.Now and the months argument, including the clamp of the window and
+// the end of a month.
+func TestPrescriptionsWindow(t *testing.T) {
+	fixed := time.Date(2026, time.March, 15, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name string
+		args string
+		now  time.Time // zero means fixed
+		from string
+		to   string
+	}{
+		{name: "default is twelve months", args: "", from: "2025-03-15", to: "2026-03-15"},
+		{name: "three months", args: `{"months":3}`, from: "2025-12-15", to: "2026-03-15"},
+		{name: "zero is clamped to one", args: `{"months":0}`, from: "2026-02-15", to: "2026-03-15"},
+		{name: "negative is clamped to one", args: `{"months":-6}`, from: "2026-02-15", to: "2026-03-15"},
+		{name: "too many is clamped to 120", args: `{"months":500}`, from: "2016-03-15", to: "2026-03-15"},
+		{
+			name: "the end of a month keeps the last day of the target month",
+			args: `{"months":1}`,
+			now:  time.Date(2026, time.March, 31, 9, 0, 0, 0, time.UTC),
+			from: "2026-02-28", to: "2026-03-31",
+		},
+		{
+			name: "the end of a month in a leap year",
+			args: `{"months":12}`,
+			now:  time.Date(2024, time.February, 29, 9, 0, 0, 0, time.UTC),
+			from: "2023-02-28", to: "2024-02-29",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := newToolClient(t)
+			fc.On("prescriptions", 200, `{"result":[]}`)
+
+			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+			op.Now = fixed
+			if !tc.now.IsZero() {
+				op.Now = tc.now
+			}
+			if _, err := callTool(t, op, "prescriptions", tc.args); err != nil {
+				t.Fatalf("prescriptions returned an error (code %q)", tara.CodeOf(err))
+			}
+
+			reqs := fc.Requests()
+			if len(reqs) != 1 {
+				t.Fatalf("prescriptions made %d request(s), want 1", len(reqs))
+			}
+			req := reqs[0]
+			if got := req.Query.Get("startDate"); got != tc.from {
+				t.Errorf("startDate = %q, want %q", got, tc.from)
+			}
+			if got := req.Query.Get("endDate"); got != tc.to {
+				t.Errorf("endDate = %q, want %q", got, tc.to)
+			}
+			if got, want := req.Query.Get("requestTypes"), "SOLD,WRITTEN"; got != want {
+				t.Errorf("requestTypes = %q, want %q", got, want)
+			}
+			if len(req.Query) != 3 {
+				t.Errorf("prescriptions sent %d query parameters, want 3", len(req.Query))
+			}
+		})
+	}
+}
+
+func TestUnknownArgumentRejected(t *testing.T) {
+	for _, name := range []string{"whoami", "appointments", "referrals", "prescriptions"} {
+		t.Run(name, func(t *testing.T) {
+			fc := newToolClient(t)
+			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+
+			_, err := callTool(t, op, name, `{"zz_unknown":1}`)
+			if tara.CodeOf(err) != tara.CodeBadRequest {
+				t.Fatalf("%s returned code %q for an unknown argument, want %q",
+					name, tara.CodeOf(err), tara.CodeBadRequest)
+			}
+			if got, want := err.Error(), "bad_request: invalid arguments"; got != want {
+				t.Errorf("%s error text = %q, want %q", name, got, want)
+			}
+			if got := len(fc.Requests()); got != 0 {
+				t.Errorf("%s sent %d request(s) for an unknown argument, want 0", name, got)
+			}
+			if got := len(fc.Refused()); got != 0 {
+				t.Errorf("%s attempted %d refused request(s), want 0", name, got)
+			}
+		})
+	}
+}
+
+// TestToolUsesSubjectNotPrincipal checks that every tool acts for the verified
+// subject, whatever the portal answers and whoever logged in.
+func TestToolUsesSubjectNotPrincipal(t *testing.T) {
+	cases := []struct {
+		tool     string
+		endpoint string
+		body     string
+	}{
+		{
+			tool:     "whoami",
+			endpoint: "current-user",
+			body:     `{"idCode":"` + testOtherSubject + `","name":"Other Person","representationTypes":["SELF"]}`,
+		},
+		{tool: "appointments", endpoint: "appointments", body: `{"result":[]}`},
+		{tool: "referrals", endpoint: "referrals", body: `{"result":[]}`},
+		{tool: "prescriptions", endpoint: "prescriptions", body: `{"result":[]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.tool, func(t *testing.T) {
+			fc := newToolClient(t)
+			fc.On(tc.endpoint, 200, tc.body)
+
+			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+			got, err := callTool(t, op, tc.tool, "")
+			if err != nil {
+				t.Fatalf("%s returned an error (code %q)", tc.tool, tara.CodeOf(err))
+			}
+			if tc.tool == "whoami" {
+				// The answer names another person; the tool reports the
+				// subject the core verified.
+				requireJSON(t, "whoami", got, `{"id":"`+testSubject+`","name":"`+testSubjectName+
+					`","relation":"SELF"}`)
+			}
+
+			reqs := fc.Requests()
+			if len(reqs) == 0 {
+				t.Fatalf("%s made no request", tc.tool)
+			}
+			// The subject's code and the principal's are different strings, so
+			// the exact header check also catches a tool acting for the
+			// principal.
+			for _, req := range reqs {
+				requirePersonalCode(t, tc.tool, req, testSubject)
+			}
+		})
+	}
+}
+
+func TestListResultPaging(t *testing.T) {
+	items := []any{
+		map[string]any{"id": "item-1", "name": strings.Repeat("a", 40)},
+		map[string]any{"id": "item-2", "name": strings.Repeat("b", 40)},
+		map[string]any{"id": "item-3", "name": strings.Repeat("c", 40)},
+		map[string]any{"id": "item-4", "name": strings.Repeat("d", 40)},
+		map[string]any{"id": "item-5", "name": strings.Repeat("e", 40)},
+	}
+	// max is the exact size of a window of two items, so a third cannot fit.
+	firstWant := jsonText(t, map[string]any{
+		"items":       []any{items[0], items[1]},
+		"total":       5,
+		"offset":      0,
+		"complete":    false,
+		"next_offset": 2,
+	})
+	max := len(firstWant)
+
+	first, err := listResult(items, 0, max)
+	if err != nil {
+		t.Fatalf("listResult(items, 0) returned an error (code %q)", tara.CodeOf(err))
+	}
+	requireJSON(t, "the first window", first, firstWant)
+	if size := len(jsonText(t, first)); size > max {
+		t.Errorf("the first window is %d bytes, want at most %d", size, max)
+	}
+
+	// The offset the envelope names returns the rest, two items at a time.
+	secondWant := jsonText(t, map[string]any{
+		"items":       []any{items[2], items[3]},
+		"total":       5,
+		"offset":      2,
+		"complete":    false,
+		"next_offset": 4,
+	})
+	second, err := listResult(items, 2, max)
+	if err != nil {
+		t.Fatalf("listResult(items, 2) returned an error (code %q)", tara.CodeOf(err))
+	}
+	requireJSON(t, "the second window", second, secondWant)
+
+	thirdWant := jsonText(t, map[string]any{
+		"items":    []any{items[4]},
+		"total":    5,
+		"offset":   4,
+		"complete": true,
+	})
+	third, err := listResult(items, 4, max)
+	if err != nil {
+		t.Fatalf("listResult(items, 4) returned an error (code %q)", tara.CodeOf(err))
+	}
+	requireJSON(t, "the last window", third, thirdWant)
+}
+
+func TestListResultBadOffset(t *testing.T) {
+	items := []any{
+		map[string]any{"id": "item-1"},
+		map[string]any{"id": "item-2"},
+		map[string]any{"id": "item-3"},
+	}
+	cases := []struct {
+		name   string
+		offset int
+	}{
+		{name: "negative", offset: -1},
+		{name: "beyond the end", offset: 4},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := listResult(items, tc.offset, 4096)
+			if tara.CodeOf(err) != tara.CodeBadRequest {
+				t.Fatalf("listResult(items, %d) returned code %q, want %q",
+					tc.offset, tara.CodeOf(err), tara.CodeBadRequest)
+			}
+			if want := "bad_request: offset out of range"; err.Error() != want {
+				t.Errorf("listResult error text = %q, want %q", err.Error(), want)
+			}
+			if got != nil {
+				t.Errorf("listResult returned an envelope together with an error")
+			}
+		})
+	}
+
+	// The end itself is allowed: there is nothing left and the list is whole.
+	got, err := listResult(items, len(items), 4096)
+	if err != nil {
+		t.Fatalf("listResult(items, %d) returned an error (code %q)", len(items), tara.CodeOf(err))
+	}
+	requireJSON(t, "the empty tail", got, `{"items":[],"total":3,"offset":3,"complete":true}`)
+}
+
+func TestListResultSingleItemTooLarge(t *testing.T) {
+	items := []any{map[string]any{"id": strings.Repeat("x", 200)}}
+
+	got, err := listResult(items, 0, 20)
+	if tara.CodeOf(err) != tara.CodeUpstream {
+		t.Fatalf("listResult returned code %q, want %q", tara.CodeOf(err), tara.CodeUpstream)
+	}
+	if want := "upstream_failure: item too large"; err.Error() != want {
+		t.Errorf("listResult error text = %q, want %q", err.Error(), want)
+	}
+	// An envelope whose next_offset equals its offset would never move on.
+	if got != nil {
+		t.Errorf("listResult returned an envelope together with an error")
+	}
+}
