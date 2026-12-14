@@ -2,10 +2,8 @@
   "items": [
     {
       "theme": "DIAGNOSTIC_REPORTS",
-      "id": {
-        "root": "1.3.6.1.4.1.28284.8.8.6.6.6",
-        "extension": "50823337"
-      },
+      "record_id": "MS4zLjYuMS40LjEuMjgyODQuOC44LjYuNi42XzUwODIzMzM3",
+      "record_kind": "examination",
       "code": {
         "code": "93",
         "displayName": "Lorem ipsum dolor"
@@ -32,10 +30,8 @@
     },
     {
       "theme": "RECEPTION",
-      "id": {
-        "root": "1.3.6.1.4.1.28284.8.8934.6.6.1",
-        "extension": "22402806.G7240.3"
-      },
+      "record_id": "MS4zLjYuMS40LjEuMjgyODQuOC44OTM0LjYuNi4xXzIyNDAyODA2Lkc3MjQwLjM=",
+      "record_kind": "epicrisis",
       "code": {
         "code": "6",
         "displayName": "Lorem ipsum dolor sit"
@@ -83,10 +79,8 @@
     },
     {
       "theme": "AMBULANCE",
-      "id": {
-        "root": "1.3.6.1.4.1.28284.6.2.4.56",
-        "extension": "99823337DYDNN92332157292338000"
-      },
+      "record_id": "MS4zLjYuMS40LjEuMjgyODQuNi4yLjQuNTZfOTk4MjMzMzdEWUROTjkyMzMyMTU3MjkyMzM4MDAw",
+      "record_kind": "ambulance",
       "code": {
         "code": "22",
         "displayName": "Lorem ipsum"

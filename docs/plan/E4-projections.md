@@ -93,7 +93,6 @@ Fixture: `health-history.json`. One item is one element of `result`.
 Paths kept in every item:
 
 - `theme`
-- `id`
 - `code`
 - `organizationName`
 - `effectiveTime`
@@ -107,6 +106,13 @@ Paths kept in every item:
 - `diseases[].code`
 - `diseases[].displayName`
 - `diagnoses`
+
+After the projection the portal's `id` object is replaced by two strings and is not returned itself:
+
+- `record_id`: standard padded Base64 (`base64.StdEncoding`) of `id.root + "_" + id.extension`;
+- `record_kind`: `examination` when `theme` is `DIAGNOSTIC_REPORTS`, `ambulance` when it is `AMBULANCE`, and `epicrisis` for every other theme, including themes this code has never seen.
+
+An item whose `id` is missing, or whose `root` or `extension` is not a non-empty string, gets neither field and is still listed.
 
 Expected: `expected/history.json`. `OutputSchema`: the list schema above.
 
@@ -186,7 +192,7 @@ Fixture: `health-history-item.epicrisis.json`. Expected: `expected/record.epicri
 - `generalInfo.effectiveTime`
 - `generalInfo.id`
 
-The id of a document is `base64(root + "_" + extension)` of the `id` of a `history` item (standard base64, with padding). The three entries of `health-history.json` have the themes `DIAGNOSTIC_REPORTS`, `AMBULANCE` and `RECEPTION`; they are read with the kinds `examination`, `ambulance` and `epicrisis`. The portal answers 200 to any of the three media types for any document, so a wrong `kind` is not an error: it returns a different, mostly empty, document.
+The arguments `id` and `kind` are the `record_id` and `record_kind` of a `history` item, passed unchanged. The three entries of `health-history.json` have the themes `DIAGNOSTIC_REPORTS`, `RECEPTION` and `AMBULANCE`; they are read with the kinds `examination`, `epicrisis` and `ambulance`. The portal answers 200 to any of the three media types for any document, so a wrong `kind` is not an error: it returns a different, mostly empty, document. When the portal answers 400 to `health-history-item`, the tool returns `bad_request` with the text `unknown id: pass record_id of a history item unchanged`; the id is never included in the error. Every other status keeps its present code.
 
 `OutputSchema`: `{"type":"object"}`.
 

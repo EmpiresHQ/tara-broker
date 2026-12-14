@@ -2,6 +2,7 @@ package health
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,7 +37,8 @@ func TestHistory(t *testing.T) {
 		t.Fatalf("history returned an error (code %q)", tara.CodeOf(err))
 	}
 	requireJSON(t, "history", got, `{"items":[{"theme":"RECEPTION",`+
-		`"id":{"root":"1.3.6.1.4.1.28284.8.8934.6.6.1","extension":"22402806.G7240.3"},`+
+		`"record_id":"MS4zLjYuMS40LjEuMjgyODQuOC44OTM0LjYuNi4xXzIyNDAyODA2Lkc3MjQwLjM=",`+
+		`"record_kind":"epicrisis",`+
 		`"code":{"code":"6","displayName":"Visit"},"organizationName":"Clinic",`+
 		`"effectiveTime":"2019-08-02T10:30:00","diseases":[],"repeatedImmunization":null,`+
 		`"analyses":[],"diagnosticReportResults":[],"operations":[],"diagnoses":[]}],`+
@@ -65,6 +67,171 @@ func TestHistory(t *testing.T) {
 	}
 }
 
+// historyItems returns the items of a history envelope, failing the test when
+// the result is not an envelope.
+func historyItems(t *testing.T, got any) []any {
+	t.Helper()
+	envelope, ok := got.(map[string]any)
+	if !ok {
+		t.Fatalf("history did not return an envelope")
+	}
+	items, ok := envelope["items"].([]any)
+	if !ok {
+		t.Fatalf("history envelope holds no items list")
+	}
+	return items
+}
+
+// TestHistoryRecordArguments checks that every fixture item carries the exact
+// record_id encoded from its id and the record_kind of its theme, that the id
+// object itself is not returned, and that the description names the two
+// arguments of record.
+func TestHistoryRecordArguments(t *testing.T) {
+	fc := newToolClient(t)
+	fc.On("health-history", 200, testdata(t, "health-history.json"))
+
+	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+	op.Now = historyNow
+	got, err := callTool(t, op, "history", "")
+	if err != nil {
+		t.Fatalf("history returned an error (code %q)", tara.CodeOf(err))
+	}
+	items := historyItems(t, got)
+	wantIDs := []string{
+		"MS4zLjYuMS40LjEuMjgyODQuOC44LjYuNi42XzUwODIzMzM3",
+		"MS4zLjYuMS40LjEuMjgyODQuOC44OTM0LjYuNi4xXzIyNDAyODA2Lkc3MjQwLjM=",
+		"MS4zLjYuMS40LjEuMjgyODQuNi4yLjQuNTZfOTk4MjMzMzdEWUROTjkyMzMyMTU3MjkyMzM4MDAw",
+	}
+	wantKinds := []string{"examination", "epicrisis", "ambulance"}
+	if len(items) != len(wantIDs) {
+		t.Fatalf("history returned %d items, want %d", len(items), len(wantIDs))
+	}
+	for i, wantID := range wantIDs {
+		item, ok := items[i].(map[string]any)
+		if !ok {
+			t.Fatalf("item %d is not an object", i)
+		}
+		if _, present := item["id"]; present {
+			t.Errorf("item %d still has an id key", i)
+		}
+		gotID, ok := item["record_id"].(string)
+		if !ok {
+			t.Errorf("item %d has no string record_id", i)
+		} else if gotID != wantID {
+			t.Errorf("item %d record_id is not the expected encoding of its id", i)
+		}
+		gotKind, ok := item["record_kind"].(string)
+		if !ok {
+			t.Errorf("item %d has no string record_kind", i)
+		} else if gotKind != wantKinds[i] {
+			t.Errorf("item %d record_kind = %q, want %q", i, gotKind, wantKinds[i])
+		}
+	}
+	description := toolNamed(t, "history").Description
+	for _, name := range []string{"record_id", "record_kind", "record"} {
+		if !strings.Contains(description, name) {
+			t.Errorf("the description of history does not mention %q", name)
+		}
+	}
+}
+
+// TestHistoryUnknownTheme checks that a theme the code has never seen is read
+// as an epicrisis and that its id is still encoded into record_id.
+func TestHistoryUnknownTheme(t *testing.T) {
+	fc := newToolClient(t)
+	fc.On("health-history", 200, `{"result":[{"theme":"ANALYSIS",`+
+		`"id":{"root":"1.2.3","extension":"4"}}]}`)
+
+	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+	op.Now = historyNow
+	got, err := callTool(t, op, "history", "")
+	if err != nil {
+		t.Fatalf("history returned an error (code %q)", tara.CodeOf(err))
+	}
+	items := historyItems(t, got)
+	if len(items) != 1 {
+		t.Fatalf("history returned %d items, want 1", len(items))
+	}
+	item, ok := items[0].(map[string]any)
+	if !ok {
+		t.Fatalf("the item is not an object")
+	}
+	if _, present := item["id"]; present {
+		t.Errorf("the item still has an id key")
+	}
+	if gotKind, _ := item["record_kind"].(string); gotKind != "epicrisis" {
+		t.Errorf("record_kind = %q, want %q", gotKind, "epicrisis")
+	}
+	if gotID, _ := item["record_id"].(string); gotID != "MS4yLjNfNA==" {
+		t.Errorf("record_id is not the expected encoding of the id")
+	}
+	if theme, _ := item["theme"].(string); theme != "ANALYSIS" {
+		t.Errorf("theme = %q, want %q", theme, "ANALYSIS")
+	}
+}
+
+// TestHistoryItemWithoutID checks that an item whose id is missing or
+// unusable is still listed and gets neither record_id nor record_kind.
+func TestHistoryItemWithoutID(t *testing.T) {
+	cases := []struct {
+		name  string
+		theme string
+		item  string
+	}{
+		{
+			name:  "missing id",
+			theme: "RECEPTION",
+			item:  `{"theme":"RECEPTION","code":{"code":"6","displayName":"Visit"}}`,
+		},
+		{
+			name:  "empty root",
+			theme: "RECEPTION",
+			item:  `{"theme":"RECEPTION","id":{"root":"","extension":"4"}}`,
+		},
+		{
+			name:  "numeric extension",
+			theme: "AMBULANCE",
+			item:  `{"theme":"AMBULANCE","id":{"root":"1.2.3","extension":4}}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := newToolClient(t)
+			fc.On("health-history", 200, `{"result":[`+tc.item+`]}`)
+
+			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+			op.Now = historyNow
+			got, err := callTool(t, op, "history", "")
+			if err != nil {
+				t.Fatalf("history returned an error (code %q)", tara.CodeOf(err))
+			}
+			envelope, ok := got.(map[string]any)
+			if !ok {
+				t.Fatalf("history did not return an envelope")
+			}
+			if total, ok := envelope["total"].(int); !ok || total != 1 {
+				t.Errorf("history total = %v, want 1", envelope["total"])
+			}
+			items := historyItems(t, got)
+			if len(items) != 1 {
+				t.Fatalf("history returned %d items, want 1", len(items))
+			}
+			item, ok := items[0].(map[string]any)
+			if !ok {
+				t.Fatalf("the item is not an object")
+			}
+			if theme, _ := item["theme"].(string); theme != tc.theme {
+				t.Errorf("theme = %q, want %q", theme, tc.theme)
+			}
+			for _, field := range []string{"id", "record_id", "record_kind"} {
+				if _, present := item[field]; present {
+					t.Errorf("an item with a %s id still has %q", tc.name, field)
+				}
+			}
+		})
+	}
+}
+
 // TestHistoryOffset checks that the offset the agent gives is the offset of
 // the envelope and that the items before it are left out.
 func TestHistoryOffset(t *testing.T) {
@@ -79,8 +246,8 @@ func TestHistoryOffset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("history returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "history", got, `{"items":[{"theme":"DIAGNOSTIC_REPORTS",`+
-		`"id":{"extension":"3"}}],"total":3,"offset":2,"complete":true}`)
+	requireJSON(t, "history", got, `{"items":[{"theme":"DIAGNOSTIC_REPORTS"}],`+
+		`"total":3,"offset":2,"complete":true}`)
 }
 
 // TestHistoryWindow checks the window the tool builds from op.Now and the
@@ -275,7 +442,7 @@ func TestHistoryNotTheAnswer(t *testing.T) {
 		if !ok {
 			t.Fatalf("item %d is not an object", i)
 		}
-		for _, dropped := range []string{"organizationCode", "source", "permedServiceType"} {
+		for _, dropped := range []string{"id", "organizationCode", "source", "permedServiceType"} {
 			if _, present := object[dropped]; present {
 				t.Errorf("item %d keeps %q, which E4-S1 leaves out", i, dropped)
 			}

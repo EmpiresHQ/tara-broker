@@ -107,6 +107,163 @@ func TestRecord(t *testing.T) {
 	}
 }
 
+// TestRecordFromHistory passes the record_id and record_kind of every fixture
+// history item to record unchanged and checks that the fake client sees the
+// right path argument and the Accept header of the kind.
+func TestRecordFromHistory(t *testing.T) {
+	hfc := newToolClient(t)
+	hfc.On("health-history", 200, testdata(t, "health-history.json"))
+
+	hop := taratest.NewOp(hfc, testSubjectActor(), testPrincipalActor())
+	hop.Now = historyNow
+	got, err := callTool(t, hop, "history", "")
+	if err != nil {
+		t.Fatalf("history returned an error (code %q)", tara.CodeOf(err))
+	}
+	items := historyItems(t, got)
+	if len(items) != 3 {
+		t.Fatalf("history returned %d items, want 3", len(items))
+	}
+	accepts := make(map[string]string, len(recordCases))
+	for _, tc := range recordCases {
+		accepts[tc.kind] = tc.accept
+	}
+	for i, raw := range items {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			t.Fatalf("history item %d is not an object", i)
+		}
+		recordID, ok := item["record_id"].(string)
+		if !ok {
+			t.Fatalf("history item %d has no string record_id", i)
+		}
+		kind, ok := item["record_kind"].(string)
+		if !ok {
+			t.Fatalf("history item %d has no string record_kind", i)
+		}
+		accept, known := accepts[kind]
+		if !known {
+			t.Fatalf("history item %d has an unknown record_kind %q", i, kind)
+		}
+		args, marshalErr := json.Marshal(map[string]string{"id": recordID, "kind": kind})
+		if marshalErr != nil {
+			t.Fatalf("could not build the record arguments for history item %d", i)
+		}
+
+		fc := newToolClient(t)
+		fc.On("health-history-item", 200, recordBodies[kind])
+		rop := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+		if _, err := callTool(t, rop, "record", string(args)); err != nil {
+			t.Fatalf("record with the arguments of history item %d returned an error (code %q)",
+				i, tara.CodeOf(err))
+		}
+		reqs := fc.Requests()
+		if len(reqs) != 1 {
+			t.Fatalf("record made %d request(s), want 1", len(reqs))
+		}
+		req := reqs[0]
+		if req.Endpoint != "health-history-item" {
+			t.Errorf("record asked for %q, want %q", req.Endpoint, "health-history-item")
+		}
+		if len(req.PathArgs) != 1 || req.PathArgs["id"] != recordID {
+			t.Errorf("record did not pass the record_id of history item %d unchanged as the id path argument", i)
+		}
+		requireAccept(t, "record from history item", req, accept)
+		requirePersonalCode(t, "record from history item", req, testSubject)
+		if n := len(fc.Refused()); n != 0 {
+			t.Errorf("record made %d refused request(s), want 0", n)
+		}
+	}
+}
+
+// TestRecordUnknownID checks that a 400 answer to health-history-item becomes
+// bad_request with the hint to pass record_id unchanged, and that the id is
+// never repeated in the error.
+func TestRecordUnknownID(t *testing.T) {
+	fc := newToolClient(t)
+	fc.On("health-history-item", 400, `{"error":"unknown"}`)
+
+	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+	got, err := callTool(t, op, "record", recordArguments("examination"))
+	if tara.CodeOf(err) != tara.CodeBadRequest {
+		t.Fatalf("record returned code %q for a 400 answer, want %q",
+			tara.CodeOf(err), tara.CodeBadRequest)
+	}
+	const want = "bad_request: unknown id: pass record_id of a history item unchanged"
+	if err.Error() != want {
+		t.Errorf("record error text does not match the expected unknown-id message")
+	}
+	if strings.Contains(err.Error(), recordID) {
+		t.Errorf("record error text repeats the id")
+	}
+	if got != nil {
+		t.Errorf("record returned a result together with an error")
+	}
+	if n := len(fc.Requests()); n != 1 {
+		t.Errorf("record made %d request(s), want 1", n)
+	}
+	if n := len(fc.Refused()); n != 0 {
+		t.Errorf("record attempted %d refused request(s), want 0", n)
+	}
+}
+
+// TestRecordOtherStatus checks that answers other than 400 keep their present
+// mapping and that no portal body reaches the error.
+func TestRecordOtherStatus(t *testing.T) {
+	cases := []struct {
+		name     string
+		status   int
+		wantCode tara.Code
+		wantText string
+	}{
+		{
+			name:     "500",
+			status:   500,
+			wantCode: tara.CodeUpstream,
+			wantText: "upstream_failure: unexpected status 500",
+		},
+		{
+			name:     "404",
+			status:   404,
+			wantCode: tara.CodeResourceDenied,
+			wantText: "resource_denied: not found",
+		},
+		{
+			name:     "429",
+			status:   429,
+			wantCode: tara.CodeUpstream,
+			wantText: "upstream_failure: rate limited",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := newToolClient(t)
+			fc.On("health-history-item", tc.status, `{"error":"TOPSECRET"}`)
+
+			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+			got, err := callTool(t, op, "record", recordArguments("examination"))
+			if tara.CodeOf(err) != tc.wantCode {
+				t.Fatalf("record returned code %q, want %q", tara.CodeOf(err), tc.wantCode)
+			}
+			if err.Error() != tc.wantText {
+				t.Errorf("record error text does not match the expected status mapping")
+			}
+			if strings.Contains(err.Error(), "TOPSECRET") {
+				t.Errorf("record error text repeats the portal's answer")
+			}
+			if got != nil {
+				t.Errorf("record returned a result together with an error")
+			}
+			if n := len(fc.Requests()); n != 1 {
+				t.Errorf("record made %d request(s), want 1", n)
+			}
+			if n := len(fc.Refused()); n != 0 {
+				t.Errorf("record attempted %d refused request(s), want 0", n)
+			}
+		})
+	}
+}
+
 // TestRecordIdPassedUnchanged checks that the id reaches the client exactly as
 // the agent wrote it: escaping is the client's work, not the tool's.
 func TestRecordIdPassedUnchanged(t *testing.T) {
@@ -253,15 +410,12 @@ func TestRecordMatchesExpected(t *testing.T) {
 	}
 }
 
-// TestRecordSchema checks the descriptions an agent reads: the id is the Base64
-// the history tool listed, and the theme of an entry says which kind reads it.
+// TestRecordSchema checks the descriptions an agent reads: the id and kind are
+// the record_id and record_kind of a history item, unchanged.
 func TestRecordSchema(t *testing.T) {
 	const (
-		idDescription = `The id of the entry as the history tool listed it: ` +
-			`standard padded Base64 of id.root and id.extension, joined by an underscore.`
-		kindDescription = `Which document to read. The theme of a history entry names ` +
-			`the kind: DIAGNOSTIC_REPORTS is examination, AMBULANCE is ambulance and ` +
-			`RECEPTION is epicrisis.`
+		idDescription   = `The record_id of a history item, unchanged.`
+		kindDescription = `The record_kind of a history item, unchanged.`
 	)
 	var schema struct {
 		Properties map[string]struct {
