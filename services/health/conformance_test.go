@@ -141,6 +141,26 @@ func conformanceCases() []taratest.ToolCase {
 				"work-ability": `{"result":[]}`,
 			},
 		},
+		{
+			Name: "profile",
+			Tool: "profile",
+			Responses: map[string]string{
+				"practitioner": `{"result":{"insured":true,"insuredUntil":` +
+					`"2027-01-01","practitionerName":"Mari Maasikas",` +
+					`"organizationName":"Clinic","practitionerCode":"Dropped",` +
+					`"platform":{"code":"Dropped","name":"Platform",` +
+					`"url":"clinic.example"},"contacts":[{"phone":"123",` +
+					`"address":"Street"}]}}`,
+				"contact-details": `{"result":[{"id":"Dropped",` +
+					`"redirectEmailAddress":"person@example.test",` +
+					`"status":"CONFIRMED"}]}`,
+				"ehic": `{"result":{"insuranceValidUntil":"2027-01-01",` +
+					`"cards":[{"number":"123","validFrom":"2024-01-01",` +
+					`"validUntil":"2027-01-01","status":"VALID",` +
+					`"addressString":"Dropped"}],"canModifyCard":true,` +
+					`"euInsurance":true}}`,
+			},
+		},
 	}
 }
 
