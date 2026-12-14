@@ -1,0 +1,284 @@
+package health
+
+import (
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/EmpiresHQ/tara-broker/tara"
+	"github.com/EmpiresHQ/tara-broker/tara/taratest"
+)
+
+// historyNow is the fixed now of the history tests, so that the window the
+// tool builds is the same on every run.
+var historyNow = time.Date(2026, time.March, 15, 12, 0, 0, 0, time.UTC)
+
+// historyBody is a portal answer with fields the history tool keeps and fields
+// it does not: organizationCode, source and permedServiceType are the portal's
+// own and never reach an agent.
+const historyBody = `{"result":[{"theme":"RECEPTION",` +
+	`"id":{"root":"1.3.6.1.4.1.28284.8.8934.6.6.1","extension":"22402806.G7240.3"},` +
+	`"code":{"code":"6","displayName":"Visit"},"organizationName":"Clinic",` +
+	`"organizationCode":"92402380","effectiveTime":"2019-08-02T10:30:00","source":"AV",` +
+	`"diseases":[],"repeatedImmunization":null,"analyses":[],` +
+	`"diagnosticReportResults":[],"operations":[],"diagnoses":[],"permedServiceType":null}]}`
+
+// TestHistory checks the happy path of the history tool: the envelope, the
+// subject it acts for, the media type it asks for and the window it sends.
+func TestHistory(t *testing.T) {
+	fc := newToolClient(t)
+	fc.On("health-history", 200, historyBody)
+
+	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+	op.Now = historyNow
+	got, err := callTool(t, op, "history", "")
+	if err != nil {
+		t.Fatalf("history returned an error (code %q)", tara.CodeOf(err))
+	}
+	requireJSON(t, "history", got, `{"items":[{"theme":"RECEPTION",`+
+		`"id":{"root":"1.3.6.1.4.1.28284.8.8934.6.6.1","extension":"22402806.G7240.3"},`+
+		`"code":{"code":"6","displayName":"Visit"},"organizationName":"Clinic",`+
+		`"effectiveTime":"2019-08-02T10:30:00","diseases":[],"repeatedImmunization":null,`+
+		`"analyses":[],"diagnosticReportResults":[],"operations":[],"diagnoses":[]}],`+
+		`"total":1,"offset":0,"complete":true}`)
+
+	reqs := fc.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("history made %d request(s), want 1", len(reqs))
+	}
+	req := reqs[0]
+	if req.Endpoint != "health-history" {
+		t.Errorf("history asked for %q, want %q", req.Endpoint, "health-history")
+	}
+	requireAccept(t, "history", req, acceptAny)
+	requirePersonalCode(t, "history", req, testSubject)
+	if got, want := req.Query.Get("startFrom"), "2021-03-15"; got != want {
+		t.Errorf("history startFrom = %q, want %q", got, want)
+	}
+	if got, want := req.Query.Get("dateTo"), "2026-03-15"; got != want {
+		t.Errorf("history dateTo = %q, want %q", got, want)
+	}
+	// The window is exactly two parameters: the prescriptions names startDate
+	// and endDate and do not belong here.
+	if got := len(req.Query); got != 2 {
+		t.Errorf("history sent %d query parameters, want 2", got)
+	}
+}
+
+// TestHistoryOffset checks that the offset the agent gives is the offset of
+// the envelope and that the items before it are left out.
+func TestHistoryOffset(t *testing.T) {
+	fc := newToolClient(t)
+	fc.On("health-history", 200, `{"result":[{"theme":"AMBULANCE","id":{"extension":"1"}},`+
+		`{"theme":"RECEPTION","id":{"extension":"2"}},{"theme":"DIAGNOSTIC_REPORTS",`+
+		`"id":{"extension":"3"}}]}`)
+
+	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+	op.Now = historyNow
+	got, err := callTool(t, op, "history", `{"offset":2}`)
+	if err != nil {
+		t.Fatalf("history returned an error (code %q)", tara.CodeOf(err))
+	}
+	requireJSON(t, "history", got, `{"items":[{"theme":"DIAGNOSTIC_REPORTS",`+
+		`"id":{"extension":"3"}}],"total":3,"offset":2,"complete":true}`)
+}
+
+// TestHistoryWindow checks the window the tool builds from op.Now and the
+// months argument, including the clamp and the default of sixty months.
+func TestHistoryWindow(t *testing.T) {
+	cases := []struct {
+		name string
+		args string
+		now  time.Time // zero means historyNow
+		from string
+		to   string
+	}{
+		{name: "default is sixty months", args: "", from: "2021-03-15", to: "2026-03-15"},
+		{name: "six months", args: `{"months":6}`, from: "2025-09-15", to: "2026-03-15"},
+		{name: "zero is clamped to one", args: `{"months":0}`, from: "2026-02-15", to: "2026-03-15"},
+		{name: "negative is clamped to one", args: `{"months":-6}`, from: "2026-02-15", to: "2026-03-15"},
+		{name: "too many is clamped to 120", args: `{"months":500}`, from: "2016-03-15", to: "2026-03-15"},
+		{
+			name: "the end of a month keeps the last day of the target month",
+			args: `{"months":1}`,
+			now:  time.Date(2026, time.March, 31, 9, 0, 0, 0, time.UTC),
+			from: "2026-02-28", to: "2026-03-31",
+		},
+		{
+			name: "the end of a month in a leap year",
+			args: `{"months":12}`,
+			now:  time.Date(2024, time.February, 29, 9, 0, 0, 0, time.UTC),
+			from: "2023-02-28", to: "2024-02-29",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := newToolClient(t)
+			fc.On("health-history", 200, `{"result":[]}`)
+
+			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+			op.Now = historyNow
+			if !tc.now.IsZero() {
+				op.Now = tc.now
+			}
+			got, err := callTool(t, op, "history", tc.args)
+			if err != nil {
+				t.Fatalf("history returned an error (code %q)", tara.CodeOf(err))
+			}
+			requireJSON(t, "history", got, `{"items":[],"total":0,"offset":0,"complete":true}`)
+
+			reqs := fc.Requests()
+			if len(reqs) != 1 {
+				t.Fatalf("history made %d request(s), want 1", len(reqs))
+			}
+			req := reqs[0]
+			if got := req.Query.Get("startFrom"); got != tc.from {
+				t.Errorf("startFrom = %q, want %q", got, tc.from)
+			}
+			if got := req.Query.Get("dateTo"); got != tc.to {
+				t.Errorf("dateTo = %q, want %q", got, tc.to)
+			}
+			if got := len(req.Query); got != 2 {
+				t.Errorf("history sent %d query parameters, want 2", got)
+			}
+		})
+	}
+}
+
+// TestHistoryBadOffset checks that an offset which cannot be honoured is
+// refused: a negative one before the portal is asked at all, one past the end
+// of the answer the portal sent after it.
+func TestHistoryBadOffset(t *testing.T) {
+	cases := []struct {
+		name     string
+		args     string
+		requests int
+	}{
+		{name: "negative", args: `{"offset":-1}`, requests: 0},
+		{name: "beyond the end", args: `{"offset":2}`, requests: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := newToolClient(t)
+			fc.On("health-history", 200, `{"result":[{"theme":"RECEPTION"}]}`)
+
+			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+			op.Now = historyNow
+			got, err := callTool(t, op, "history", tc.args)
+			if tara.CodeOf(err) != tara.CodeBadRequest {
+				t.Fatalf("history returned code %q, want %q", tara.CodeOf(err), tara.CodeBadRequest)
+			}
+			if want := "bad_request: offset out of range"; err.Error() != want {
+				t.Errorf("history error text = %q, want %q", err.Error(), want)
+			}
+			if got != nil {
+				t.Errorf("history returned a result together with an error")
+			}
+
+			if got := len(fc.Requests()); got != tc.requests {
+				t.Errorf("history made %d request(s), want %d", got, tc.requests)
+			}
+			if got := len(fc.Refused()); got != 0 {
+				t.Errorf("history attempted %d refused request(s), want 0", got)
+			}
+		})
+	}
+}
+
+// TestHistoryUnknownArgument checks that an argument the tool does not declare
+// is refused, with no request at all.
+func TestHistoryUnknownArgument(t *testing.T) {
+	fc := newToolClient(t)
+	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+
+	_, err := callTool(t, op, "history", `{"zz_unknown":1}`)
+	if tara.CodeOf(err) != tara.CodeBadRequest {
+		t.Fatalf("history returned code %q for an unknown argument, want %q",
+			tara.CodeOf(err), tara.CodeBadRequest)
+	}
+	if got, want := err.Error(), "bad_request: invalid arguments"; got != want {
+		t.Errorf("history error text = %q, want %q", got, want)
+	}
+	if got := len(fc.Requests()); got != 0 {
+		t.Errorf("history sent %d request(s) for an unknown argument, want 0", got)
+	}
+}
+
+// requireHistoryExpected runs the history tool on its fixture and compares the
+// envelope with the expected file of E4-S1. Neither side is printed on a
+// mismatch: the fixture is a portal answer and never belongs in test output.
+func requireHistoryExpected(t *testing.T, args string) {
+	t.Helper()
+	expected := testdata(t, "expected/history.json")
+
+	fc := newToolClient(t)
+	fc.On("health-history", 200, testdata(t, "health-history.json"))
+
+	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+	op.Now = historyNow
+	got, err := callTool(t, op, "history", args)
+	if err != nil {
+		t.Fatalf("history returned an error (code %q)", tara.CodeOf(err))
+	}
+	if got == nil {
+		t.Fatalf("history returned no result")
+	}
+	if !reflect.DeepEqual(decodeJSON(t, jsonText(t, got)), decodeJSON(t, expected)) {
+		t.Error("history does not match testdata/expected/history.json")
+	}
+
+	reqs := fc.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("history made %d request(s), want 1", len(reqs))
+	}
+	req := reqs[0]
+	if req.Endpoint != "health-history" {
+		t.Errorf("history asked for %q, want %q", req.Endpoint, "health-history")
+	}
+	requireAccept(t, "history", req, acceptAny)
+	requirePersonalCode(t, "history", req, testSubject)
+}
+
+// TestHistoryMatchesExpected checks the projection of E4-S1 against the
+// fixture, and that the tool declares the list output schema.
+func TestHistoryMatchesExpected(t *testing.T) {
+	requireHistoryExpected(t, `{"months":60,"offset":0}`)
+	requireJSON(t, "the output schema of history", toolNamed(t, "history").OutputSchema, wantListSchema)
+}
+
+// TestHistoryNotTheAnswer checks that the result is the projection and not the
+// portal's answer: the fields E4-S1 leaves out are gone, and the projected
+// list still has one item per answer item.
+func TestHistoryNotTheAnswer(t *testing.T) {
+	fc := newToolClient(t)
+	fc.On("health-history", 200, testdata(t, "health-history.json"))
+
+	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+	op.Now = historyNow
+	got, err := callTool(t, op, "history", "")
+	if err != nil {
+		t.Fatalf("history returned an error (code %q)", tara.CodeOf(err))
+	}
+	envelope, ok := got.(map[string]any)
+	if !ok {
+		t.Fatalf("history did not return an envelope")
+	}
+	if total, want := envelope["total"], 3; total != want {
+		t.Errorf("history total = %v, want %d", total, want)
+	}
+	items, ok := envelope["items"].([]any)
+	if !ok || len(items) != 3 {
+		t.Fatalf("history returned %d items, want 3", len(items))
+	}
+	for i, item := range items {
+		object, ok := item.(map[string]any)
+		if !ok {
+			t.Fatalf("item %d is not an object", i)
+		}
+		for _, dropped := range []string{"organizationCode", "source", "permedServiceType"} {
+			if _, present := object[dropped]; present {
+				t.Errorf("item %d keeps %q, which E4-S1 leaves out", i, dropped)
+			}
+		}
+	}
+}
