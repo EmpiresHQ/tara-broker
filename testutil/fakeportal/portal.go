@@ -59,6 +59,8 @@ type Portal struct {
 
 	// faults is the failure injection of faults.go.
 	faults faultState
+	// login is the login side of login.go.
+	login loginState
 	// arrived is closed and replaced after every recorded request, so that
 	// WaitRequest can wake up without polling.
 	arrived chan struct{}
@@ -171,8 +173,10 @@ func (p *Portal) route(host string) (http.HandlerFunc, bool) {
 	switch host {
 	case portalHost:
 		return p.servePortal, true
-	case taraHost, govssoHost:
-		return serveNotFound, true
+	case taraHost:
+		return p.serveTARA, true
+	case govssoHost:
+		return p.serveGovSSO, true
 	default:
 		return nil, false
 	}
@@ -388,11 +392,6 @@ func (p *Portal) liveSession(r *http.Request) (portalSession, bool) {
 	return *s, true
 }
 
-// serveNotFound answers the routes later tasks will add.
-func serveNotFound(w http.ResponseWriter, _ *http.Request) {
-	w.WriteHeader(http.StatusNotFound)
-}
-
 // servePortal routes a request on portal.test.
 func (p *Portal) servePortal(w http.ResponseWriter, r *http.Request) {
 	switch {
@@ -408,6 +407,12 @@ func (p *Portal) servePortal(w http.ResponseWriter, r *http.Request) {
 		p.serveRepresentatives(w, r)
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/"):
 		p.serveData(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == "/sso/login":
+		p.serveLoginStart(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == "/sso/callback":
+		p.serveLoginCallback(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == "/toolaud/et/":
+		p.serveLoginLanding(w, r)
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}

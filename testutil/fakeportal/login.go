@@ -1,0 +1,511 @@
+package fakeportal
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+)
+
+const (
+	// loginSessionCookieName is the session cookie TARA's login page hands out.
+	loginSessionCookieName = "SESSION"
+	// govssoCookieName is the cookie GovSSO hands out before it hands over to TARA.
+	govssoCookieName = "__Host-AUTH"
+	// landingPath is where the portal puts the user after a completed login.
+	landingPath = "/toolaud/et/"
+	// midControlCode is the Mobile-ID control code TARA shows and the phone's
+	// SIM displays as well.
+	midControlCode = "4321"
+	// smartIDDeviceLink is the Smart-ID device link TARA's QR code points at.
+	smartIDDeviceLink = "https://smart-id.com/device-link/?"
+	// firstAuthCode is the authentication code the first device link carries;
+	// every later poll adds one, so that no two links show the same code.
+	firstAuthCode = 1000
+)
+
+// loginState is the login side of the fake: who a completed login
+// authenticates, whether the user confirmed on the phone, and the login
+// sessions TARA handed out. Every field is guarded by Portal.mu.
+type loginState struct {
+	as          string                   // LoginAs: who the next confirmation authenticates
+	detour      string                   // SetLoginDetour: where /sso/login goes instead
+	current     string                   // TARA session cookie value of the latest login page
+	failPending bool                     // FailLogin was called: the next poll reports it
+	failMsg     string                   // the message that poll carries
+	last        string                   // LastSession: the session of the last login
+	attempts    map[string]*loginAttempt // TARA session cookie value -> attempt
+	codes       map[string]string        // accept code -> id of the person that confirmed
+}
+
+// loginAttempt is one login the fake is walking: what TARA's login page handed
+// to one browser. A confirmation belongs to one attempt, so that a replacement
+// login has to be confirmed in its own right.
+type loginAttempt struct {
+	csrf         string // the token TARA's login page carries
+	dead         bool   // a POST to the poll endpoint ended this attempt
+	polls        int    // QR polls answered so far
+	sessionToken string // the Smart-ID session the device link names
+	confirmed    bool   // this attempt's own confirmation
+	as           string // the person that confirmed this attempt
+}
+
+// The pages and answers of the login. They are plain strings, so that the shape
+// a plugin parses is visible in one place.
+const (
+	taraLoginPage = `<!DOCTYPE html><html><head><title>TARA</title></head><body>` +
+		`<form id="sidQrCodeForm" method="post">` +
+		`<input type="hidden" name="_csrf" value="%s"/></form></body></html>`
+	taraGonePage      = `<!DOCTYPE html><html><body><p>Your session has expired.</p></body></html>`
+	taraMIDInitPage   = `<!DOCTYPE html><html><body><p>Kontrollkood: %s</p></body></html>`
+	portalLandingPage = `<html>shell</html>`
+)
+
+// qrPollAnswer is the answer of the QR poll endpoint. A nil DeviceLink is
+// written as null, which is what the first poll reports.
+type qrPollAnswer struct {
+	Status     string  `json:"status"`
+	DeviceLink *string `json:"deviceLink"`
+}
+
+// statusAnswer is an answer that carries nothing but a status.
+type statusAnswer struct {
+	Status string `json:"status"`
+}
+
+// nameAnswer is the answer of the Mobile-ID poll endpoint.
+type nameAnswer struct {
+	Name string `json:"name"`
+}
+
+// errorAnswer is what FailLogin makes the next poll report. The error code is
+// ours; the message is the one the test asked for.
+type errorAnswer struct {
+	Status  string `json:"status"`
+	Error   string `json:"error"`
+	Message string `json:"message"`
+}
+
+// LoginAs records who is authenticated when the login is confirmed. An empty
+// id is ignored.
+func (p *Portal) LoginAs(id string) {
+	if id == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.loginLocked()
+	p.login.as = id
+}
+
+// Confirm records that the user confirmed the login on the phone: the attempt
+// TARA's current login page belongs to, and nobody else. The person
+// LoginAs named at this moment is the one the login will authenticate; a later
+// LoginAs changes nothing for this attempt.
+func (p *Portal) Confirm() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.loginLocked()
+	a := p.login.attempts[p.login.current]
+	if a == nil || a.dead {
+		return
+	}
+	a.confirmed = true
+	a.as = p.login.as
+}
+
+// FailLogin makes the next poll answer an error carrying msg, also when msg is
+// empty. The failure belongs to the next poll of either exchange.
+func (p *Portal) FailLogin(msg string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.loginLocked()
+	p.login.failPending = true
+	p.login.failMsg = msg
+}
+
+// LastSession returns the cookie value of the session the last completed login
+// created, or "" when no login has completed.
+func (p *Portal) LastSession() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.loginLocked()
+	return p.login.last
+}
+
+// SetLoginDetour makes GET /sso/login redirect to rawURL instead of to GovSSO.
+// An empty URL restores the normal chain; a URL that is not absolute is
+// ignored, because a Location header needs one.
+func (p *Portal) SetLoginDetour(rawURL string) {
+	target := ""
+	if rawURL != "" {
+		u, err := url.Parse(rawURL)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			return
+		}
+		target = rawURL
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.loginLocked()
+	p.login.detour = target
+}
+
+// loginLocked allocates the login state of a Portal that was not built by New.
+// Call it with p.mu held.
+func (p *Portal) loginLocked() {
+	if p.login.attempts == nil {
+		p.login.attempts = make(map[string]*loginAttempt)
+	}
+	if p.login.codes == nil {
+		p.login.codes = make(map[string]string)
+	}
+}
+
+// takeFailureLocked reports whether this poll must answer the failure FailLogin
+// registered, and takes it: it is one-shot, so a failed poll does not fail the
+// next one. Call it with p.mu held.
+func (p *Portal) takeLoginFailureLocked() (string, bool) {
+	if !p.login.failPending {
+		return "", false
+	}
+	msg := p.login.failMsg
+	p.login.failPending = false
+	p.login.failMsg = ""
+	return msg, true
+}
+
+// randomTokenLocked returns 16 random bytes as hex. crypto/rand failing is not
+// something a test can provoke; the counter keeps the values apart when it
+// does. Call it with p.mu held.
+func (p *Portal) randomTokenLocked() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	p.nextID++
+	return fmt.Sprintf("token-%d", p.nextID)
+}
+
+// loginCookie writes one Set-Cookie header. Every cookie of the login is
+// Secure and host-only, which is what the __Host- prefix demands as well.
+func loginCookie(w http.ResponseWriter, name, value string) {
+	w.Header().Add("Set-Cookie", (&http.Cookie{
+		Name:     name,
+		Value:    value,
+		Path:     "/",
+		Secure:   true,
+		HttpOnly: true,
+	}).String())
+}
+
+// redirect answers with a 302 to target.
+func redirect(w http.ResponseWriter, target string) {
+	w.Header().Set("Location", target)
+	w.WriteHeader(http.StatusFound)
+}
+
+// writeHTML answers with an HTML page.
+func writeHTML(w http.ResponseWriter, body string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, body)
+}
+
+// loginCookieValue returns the value of one of the login's own cookies.
+func loginCookieValue(r *http.Request, name string) string {
+	c, err := r.Cookie(name)
+	if err != nil {
+		return ""
+	}
+	return c.Value
+}
+
+// pollRequest reports whether r is the poll of TARA's own page and not a plain
+// GET. A POST to the poll endpoint is never one.
+func pollRequest(r *http.Request, taraURL, initPath string) bool {
+	return r.Method == http.MethodGet &&
+		r.Header.Get("Referer") == taraURL+initPath &&
+		r.Header.Get("X-Requested-With") == "XMLHttpRequest"
+}
+
+// serveTARA routes a request on tara.test.
+func (p *Portal) serveTARA(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/auth/init":
+		p.serveTARAInit(w)
+	case r.Method == http.MethodPost && r.URL.Path == "/auth/sid/qr-code/init":
+		p.serveQRInit(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == "/auth/sid/qr-code/poll":
+		p.serveQRPoll(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/auth/sid/qr-code/poll":
+		p.serveQRPollKill(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/auth/mid/init":
+		p.serveMIDInit(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == "/auth/mid/poll":
+		p.serveMIDPoll(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/auth/accept":
+		p.serveAccept(w, r)
+	default:
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+// serveTARAInit hands out TARA's login page and the session that goes with it.
+// This attempt becomes the current one, which is the only one Confirm marks.
+func (p *Portal) serveTARAInit(w http.ResponseWriter) {
+	p.mu.Lock()
+	p.loginLocked()
+	csrf := p.randomTokenLocked()
+	value := p.randomTokenLocked()
+	p.login.attempts[value] = &loginAttempt{csrf: csrf, sessionToken: p.randomTokenLocked()}
+	p.login.current = value
+	p.mu.Unlock()
+
+	loginCookie(w, loginSessionCookieName, value)
+	writeHTML(w, fmt.Sprintf(taraLoginPage, csrf))
+}
+
+// attemptLocked returns the attempt the request's TARA cookie names and the
+// CSRF token of the form it posted. ok is false when the attempt is unknown or
+// dead, or when the token does not match. Call it with p.mu held, after the
+// form has been parsed.
+func (p *Portal) attemptLocked(r *http.Request) (*loginAttempt, bool) {
+	a := p.login.attempts[loginCookieValue(r, loginSessionCookieName)]
+	if a == nil || a.dead {
+		return nil, false
+	}
+	if r.PostFormValue("_csrf") != a.csrf {
+		return nil, false
+	}
+	return a, true
+}
+
+// serveQRInit answers POST /auth/sid/qr-code/init: the QR exchange starts for
+// the browser that holds TARA's session and its CSRF token.
+func (p *Portal) serveQRInit(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	p.mu.Lock()
+	p.loginLocked()
+	_, ok := p.attemptLocked(r)
+	p.mu.Unlock()
+	if !ok {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct{}{})
+}
+
+// serveQRPoll answers GET /auth/sid/qr-code/poll.
+func (p *Portal) serveQRPoll(w http.ResponseWriter, r *http.Request) {
+	if !pollRequest(r, p.TARAURL, "/auth/sid/qr-code/init") {
+		writeHTML(w, taraGonePage)
+		return
+	}
+
+	p.mu.Lock()
+	p.loginLocked()
+	a := p.login.attempts[loginCookieValue(r, loginSessionCookieName)]
+	if a == nil || a.dead {
+		p.mu.Unlock()
+		writeHTML(w, taraGonePage)
+		return
+	}
+	if msg, due := p.takeLoginFailureLocked(); due {
+		p.mu.Unlock()
+		writeJSON(w, http.StatusOK, errorAnswer{Status: "ERROR", Error: "X", Message: msg})
+		return
+	}
+	if a.confirmed {
+		p.mu.Unlock()
+		writeJSON(w, http.StatusOK, statusAnswer{Status: "COMPLETED"})
+		return
+	}
+	a.polls++
+	answer := qrPollAnswer{Status: "PENDING"}
+	if a.polls > 1 {
+		link := fmt.Sprintf("%ssessionToken=%s&authCode=%d", smartIDDeviceLink, a.sessionToken, firstAuthCode+a.polls)
+		answer.DeviceLink = &link
+	}
+	p.mu.Unlock()
+	writeJSON(w, http.StatusOK, answer)
+}
+
+// serveQRPollKill answers POST /auth/sid/qr-code/poll: it is never the page's
+// way to poll, and the attempt is dead afterwards.
+func (p *Portal) serveQRPollKill(w http.ResponseWriter, r *http.Request) {
+	p.mu.Lock()
+	p.loginLocked()
+	if a := p.login.attempts[loginCookieValue(r, loginSessionCookieName)]; a != nil {
+		a.dead = true
+	}
+	p.mu.Unlock()
+	w.WriteHeader(http.StatusForbidden)
+}
+
+// serveMIDInit answers POST /auth/mid/init: the Mobile-ID exchange starts and
+// TARA shows the control code the phone's SIM displays as well.
+func (p *Portal) serveMIDInit(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	p.mu.Lock()
+	p.loginLocked()
+	_, ok := p.attemptLocked(r)
+	p.mu.Unlock()
+	if !ok {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	// The number and the code are not stored: a real TARA keeps them in the
+	// exchange, and the fake does not need them to answer.
+	if r.PostFormValue("telephone_number") == "" || r.PostFormValue("id_code") == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	writeHTML(w, fmt.Sprintf(taraMIDInitPage, midControlCode))
+}
+
+// serveMIDPoll answers GET /auth/mid/poll.
+func (p *Portal) serveMIDPoll(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Referer") != p.TARAURL+"/auth/mid/init" {
+		writeHTML(w, taraGonePage)
+		return
+	}
+
+	p.mu.Lock()
+	p.loginLocked()
+	a := p.login.attempts[loginCookieValue(r, loginSessionCookieName)]
+	if a == nil || a.dead {
+		p.mu.Unlock()
+		writeHTML(w, taraGonePage)
+		return
+	}
+	if msg, due := p.takeLoginFailureLocked(); due {
+		p.mu.Unlock()
+		writeJSON(w, http.StatusOK, errorAnswer{Status: "ERROR", Error: "X", Message: msg})
+		return
+	}
+	confirmed := a.confirmed
+	p.mu.Unlock()
+
+	if confirmed {
+		writeJSON(w, http.StatusOK, nameAnswer{Name: "COMPLETED"})
+		return
+	}
+	writeJSON(w, http.StatusOK, nameAnswer{Name: "PENDING"})
+}
+
+// serveAccept answers POST /auth/accept: a confirmed login hands the browser
+// back to GovSSO with a code of its own. The code stands for the person that
+// confirmed, so that a later LoginAs cannot change who the portal lets in.
+func (p *Portal) serveAccept(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	p.mu.Lock()
+	p.loginLocked()
+	a, ok := p.attemptLocked(r)
+	confirmed := ok && a.confirmed
+	var code string
+	if confirmed {
+		code = p.randomTokenLocked()
+		p.login.codes[code] = a.as
+	}
+	p.mu.Unlock()
+	if !confirmed {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	redirect(w, p.GovSSOURL+"/oauth2/callback?code="+url.QueryEscape(code))
+}
+
+// serveGovSSO routes a request on govsso.test.
+func (p *Portal) serveGovSSO(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/oauth2/auth":
+		p.serveGovSSOAuth(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == "/oauth2/callback":
+		p.serveGovSSOCallback(w, r)
+	default:
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+// serveGovSSOAuth answers GET /oauth2/auth: GovSSO marks the browser and hands
+// it over to TARA with the same login challenge.
+func (p *Portal) serveGovSSOAuth(w http.ResponseWriter, r *http.Request) {
+	p.mu.Lock()
+	p.loginLocked()
+	value := p.randomTokenLocked()
+	p.mu.Unlock()
+
+	loginCookie(w, govssoCookieName, value)
+	redirect(w, p.TARAURL+"/auth/init?login_challenge="+url.QueryEscape(r.URL.Query().Get("login_challenge")))
+}
+
+// serveGovSSOCallback answers GET /oauth2/callback: GovSSO hands the code on to
+// the portal it serves.
+func (p *Portal) serveGovSSOCallback(w http.ResponseWriter, r *http.Request) {
+	redirect(w, p.URL+"/sso/callback?code="+url.QueryEscape(r.URL.Query().Get("code")))
+}
+
+// serveLoginStart answers GET /sso/login: the portal starts the login at
+// GovSSO, or at the detour a test registered.
+func (p *Portal) serveLoginStart(w http.ResponseWriter, r *http.Request) {
+	p.mu.Lock()
+	p.loginLocked()
+	detour := p.login.detour
+	challenge := p.randomTokenLocked()
+	p.mu.Unlock()
+
+	if detour != "" {
+		redirect(w, detour)
+		return
+	}
+	redirect(w, p.GovSSOURL+"/oauth2/auth?login_challenge="+url.QueryEscape(challenge))
+}
+
+// serveLoginCallback answers GET /sso/callback: the login completed, so the
+// portal creates the session of the person the code stands for and puts the
+// browser on its landing page. A code it did not issue, or one it already used,
+// lets nobody in.
+func (p *Portal) serveLoginCallback(w http.ResponseWriter, r *http.Request) {
+	code := r.URL.Query().Get("code")
+
+	p.mu.Lock()
+	p.loginLocked()
+	as, known := p.login.codes[code]
+	if known {
+		delete(p.login.codes, code)
+	}
+	if !known || as == "" {
+		p.mu.Unlock()
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	p.nextID++
+	value := p.newSessionValueLocked()
+	p.sessions[value] = &portalSession{
+		principal: as,
+		subject:   as,
+		expires:   p.Clock.Now().Add(p.ttl),
+	}
+	p.login.last = value
+	p.mu.Unlock()
+
+	loginCookie(w, sessionCookieName, value)
+	redirect(w, landingPath)
+}
+
+// serveLoginLanding answers GET /toolaud/et/, where the chain ends.
+func (p *Portal) serveLoginLanding(w http.ResponseWriter, r *http.Request) {
+	writeHTML(w, portalLandingPage)
+}
