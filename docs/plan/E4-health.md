@@ -256,3 +256,79 @@ Rules for all of these tasks:
 **Tests:** `TestHistoryRecordArguments` (the three fixture items carry the exact `record_id` and the kinds `examination`, `epicrisis`, `ambulance` according to their themes; no item has an `id` key); `TestHistoryUnknownTheme` (an item with the theme `ANALYSIS` gets `epicrisis`); `TestHistoryItemWithoutID` (missing `id`, empty `root`, numeric `extension`: the item is listed without both fields); `TestRecordFromHistory` (the `record_id` and `record_kind` of a history item, passed unchanged, make the fake client see the right path and Accept header); `TestRecordUnknownID` (a 400 from the portal ends `bad_request` with the text above, and the id is not in the error); `TestRecordOtherStatus` (a 500 still ends `upstream_failure`).
 
 **Accept:** `go test -race -count=1 ./...`
+
+## E4-T14. The core lets a service declare a POST endpoint
+
+**Needs E4-T13.**
+
+**Why:** the owner decided on 2026-12-14 that the broker is not read-only as such: what an agent may do is governed by its token. The first need is a search that the portal serves by POST (free appointment times). It changes nothing on the portal.
+
+**Files:** `tara/check.go`, `tara/types.go` (the comment of `Endpoint.Method`), `tara/check_test.go`, `docs/plan/contracts.md` (the same comment).
+
+**Do:** `ValidateService` accepts the method `POST` next to `GET` and `PUT`. A `POST` endpoint may be `AgentReadable`; the rule that a `PUT` endpoint is not agent-readable stays, and so does the rule that an endpoint is not both agent-readable and state-changing. Nothing else in the core changes: the client already sends the declared method and the request body.
+
+**Tests:** `TestValidateAcceptsPOST` (a service with an agent-readable POST endpoint is valid), `TestValidateRejectsOtherMethods` (`DELETE`, `PATCH`, `post`, empty), `TestValidateRejectsStateChangingAgentReadablePOST`, `TestClientSendsPOSTBody` (through the fake portal or `httptest`: the method, the body and the Content-Type header of the request reach the server as given; an endpoint that is not declared is still refused).
+
+**Accept:** `go test -race -count=1 ./tara/...`
+
+## E4-T15. Digiregistratuur: find a service, a provider and a free time; list the bookings
+
+**Needs E4-T14.**
+
+**Goal:** an agent can answer "when can I see an eye doctor in Tallinn" and "what appointments do I have". It cannot book: no booking endpoint is declared.
+
+**Measured on the real portal on 2026-12-14** (the fixtures are synthetic copies of these answers):
+
+| Endpoint name | Request | Accept | Fixture |
+|---|---|---|---|
+| `digital-registry-services` | `GET /api/digital-registry/services`, query `requestType=ALL`, `excludePaid=false`, optional `searchTerm` | `application/vnd.health-portal.digital-registry.service.list+json; version=2.0; charset=utf-8` | `digital-registry-services.json` |
+| `digital-registry-providers` | `GET /api/digital-registry/service-provider-county`, query `serviceCodeContains=<code>` | `*/*` | `digital-registry-providers.json` |
+| `digital-registry-slots` | `POST /api/digital-registry/slots/search`, JSON body below, `Content-Type: application/json` | `application/vnd.health-portal.slots.search.response+json; version=5.0; charset=utf-8` | `digital-registry-slots.json`, `digital-registry-slots.empty.json` |
+| `digital-registry-appointments` | `GET /api/digital-registry/appointments`, query `dateFrom`, `dateTo` (`YYYY-MM-DD`) | `application/vnd.health-portal.digital-registry.appointments-history+json; version=1.0; charset=utf-8` | `digital-registry-appointments.json` |
+
+The three GET requests carry `x-upp-personal-code` like every other endpoint. The POST carries no such header; the person is in the body. The portal answered 400 to a slot search whose filter lacked `timeRange`, `onlyBookableSlots` or `weekdays`, so all ten filter keys are always sent.
+
+The body of the slot search, exactly:
+
+```json
+{
+  "personalCode": "<the subject's id>",
+  "filter": {
+    "providerRegCodes": [], "practitionerNames": [], "countyCodes": [],
+    "serviceCode": "AOF001",
+    "dateFrom": "2026-12-14", "dateTo": "2027-04-14",
+    "payorCode": "ORG",
+    "timeRange": "RANGE_ALL", "onlyBookableSlots": false, "weekdays": []
+  },
+  "pageable": {"pageNumber": 1, "pageSize": 100}
+}
+```
+
+`payorCode` is `ORG` (free of charge only) or `ALL` (paid too). `timeRange` is `RANGE_ALL`, `RANGE_7_12`, `RANGE_12_17` or `RANGE_17_22`. The portal's page double-encodes the search term of the services request: it applies `encodeURIComponent` and then encodes the query. Do the same: the value given to the client is `strings.ReplaceAll(url.QueryEscape(term), "+", "%20")`.
+
+**Files:** `services/health/endpoints.go`, `services/health/tools_registry.go`, `services/health/tools_registry_test.go`, `services/health/tools_basic.go` and its test (the `appointments` tool), `services/health/tools.go` (registration), `services/health/testdata/expected/*.json` for the new tools, `docs/plan/E4-projections.md`, `docs/health-portal.md` (replace the "Blocked" note on digital-registry with what was measured). Tests that list the tool names are updated.
+
+**Do**
+
+1. Declare the four endpoints, all `AgentReadable`, none `StateChanging`. No other digital-registry path is declared: not `dr-appointments/create`, `create-held`, `change`, not `appointments/cancel`.
+2. Tool `services`: arguments `{"query": string, optional}`. A query shorter than 3 characters (after trimming) or longer than 64 is `bad_request`; no query lists everything. Returns the list envelope; an item is `{"code", "name"}`. Description: the specialities and services that can be booked through the national registry; the `code` is the argument of `providers` and `slots`.
+3. Tool `providers`: arguments `{"service": code, required}`. The code must match `^[A-Z0-9]{3,12}$`, else `bad_request`. Returns the list envelope; an item is `{"provider": {"reg_code", "name"}, "county": {"code", "name"}, "referral_required": bool}` taken from `provider.regCode`, `provider.names.et`, `county.ehak`, `county.names.et`, `service.referralRequired`. Description says that `county.code` and `provider.reg_code` are arguments of `slots`.
+4. Tool `slots`: arguments, no other key accepted:
+   - `service` (required, same pattern);
+   - `from`, `to`: `YYYY-MM-DD`; default today and today plus 4 months by `op.Now`; `from` not before today, `to` not before `from`, the window at most 12 months, else `bad_request`;
+   - `counties`: up to 20 strings matching `^[0-9]{1,4}$`; `providers`: up to 20 strings matching `^[0-9]{8}$`;
+   - `include_paid`: bool, default false (`ORG`); true is `ALL`;
+   - `time_of_day`: `any` (default), `morning`, `afternoon`, `evening` for the four ranges in the order above;
+   - `only_bookable`: bool, default false;
+   - `weekdays`: up to 7 of `MONDAY` … `SUNDAY`, sent as given;
+   - `page`: integer from 1, default 1.
+
+   `pageSize` is always 100. The result is one object: `{"items": [...], "total": <pageable.totalSize>, "page": <pageable.pageNumber>, "has_next": <pageable.hasNext>, "result_type": <resultType>}`. An item is `{"time": effectiveTime, "practitioner": "<givenName> <familyName>", "provider": {"reg_code", "name"}, "place": location.displayName, "payor": payor.code, "cost": payor.cost (kept as the portal sent it, null included), "bookable": isBookable}`. The slot id and the practitioner id are not returned. If the projected result is larger than the list limit, items are dropped from the end and `has_next` is true. The description says: `result_type` other than `ORIGINAL_QUERY` means the portal found nothing for the filter and answered something wider; `payor` `ORG` is free of charge, `PAT` is paid by the patient; this tool searches and cannot book.
+5. Tool `appointments` changes: arguments `{"months_back": 0..60, default 12; "months_ahead": 0..24, default 12}`, nothing else. It makes two calls and returns one object keyed by endpoint name, like the other tools that make several calls: `{"appointments": <the result of /api/appointments as today, unprojected>, "digital-registry-appointments": [...]}`. An item of the second list is `{"time": effectiveTime, "practitioner": "<performerNameGiven> <performerNameFamily>", "place": locationName, "address": address.streetAddressLine + ", " + address.city (parts that are null or empty are left out), "service": serviceDefinition, "status": status}`. `idRoot`, `idExtension`, `patientId` and the priority fields are not returned. The description says that bookings made through the national registry are in the second list, past and future.
+6. A portal status other than 200 keeps the codes the other tools give. A 400 of the slot search is `bad_request` with the text `the portal refused this search` (the agent's filter was wrong, not the portal broken).
+7. `overview` keeps calling `/api/appointments` only; it is not changed.
+8. `docs/plan/E4-projections.md` gets a section per new tool and the changed `appointments`; expected results are written by hand from the fixtures.
+
+**Tests:** `TestServicesAll`, `TestServicesQuery` (the fake client sees `searchTerm` exactly `silma%20arst` for the query `silma arst`, and the Accept header), `TestServicesQueryTooShort`; `TestProviders` (exact projection of the fixture), `TestProvidersBadCode`; `TestSlotsDefaults` (the body the fake client receives equals the JSON above byte for byte for a fixed `op.Now` and subject, the method is POST, no `x-upp-personal-code` header, the Accept and Content-Type headers), `TestSlotsAllArguments` (every argument reaches the body), `TestSlotsProjection` (exact result for the fixture; no `id` anywhere in it), `TestSlotsEmpty` (the empty fixture: no items, `total` 0, `result_type` `WITH_PAID`), `TestSlotsRejects` (table: `from` in the past, `to` before `from`, window over 12 months, bad county, bad provider, 21 counties, unknown `time_of_day`, bad weekday, `page` 0, an unknown key), `TestSlotsPortal400` (`bad_request` with the text above), `TestSlotsPortal500` (`upstream_failure`); `TestAppointmentsBoth` (two calls, exact result, the window in the query for a fixed `op.Now`), `TestAppointmentsRejects`; `TestNoBookingEndpoints` (no declared endpoint has a path containing `create`, `change` or `cancel`, and the only POST endpoint is `digital-registry-slots`); the conformance suite (`taratest.CheckProvider`) still passes with the new tools.
+
+**Accept:** `go test -race -count=1 ./...`

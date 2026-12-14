@@ -1,0 +1,120 @@
+{
+  "result": [
+    {
+      "id": {
+        "root": "1.3.6.1.4.1.28284.1.956.2.19",
+        "extension": "AB100001"
+      },
+      "effectiveTime": "2026-12-15T08:30:00",
+      "practitioner": {
+        "id": {
+          "root": "1.3.6.1.4.1.28284.6.2.4.9",
+          "extension": "D00001"
+        },
+        "givenName": "MARI",
+        "familyName": "MAASIKAS"
+      },
+      "organization": {
+        "regCode": "90000001",
+        "name": "Näidishaigla SA"
+      },
+      "payor": {
+        "code": "PAT",
+        "cost": {
+          "currency": "EUR",
+          "value": "100"
+        }
+      },
+      "location": {
+        "code": "0784",
+        "codeSystem": "1.3.6.1.4.1.28284.6.2.3.2.29",
+        "codeSystemName": "EHAK",
+        "displayName": "Harju maakond, Tallinn, Näidise tn 1"
+      },
+      "service": {
+        "displayName": "silmaarsti vastuvõtt",
+        "code": "AOF001"
+      },
+      "isBookable": true
+    },
+    {
+      "id": {
+        "root": "1.3.6.1.4.1.28284.1.956.2.19",
+        "extension": "AB100002"
+      },
+      "effectiveTime": "2026-12-15T09:00:00",
+      "practitioner": {
+        "id": {
+          "root": "1.3.6.1.4.1.28284.6.2.4.9",
+          "extension": "D00002"
+        },
+        "givenName": "JAAN",
+        "familyName": "TAMM"
+      },
+      "organization": {
+        "regCode": "10000002",
+        "name": "Näidiskliinik OÜ"
+      },
+      "payor": {
+        "code": "PAT",
+        "cost": {
+          "currency": "EUR",
+          "value": "75"
+        }
+      },
+      "location": {
+        "code": "0784",
+        "codeSystem": "1.3.6.1.4.1.28284.6.2.3.2.29",
+        "codeSystemName": "EHAK",
+        "displayName": "Harju maakond, Tallinn, Proovi tn 2"
+      },
+      "service": {
+        "displayName": "silmaarsti vastuvõtt",
+        "code": "AOF001"
+      },
+      "isBookable": true
+    },
+    {
+      "id": {
+        "root": "1.3.6.1.4.1.28284.1.956.2.19",
+        "extension": "AB100003"
+      },
+      "effectiveTime": "2027-01-20T13:15:00",
+      "practitioner": {
+        "id": {
+          "root": "1.3.6.1.4.1.28284.6.2.4.9",
+          "extension": "D00001"
+        },
+        "givenName": "MARI",
+        "familyName": "MAASIKAS"
+      },
+      "organization": {
+        "regCode": "90000001",
+        "name": "Näidishaigla SA"
+      },
+      "payor": {
+        "code": "ORG",
+        "cost": null
+      },
+      "location": {
+        "code": "0784",
+        "codeSystem": "1.3.6.1.4.1.28284.6.2.3.2.29",
+        "codeSystemName": "EHAK",
+        "displayName": "Harju maakond, Tallinn, Näidise tn 1"
+      },
+      "service": {
+        "displayName": "silmaarsti vastuvõtt",
+        "code": "AOF001"
+      },
+      "isBookable": true
+    }
+  ],
+  "appointments": [],
+  "pageable": {
+    "hasNext": true,
+    "pageNumber": 1,
+    "pageSize": 100,
+    "totalSize": 250
+  },
+  "resultType": "ORIGINAL_QUERY"
+}

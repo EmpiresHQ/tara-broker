@@ -1,0 +1,11 @@
+{
+  "result": [],
+  "appointments": [],
+  "pageable": {
+    "hasNext": false,
+    "pageNumber": 1,
+    "pageSize": 100,
+    "totalSize": 0
+  },
+  "resultType": "WITH_PAID"
+}
