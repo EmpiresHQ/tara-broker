@@ -8,7 +8,7 @@ Order: T1, T2, T3. All three are for the CODER.
 
 - The command talks to the **running daemon** over the dashboard's HTTP port, with the admin password. It does not open the database: the daemon holds it exclusively. No Unix socket, because the daemon must also run on Windows.
 - No HTML is parsed. The dashboard gets three small JSON routes for this (T1). They sit behind the same admin session, the same CSRF check, the same Host and Origin checks and the same login throttle as the pages.
-- One token per agent, labelled with the agent's name, so one agent can be revoked without touching the others and the audit says who read what.
+- One token per agent, labelled with the agent's name and the time (`claude 2026-12-14 221805`), so one agent can be revoked without touching the others and the audit says who read what.
 - The token never appears in a command line (other users of the machine can read command lines), in a log, or in an error. It is written only where the agent keeps its MCP configuration.
 - Whose data an agent may read is the owner's choice every time. The command asks; it has no "everything" default that applies without a keypress.
 - No new dependency. Go standard library only (`golang.org/x/term`, already used, for the password).
@@ -124,7 +124,7 @@ Add both rows to the package table in `docs/plan/contracts.md` section 1, so tha
    3. `GET /api/grants`. If no service is connected, say that the owner must log in on the dashboard first, and exit 1.
    4. Without `--agent`: ask which of the found agents to connect, as a numbered list; the answer is numbers separated by spaces or commas, or `all`. An empty answer is asked again.
    5. Ask whose data the agents may read: a numbered list of every actor of every connected service (`health: <name> (<relation>)`); the answer is numbers or `all`. An empty answer is asked again. The same grants are given to every agent chosen.
-   6. For each chosen agent, in order: create a token labelled with the agent's name through `POST /api/tokens`, then `Agent.Install` with `mcp_url` from step 3. If the install fails, revoke the token just created through `POST /tokens/{id}/revoke` and go on with the next agent. Print one line per agent: `connected`, or `failed: <reason>`.
+   6. For each chosen agent, in order: create a token labelled with the agent's name and the time (the store refuses a label that was ever used, also by a revoked token, so the bare name would make a second run or a retry impossible) through `POST /api/tokens`, then `Agent.Install` with `mcp_url` from step 3. If the install fails, revoke the token just created through `POST /tokens/{id}/revoke` and go on with the next agent. Print one line per agent: `connected`, or `failed: <reason>`.
    7. For an agent with a `Note`, print the note; for codex also print the token once, on its own line, after the sentence `Shown once:`.
    8. End with one sentence: agents that were already running must be restarted to see the new server. Exit 0 when every chosen agent was connected, else 1.
 3. Questions are read from standard input and written to standard error; results go to standard output. Input and output are injected into the function that does the work, like `run` in `main.go`, so the tests need no terminal. The password prompt keeps using the terminal through `readPassword`; for tests the function that reads the password is a parameter.

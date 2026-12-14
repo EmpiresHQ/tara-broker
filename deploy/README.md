@@ -107,10 +107,27 @@ ExecStart=%h/.local/bin/tara-brokerd run --state-dir /srv/tara-brokerd
 ReadWritePaths=/srv/tara-brokerd
 ```
 
-## Point agents at the daemon
+## Connecting agents
 
-Issue a token on the dashboard's tokens page (shown once) and configure the
-agent with the MCP URL and the token as a bearer token.
+On the machine where the daemon runs, the owner runs one command:
+
+```
+tara-brokerd agents install
+```
+
+It finds the supported agents installed for the user, asks which to connect
+and whose data they may read, creates one token per agent, registers the MCP
+server and installs the `tara-broker` skill. It talks to the running daemon
+over the dashboard's HTTP port and asks for the admin password; the daemon
+must be running. `--dashboard URL`, `--agent NAME` (repeatable) and
+`--dry-run` change what it does. Codex reads its token from the
+`TARA_BROKER_TOKEN` environment variable, so the command prints that token
+once; every other agent gets it written straight into its own configuration.
+Restart any agent that was already running to pick up the new server.
+
+The manual way, for an agent on another machine, is to issue a token on the
+dashboard's tokens page (shown once) and configure the agent with the MCP URL
+and the token as a bearer token.
 
 Claude Code:
 
