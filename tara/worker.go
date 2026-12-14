@@ -33,10 +33,8 @@ func (c *Core) next(s *svc, now time.Time) (a action, j *job, wait time.Duration
 		!now.Before(s.sess.nextRefreshAt) && !now.Before(s.refreshRetryAt) {
 		return actRefresh, nil, 0
 	}
-	if s.state == StateConnected && s.needDiscover {
-		// Discovery arrives in E3-T20. Until then the flag is cleared, so that
-		// the worker does not come back to it in a loop.
-		s.needDiscover = false
+	if s.state == StateConnected && s.sess != nil && s.needDiscover {
+		return actDiscover, nil, 0
 	}
 	if s.state == StateConnected && len(s.pending) > 0 {
 		j = s.pending[0]
@@ -89,6 +87,38 @@ func (c *Core) waitUntil(s *svc, now time.Time) time.Duration {
 	return wait
 }
 
+// workSnapshot is what one pass of the worker acts on, taken in the same locked
+// section as the decision it belongs to: the session and the generation it was
+// decided for, and — for a discovery — the principal and the callers waiting for
+// it. The worker never reads these fields after unlocking, so work started for
+// a session that has since been replaced cannot reach the new one.
+type workSnapshot struct {
+	sess      *session
+	gen       uint64
+	principal Actor
+	waiters   []chan error // Rediscover callers this discovery answers
+	reset     bool         // a caller asked for the refusals to be cleared
+}
+
+// snapshot collects the work of one pass. Call it with s.mu held, right after
+// next; only a discovery needs more than the session and the generation.
+func (s *svc) snapshot(a action) workSnapshot {
+	snap := workSnapshot{sess: s.sess, gen: s.gen}
+	if a != actDiscover {
+		return snap
+	}
+	if s.principal != nil {
+		snap.principal = *s.principal
+	}
+	// The waiting callers are answered by this discovery, and the flag is
+	// cleared here so that the worker does not come back to it in a loop.
+	snap.waiters = s.discoverWaiters
+	s.discoverWaiters = nil
+	s.needDiscover = false
+	snap.reset = len(snap.waiters) > 0
+	return snap
+}
+
 // worker is one service's worker. Everything that touches the service's
 // session happens here, one thing at a time: it decides what to do with the
 // state mutex held, then does it without the mutex.
@@ -104,22 +134,33 @@ func (c *Core) worker(s *svc) {
 		now := c.clock.Now()
 		s.mu.Lock()
 		a, j, wait := c.next(s, now)
+		snap := s.snapshot(a)
 		// The work of the cases below is given the session and the generation it
 		// was decided for, taken in the same locked section as the decision: the
 		// worker never reads s.sess itself. Whether the wait about to be entered is
 		// a connected one decides whether it is checked for a time jump.
-		sess, gen := s.sess, s.gen
 		connected := s.state == StateConnected
 		s.mu.Unlock()
 		switch a {
 		case actExit:
 			return
 		case actRecover:
-			c.recover(s, sess, gen)
+			c.recover(s, snap.sess, snap.gen)
 		case actPersist:
-			c.persist(s, sess, gen)
+			c.persist(s, snap.sess, snap.gen)
 		case actRefresh:
-			c.refresh(s, sess, gen)
+			c.refresh(s, snap.sess, snap.gen)
+		case actDiscover:
+			// The callers of Rediscover are answered only now, when the work they
+			// asked for is over. Each channel has capacity 1 and is written once,
+			// so a caller that gave up is never read and never blocks this send.
+			err := c.discover(s, snap.sess, snap.gen, snap.principal, snap.reset)
+			for _, ch := range snap.waiters {
+				select {
+				case ch <- err:
+				default:
+				}
+			}
 		case actJob:
 			c.execute(s, j)
 			s.mu.Lock()
@@ -142,7 +183,7 @@ func (c *Core) worker(s *svc) {
 			// session has to be checked before anything else uses it.
 			if wait > 0 && connected {
 				if gap := c.clock.Now().Sub(before); gap > wait+TimeJump {
-					c.timeJump(s, gen)
+					c.timeJump(s, snap.gen)
 				}
 			}
 		}
