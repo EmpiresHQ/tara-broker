@@ -46,6 +46,19 @@ func conformanceCases() []taratest.ToolCase {
 				"prescriptions": `{"result":[{"id":"prescription-1","name":"Amoxicillin"}]}`,
 			},
 		},
+		{
+			Name: "history",
+			Tool: "history",
+			Args: `{"months":60,"offset":0}`,
+			Responses: map[string]string{
+				"health-history": `{"result":[{"theme":"RECEPTION","id":{"root":"1.2.3",` +
+					`"extension":"4"},"code":{"code":"6","displayName":"Visit"},` +
+					`"organizationName":"Clinic","organizationCode":"49344485",` +
+					`"effectiveTime":"2026-01-02T10:00:00","source":"AV","diseases":[],` +
+					`"analyses":[],"diagnosticReportResults":[],"operations":[],` +
+					`"diagnoses":[],"permedServiceType":null}]}`,
+			},
+		},
 	}
 }
 
