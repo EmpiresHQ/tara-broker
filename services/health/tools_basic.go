@@ -52,6 +52,70 @@ const (
 		},
 		"additionalProperties": false
 	}`
+	// listOutputSchema is the result of every tool that returns a page of
+	// contracts section 7. It is the same for all of them.
+	listOutputSchema = `{
+		"type": "object",
+		"properties": {
+			"items": {"type": "array", "items": {"type": "object"}},
+			"total": {"type": "integer"},
+			"offset": {"type": "integer"},
+			"complete": {"type": "boolean"},
+			"next_offset": {"type": "integer"}
+		},
+		"required": ["items", "total", "offset", "complete"]
+	}`
+)
+
+// The fields each list tool keeps, exactly as docs/plan/E4-projections.md lists
+// them. Nothing else of the portal's answer reaches an agent.
+var (
+	// referralPaths are the fields of one referral.
+	referralPaths = []string{
+		"idRoot",
+		"idExtension",
+		"documentCode",
+		"dateCreated",
+		"serviceCode",
+		"displayName",
+		"validFrom",
+		"validUntil",
+		"status",
+		"performer",
+		"isBookableReferral",
+		"isExpired",
+	}
+	// prescriptionPaths are the fields of one prescription.
+	prescriptionPaths = []string{
+		"prescriptionMeta.id",
+		"prescriptionMeta.status",
+		"prescriptionMeta.type",
+		"prescriptionMeta.created",
+		"prescriptionMeta.validFrom",
+		"prescriptionMeta.validUntil",
+		"prescriptionMeta.frequency",
+		"prescriptionMeta.mandate",
+		"creator.name",
+		"creator.specialityCode",
+		"creator.legalEntityName",
+		"treatment.activeIngredients[].ingredientName",
+		"treatment.activeIngredients[].amount",
+		"treatment.diagnosis",
+		"treatment.thirdLevelRhkDiagnosis",
+		"treatment.explanations",
+		"treatment.pharmaceuticalFormName",
+		"treatment.usageInfo",
+		"treatment.atcCode",
+		"issued.issuedMedicationExtended[].medicationName",
+		"issued.issuedMedicationExtended[].medicationAmount.medicationCount",
+		"issued.issuedMedicationExtended[].medicationAmount.medicationUnit",
+		"issued.issuedMedicationExtended[].medicationAmount.leftOverCount",
+		"issued.issuedMedicationExtended[].medicationAmount.leftOverUnit",
+		"issued.issuedDate",
+		"treatmentLength",
+		"prescribedAmount",
+		"medicine",
+	}
 )
 
 // whoamiTool reports who the session is acting as.
@@ -71,8 +135,9 @@ func appointmentsTool() service.Tool {
 		Name: "appointments",
 		Description: "Lists the appointments booked for the person the call is made as, " +
 			"with the time, the place and the practitioner.",
-		InputSchema: json.RawMessage(appointmentsSchema),
-		Handler:     handleAppointments,
+		InputSchema:  json.RawMessage(appointmentsSchema),
+		OutputSchema: json.RawMessage(listOutputSchema),
+		Handler:      handleAppointments,
 	}
 }
 
@@ -82,8 +147,9 @@ func referralsTool() service.Tool {
 		Name: "referrals",
 		Description: "Lists the referrals (saatekirjad) written for the person the call is made as, " +
 			"with the service and how long the referral is valid.",
-		InputSchema: json.RawMessage(referralsSchema),
-		Handler:     handleReferrals,
+		InputSchema:  json.RawMessage(referralsSchema),
+		OutputSchema: json.RawMessage(listOutputSchema),
+		Handler:      handleReferrals,
 	}
 }
 
@@ -93,8 +159,9 @@ func prescriptionsTool() service.Tool {
 		Name: "prescriptions",
 		Description: "Lists the prescriptions written and sold for the person the call is made as, " +
 			"over the last months.",
-		InputSchema: json.RawMessage(prescriptionsSchema),
-		Handler:     handlePrescriptions,
+		InputSchema:  json.RawMessage(prescriptionsSchema),
+		OutputSchema: json.RawMessage(listOutputSchema),
+		Handler:      handlePrescriptions,
 	}
 }
 
@@ -172,7 +239,9 @@ func handleAppointments(ctx context.Context, op *tara.Op, args json.RawMessage) 
 	if err := service.DecodeArgs(args, &in); err != nil {
 		return nil, err
 	}
-	return fetchList(ctx, op, "appointments", nil, in.offsetOrZero())
+	// No paths: the fixture of E4-S1 holds no appointment yet, so until one has
+	// been seen an item is returned as the portal sent it.
+	return fetchList(ctx, op, "appointments", nil, in.offsetOrZero(), nil)
 }
 
 // handleReferrals lists the referrals of the operation's subject.
@@ -181,7 +250,7 @@ func handleReferrals(ctx context.Context, op *tara.Op, args json.RawMessage) (an
 	if err := service.DecodeArgs(args, &in); err != nil {
 		return nil, err
 	}
-	return fetchList(ctx, op, "referrals", nil, in.offsetOrZero())
+	return fetchList(ctx, op, "referrals", nil, in.offsetOrZero(), referralPaths)
 }
 
 // handlePrescriptions lists the prescriptions of the operation's subject over
@@ -210,13 +279,14 @@ func handlePrescriptions(ctx context.Context, op *tara.Op, args json.RawMessage)
 	if in.Offset != nil {
 		offset = *in.Offset
 	}
-	return fetchList(ctx, op, "prescriptions", q, offset)
+	return fetchList(ctx, op, "prescriptions", q, offset, prescriptionPaths)
 }
 
 // fetchList reads a list endpoint as the operation's subject and returns its
-// envelope. items are the portal's objects as they are; the projection of E4-T4
-// narrows them.
-func fetchList(ctx context.Context, op *tara.Op, endpoint string, q url.Values, offset int) (any, error) {
+// envelope. Every item is narrowed to paths, exactly as docs/plan/E4-projections.md
+// lists them; with no paths the portal's objects are returned as they are
+// (appointments are kept whole until one has been seen).
+func fetchList(ctx context.Context, op *tara.Op, endpoint string, q url.Values, offset int, paths []string) (any, error) {
 	if offset < 0 {
 		// The offset is ours to check: there is no list to read it against
 		// before the request, and a negative one can never be honoured.
@@ -228,5 +298,12 @@ func fetchList(ctx context.Context, op *tara.Op, endpoint string, q url.Values, 
 	if err := fetch(ctx, op, endpoint, nil, q, &answer); err != nil {
 		return nil, err
 	}
-	return listResult(answer.Result, offset, listLimit)
+	items := answer.Result
+	if len(paths) > 0 {
+		items = make([]any, len(answer.Result))
+		for i, item := range answer.Result {
+			items[i] = pick(item, paths...)
+		}
+	}
+	return listResult(items, offset, listLimit)
 }
