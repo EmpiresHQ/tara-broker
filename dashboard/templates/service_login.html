@@ -1,0 +1,25 @@
+{{define "content"}}
+<h1>Connect {{.Data.Title}} <code>{{.Data.Name}}</code></h1>
+{{if .Data.Progress}}<p class="state">Login in progress</p>
+<div class="progress" data-status-url="{{.Data.StatusURL}}">
+<p class="hint">{{.Data.Hint}}</p>
+{{if .Data.ShowQR}}<p><img class="qr" alt="Smart-ID QR code" width="320" height="320"></p>
+{{end}}{{if .Data.ShowControlCode}}<p class="control-code">Code: <span class="code">{{.Data.ControlCode}}</span></p>
+{{end}}<p class="login-error failure" role="alert" hidden></p>
+</div>
+<form method="post" action="/services/{{.Data.Name}}/login/cancel"><input type="hidden" name="csrf" value="{{.CSRF}}"><button type="submit">Cancel</button></form>
+<script src="/static/login.js" defer></script>
+{{else}}{{if .Data.Error}}<p class="failure" role="alert">{{.Data.Error}}</p>
+{{end}}<form method="post" action="/services/{{.Data.Name}}/login">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<input type="hidden" name="method" value="smartid-qr">
+<p><button type="submit">Smart-ID (QR code)</button></p>
+</form>
+<form method="post" action="/services/{{.Data.Name}}/login">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<input type="hidden" name="method" value="mobile-id">
+<p><label>Phone number <input type="tel" name="phone" autocomplete="off" required></label></p>
+<p><label>Identity code <input type="text" name="id_code" autocomplete="off" required></label></p>
+<p><button type="submit">Mobile-ID</button></p>
+</form>
+{{end}}{{end}}

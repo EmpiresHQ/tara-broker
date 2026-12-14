@@ -164,6 +164,11 @@ func (d *Dashboard) routes() {
 	d.mux.HandleFunc("POST /services/{name}/enable", d.postEnable)
 	d.mux.HandleFunc("POST /services/{name}/disable", d.postDisable)
 	d.mux.HandleFunc("POST /services/{name}/rediscover", d.postRediscover)
+
+	d.mux.HandleFunc("GET /services/{name}/login", d.getServiceLogin)
+	d.mux.HandleFunc("POST /services/{name}/login", d.postServiceLogin)
+	d.mux.HandleFunc("POST /services/{name}/login/cancel", d.postServiceLoginCancel)
+	d.mux.HandleFunc("GET /services/{name}/login/status", d.getServiceLoginStatus)
 }
 
 // staticFiles serves the embedded stylesheet and, later, the login script.
