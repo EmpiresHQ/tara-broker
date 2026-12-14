@@ -1,5 +1,8 @@
+{{define "section"}}tokens{{end}}
 {{define "content"}}
 <h1>Tokens</h1>
+<div class="token-layout">
+<div>
 {{if .Data.Errors}}<ul class="errors">
 {{range .Data.Errors}}<li class="failure" role="alert">{{.}}</li>
 {{end}}</ul>
@@ -17,7 +20,8 @@
 {{end}}</tbody>
 </table>
 {{else}}<p class="empty">No tokens yet.</p>
-{{end}}<section class="create-token">
+{{end}}</div>
+<section class="create-token">
 <h2>New token</h2>
 <form method="post" action="/tokens">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -33,4 +37,5 @@
 {{end}}<button type="submit">Create token</button>
 </form>
 </section>
+</div>
 {{end}}
