@@ -16,3 +16,11 @@ func (d *Dashboard) SessionCount() int {
 	defer d.auth.mu.Unlock()
 	return len(d.auth.sessions)
 }
+
+// FlashCount reports how many pending error codes the dashboard keeps, so that
+// a test can see that the ones of sessions which are gone are dropped.
+func (d *Dashboard) FlashCount() int {
+	d.auth.mu.Lock()
+	defer d.auth.mu.Unlock()
+	return len(d.flash)
+}
