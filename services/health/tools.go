@@ -38,6 +38,7 @@ func (s *Service) Tools() []service.Tool {
 		referralsTool(),
 		prescriptionsTool(),
 		historyTool(),
+		recordTool(),
 	}
 }
 
