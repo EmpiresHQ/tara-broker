@@ -274,23 +274,6 @@ func TestLoginNeverPostsPoll(t *testing.T) {
 	}
 }
 
-func TestLoginCompletesPolling(t *testing.T) {
-	c, p := newLoginTest(t)
-	beginTestLogin(t, c)
-	p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
-	p.Confirm()
-
-	p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginOf(c).State == "failed" })
-
-	view := loginOf(c)
-	if view.Error != "the login could not be completed" {
-		t.Fatalf("a confirmed login ended with %q, want %q", view.Error, "the login could not be completed")
-	}
-	if got := stateOf(testSvc(t, c)); got != StateNotConnected {
-		t.Fatalf("a failed login left the service in state %q, want %q", got, StateNotConnected)
-	}
-}
-
 func TestLoginTimeout(t *testing.T) {
 	c, p := newLoginTest(t)
 	beginTestLogin(t, c)

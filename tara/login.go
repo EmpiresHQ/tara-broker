@@ -26,11 +26,12 @@ const (
 	loginMsgNotSaved      = "could not save the session"
 )
 
-// The states a login view reports while this task owns the attempt; "done" is
-// reached only by the completion that E3-T18 adds.
+// The states a login view reports: "done" is reached by the completion that
+// publishes the session.
 const (
 	loginStatePending   = "pending"
 	loginStateVerifying = "verifying"
+	loginStateDone      = "done"
 	loginStateFailed    = "failed"
 )
 
@@ -375,6 +376,16 @@ func (l *loginRun) loginPage(at *url.URL, ans *loginAnswer) (string, bool) {
 	return csrf, true
 }
 
+// ajaxHeaders sets the headers TARA's AJAX endpoints demand: the QR init and
+// the accept request are the same kind of form post.
+func ajaxHeaders(req *http.Request, taraBase, referer string) {
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", loginAccept)
+	req.Header.Set("X-Requested-With", "XMLHttpRequest")
+	req.Header.Set("Origin", originOf(taraBase))
+	req.Header.Set("Referer", referer)
+}
+
 // initQR starts the QR exchange on TARA's login page.
 func (l *loginRun) initQR(ctx context.Context, csrf string) bool {
 	base := l.taraBase()
@@ -385,11 +396,7 @@ func (l *loginRun) initQR(ctx context.Context, csrf string) bool {
 		l.fail(loginMsgNotUnderstood)
 		return false
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Accept", loginAccept)
-	req.Header.Set("X-Requested-With", "XMLHttpRequest")
-	req.Header.Set("Origin", originOf(base))
-	req.Header.Set("Referer", base+"/auth/init")
+	ajaxHeaders(req, base, base+"/auth/init")
 	ans, ok := l.send(req)
 	if !ok {
 		return false
@@ -483,11 +490,4 @@ func (l *loginRun) poll(ctx context.Context, csrf string) {
 			return
 		}
 	}
-}
-
-// finishLogin completes the login once TARA reports COMPLETED. E3-T18 accepts
-// the login on TARA's side and publishes the session; until then the attempt
-// fails with the fixed message for a completion we cannot finish.
-func (l *loginRun) finishLogin(ctx context.Context, csrf string) {
-	l.fail(loginMsgNotCompleted)
 }
