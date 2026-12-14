@@ -1,0 +1,36 @@
+{{define "content"}}
+<h1>Tokens</h1>
+{{if .Data.Errors}}<ul class="errors">
+{{range .Data.Errors}}<li class="failure" role="alert">{{.}}</li>
+{{end}}</ul>
+{{end}}{{if .Data.Tokens}}<table class="tokens">
+<thead><tr><th>Label</th><th>Created</th><th>Status</th><th>Grants</th></tr></thead>
+<tbody>
+{{range .Data.Tokens}}<tr>
+<td>{{.Label}}</td>
+<td>{{.CreatedAt}}</td>
+<td>{{if .RevokedAt}}Revoked at {{.RevokedAt}}{{else}}<form method="post" action="/tokens/{{.ID}}/revoke"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Revoke</button></form>{{end}}</td>
+<td>{{if .Grants}}<ul class="grants">
+{{range .Grants}}<li>{{.Service}}: {{.Actor}}{{if .Relation}} ({{.Relation}}){{end}}</li>
+{{end}}</ul>{{end}}</td>
+</tr>
+{{end}}</tbody>
+</table>
+{{else}}<p class="empty">No tokens yet.</p>
+{{end}}<section class="create-token">
+<h2>New token</h2>
+<form method="post" action="/tokens">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<p><label for="token-label">Label</label>
+<input id="token-label" type="text" name="label" maxlength="64" autocomplete="off" value="{{.Data.Label}}"></p>
+{{range .Data.Services}}<fieldset class="grant-service">
+<legend>{{.Title}} <code>{{.Name}}</code></legend>
+{{if .NoPrincipal}}<p>Connect this service first</p>
+{{else if .PrincipalChanged}}<p class="stale">The service was connected as someone else meanwhile. Reload the page.</p>
+{{else if .ActorsError}}<p class="actors-error">Identities unavailable: {{.ActorsError}}</p>
+{{else}}{{range .Actors}}<label class="grant"><input type="checkbox" name="grant" value="{{.Value}}"> {{.Label}}</label>
+{{end}}{{end}}</fieldset>
+{{end}}<button type="submit">Create token</button>
+</form>
+</section>
+{{end}}
