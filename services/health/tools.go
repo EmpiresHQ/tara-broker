@@ -28,6 +28,14 @@ const (
 	// prescriptionRequestTypes are the prescriptions the tool reads: written
 	// and sold.
 	prescriptionRequestTypes = "SOLD,WRITTEN"
+	// noArgumentsSchema is the input schema of a tool that takes no arguments.
+	// It still declares an object with no properties, so that every key an
+	// agent sends is refused.
+	noArgumentsSchema = `{
+		"type": "object",
+		"properties": {},
+		"additionalProperties": false
+	}`
 )
 
 // Tools returns the tools this plugin offers an agent, in a fixed order.
@@ -39,6 +47,8 @@ func (s *Service) Tools() []service.Tool {
 		prescriptionsTool(),
 		historyTool(),
 		recordTool(),
+		immunizationsTool(),
+		benefitsTool(),
 	}
 }
 
@@ -78,6 +88,105 @@ func fetch(ctx context.Context, op *tara.Op, endpoint string, pathArgs map[strin
 		return tara.Errf(tara.CodeUpstream, "unreadable answer")
 	}
 	return nil
+}
+
+// answerShape is the JSON shape a call's answer must have.
+type answerShape int
+
+const (
+	// shapeAny accepts any value, null included, as long as the answer holds a
+	// result at all. It is the shape of an answer whose content changes with
+	// the portal's decision, like the dental prosthesis benefit.
+	shapeAny answerShape = iota
+	// shapeObject requires a JSON object.
+	shapeObject
+	// shapeList requires a JSON array.
+	shapeList
+)
+
+// portalCall is one portal call of a tool whose result holds the answer of
+// every call under the endpoint's name.
+type portalCall struct {
+	endpoint string
+	paths    []string    // nil: keep the answer as the portal sent it
+	shape    answerShape // the shape the answer must have to be usable
+}
+
+// collectResults runs the portal calls of one tool and returns one object with
+// one key per call, named after the endpoint. Such a result is not paged:
+// whatever the calls answered is returned whole or not at all.
+//
+// A call the portal refuses with 404 keeps its key with an error and the other
+// answers are still returned, so that one missing document does not hide the
+// rest. Any other error fails the whole tool with that error, unchanged.
+func collectResults(ctx context.Context, op *tara.Op, calls ...portalCall) (any, error) {
+	result := make(map[string]any, len(calls))
+	for _, call := range calls {
+		value, present, err := fetchResult(ctx, op, call.endpoint)
+		if err != nil {
+			if tara.CodeOf(err) != tara.CodeResourceDenied {
+				return nil, err
+			}
+			result[call.endpoint] = map[string]any{"error": string(tara.CodeResourceDenied)}
+			continue
+		}
+		if !present || !call.shape.accepts(value) {
+			// Projecting an answer of the wrong shape would hand the agent an
+			// empty object or list the portal never sent.
+			return nil, errUnreadableAnswer()
+		}
+		if call.paths == nil {
+			result[call.endpoint] = value
+			continue
+		}
+		result[call.endpoint] = pick(value, call.paths...)
+	}
+
+	// A tool that makes several calls is not paged, so its result must fit in
+	// one answer or be refused whole. The result is a map built here, so this
+	// measures exactly what the agent would receive.
+	size, err := jsonSize(result)
+	if err != nil {
+		return nil, err
+	}
+	if size > listLimit {
+		return nil, tara.Errf(tara.CodeUpstream, "result too large")
+	}
+	return result, nil
+}
+
+// accepts reports whether value has the shape s requires.
+func (s answerShape) accepts(value any) bool {
+	switch s {
+	case shapeList:
+		_, ok := value.([]any)
+		return ok
+	case shapeObject:
+		_, ok := value.(map[string]any)
+		return ok
+	default:
+		return true
+	}
+}
+
+// errUnreadableAnswer is the answer to an answer that names no usable value.
+// The message is ours: the portal's text is never repeated.
+func errUnreadableAnswer() error {
+	return tara.Errf(tara.CodeUpstream, "unreadable answer")
+}
+
+// fetchResult GETs a declared endpoint as the operation's subject and returns
+// the value of the answer's result. The second result is false when the answer
+// holds no result key at all: a missing result names nothing, while a result
+// that is there and null is a value the portal chose to send. Numbers keep the
+// digits the portal wrote.
+func fetchResult(ctx context.Context, op *tara.Op, endpoint string) (any, bool, error) {
+	var answer map[string]any
+	if err := fetch(ctx, op, endpoint, nil, nil, &answer); err != nil {
+		return nil, false, err
+	}
+	value, present := answer["result"]
+	return value, present, nil
 }
 
 // window returns [now - months, now] as "2006-01-02" strings.
