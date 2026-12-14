@@ -1,0 +1,283 @@
+package dashboard
+
+import (
+	"bytes"
+	"embed"
+	"errors"
+	"fmt"
+	"html/template"
+	"io"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"github.com/EmpiresHQ/tara-broker/store"
+	"github.com/EmpiresHQ/tara-broker/tara"
+)
+
+// The dashboard's own files are embedded, so the daemon is one binary and the
+// pages need no network at all.
+//
+//go:embed templates/*.html
+var templateFS embed.FS
+
+//go:embed static
+var staticFS embed.FS
+
+const (
+	// layoutFile is the one layout every page hangs on.
+	layoutFile = "layout.html"
+	// pageSuffix is the ending of a page template in dashboard/templates.
+	pageSuffix = ".html"
+)
+
+// indexPage is the temporary root page of this task. E6-T4 replaces it with
+// templates/services.html, its own page data and its own route.
+const indexPage = `{{define "content"}}<p>ok</p>{{end}}`
+
+// Options is what the daemon hands the dashboard: the broker for everything
+// that changes state, the store for tokens and the audit, the clock for
+// anything that waits, and the Host headers the dashboard answers to.
+type Options struct {
+	Broker tara.Broker
+	Store  *store.Store
+	Clock  tara.Clock
+	Hosts  []string // Host header values the dashboard answers to
+	Logger *slog.Logger
+}
+
+// Dashboard is the owner's web interface. Every value it shows comes from the
+// broker or the store; it never talks to a portal.
+type Dashboard struct {
+	broker tara.Broker
+	store  *store.Store
+	clock  tara.Clock
+	hosts  []string // lower case, for the host check
+	logger *slog.Logger
+
+	pages  map[string]*template.Template // by page name, without the suffix
+	static fs.FS
+	mux    *http.ServeMux
+}
+
+// New builds a Dashboard. It refuses options that would leave a page without
+// what it needs, and it parses the templates once: a broken template is a
+// start-up error, not a surprise on the first request.
+func New(opt Options) (*Dashboard, error) {
+	if opt.Broker == nil {
+		return nil, errors.New("dashboard: Broker is required")
+	}
+	if opt.Store == nil {
+		return nil, errors.New("dashboard: Store is required")
+	}
+	if opt.Clock == nil {
+		return nil, errors.New("dashboard: Clock is required")
+	}
+	if len(opt.Hosts) == 0 {
+		return nil, errors.New("dashboard: Hosts must name at least one host")
+	}
+	hosts := make([]string, 0, len(opt.Hosts))
+	for i, host := range opt.Hosts {
+		if strings.TrimSpace(host) == "" {
+			return nil, fmt.Errorf("dashboard: Hosts[%d] is empty", i)
+		}
+		hosts = append(hosts, strings.ToLower(host))
+	}
+
+	pages, err := parsePages(templateFS)
+	if err != nil {
+		return nil, err
+	}
+	static, err := fs.Sub(staticFS, "static")
+	if err != nil {
+		return nil, fmt.Errorf("dashboard: static files: %w", err)
+	}
+
+	logger := opt.Logger
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+
+	d := &Dashboard{
+		broker: opt.Broker,
+		store:  opt.Store,
+		clock:  opt.Clock,
+		hosts:  hosts,
+		logger: logger,
+		pages:  pages,
+		static: static,
+	}
+	d.mux = http.NewServeMux()
+	d.routes()
+	return d, nil
+}
+
+// Handler returns the dashboard with its middleware, ready to mount at "/".
+func (d *Dashboard) Handler() http.Handler {
+	return d.handler(d.mux)
+}
+
+// handler wraps inner with the guards of the dashboard. The layers are wrapped
+// innermost first: the security headers are added last so that they are on the
+// outside of the chain and cover every response, including the refusals of the
+// layers below.
+func (d *Dashboard) handler(inner http.Handler) http.Handler {
+	var h http.Handler = inner
+	h = d.withSetup(h)
+	h = d.withOriginCheck(h)
+	h = d.withHostCheck(h)
+	h = d.withSecurityHeaders(h)
+	return h
+}
+
+// routes registers every path of the dashboard. Each task adds its lines here;
+// nothing is registered anywhere else.
+func (d *Dashboard) routes() {
+	d.mux.Handle("GET /static/", d.staticFiles())
+
+	// The temporary root page of this task: the pattern is "/{$}" and not
+	// "/", which would match every unknown path and leave no 404.
+	d.mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		d.render(w, r, http.StatusOK, "index", nil)
+	})
+}
+
+// staticFiles serves the embedded stylesheet and, later, the login script.
+func (d *Dashboard) staticFiles() http.Handler {
+	return &noStoreHandler{
+		next: http.StripPrefix("/static/", http.FileServerFS(d.static)),
+	}
+}
+
+// noStoreHandler puts Cache-Control: no-store back on every response of next,
+// whatever status it chose: the file server of net/http deletes the header
+// from its own 404 and 416 answers, and a browser that caches one of those
+// keeps the error after the file is there.
+type noStoreHandler struct {
+	next http.Handler
+}
+
+func (h *noStoreHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.next.ServeHTTP(&noStoreWriter{ResponseWriter: w}, r)
+}
+
+// noStoreWriter restores the header just before the status line goes out.
+type noStoreWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *noStoreWriter) WriteHeader(status int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	w.Header().Set("Cache-Control", "no-store")
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *noStoreWriter) Write(b []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+// pageData is what a page template executes with: the fields the layout needs
+// and, in Data, the page's own value.
+type pageData struct {
+	Data any
+	// StorageFailure is the line the layout shows at the top of the page. It
+	// is empty when the store is healthy.
+	StorageFailure string
+	// CSRF is the token every form of the page carries. It is empty here
+	// until E6-T3 has an admin session to take it from.
+	CSRF string
+}
+
+// render writes one page through its template. The page is executed into a
+// buffer first, so that a template failure becomes an empty 500 instead of a
+// half-written page.
+func (d *Dashboard) render(w http.ResponseWriter, r *http.Request, status int, page string, data any) {
+	tmpl, ok := d.pages[page]
+	if !ok {
+		d.logger.Error("dashboard: no such page", "page", page)
+		writeText(w, http.StatusInternalServerError, "Internal Server Error")
+		return
+	}
+
+	pd := pageData{Data: data}
+	if !d.store.Healthy() {
+		pd.StorageFailure = storageFailureText
+	}
+
+	var buf bytes.Buffer
+	if err := tmpl.Execute(&buf, pd); err != nil {
+		// The template error may quote page data; neither the page nor the log
+		// gets it.
+		d.logger.Error("dashboard: cannot render page", "page", page)
+		writeText(w, http.StatusInternalServerError, "Internal Server Error")
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	if _, err := buf.WriteTo(w); err != nil {
+		d.logger.Error("dashboard: cannot write page", "page", page)
+	}
+}
+
+// parsePages parses layout.html once and gives every page of
+// dashboard/templates its own clone of the layout with the page parsed into
+// it, so that every page has its own content block.
+func parsePages(fsys fs.FS) (map[string]*template.Template, error) {
+	layout, err := fs.ReadFile(fsys, "templates/"+layoutFile)
+	if err != nil {
+		return nil, fmt.Errorf("dashboard: reading %s: %w", layoutFile, err)
+	}
+	base, err := template.New("layout").Parse(string(layout))
+	if err != nil {
+		return nil, fmt.Errorf("dashboard: parsing %s: %w", layoutFile, err)
+	}
+
+	sources, err := pageSources(fsys)
+	if err != nil {
+		return nil, err
+	}
+
+	pages := make(map[string]*template.Template, len(sources))
+	for name, text := range sources {
+		page, err := base.Clone()
+		if err != nil {
+			return nil, fmt.Errorf("dashboard: cloning %s for page %q: %w", layoutFile, name, err)
+		}
+		if _, err := page.Parse(text); err != nil {
+			return nil, fmt.Errorf("dashboard: parsing page %q: %w", name, err)
+		}
+		pages[name] = page
+	}
+	return pages, nil
+}
+
+// pageSources reads the text of every page template, keyed by page name, and
+// adds the temporary index page that has no file yet.
+func pageSources(fsys fs.FS) (map[string]string, error) {
+	sources := map[string]string{"index": indexPage}
+	entries, err := fs.ReadDir(fsys, "templates")
+	if err != nil {
+		return nil, fmt.Errorf("dashboard: reading templates: %w", err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, pageSuffix) || name == layoutFile {
+			continue
+		}
+		text, err := fs.ReadFile(fsys, "templates/"+name)
+		if err != nil {
+			return nil, fmt.Errorf("dashboard: reading %s: %w", name, err)
+		}
+		sources[strings.TrimSuffix(name, pageSuffix)] = string(text)
+	}
+	return sources, nil
+}

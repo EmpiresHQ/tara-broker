@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tara-brokerd</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+{{if .StorageFailure}}<p class="failure" role="alert">{{.StorageFailure}}</p>
+{{end}}<header class="bar">
+<nav class="nav">
+<a href="/">Services</a>
+<a href="/tokens">Tokens</a>
+<a href="/audit">Audit</a>
+</nav>
+<form class="logout" method="post" action="/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button type="submit">Log out</button></form>
+</header>
+<main class="content">
+{{template "content" .}}
+</main>
+</body>
+</html>
