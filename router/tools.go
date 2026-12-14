@@ -1,7 +1,6 @@
 package router
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 
@@ -120,17 +119,4 @@ func (r *Router) failAudited(a agent, kind, service, tool, requestedActor string
 		return auditRefusal()
 	}
 	return errResult(err)
-}
-
-// handleCall runs one tool of one service for the agent. Until the task that
-// builds it, the tool exists and refuses its work: an agent finds the three
-// tools of contracts section 11 from the first day.
-func (r *Router) handleCall(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	if !r.opt.Store.Healthy() {
-		return storageRefusal()
-	}
-	if _, err := r.agentFrom(ctx, req); err != nil {
-		return errResult(err)
-	}
-	return errResult(tara.Errf(tara.CodeBadRequest, "not implemented"))
 }
