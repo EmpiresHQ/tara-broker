@@ -89,6 +89,32 @@ func conformanceCases() []taratest.ToolCase {
 					`"items":[]}}}`,
 			},
 		},
+		{
+			Name: "immunizations",
+			Tool: "immunizations",
+			Responses: map[string]string{
+				"immunizations": `{"result":[{"immunizationDate":"2024-01-02",` +
+					`"preparation":"Preparation","lotNumber":"Dropped",` +
+					`"sequenceNumber":1,"repeatedImmunization":{"type":` +
+					`"NEXT_IMMUNIZATION_SET","date":"2026-01-02"}}]}`,
+				"immunization-recommendations": `{"result":[{"reasonCode":` +
+					`"TETANUS_DIPHTHERIA_10_YEAR_REMINDER",` +
+					`"nextImmunizationDate":null,"diagnoses":null}]}`,
+			},
+		},
+		{
+			Name: "benefits",
+			Tool: "benefits",
+			Responses: map[string]string{
+				"dental-benefit": `{"result":{"insurance":true,` +
+					`"benefitLevel":"NORMAL","balance":18.4,` +
+					`"validFrom":"2024-04-03","validUntil":"2024-05-04",` +
+					`"Dropped":1}}`,
+				"dental-prosthesis-benefit": `{"result":null}`,
+				"blood-type": `{"result":{"bloodType":"A","rhd":"positive",` +
+					`"Dropped":true}}`,
+			},
+		},
 	}
 }
 
