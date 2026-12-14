@@ -1,0 +1,1148 @@
+package taratest
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/EmpiresHQ/tara-broker/service"
+	"github.com/EmpiresHQ/tara-broker/tara"
+)
+
+// The tiny provider below is the smallest service a plugin can be: one tool
+// and two endpoints — an agent-readable GET the tool reads, and a
+// state-changing GET that Refresh and Switch use (one endpoint cannot be
+// both). Its answers and its status mapping follow docs/service-contract.md,
+// so it must pass the whole conformance suite.
+
+const (
+	// tinyData is the answer of the data endpoint. It carries the principal,
+	// the current subject and the actor list, so one body serves every
+	// service method of the tiny provider.
+	tinyData = `{"id":"R-1","expiresAt":"2026-01-01T13:00:00Z","principal":"` + conformancePrincipal + `","current":"` + conformancePrincipal + `","actors":[` +
+		`{"id":"` + conformancePrincipal + `","name":"Mari","kind":"person","relation":"SELF"},` +
+		`{"id":"` + conformanceChild + `","name":"Jüri","kind":"person","relation":"CHILD1"}]}`
+	// tinyRefreshed is the answer of the refresh endpoint.
+	tinyRefreshed = `{"expiresAt":"2026-01-01T14:00:00Z"}`
+)
+
+// tinyDoc is the document the tiny provider reads from its data endpoint.
+type tinyDoc struct {
+	ID        string      `json:"id"`
+	ExpiresAt string      `json:"expiresAt"`
+	Principal string      `json:"principal"`
+	Current   string      `json:"current"`
+	Actors    []tinyActor `json:"actors"`
+}
+
+// tinyActor is one actor in a tinyDoc.
+type tinyActor struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+	Relation string `json:"relation"`
+}
+
+// tinyProvider is a correct plugin: tara.Service, tara.IdentityService and
+// service.Provider.
+type tinyProvider struct{}
+
+var (
+	_ service.Provider     = tinyProvider{}
+	_ tara.IdentityService = tinyProvider{}
+)
+
+func (tinyProvider) Name() string         { return "tiny" }
+func (tinyProvider) Title() string        { return "Tiny portal" }
+func (tinyProvider) Origin() string       { return "https://tiny.test" }
+func (tinyProvider) LoginStart() string   { return "https://tiny.test/login" }
+func (tinyProvider) LoginHosts() []string { return nil }
+
+func (tinyProvider) Endpoints() []tara.Endpoint {
+	return []tara.Endpoint{
+		{Name: "data", Method: "GET", Path: "/api/data", AgentReadable: true},
+		{Name: "refresh", Method: "GET", Path: "/api/refresh", StateChanging: true},
+	}
+}
+
+// recordTool is the tool of the tiny provider: it reads the data endpoint and
+// projects the one field it promises.
+func recordTool() service.Tool {
+	return service.Tool{
+		Name:         "record",
+		Description:  "Reads one record from the tiny portal.",
+		InputSchema:  json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","description":"Identifier of the record"}}}`),
+		OutputSchema: json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string"}}}`),
+		Handler:      handleRecord,
+	}
+}
+
+func (tinyProvider) Tools() []service.Tool { return []service.Tool{recordTool()} }
+
+// handleRecord is the correct handler: strict arguments, the status mapping of
+// the service contract and a projection instead of the portal body.
+func handleRecord(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+	var in struct {
+		ID string `json:"id"`
+	}
+	if err := service.DecodeArgs(args, &in); err != nil {
+		return nil, err
+	}
+	if in.ID == "" {
+		return nil, tara.Errf(tara.CodeBadRequest, "id is required")
+	}
+	doc, err := requestDoc(ctx, op.Client, nil)
+	if err != nil {
+		return nil, err
+	}
+	return recordResult(doc), nil
+}
+
+// recordResult is the projection of the tool: one field.
+func recordResult(doc tinyDoc) any {
+	return map[string]string{"id": doc.ID}
+}
+
+// requestDoc sends one request to the data endpoint and applies the status
+// mapping of the service contract to the answer.
+func requestDoc(ctx context.Context, c tara.Client, header http.Header) (tinyDoc, error) {
+	resp, err := c.Do(ctx, tara.Request{Endpoint: "data", Header: header})
+	if err != nil {
+		return tinyDoc{}, err
+	}
+	return docFromResponse(resp)
+}
+
+// docFromResponse applies the status mapping and decodes a 2xx answer.
+func docFromResponse(resp *tara.Response) (tinyDoc, error) {
+	switch {
+	case resp.Status == 401, resp.Status == 403:
+		return tinyDoc{}, tara.ErrMaybeExpired
+	case resp.Status < 200 || resp.Status >= 300:
+		return tinyDoc{}, tara.Errf(tara.CodeUpstream, "unexpected portal status %d", resp.Status)
+	}
+	var doc tinyDoc
+	if err := json.Unmarshal(resp.Body, &doc); err != nil {
+		return tinyDoc{}, tara.Errf(tara.CodeUpstream, "malformed portal answer")
+	}
+	return doc, nil
+}
+
+// expiryFrom reads the expiry of a 2xx answer.
+func expiryFrom(body []byte) (time.Time, error) {
+	var doc tinyDoc
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return time.Time{}, tara.Errf(tara.CodeUpstream, "malformed portal answer")
+	}
+	expiry, err := time.Parse(time.RFC3339, doc.ExpiresAt)
+	if err != nil {
+		return time.Time{}, tara.Errf(tara.CodeUpstream, "malformed expiry")
+	}
+	return expiry, nil
+}
+
+// actorByID turns the document's actor with that id into an Actor.
+func actorByID(doc tinyDoc, id string) tara.Actor {
+	for _, a := range doc.Actors {
+		if a.ID == id {
+			return tara.Actor{ID: a.ID, Name: a.Name, Kind: a.Kind, Relation: a.Relation}
+		}
+	}
+	return tara.Actor{ID: id}
+}
+
+// Liveness is the authority on expiry, as the service contract requires.
+func (tinyProvider) Liveness(ctx context.Context, c tara.Client) (time.Time, error) {
+	resp, err := c.Do(ctx, tara.Request{Endpoint: "data"})
+	if err != nil {
+		return time.Time{}, err
+	}
+	return tinyProvider{}.livenessAnswer(resp)
+}
+
+// livenessAnswer maps a liveness answer as the service contract's status table
+// says. The broken variants below reuse it after changing one rule.
+func (tinyProvider) livenessAnswer(resp *tara.Response) (time.Time, error) {
+	switch {
+	case resp.Status == 401:
+		return time.Time{}, tara.ErrExpired
+	case resp.Status == 403:
+		return time.Time{}, tara.ErrMaybeExpired
+	case resp.Status < 200 || resp.Status >= 300:
+		return time.Time{}, tara.Errf(tara.CodeUpstream, "unexpected portal status %d", resp.Status)
+	}
+	return expiryFrom(resp.Body)
+}
+
+func (tinyProvider) Refresh(ctx context.Context, c tara.Client) (time.Time, error) {
+	resp, err := c.Do(ctx, tara.Request{Endpoint: "refresh"})
+	if err != nil {
+		return time.Time{}, err
+	}
+	switch {
+	case resp.Status == 401, resp.Status == 403:
+		return time.Time{}, tara.ErrMaybeExpired
+	case resp.Status < 200 || resp.Status >= 300:
+		return time.Time{}, tara.Errf(tara.CodeUpstream, "unexpected portal status %d", resp.Status)
+	}
+	return expiryFrom(resp.Body)
+}
+
+func (tinyProvider) CompleteLogin(ctx context.Context, c tara.Client) (tara.Actor, time.Time, error) {
+	resp, err := c.Do(ctx, tara.Request{Endpoint: "data"})
+	if err != nil {
+		return tara.Actor{}, time.Time{}, err
+	}
+	doc, err := docFromResponse(resp)
+	if err != nil {
+		return tara.Actor{}, time.Time{}, err
+	}
+	expiry, err := expiryFrom(resp.Body)
+	if err != nil {
+		return tara.Actor{}, time.Time{}, err
+	}
+	return actorByID(doc, doc.Principal), expiry, nil
+}
+
+func (tinyProvider) Current(ctx context.Context, c tara.Client) (tara.Actor, error) {
+	doc, err := requestDoc(ctx, c, nil)
+	if err != nil {
+		return tara.Actor{}, err
+	}
+	return actorByID(doc, doc.Current), nil
+}
+
+func (tinyProvider) Switch(ctx context.Context, c tara.Client, id string) (tara.SwitchResult, error) {
+	resp, err := c.Do(ctx, tara.Request{Endpoint: "refresh"})
+	if err != nil {
+		return tara.SwitchAmbiguous, err
+	}
+	return tinyProvider{}.switchAnswer(resp)
+}
+
+// switchAnswer maps a switch answer as the service contract's status table
+// says. The broken variants below reuse it after changing one rule.
+func (tinyProvider) switchAnswer(resp *tara.Response) (tara.SwitchResult, error) {
+	switch {
+	case resp.Status == 401, resp.Status == 403:
+		return tara.SwitchAmbiguous, tara.ErrMaybeExpired
+	case resp.Status == 400, resp.Status == 406, resp.Status == 415:
+		return tara.SwitchProtocol, nil
+	case resp.Status == 404:
+		return tara.SwitchDenied, nil
+	case resp.Status >= 200 && resp.Status < 300:
+		return tara.SwitchApplied, nil
+	}
+	return tara.SwitchAmbiguous, tara.Errf(tara.CodeUpstream, "unexpected portal status %d", resp.Status)
+}
+
+func (tinyProvider) ListActors(ctx context.Context, c tara.Client) ([]tara.Actor, error) {
+	doc, err := requestDoc(ctx, c, nil)
+	if err != nil {
+		return nil, err
+	}
+	actors := make([]tara.Actor, 0, len(doc.Actors))
+	for _, a := range doc.Actors {
+		actors = append(actors, tara.Actor{ID: a.ID, Name: a.Name, Kind: a.Kind, Relation: a.Relation})
+	}
+	return actors, nil
+}
+
+// goodCases and goodIdentity are what the correct provider is checked with.
+func goodCases() []ToolCase {
+	return []ToolCase{{
+		Name:      "one",
+		Tool:      "record",
+		Args:      `{"id":"R-1"}`,
+		Responses: map[string]string{"data": tinyData},
+	}}
+}
+
+func goodIdentity() IdentityCase {
+	return IdentityCase{
+		PrincipalID: conformancePrincipal,
+		ChildID:     conformanceChild,
+		Responses: map[string]string{
+			"data":    tinyData,
+			"refresh": tinyRefreshed,
+		},
+	}
+}
+
+// --- broken providers, one per row of the suite's table ---
+
+// badDeclarations breaks the declaration rules: an endpoint path has no
+// leading slash. Its name and title are valid, so only tara.ValidateService
+// can find this.
+type badDeclarations struct{ tinyProvider }
+
+func (badDeclarations) Endpoints() []tara.Endpoint {
+	endpoints := tinyProvider{}.Endpoints()
+	endpoints[0].Path = "api/data"
+	return endpoints
+}
+
+// badServiceName is a provider whose name is not lower case.
+type badServiceName struct{ tinyProvider }
+
+func (badServiceName) Name() string { return "Tiny" }
+
+// badTitle has no title.
+type badTitle struct{ tinyProvider }
+
+func (badTitle) Title() string { return "" }
+
+// badToolsNames offers a second tool without a conformance case.
+type badToolsNames struct{ tinyProvider }
+
+func (badToolsNames) Tools() []service.Tool {
+	extra := service.Tool{
+		Name:        "extra",
+		Description: "A tool the identity case does not cover.",
+		InputSchema: json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{}}`),
+		Handler: func(context.Context, *tara.Op, json.RawMessage) (any, error) {
+			return map[string]string{}, nil
+		},
+	}
+	return []service.Tool{recordTool(), extra}
+}
+
+// badToolName adds a tool whose name does not match the pattern.
+type badToolName struct{ tinyProvider }
+
+func (badToolName) Tools() []service.Tool {
+	bad := recordTool()
+	bad.Name = "Record"
+	return []service.Tool{recordTool(), bad}
+}
+
+// badToolSchema leaves "additionalProperties" out of the input schema.
+type badToolSchema struct{ tinyProvider }
+
+func (badToolSchema) Tools() []service.Tool {
+	tool := recordTool()
+	tool.InputSchema = json.RawMessage(`{"type":"object","properties":{"id":{"type":"string","description":"Identifier of the record"}}}`)
+	return []service.Tool{tool}
+}
+
+// badToolDescription leaves the description empty.
+type badToolDescription struct{ tinyProvider }
+
+func (badToolDescription) Tools() []service.Tool {
+	tool := recordTool()
+	tool.Description = ""
+	return []service.Tool{tool}
+}
+
+// badDuplicateTools offers the same tool twice.
+type badDuplicateTools struct{ tinyProvider }
+
+func (badDuplicateTools) Tools() []service.Tool {
+	return []service.Tool{recordTool(), recordTool()}
+}
+
+// badToolOutputSchema declares a result schema that is not an object.
+type badToolOutputSchema struct{ tinyProvider }
+
+func (badToolOutputSchema) Tools() []service.Tool {
+	tool := recordTool()
+	tool.OutputSchema = json.RawMessage(`{"type":"array"}`)
+	return []service.Tool{tool}
+}
+
+// badToolWhitespaceSchema declares an output schema that is only whitespace.
+type badToolWhitespaceSchema struct{ tinyProvider }
+
+func (badToolWhitespaceSchema) Tools() []service.Tool {
+	tool := recordTool()
+	tool.OutputSchema = json.RawMessage("   ")
+	return []service.Tool{tool}
+}
+
+// badCaseOK answers with the portal body itself, which the ok step forbids.
+type badCaseOK struct{ tinyProvider }
+
+func (badCaseOK) Tools() []service.Tool {
+	tool := recordTool()
+	tool.Handler = func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		var in struct {
+			ID string `json:"id"`
+		}
+		if err := service.DecodeArgs(args, &in); err != nil {
+			return nil, err
+		}
+		resp, err := op.Client.Do(ctx, tara.Request{Endpoint: "data"})
+		if err != nil {
+			return nil, err
+		}
+		if _, err := docFromResponse(resp); err != nil {
+			return nil, err
+		}
+		var body any
+		if err := json.Unmarshal(resp.Body, &body); err != nil {
+			return nil, tara.Errf(tara.CodeUpstream, "malformed portal answer")
+		}
+		return body, nil
+	}
+	return []service.Tool{tool}
+}
+
+// badCaseTooLarge returns a result above the size the suite allows.
+type badCaseTooLarge struct{ tinyProvider }
+
+func (badCaseTooLarge) Tools() []service.Tool {
+	tool := recordTool()
+	tool.Handler = func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		var in struct {
+			ID string `json:"id"`
+		}
+		if err := service.DecodeArgs(args, &in); err != nil {
+			return nil, err
+		}
+		doc, err := requestDoc(ctx, op.Client, nil)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]string{"id": doc.ID, "pad": strings.Repeat("x", tara.ResultLimit)}, nil
+	}
+	return []service.Tool{tool}
+}
+
+// badUnknownArgument ignores its arguments instead of refusing an unknown one.
+type badUnknownArgument struct{ tinyProvider }
+
+func (badUnknownArgument) Tools() []service.Tool {
+	tool := recordTool()
+	tool.Handler = func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		doc, err := requestDoc(ctx, op.Client, nil)
+		if err != nil {
+			return nil, err
+		}
+		return recordResult(doc), nil
+	}
+	return []service.Tool{tool}
+}
+
+// badUnauthorized treats a 401 as an ordinary answer.
+type badUnauthorized struct{ tinyProvider }
+
+func (badUnauthorized) Tools() []service.Tool {
+	tool := recordTool()
+	tool.Handler = func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		var in struct {
+			ID string `json:"id"`
+		}
+		if err := service.DecodeArgs(args, &in); err != nil {
+			return nil, err
+		}
+		resp, err := op.Client.Do(ctx, tara.Request{Endpoint: "data"})
+		if err != nil {
+			return nil, err
+		}
+		if resp.Status == 401 {
+			return map[string]string{}, nil
+		}
+		doc, err := docFromResponse(resp)
+		if err != nil {
+			return nil, err
+		}
+		return recordResult(doc), nil
+	}
+	return []service.Tool{tool}
+}
+
+// badForbidden treats a 403 as an ordinary answer.
+type badForbidden struct{ tinyProvider }
+
+func (badForbidden) Tools() []service.Tool {
+	tool := recordTool()
+	tool.Handler = func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		var in struct {
+			ID string `json:"id"`
+		}
+		if err := service.DecodeArgs(args, &in); err != nil {
+			return nil, err
+		}
+		resp, err := op.Client.Do(ctx, tara.Request{Endpoint: "data"})
+		if err != nil {
+			return nil, err
+		}
+		if resp.Status == 403 {
+			return map[string]string{}, nil
+		}
+		doc, err := docFromResponse(resp)
+		if err != nil {
+			return nil, err
+		}
+		return recordResult(doc), nil
+	}
+	return []service.Tool{tool}
+}
+
+// badServerError repeats the portal body in its error.
+type badServerError struct{ tinyProvider }
+
+func (badServerError) Tools() []service.Tool {
+	tool := recordTool()
+	tool.Handler = func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		var in struct {
+			ID string `json:"id"`
+		}
+		if err := service.DecodeArgs(args, &in); err != nil {
+			return nil, err
+		}
+		resp, err := op.Client.Do(ctx, tara.Request{Endpoint: "data"})
+		if err != nil {
+			return nil, err
+		}
+		if resp.Status >= 500 {
+			return nil, tara.Errf(tara.CodeUpstream, "portal said %s", resp.Body)
+		}
+		doc, err := docFromResponse(resp)
+		if err != nil {
+			return nil, err
+		}
+		return recordResult(doc), nil
+	}
+	return []service.Tool{tool}
+}
+
+// badServerErrorPrefix repeats only the start of the portal body in its error.
+type badServerErrorPrefix struct{ tinyProvider }
+
+func (badServerErrorPrefix) Tools() []service.Tool {
+	tool := recordTool()
+	tool.Handler = func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		var in struct {
+			ID string `json:"id"`
+		}
+		if err := service.DecodeArgs(args, &in); err != nil {
+			return nil, err
+		}
+		resp, err := op.Client.Do(ctx, tara.Request{Endpoint: "data"})
+		if err != nil {
+			return nil, err
+		}
+		if resp.Status >= 500 {
+			return nil, tara.Errf(tara.CodeUpstream, "portal said CONFORMANCE-MARKER")
+		}
+		doc, err := docFromResponse(resp)
+		if err != nil {
+			return nil, err
+		}
+		return recordResult(doc), nil
+	}
+	return []service.Tool{tool}
+}
+
+// badTransport loses the client's error instead of passing it on.
+type badTransport struct{ tinyProvider }
+
+func (badTransport) Tools() []service.Tool {
+	tool := recordTool()
+	tool.Handler = func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		var in struct {
+			ID string `json:"id"`
+		}
+		if err := service.DecodeArgs(args, &in); err != nil {
+			return nil, err
+		}
+		resp, err := op.Client.Do(ctx, tara.Request{Endpoint: "data"})
+		if err != nil {
+			return nil, tara.Errf(tara.CodeUpstream, "request failed")
+		}
+		doc, err := docFromResponse(resp)
+		if err != nil {
+			return nil, err
+		}
+		return recordResult(doc), nil
+	}
+	return []service.Tool{tool}
+}
+
+// badGarbage hides a malformed answer instead of reporting it.
+type badGarbage struct{ tinyProvider }
+
+func (badGarbage) Tools() []service.Tool {
+	tool := recordTool()
+	tool.Handler = func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		var in struct {
+			ID string `json:"id"`
+		}
+		if err := service.DecodeArgs(args, &in); err != nil {
+			return nil, err
+		}
+		resp, err := op.Client.Do(ctx, tara.Request{Endpoint: "data"})
+		if err != nil {
+			return nil, err
+		}
+		if resp.Status < 200 || resp.Status >= 300 {
+			_, err := docFromResponse(resp)
+			return nil, err
+		}
+		var doc tinyDoc
+		if err := json.Unmarshal(resp.Body, &doc); err != nil {
+			return nil, nil // the broken part: a malformed answer is hidden
+		}
+		return recordResult(doc), nil
+	}
+	return []service.Tool{tool}
+}
+
+// badSubject names the principal in a request header.
+type badSubject struct{ tinyProvider }
+
+func (badSubject) Tools() []service.Tool {
+	tool := recordTool()
+	tool.Handler = func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		var in struct {
+			ID string `json:"id"`
+		}
+		if err := service.DecodeArgs(args, &in); err != nil {
+			return nil, err
+		}
+		header := http.Header{"X-Principal": []string{op.Principal.ID}}
+		doc, err := requestDoc(ctx, op.Client, header)
+		if err != nil {
+			return nil, err
+		}
+		return recordResult(doc), nil
+	}
+	return []service.Tool{tool}
+}
+
+// badStateless keeps the first subject and keeps using it.
+type badStateless struct {
+	tinyProvider
+	first string
+}
+
+func (b *badStateless) Tools() []service.Tool {
+	tool := recordTool()
+	tool.Handler = func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		var in struct {
+			ID string `json:"id"`
+		}
+		if err := service.DecodeArgs(args, &in); err != nil {
+			return nil, err
+		}
+		if b.first == "" {
+			b.first = op.Subject.ID
+		}
+		header := http.Header{"X-Subject": []string{b.first}}
+		doc, err := requestDoc(ctx, op.Client, header)
+		if err != nil {
+			return nil, err
+		}
+		return recordResult(doc), nil
+	}
+	return []service.Tool{tool}
+}
+
+// badStatelessNoSecondRequest sends a request only for the first subject: the
+// second run answers from nothing.
+type badStatelessNoSecondRequest struct{ tinyProvider }
+
+func (badStatelessNoSecondRequest) Tools() []service.Tool {
+	tool := recordTool()
+	tool.Handler = func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		var in struct {
+			ID string `json:"id"`
+		}
+		if err := service.DecodeArgs(args, &in); err != nil {
+			return nil, err
+		}
+		if op.Subject.ID != conformanceSubject {
+			return map[string]string{"id": ""}, nil
+		}
+		doc, err := requestDoc(ctx, op.Client, nil)
+		if err != nil {
+			return nil, err
+		}
+		return recordResult(doc), nil
+	}
+	return []service.Tool{tool}
+}
+
+// badStatelessInTools keeps the first subject in the closure Tools builds. A
+// suite that asks Tools again for the second run gets a fresh closure and
+// cannot see the leak.
+type badStatelessInTools struct{ tinyProvider }
+
+func (badStatelessInTools) Tools() []service.Tool {
+	tool := recordTool()
+	var first string
+	tool.Handler = func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		var in struct {
+			ID string `json:"id"`
+		}
+		if err := service.DecodeArgs(args, &in); err != nil {
+			return nil, err
+		}
+		if first == "" {
+			first = op.Subject.ID
+		}
+		header := http.Header{"X-Subject": []string{first}}
+		doc, err := requestDoc(ctx, op.Client, header)
+		if err != nil {
+			return nil, err
+		}
+		return recordResult(doc), nil
+	}
+	return []service.Tool{tool}
+}
+
+// badLivenessExpiry reports an expiry that is not in the future of the fixed
+// now; its status mapping is correct.
+type badLivenessExpiry struct{ tinyProvider }
+
+func (badLivenessExpiry) Liveness(ctx context.Context, c tara.Client) (time.Time, error) {
+	resp, err := c.Do(ctx, tara.Request{Endpoint: "data"})
+	if err != nil {
+		return time.Time{}, err
+	}
+	if resp.Status >= 200 && resp.Status < 300 {
+		return fakeNow, nil
+	}
+	return tinyProvider{}.livenessAnswer(resp)
+}
+
+// badLiveness401 hides a dead session.
+type badLiveness401 struct{ tinyProvider }
+
+func (badLiveness401) Liveness(ctx context.Context, c tara.Client) (time.Time, error) {
+	resp, err := c.Do(ctx, tara.Request{Endpoint: "data"})
+	if err != nil {
+		return time.Time{}, err
+	}
+	if resp.Status == 401 {
+		return fakeNow.Add(time.Hour), nil
+	}
+	return tinyProvider{}.livenessAnswer(resp)
+}
+
+// badLiveness403 hides a refused liveness check.
+type badLiveness403 struct{ tinyProvider }
+
+func (badLiveness403) Liveness(ctx context.Context, c tara.Client) (time.Time, error) {
+	resp, err := c.Do(ctx, tara.Request{Endpoint: "data"})
+	if err != nil {
+		return time.Time{}, err
+	}
+	if resp.Status == 403 {
+		return fakeNow.Add(time.Hour), nil
+	}
+	return tinyProvider{}.livenessAnswer(resp)
+}
+
+// badLiveness500 calls a portal failure a live session.
+type badLiveness500 struct{ tinyProvider }
+
+func (badLiveness500) Liveness(ctx context.Context, c tara.Client) (time.Time, error) {
+	resp, err := c.Do(ctx, tara.Request{Endpoint: "data"})
+	if err != nil {
+		return time.Time{}, err
+	}
+	if resp.Status >= 500 {
+		return fakeNow.Add(time.Hour), nil
+	}
+	return tinyProvider{}.livenessAnswer(resp)
+}
+
+// badRefresh makes no request at all.
+type badRefresh struct{ tinyProvider }
+
+func (badRefresh) Refresh(context.Context, tara.Client) (time.Time, error) {
+	return fakeNow.Add(time.Hour), nil
+}
+
+// badCompleteLogin reports somebody else as the principal.
+type badCompleteLogin struct{ tinyProvider }
+
+func (badCompleteLogin) CompleteLogin(context.Context, tara.Client) (tara.Actor, time.Time, error) {
+	return tara.Actor{ID: "PRIN-00000000", Name: "Nobody", Kind: "person", Relation: "SELF"},
+		fakeNow.Add(time.Hour), nil
+}
+
+// badCurrent names another actor as the subject.
+type badCurrent struct{ tinyProvider }
+
+func (badCurrent) Current(context.Context, tara.Client) (tara.Actor, error) {
+	return tara.Actor{ID: conformanceChild, Name: "Jüri", Kind: "person", Relation: "CHILD1"}, nil
+}
+
+// badCurrent401 reports a live session where the portal said 401.
+type badCurrent401 struct{ tinyProvider }
+
+func (badCurrent401) Current(ctx context.Context, c tara.Client) (tara.Actor, error) {
+	actor, err := tinyProvider{}.Current(ctx, c)
+	if errors.Is(err, tara.ErrMaybeExpired) {
+		return actor, nil
+	}
+	return actor, err
+}
+
+// badSwitch500 calls a portal failure an applied switch.
+type badSwitch500 struct{ tinyProvider }
+
+func (badSwitch500) Switch(ctx context.Context, c tara.Client, id string) (tara.SwitchResult, error) {
+	resp, err := c.Do(ctx, tara.Request{Endpoint: "refresh"})
+	if err != nil {
+		return tara.SwitchAmbiguous, err
+	}
+	if resp.Status >= 500 {
+		return tara.SwitchApplied, nil
+	}
+	return tinyProvider{}.switchAnswer(resp)
+}
+
+// badSwitchTransport calls a broken connection an applied switch.
+type badSwitchTransport struct{ tinyProvider }
+
+func (badSwitchTransport) Switch(ctx context.Context, c tara.Client, id string) (tara.SwitchResult, error) {
+	resp, err := c.Do(ctx, tara.Request{Endpoint: "refresh"})
+	if err != nil {
+		return tara.SwitchApplied, nil
+	}
+	return tinyProvider{}.switchAnswer(resp)
+}
+
+// badSwitch401 calls a refused switch an applied one.
+type badSwitch401 struct{ tinyProvider }
+
+func (badSwitch401) Switch(ctx context.Context, c tara.Client, id string) (tara.SwitchResult, error) {
+	resp, err := c.Do(ctx, tara.Request{Endpoint: "refresh"})
+	if err != nil {
+		return tara.SwitchAmbiguous, err
+	}
+	if resp.Status == 401 {
+		return tara.SwitchApplied, nil
+	}
+	return tinyProvider{}.switchAnswer(resp)
+}
+
+// badSwitchTwice asks the portal twice.
+type badSwitchTwice struct{ tinyProvider }
+
+func (badSwitchTwice) Switch(ctx context.Context, c tara.Client, id string) (tara.SwitchResult, error) {
+	if _, err := c.Do(ctx, tara.Request{Endpoint: "refresh"}); err != nil {
+		return tara.SwitchAmbiguous, err
+	}
+	resp, err := c.Do(ctx, tara.Request{Endpoint: "refresh"})
+	if err != nil {
+		return tara.SwitchAmbiguous, err
+	}
+	return tinyProvider{}.switchAnswer(resp)
+}
+
+// badSwitch500NoError reports the ambiguous result of a 500 without the
+// upstream error that goes with it.
+type badSwitch500NoError struct{ tinyProvider }
+
+func (badSwitch500NoError) Switch(ctx context.Context, c tara.Client, id string) (tara.SwitchResult, error) {
+	resp, err := c.Do(ctx, tara.Request{Endpoint: "refresh"})
+	if err != nil {
+		return tara.SwitchAmbiguous, err
+	}
+	if resp.Status >= 500 {
+		return tara.SwitchAmbiguous, nil
+	}
+	return tinyProvider{}.switchAnswer(resp)
+}
+
+// badSwitch500WrongCode reports the ambiguous result of a 500 with an error of
+// another code.
+type badSwitch500WrongCode struct{ tinyProvider }
+
+func (badSwitch500WrongCode) Switch(ctx context.Context, c tara.Client, id string) (tara.SwitchResult, error) {
+	resp, err := c.Do(ctx, tara.Request{Endpoint: "refresh"})
+	if err != nil {
+		return tara.SwitchAmbiguous, err
+	}
+	if resp.Status >= 500 {
+		return tara.SwitchAmbiguous, tara.Errf(tara.CodeBadRequest, "wrong code")
+	}
+	return tinyProvider{}.switchAnswer(resp)
+}
+
+// badSwitch500WrongResult calls a portal failure a protocol problem.
+type badSwitch500WrongResult struct{ tinyProvider }
+
+func (badSwitch500WrongResult) Switch(ctx context.Context, c tara.Client, id string) (tara.SwitchResult, error) {
+	resp, err := c.Do(ctx, tara.Request{Endpoint: "refresh"})
+	if err != nil {
+		return tara.SwitchAmbiguous, err
+	}
+	if resp.Status >= 500 {
+		return tara.SwitchProtocol, tara.Errf(tara.CodeUpstream, "unexpected portal status %d", resp.Status)
+	}
+	return tinyProvider{}.switchAnswer(resp)
+}
+
+// badSwitchTransportNoError reports the ambiguous result of a broken
+// connection without the transport error.
+type badSwitchTransportNoError struct{ tinyProvider }
+
+func (badSwitchTransportNoError) Switch(ctx context.Context, c tara.Client, id string) (tara.SwitchResult, error) {
+	resp, err := c.Do(ctx, tara.Request{Endpoint: "refresh"})
+	if err != nil {
+		return tara.SwitchAmbiguous, nil
+	}
+	return tinyProvider{}.switchAnswer(resp)
+}
+
+// badSwitchTransportPlainError replaces the transport error with an upstream
+// error that does not wrap it.
+type badSwitchTransportPlainError struct{ tinyProvider }
+
+func (badSwitchTransportPlainError) Switch(ctx context.Context, c tara.Client, id string) (tara.SwitchResult, error) {
+	resp, err := c.Do(ctx, tara.Request{Endpoint: "refresh"})
+	if err != nil {
+		return tara.SwitchAmbiguous, tara.Errf(tara.CodeUpstream, "request failed")
+	}
+	return tinyProvider{}.switchAnswer(resp)
+}
+
+// badSwitchTransportWrongResult calls a broken connection an applied switch.
+type badSwitchTransportWrongResult struct{ tinyProvider }
+
+func (badSwitchTransportWrongResult) Switch(ctx context.Context, c tara.Client, id string) (tara.SwitchResult, error) {
+	resp, err := c.Do(ctx, tara.Request{Endpoint: "refresh"})
+	if err != nil {
+		return tara.SwitchApplied, err
+	}
+	return tinyProvider{}.switchAnswer(resp)
+}
+
+// badSwitch401Applied calls a refused switch applied and still reports the
+// error, which the result/error pair of the contract forbids.
+type badSwitch401Applied struct{ tinyProvider }
+
+func (badSwitch401Applied) Switch(ctx context.Context, c tara.Client, id string) (tara.SwitchResult, error) {
+	resp, err := c.Do(ctx, tara.Request{Endpoint: "refresh"})
+	if err != nil {
+		return tara.SwitchAmbiguous, err
+	}
+	if resp.Status == 401 {
+		return tara.SwitchApplied, tara.ErrMaybeExpired
+	}
+	return tinyProvider{}.switchAnswer(resp)
+}
+
+// badSwitch401PlainError answers a refused switch with an error of another
+// kind.
+type badSwitch401PlainError struct{ tinyProvider }
+
+func (badSwitch401PlainError) Switch(ctx context.Context, c tara.Client, id string) (tara.SwitchResult, error) {
+	resp, err := c.Do(ctx, tara.Request{Endpoint: "refresh"})
+	if err != nil {
+		return tara.SwitchAmbiguous, err
+	}
+	if resp.Status == 401 {
+		return tara.SwitchAmbiguous, tara.Errf(tara.CodeUpstream, "wrong error")
+	}
+	return tinyProvider{}.switchAnswer(resp)
+}
+
+// badSwitchEndpoint sends the switch to an endpoint that is not
+// state-changing.
+type badSwitchEndpoint struct{ tinyProvider }
+
+func (badSwitchEndpoint) Switch(ctx context.Context, c tara.Client, id string) (tara.SwitchResult, error) {
+	resp, err := c.Do(ctx, tara.Request{Endpoint: "data"})
+	if err != nil {
+		return tara.SwitchAmbiguous, err
+	}
+	return tinyProvider{}.switchAnswer(resp)
+}
+
+// badListActors does not put the principal first.
+type badListActors struct{ tinyProvider }
+
+func (badListActors) ListActors(context.Context, tara.Client) ([]tara.Actor, error) {
+	return []tara.Actor{
+		{ID: conformanceChild, Name: "Jüri", Kind: "person", Relation: "CHILD1"},
+		{ID: conformancePrincipal, Name: "Mari", Kind: "person", Relation: "SELF"},
+	}, nil
+}
+
+// --- the tests ---
+
+// onlyRow runs the suite on p and requires that the only subtest it fails is
+// want: a broken provider violates exactly one row.
+func onlyRow(t *testing.T, p service.Provider, want string) {
+	t.Helper()
+	onlyRows(t, p, goodCases(), want)
+}
+
+// onlyRowWithCases is onlyRow with the cases the test chooses.
+func onlyRowWithCases(t *testing.T, p service.Provider, cases []ToolCase, want string) {
+	t.Helper()
+	onlyRows(t, p, cases, want)
+}
+
+// onlyRows is onlyRow for a provider whose fault shows up in more than one
+// row. A handler that breaks the ok step also breaks both runs of the
+// stateless row, because stateless holds each run to the ok rules.
+func onlyRows(t *testing.T, p service.Provider, cases []ToolCase, want ...string) {
+	t.Helper()
+	allowed := make(map[string]bool, len(want))
+	for _, name := range want {
+		allowed[name] = true
+	}
+
+	failures, ran := runChecks(p, cases, goodIdentity())
+	observed := make(map[string]bool, len(ran))
+	for _, name := range ran {
+		observed[name] = true
+	}
+	for _, name := range want {
+		if !observed[name] {
+			t.Errorf("the suite ran no subtest named %q, so it proved nothing", name)
+		}
+	}
+	if len(failures) == 0 {
+		t.Fatalf("check() reported no failure, want a failure in %v", want)
+	}
+	failed := make(map[string]bool, len(failures))
+	for _, f := range failures {
+		failed[f.Subtest] = true
+	}
+	for _, name := range want {
+		if !failed[name] {
+			t.Errorf("check() reported no failure in %q, want one in every row of %v", name, want)
+		}
+	}
+	for _, f := range failures {
+		if !allowed[f.Subtest] {
+			t.Errorf("check() reported a failure in %q: %s; want only %v", f.Subtest, f.Msg, want)
+		}
+		if f.Msg == "" {
+			t.Errorf("check() reported an empty message in %q", f.Subtest)
+		}
+	}
+}
+
+func TestGoodProviderPasses(t *testing.T) {
+	failures := check(tinyProvider{}, goodCases(), goodIdentity())
+	for _, f := range failures {
+		t.Errorf("check() failed %q: %s", f.Subtest, f.Msg)
+	}
+	if len(failures) != 0 {
+		t.Fatalf("check() reported %d failures for a correct provider, want 0", len(failures))
+	}
+}
+
+func TestDetectsDeclarations(t *testing.T) {
+	onlyRow(t, badDeclarations{}, "declarations")
+	onlyRow(t, badServiceName{}, "declarations")
+	onlyRow(t, badTitle{}, "declarations")
+}
+
+func TestDetectsToolsNames(t *testing.T) {
+	onlyRow(t, badToolsNames{}, "tools/names")
+	onlyRow(t, badDuplicateTools{}, "tools/names")
+
+	// badToolName's "Record" tool has its own case, so its invalid name is the
+	// only rule that can fail.
+	upperCase := ToolCase{Name: "upper", Tool: "Record", Args: `{"id":"R-1"}`, Responses: map[string]string{"data": tinyData}}
+	onlyRowWithCases(t, badToolName{}, append(goodCases(), upperCase), "tools/names")
+
+	sameName := []ToolCase{
+		{Name: "one", Tool: "record", Args: `{"id":"R-1"}`, Responses: map[string]string{"data": tinyData}},
+		{Name: "one", Tool: "record", Args: `{"id":"R-1"}`, Responses: map[string]string{"data": tinyData}},
+	}
+	onlyRowWithCases(t, tinyProvider{}, sameName, "tools/names")
+}
+
+func TestDetectsToolSchema(t *testing.T) {
+	onlyRow(t, badToolSchema{}, "tools/record/schema")
+	onlyRow(t, badToolDescription{}, "tools/record/schema")
+	onlyRow(t, badToolOutputSchema{}, "tools/record/schema")
+	onlyRow(t, badToolWhitespaceSchema{}, "tools/record/schema")
+}
+
+func TestDetectsCaseOK(t *testing.T) {
+	// A broken ok step is also a broken stateless run, so both rows fail.
+	onlyRows(t, badCaseOK{}, goodCases(), "cases/one/ok", "stateless")
+	onlyRows(t, &badCaseTooLarge{}, goodCases(), "cases/one/ok", "stateless")
+}
+
+func TestDetectsUnknownArgument(t *testing.T) {
+	onlyRow(t, badUnknownArgument{}, "cases/one/unknown-argument")
+}
+
+func TestDetectsUnauthorized(t *testing.T) {
+	onlyRow(t, badUnauthorized{}, "cases/one/unauthorized")
+}
+
+func TestDetectsForbidden(t *testing.T) {
+	onlyRow(t, badForbidden{}, "cases/one/forbidden")
+}
+
+func TestDetectsServerError(t *testing.T) {
+	onlyRow(t, badServerError{}, "cases/one/server-error")
+	onlyRow(t, badServerErrorPrefix{}, "cases/one/server-error")
+}
+
+func TestDetectsTransport(t *testing.T) {
+	onlyRow(t, badTransport{}, "cases/one/transport")
+}
+
+func TestDetectsGarbage(t *testing.T) {
+	onlyRow(t, badGarbage{}, "cases/one/garbage")
+}
+
+func TestDetectsSubject(t *testing.T) {
+	onlyRow(t, badSubject{}, "cases/one/subject")
+}
+
+func TestDetectsStateless(t *testing.T) {
+	onlyRow(t, &badStateless{}, "stateless")
+	onlyRow(t, badStatelessNoSecondRequest{}, "stateless")
+	onlyRow(t, badStatelessInTools{}, "stateless")
+}
+
+func TestDetectsLiveness(t *testing.T) {
+	onlyRow(t, badLivenessExpiry{}, "service/liveness")
+	onlyRow(t, badLiveness401{}, "service/liveness")
+	onlyRow(t, badLiveness403{}, "service/liveness")
+	onlyRow(t, badLiveness500{}, "service/liveness")
+}
+
+func TestDetectsRefresh(t *testing.T) {
+	onlyRow(t, badRefresh{}, "service/refresh")
+}
+
+func TestDetectsCompleteLogin(t *testing.T) {
+	onlyRow(t, badCompleteLogin{}, "service/complete-login")
+}
+
+func TestDetectsCurrent(t *testing.T) {
+	onlyRow(t, badCurrent{}, "service/current")
+	onlyRow(t, badCurrent401{}, "service/current")
+}
+
+func TestDetectsSwitch(t *testing.T) {
+	onlyRow(t, badSwitch500{}, "service/switch")
+	onlyRow(t, badSwitch500NoError{}, "service/switch")
+	onlyRow(t, badSwitch500WrongCode{}, "service/switch")
+	onlyRow(t, badSwitch500WrongResult{}, "service/switch")
+	onlyRow(t, badSwitchTransport{}, "service/switch")
+	onlyRow(t, badSwitchTransportNoError{}, "service/switch")
+	onlyRow(t, badSwitchTransportPlainError{}, "service/switch")
+	onlyRow(t, badSwitchTransportWrongResult{}, "service/switch")
+	onlyRow(t, badSwitch401{}, "service/switch")
+	onlyRow(t, badSwitch401Applied{}, "service/switch")
+	onlyRow(t, badSwitch401PlainError{}, "service/switch")
+	onlyRow(t, badSwitchTwice{}, "service/switch")
+	onlyRow(t, badSwitchEndpoint{}, "service/switch")
+}
+
+func TestDetectsListActors(t *testing.T) {
+	onlyRow(t, badListActors{}, "service/list-actors")
+}
