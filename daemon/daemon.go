@@ -1,0 +1,286 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/EmpiresHQ/tara-broker/dashboard"
+	"github.com/EmpiresHQ/tara-broker/router"
+	"github.com/EmpiresHQ/tara-broker/service"
+	"github.com/EmpiresHQ/tara-broker/services/health"
+	"github.com/EmpiresHQ/tara-broker/store"
+	"github.com/EmpiresHQ/tara-broker/tara"
+)
+
+// handlerGate counts the HTTP handlers that are running and stops admitting new
+// ones when the daemon shuts down. A handler that entered after the daemon had
+// stopped waiting for the running ones would meet a closed store, so admission
+// is closed under the same mutex that counts the handlers, before the wait
+// begins.
+type handlerGate struct {
+	mu   sync.Mutex
+	wg   sync.WaitGroup
+	shut bool // no handler may enter after this is set
+}
+
+// wrap puts next behind the gate.
+func (g *handlerGate) wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !g.enter() {
+			// The daemon is stopping: the handler behind this one would meet a
+			// store that is already closed.
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		defer g.wg.Done()
+		next.ServeHTTP(w, r)
+	})
+}
+
+// enter counts one handler and reports whether it may run. The mutex is what
+// keeps a late handler from slipping in between the close of admission and the
+// start of the wait.
+func (g *handlerGate) enter() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.shut {
+		return false
+	}
+	g.wg.Add(1)
+	return true
+}
+
+// close stops admitting handlers and waits until every one that entered is
+// gone.
+func (g *handlerGate) close() {
+	g.mu.Lock()
+	g.shut = true
+	g.mu.Unlock()
+	g.wg.Wait()
+}
+
+// deps are the parts of the daemon a test replaces: the service providers, a
+// hook into the core's options (the fake clock, the transport, the TARA
+// addresses), and the clock the daemon itself reads. They are a struct and not
+// package-level variables, so two tests can run one daemon each.
+type deps struct {
+	services func() []service.Provider // production: the health plugin
+	core     func(o *tara.Options)     // production: nothing to change
+	clock    tara.Clock
+}
+
+// productionDeps is what the real daemon is built of.
+func productionDeps() deps {
+	return deps{
+		services: func() []service.Provider {
+			return []service.Provider{health.New(health.Options{})}
+		},
+		core:  func(*tara.Options) {},
+		clock: tara.RealClock{},
+	}
+}
+
+// Run blocks until ctx ends. ready is called once, after both listeners are
+// open, with the URLs they answer on.
+func Run(ctx context.Context, cfg Config, ready func(Info)) error {
+	return run(ctx, cfg, ready, productionDeps())
+}
+
+// run is Run with the daemon's dependencies injected.
+//
+// Start-up runs in a fixed order and leaves nothing behind when it fails: every
+// resource opened on the way up is appended to cleanup, and the deferred loop
+// closes them in reverse if the function returns before the daemon serves.
+// Once it serves, the shutdown path owns them and the list is emptied.
+func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
+	if ctx == nil {
+		return errors.New("daemon: context is nil")
+	}
+	if ready == nil {
+		return errors.New("daemon: ready is nil")
+	}
+	if d.services == nil {
+		return errors.New("daemon: no service providers")
+	}
+	if d.clock == nil {
+		return errors.New("daemon: no clock")
+	}
+	hook := d.core
+	if hook == nil {
+		hook = func(*tara.Options) {}
+	}
+
+	cfg, err := cfg.withDefaults()
+	if err != nil {
+		return err
+	}
+
+	var cleanup []func()
+	defer func() {
+		for i := len(cleanup) - 1; i >= 0; i-- {
+			cleanup[i]()
+		}
+	}()
+
+	st, err := store.Open(cfg.StateDir)
+	if err != nil {
+		// A second daemon on the same state directory is store.ErrLocked, and
+		// that is what the caller gets: it is not a start-up defect.
+		return err
+	}
+	cleanup = append(cleanup, func() { _ = st.Close() })
+
+	// Rows an earlier run left open were never finished: they are closed before
+	// anything new can be written, so that the audit has no false pending rows.
+	if _, err := st.AuditInterruptPending(d.clock.Now().Unix()); err != nil {
+		return err
+	}
+
+	mcpLn, dashLn, err := listen(cfg)
+	if err != nil {
+		return err
+	}
+	cleanup = append(cleanup, func() { _ = mcpLn.Close() }, func() { _ = dashLn.Close() })
+
+	providers := d.services()
+	defs := make([]tara.Service, len(providers))
+	for i, p := range providers {
+		defs[i] = p
+	}
+	opts := tara.Options{Store: st, Services: defs, Clock: d.clock}
+	hook(&opts)
+	core, err := tara.New(opts)
+	if err != nil {
+		return err
+	}
+	if err := core.Start(); err != nil {
+		core.Close()
+		return err
+	}
+	cleanup = append(cleanup, core.Close)
+
+	rt, err := router.New(router.Options{
+		Broker:   core,
+		Store:    st,
+		Services: providers,
+		Clock:    d.clock,
+		Hosts:    allowedHosts(mcpLn, cfg.ExtraHosts),
+	})
+	if err != nil {
+		return err
+	}
+	box, err := dashboard.New(dashboard.Options{
+		Broker: core,
+		Store:  st,
+		Clock:  d.clock,
+		Hosts:  allowedHosts(dashLn, cfg.ExtraHosts),
+	})
+	if err != nil {
+		return err
+	}
+
+	// httpCtx is the context of every handler. It is not derived from ctx: a
+	// cancelled context asks for a shutdown, it does not abort the operations
+	// that are already running. It is cancelled below, once nothing is left but
+	// handlers the grace period did not finish.
+	httpCtx, cancelHTTP := context.WithCancel(context.Background())
+	defer cancelHTTP()
+
+	gate := &handlerGate{}
+	newServer := func(handler http.Handler) *http.Server {
+		return &http.Server{
+			Handler:           gate.wrap(handler),
+			ReadHeaderTimeout: 10 * time.Second,
+			BaseContext:       func(net.Listener) context.Context { return httpCtx },
+		}
+	}
+	mcpMux := http.NewServeMux()
+	mcpMux.Handle("/mcp", http.StripPrefix("/mcp", rt.Handler()))
+	mcpSrv, dashSrv := newServer(mcpMux), newServer(box.Handler())
+
+	// fatal carries the first error of a server that stopped for a reason of its
+	// own. It is buffered, so the reporting goroutine never blocks after the
+	// daemon has stopped reading it.
+	fatal := make(chan error, 2)
+	serve := func(srv *http.Server, ln net.Listener) {
+		go func() {
+			err := srv.Serve(ln)
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+				fatal <- err
+			}
+		}()
+	}
+	serve(mcpSrv, mcpLn)
+	serve(dashSrv, dashLn)
+
+	// From here on the shutdown path below owns every resource.
+	cleanup = nil
+
+	ready(Info{
+		MCPURL:       "http://" + mcpLn.Addr().String() + "/mcp",
+		DashboardURL: "http://" + dashLn.Addr().String() + "/",
+	})
+
+	// housekeeping is the background pass of E7-T3. In this task it has nothing
+	// to do but wait for the daemon to stop, and it never reports. It starts
+	// after ready, which is the order the daemon is documented in.
+	stopHousekeeping := make(chan struct{})
+	housekeepingDone := make(chan struct{})
+	var housekeepingFatal <-chan error // nil: a receive on it never happens
+	go func() {
+		defer close(housekeepingDone)
+		<-stopHousekeeping
+	}()
+
+	var runErr error
+	select {
+	case <-ctx.Done():
+	case runErr = <-fatal:
+	case runErr = <-housekeepingFatal:
+	}
+
+	// The core stops admitting operations first and waits for the ones that run,
+	// at the same time as the servers wait for the handlers that are waiting for
+	// those operations.
+	coreDone := make(chan struct{})
+	go func() {
+		defer close(coreDone)
+		core.Close()
+	}()
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(),
+		tara.ShutdownGrace+5*time.Second)
+	defer cancelShutdown()
+	stopped := func(srv *http.Server) <-chan struct{} {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = srv.Shutdown(shutdownCtx)
+		}()
+		return done
+	}
+	mcpStopped, dashStopped := stopped(mcpSrv), stopped(dashSrv)
+	<-coreDone
+	<-mcpStopped
+	<-dashStopped
+
+	// Shutdown returns when its time is up, not only when every handler is
+	// gone: the handlers' context is cancelled and the servers are closed, and
+	// only when no handler is left may the store be closed.
+	cancelHTTP()
+	_ = mcpSrv.Close()
+	_ = dashSrv.Close()
+	gate.close()
+
+	close(stopHousekeeping)
+	<-housekeepingDone
+
+	// The store is closed last, and its own error does not change the answer: the
+	// result was decided by the signal that started the shutdown, and replacing
+	// a cancelled context's nil with a close error would hide why it stopped.
+	_ = st.Close()
+	return runErr
+}
