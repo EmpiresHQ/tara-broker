@@ -240,8 +240,12 @@ func (c *Core) status(s *svc) Status {
 		Service:   name,
 		Title:     title,
 		State:     s.state,
-		Reason:    s.reason,
 		LastError: s.lastErr,
+	}
+	if s.state == StateNotConnected {
+		// contracts section 8: a reason belongs to not_connected and to nothing
+		// else.
+		status.Reason = s.reason
 	}
 	if s.principal != nil {
 		principal := *s.principal
@@ -353,18 +357,6 @@ func (c *Core) Disable(service, by string) error {
 	s.signal()
 	return nil
 }
-
-// BeginLogin starts a login attempt and returns its id. E3-T17 fills this in.
-func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
-	return "", Errf(CodeBadRequest, "not implemented")
-}
-
-// Login returns what the dashboard draws for the current attempt. E3-T17 fills
-// this in.
-func (c *Core) Login(service string) LoginView { return LoginView{} }
-
-// CancelLogin gives up on the current attempt. E3-T17 fills this in.
-func (c *Core) CancelLogin(service string) {}
 
 // Actors returns the cached identities of the service's principal. E3-T20
 // fills this in.
