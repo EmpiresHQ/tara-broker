@@ -96,3 +96,7 @@ The owner saw a green "Connected" for 17 hours while every refresh failed (see E
 **Tests:** `TestServiceConnectedIsGreen`, `TestServiceDegradedWhenRefreshFails` (the label, the sentence with both times, `data-state="degraded"`), `TestServicePastExpiryNotGreen` (with the Connect link), each with a fixed clock.
 
 **Accept:** `GOPROXY=off go test -race -count=1 ./dashboard/` and `sh scripts/check-imports.sh`
+
+## Additions (SENIOR, 2026-12-15)
+
+1. E15-T3 may also edit `dashboard/static/copy.js` (the copy button the brew command uses).
