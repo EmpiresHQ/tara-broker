@@ -423,6 +423,297 @@ func TestRevokeWritesAudit(t *testing.T) {
 	}
 }
 
+func TestGrantToolsRoundTrip(t *testing.T) {
+	s := openTest(t)
+	grants := []Grant{
+		{
+			Service: "health", PrincipalID: "60001019906", ActorID: "60001019906", Write: true,
+			Tools: []ToolAccess{
+				{Name: "prescriptions", Write: false},
+				{Name: "appointments", Write: true},
+			},
+		},
+	}
+	tok, err := s.CreateToken(tokenTestLabel, testTokenHash(60), grants, tokenTestAt, nil)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+
+	got, err := s.GrantsOf(tok.ID)
+	if err != nil {
+		t.Fatalf("GrantsOf: %v", err)
+	}
+	want := []Grant{
+		{
+			Service: "health", PrincipalID: "60001019906", ActorID: "60001019906", Write: true,
+			Tools: []ToolAccess{
+				{Name: "appointments", Write: true},
+				{Name: "prescriptions", Write: false},
+			},
+		},
+	}
+	if diff := grantDiff(got, want); len(diff) > 0 {
+		t.Errorf("GrantsOf returned grants that differ in %s", strings.Join(diff, ", "))
+	}
+	if len(got) == 1 {
+		if got[0].Tools == nil {
+			t.Error("GrantsOf returned a nil tool list for a limited grant, want the stored list")
+		}
+		for i := 1; i < len(got[0].Tools); i++ {
+			if got[0].Tools[i-1].Name > got[0].Tools[i].Name {
+				t.Errorf("GrantsOf returned the tools out of name order at position %d", i)
+			}
+		}
+	}
+
+	var limited int64
+	if err := queryOne(s, []any{&limited},
+		`SELECT limited FROM grants WHERE token_id = ? AND actor_id = ?`, tok.ID, "60001019906"); err != nil {
+		t.Fatalf("reading limited: %v", err)
+	}
+	if limited != 1 {
+		t.Errorf("limited is %d for a grant with a tool list, want 1", limited)
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM grant_tools WHERE token_id = ?`, tok.ID); n != 2 {
+		t.Errorf("grant_tools holds %d rows for a grant with two tools, want 2", n)
+	}
+	if n := rowCount(t, s,
+		`SELECT count(*) FROM grant_tools WHERE token_id = ? AND service = ? AND principal_id = ? AND actor_id = ? AND tool = ? AND write = 1`,
+		tok.ID, "health", "60001019906", "60001019906", "appointments"); n != 1 {
+		t.Errorf("grant_tools holds %d rows for the writing tool with write = 1, want 1", n)
+	}
+	if n := rowCount(t, s,
+		`SELECT count(*) FROM grant_tools WHERE token_id = ? AND service = ? AND principal_id = ? AND actor_id = ? AND tool = ? AND write = 0`,
+		tok.ID, "health", "60001019906", "60001019906", "prescriptions"); n != 1 {
+		t.Errorf("grant_tools holds %d rows for the reading tool with write = 0, want 1", n)
+	}
+}
+
+func TestGrantToolsNilMeansAll(t *testing.T) {
+	s := openTest(t)
+	grants := testGrants()
+	tok, err := s.CreateToken(tokenTestLabel, testTokenHash(61), grants, tokenTestAt, nil)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+
+	got, err := s.GrantsOf(tok.ID)
+	if err != nil {
+		t.Fatalf("GrantsOf: %v", err)
+	}
+	if len(got) != len(grants) {
+		t.Fatalf("GrantsOf returned %d grants, want %d", len(got), len(grants))
+	}
+	for i, g := range got {
+		if g.Tools != nil {
+			t.Errorf("grant %d has a non-nil tool list, want nil (every tool)", i)
+		}
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM grants WHERE token_id = ? AND limited = 1`, tok.ID); n != 0 {
+		t.Errorf("%d grants are marked limited, want 0", n)
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM grant_tools WHERE token_id = ?`, tok.ID); n != 0 {
+		t.Errorf("grant_tools holds %d rows for a grant with no list, want 0", n)
+	}
+}
+
+func TestGrantToolsInvalid(t *testing.T) {
+	cases := []struct {
+		name  string
+		tools []ToolAccess
+	}{
+		{"empty list", []ToolAccess{}},
+		{"empty name", []ToolAccess{{Name: ""}}},
+		{"repeated name", []ToolAccess{{Name: "appointments"}, {Name: "appointments", Write: true}}},
+		{"name over 80 bytes", []ToolAccess{{Name: strings.Repeat("x", 81)}}},
+	}
+	for _, c := range cases {
+		t.Run("create "+c.name, func(t *testing.T) {
+			s := openTest(t)
+			grants := []Grant{{
+				Service: "health", PrincipalID: "60001019906", ActorID: "60001019906",
+				Tools: c.tools,
+			}}
+			_, err := s.CreateToken(tokenTestLabel, testTokenHash(62), grants, tokenTestAt,
+				&AuditRow{At: tokenTestAt, Agent: "admin", Service: "health", Outcome: "ok"})
+			if err == nil {
+				t.Fatalf("CreateToken accepted a grant with %s tools", c.name)
+			}
+			if !s.Healthy() {
+				t.Errorf("Healthy() is false after a rejected tool list: that is the caller's fault")
+			}
+			for _, table := range []string{"tokens", "grants", "grant_tools", "audit"} {
+				if n := rowCount(t, s, `SELECT count(*) FROM `+table); n != 0 {
+					t.Errorf("%s holds %d rows after a rejected token, want 0", table, n)
+				}
+			}
+		})
+
+		t.Run("replace "+c.name, func(t *testing.T) {
+			s := openTest(t)
+			want := []Grant{{
+				Service: "health", PrincipalID: "60001019906", ActorID: "60001019906",
+				Tools: []ToolAccess{{Name: "appointments"}},
+			}}
+			tok, err := s.CreateToken(tokenTestLabel, testTokenHash(63), want, tokenTestAt, nil)
+			if err != nil {
+				t.Fatalf("CreateToken: %v", err)
+			}
+
+			bad := []Grant{{
+				Service: "health", PrincipalID: "60001019906", ActorID: "60001019906",
+				Tools: c.tools,
+			}}
+			err = s.ReplaceGrants(tok.ID, bad, tokenTestAt+120,
+				&AuditRow{At: tokenTestAt + 120, Agent: "admin", Service: "health", Outcome: "ok"})
+			if err == nil {
+				t.Fatalf("ReplaceGrants accepted a grant with %s tools", c.name)
+			}
+			if !s.Healthy() {
+				t.Errorf("Healthy() is false after a rejected tool list: that is the caller's fault")
+			}
+			got, err := s.GrantsOf(tok.ID)
+			if err != nil {
+				t.Fatalf("GrantsOf: %v", err)
+			}
+			if diff := grantDiff(got, want); len(diff) > 0 {
+				t.Errorf("a rejected ReplaceGrants changed the grants in %s", strings.Join(diff, ", "))
+			}
+			if n := rowCount(t, s, `SELECT count(*) FROM grant_tools WHERE token_id = ?`, tok.ID); n != 1 {
+				t.Errorf("grant_tools holds %d rows after a rejected ReplaceGrants, want the original 1", n)
+			}
+			if n := rowCount(t, s, `SELECT count(*) FROM audit`); n != 0 {
+				t.Errorf("audit holds %d rows after a rejected ReplaceGrants, want 0", n)
+			}
+		})
+	}
+
+	t.Run("name of 80 bytes is allowed", func(t *testing.T) {
+		s := openTest(t)
+		name := strings.Repeat("x", 80)
+		grants := []Grant{{
+			Service: "health", PrincipalID: "60001019906", ActorID: "60001019906",
+			Tools: []ToolAccess{{Name: name}},
+		}}
+		tok, err := s.CreateToken(tokenTestLabel, testTokenHash(64), grants, tokenTestAt, nil)
+		if err != nil {
+			t.Fatalf("CreateToken rejected a tool name of 80 bytes: %v", err)
+		}
+		got, err := s.GrantsOf(tok.ID)
+		if err != nil {
+			t.Fatalf("GrantsOf: %v", err)
+		}
+		if diff := grantDiff(got, grants); len(diff) > 0 {
+			t.Errorf("GrantsOf differs in %s", strings.Join(diff, ", "))
+		}
+	})
+}
+
+func TestReplaceGrantsReplacesTools(t *testing.T) {
+	s := openTest(t)
+	first := []Grant{{
+		Service: "health", PrincipalID: "60001019906", ActorID: "60001019906",
+		Tools: []ToolAccess{{Name: "appointments"}, {Name: "prescriptions"}},
+	}}
+	tok, err := s.CreateToken(tokenTestLabel, testTokenHash(65), first, tokenTestAt, nil)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+
+	second := []Grant{{
+		Service: "health", PrincipalID: "60001019906", ActorID: "60001019906", Write: true,
+		Tools: []ToolAccess{{Name: "prescriptions", Write: true}, {Name: "vaccinations"}},
+	}}
+	if err := s.ReplaceGrants(tok.ID, second, tokenTestAt+120, nil); err != nil {
+		t.Fatalf("ReplaceGrants: %v", err)
+	}
+	got, err := s.GrantsOf(tok.ID)
+	if err != nil {
+		t.Fatalf("GrantsOf after ReplaceGrants: %v", err)
+	}
+	want := []Grant{{
+		Service: "health", PrincipalID: "60001019906", ActorID: "60001019906", Write: true,
+		Tools: []ToolAccess{{Name: "prescriptions", Write: true}, {Name: "vaccinations"}},
+	}}
+	if diff := grantDiff(got, want); len(diff) > 0 {
+		t.Errorf("GrantsOf after ReplaceGrants differs in %s", strings.Join(diff, ", "))
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM grant_tools WHERE token_id = ?`, tok.ID); n != 2 {
+		t.Errorf("grant_tools holds %d rows after ReplaceGrants, want 2", n)
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM grant_tools WHERE token_id = ? AND tool = ?`, tok.ID, "appointments"); n != 0 {
+		t.Errorf("grant_tools still holds %d rows for the tool that was replaced away, want 0", n)
+	}
+
+	// A grant that goes back to no list has no tool rows either.
+	unlimited := []Grant{{Service: "health", PrincipalID: "60001019906", ActorID: "60001019906"}}
+	if err := s.ReplaceGrants(tok.ID, unlimited, tokenTestAt+180, nil); err != nil {
+		t.Fatalf("second ReplaceGrants: %v", err)
+	}
+	got, err = s.GrantsOf(tok.ID)
+	if err != nil {
+		t.Fatalf("GrantsOf after the second ReplaceGrants: %v", err)
+	}
+	if diff := grantDiff(got, unlimited); len(diff) > 0 {
+		t.Errorf("GrantsOf after the second ReplaceGrants differs in %s", strings.Join(diff, ", "))
+	}
+	if len(got) == 1 && got[0].Tools != nil {
+		t.Error("GrantsOf returned a non-nil tool list after ReplaceGrants with no list, want nil")
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM grant_tools WHERE token_id = ?`, tok.ID); n != 0 {
+		t.Errorf("grant_tools holds %d rows after ReplaceGrants with no list, want 0", n)
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM grants WHERE token_id = ? AND limited = 1`, tok.ID); n != 0 {
+		t.Errorf("%d grants are marked limited after ReplaceGrants with no list, want 0", n)
+	}
+}
+
+func TestRevokeKeepsNoOrphanTools(t *testing.T) {
+	s := openTest(t)
+	grants := []Grant{
+		{
+			Service: "health", PrincipalID: "60001019906", ActorID: "60001019906",
+			Tools: []ToolAccess{{Name: "appointments"}},
+		},
+		{
+			Service: "health", PrincipalID: "60001019906", ActorID: "51203011234",
+			Tools: []ToolAccess{{Name: "prescriptions"}},
+		},
+	}
+	tok, err := s.CreateToken(tokenTestLabel, testTokenHash(66), grants, tokenTestAt, nil)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM grant_tools WHERE token_id = ?`, tok.ID); n != 2 {
+		t.Fatalf("grant_tools holds %d rows after CreateToken, want 2", n)
+	}
+
+	// Deleting one grant takes its tool rows with it and leaves the other's.
+	if err := execRaw(s, `DELETE FROM grants WHERE token_id = ? AND actor_id = ?`, tok.ID, "51203011234"); err != nil {
+		t.Fatalf("deleting one grant: %v", err)
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM grant_tools WHERE token_id = ?`, tok.ID); n != 1 {
+		t.Errorf("grant_tools holds %d rows after one grant was deleted, want 1", n)
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM grant_tools WHERE token_id = ? AND tool = ?`, tok.ID, "prescriptions"); n != 0 {
+		t.Errorf("grant_tools still holds %d rows for the deleted grant's tool, want 0", n)
+	}
+
+	// Deleting the token deletes the remaining grant and its tool rows.
+	if err := s.RevokeToken(tok.ID, tokenTestAt+60, nil); err != nil {
+		t.Fatalf("RevokeToken: %v", err)
+	}
+	if err := execRaw(s, `DELETE FROM tokens WHERE id = ?`, tok.ID); err != nil {
+		t.Fatalf("deleting the token row: %v", err)
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM grants WHERE token_id = ?`, tok.ID); n != 0 {
+		t.Errorf("grants holds %d rows after the token was deleted, want 0", n)
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM grant_tools WHERE token_id = ?`, tok.ID); n != 0 {
+		t.Errorf("grant_tools holds %d rows after the token was deleted, want 0", n)
+	}
+}
+
 func TestGrantWriteRoundTrip(t *testing.T) {
 	s := openTest(t)
 	grants := []Grant{
@@ -450,6 +741,96 @@ func TestGrantWriteRoundTrip(t *testing.T) {
 	if writes != 1 {
 		t.Errorf("GrantsOf returned %d grants with Write true, want 1", writes)
 	}
+}
+
+func TestGrantToolsWriteDerivedFromEntries(t *testing.T) {
+	// checkedWrite reports the Grant.Write that GrantsOf and the grants row hold.
+	checkStoredWrite := func(t *testing.T, s *Store, tokenID int64, want bool) {
+		t.Helper()
+		got, err := s.GrantsOf(tokenID)
+		if err != nil {
+			t.Fatalf("GrantsOf: %v", err)
+		}
+		if len(got) != 1 {
+			t.Fatalf("GrantsOf returned %d grants, want 1", len(got))
+		}
+		if got[0].Write != want {
+			t.Errorf("GrantsOf returned a limited grant with Write %v, want %v", got[0].Write, want)
+		}
+		var raw int64
+		if err := queryOne(s, []any{&raw}, `SELECT write FROM grants WHERE token_id = ?`, tokenID); err != nil {
+			t.Fatalf("reading grants.write: %v", err)
+		}
+		if (raw != 0) != want {
+			t.Errorf("the grants row holds write = %d, want %v as 0/1", raw, want)
+		}
+	}
+
+	t.Run("create all-read entries with Grant.Write true", func(t *testing.T) {
+		s := openTest(t)
+		grants := []Grant{{
+			Service: "health", PrincipalID: "60001019906", ActorID: "60001019906", Write: true,
+			Tools: []ToolAccess{{Name: "appointments"}, {Name: "prescriptions"}},
+		}}
+		tok, err := s.CreateToken(tokenTestLabel, testTokenHash(70), grants, tokenTestAt, nil)
+		if err != nil {
+			t.Fatalf("CreateToken: %v", err)
+		}
+		checkStoredWrite(t, s, tok.ID, false)
+	})
+
+	t.Run("create one-writing entry with Grant.Write false", func(t *testing.T) {
+		s := openTest(t)
+		grants := []Grant{{
+			Service: "health", PrincipalID: "60001019906", ActorID: "60001019906", Write: false,
+			Tools: []ToolAccess{{Name: "appointments", Write: true}, {Name: "prescriptions"}},
+		}}
+		tok, err := s.CreateToken(tokenTestLabel, testTokenHash(71), grants, tokenTestAt, nil)
+		if err != nil {
+			t.Fatalf("CreateToken: %v", err)
+		}
+		checkStoredWrite(t, s, tok.ID, true)
+	})
+
+	t.Run("replace all-read entries with Grant.Write true", func(t *testing.T) {
+		s := openTest(t)
+		initial := []Grant{{
+			Service: "health", PrincipalID: "60001019906", ActorID: "60001019906", Write: true,
+			Tools: []ToolAccess{{Name: "appointments", Write: true}},
+		}}
+		tok, err := s.CreateToken(tokenTestLabel, testTokenHash(72), initial, tokenTestAt, nil)
+		if err != nil {
+			t.Fatalf("CreateToken: %v", err)
+		}
+		replacement := []Grant{{
+			Service: "health", PrincipalID: "60001019906", ActorID: "60001019906", Write: true,
+			Tools: []ToolAccess{{Name: "appointments"}, {Name: "prescriptions"}},
+		}}
+		if err := s.ReplaceGrants(tok.ID, replacement, tokenTestAt+120, nil); err != nil {
+			t.Fatalf("ReplaceGrants: %v", err)
+		}
+		checkStoredWrite(t, s, tok.ID, false)
+	})
+
+	t.Run("replace one-writing entry with Grant.Write false", func(t *testing.T) {
+		s := openTest(t)
+		initial := []Grant{{
+			Service: "health", PrincipalID: "60001019906", ActorID: "60001019906", Write: false,
+			Tools: []ToolAccess{{Name: "appointments"}},
+		}}
+		tok, err := s.CreateToken(tokenTestLabel, testTokenHash(73), initial, tokenTestAt, nil)
+		if err != nil {
+			t.Fatalf("CreateToken: %v", err)
+		}
+		replacement := []Grant{{
+			Service: "health", PrincipalID: "60001019906", ActorID: "60001019906", Write: false,
+			Tools: []ToolAccess{{Name: "appointments", Write: true}, {Name: "prescriptions"}},
+		}}
+		if err := s.ReplaceGrants(tok.ID, replacement, tokenTestAt+120, nil); err != nil {
+			t.Fatalf("ReplaceGrants: %v", err)
+		}
+		checkStoredWrite(t, s, tok.ID, true)
+	})
 }
 
 func TestReplaceGrants(t *testing.T) {
@@ -663,8 +1044,45 @@ func grantDiff(got, want []Grant) []string {
 		add("PrincipalID", got[i].PrincipalID != want[i].PrincipalID)
 		add("ActorID", got[i].ActorID != want[i].ActorID)
 		add("Write", got[i].Write != want[i].Write)
+		for _, field := range toolsDiff(got[i].Tools, want[i].Tools) {
+			diff = append(diff, fmt.Sprintf("[%d].Tools%s", i, field))
+		}
 	}
 	return diff
+}
+
+// toolsDiff names the differences between two tool lists, treating nil (every
+// tool) as different from an empty non-nil list. It never prints tool names.
+func toolsDiff(got, want []ToolAccess) []string {
+	if (got == nil) != (want == nil) {
+		return []string{" (nil or not)"}
+	}
+	gotSorted := sortedTools(got)
+	wantSorted := sortedTools(want)
+	if len(gotSorted) != len(wantSorted) {
+		return []string{fmt.Sprintf(" (length %d, want %d)", len(gotSorted), len(wantSorted))}
+	}
+	var diff []string
+	for i := range wantSorted {
+		if gotSorted[i].Name != wantSorted[i].Name {
+			diff = append(diff, fmt.Sprintf(" (%d.Name)", i))
+		}
+		if gotSorted[i].Write != wantSorted[i].Write {
+			diff = append(diff, fmt.Sprintf(" (%d.Write)", i))
+		}
+	}
+	return diff
+}
+
+// sortedTools returns a copy of tools ordered by name, the order GrantsOf uses.
+// A nil list stays nil.
+func sortedTools(tools []ToolAccess) []ToolAccess {
+	if tools == nil {
+		return nil
+	}
+	sorted := append([]ToolAccess(nil), tools...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
+	return sorted
 }
 
 // sortedGrants returns a sorted copy of grants, in the order GrantsOf uses.

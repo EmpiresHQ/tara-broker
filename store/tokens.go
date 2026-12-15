@@ -16,13 +16,22 @@ type Token struct {
 	RevokedAt int64 // 0 while valid
 }
 
+// ToolAccess is one tool of a grant's tool list, with the write permission of
+// that tool.
+type ToolAccess struct {
+	Name  string
+	Write bool
+}
+
 // Grant is one (service, principal, actor) triple a token may use, with the
-// write permission of that triple.
+// write permission of that triple and, optionally, the tools it is limited to.
+// For a limited grant Write is stored as whether any tool in Tools writes.
 type Grant struct {
 	Service     string
 	PrincipalID string
 	ActorID     string
 	Write       bool
+	Tools       []ToolAccess // nil: every tool
 }
 
 // ReplaceGrants replaces every grant of a token with grants and writes the
@@ -124,9 +133,13 @@ func insertToken(tx *sql.Tx, label string, hash []byte, at int64) (int64, error)
 	return res.LastInsertId()
 }
 
-// insertGrants writes the grants of one token. A repeated triple would collide
-// on the primary key and read as a storage failure, so it is rejected as the
-// caller's fault before anything is written.
+// maxToolNameLen is the longest tool name a grant may be limited to.
+const maxToolNameLen = 80
+
+// insertGrants writes the grants of one token and their tool lists. A repeated
+// triple would collide on the primary key and read as a storage failure, so it
+// and a malformed tool list are rejected as the caller's fault before anything
+// is written.
 func insertGrants(tx *sql.Tx, tokenID int64, grants []Grant) error {
 	type triple struct{ service, principalID, actorID string }
 	seen := make(map[triple]bool, len(grants))
@@ -136,17 +149,75 @@ func insertGrants(tx *sql.Tx, tokenID int64, grants []Grant) error {
 			return userError(errors.New("the grant list contains the same service, principal and actor twice"))
 		}
 		seen[key] = true
+		if err := validateGrantTools(g.Tools); err != nil {
+			return err
+		}
 	}
 	for _, g := range grants {
 		write := 0
-		if g.Write {
+		if grantWrites(g) {
 			write = 1
 		}
+		limited := 0
+		if g.Tools != nil {
+			limited = 1
+		}
 		if _, err := tx.Exec(
-			`INSERT INTO grants(token_id, service, principal_id, actor_id, write) VALUES(?, ?, ?, ?, ?)`,
-			tokenID, g.Service, g.PrincipalID, g.ActorID, write); err != nil {
+			`INSERT INTO grants(token_id, service, principal_id, actor_id, write, limited) VALUES(?, ?, ?, ?, ?, ?)`,
+			tokenID, g.Service, g.PrincipalID, g.ActorID, write, limited); err != nil {
 			return err
 		}
+		for _, tool := range g.Tools {
+			toolWrite := 0
+			if tool.Write {
+				toolWrite = 1
+			}
+			if _, err := tx.Exec(
+				`INSERT INTO grant_tools(token_id, service, principal_id, actor_id, tool, write) VALUES(?, ?, ?, ?, ?, ?)`,
+				tokenID, g.Service, g.PrincipalID, g.ActorID, tool.Name, toolWrite); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// grantWrites reports the write flag stored on a grant: the caller's Write for
+// a grant without a tool list, and for a limited grant whether any of its tools
+// may write.
+func grantWrites(g Grant) bool {
+	if g.Tools == nil {
+		return g.Write
+	}
+	for _, tool := range g.Tools {
+		if tool.Write {
+			return true
+		}
+	}
+	return false
+}
+
+// validateGrantTools rejects a tool list the store cannot keep: a non-nil
+// empty list, an empty or repeated name, or a name over maxToolNameLen bytes.
+func validateGrantTools(tools []ToolAccess) error {
+	if tools == nil {
+		return nil
+	}
+	if len(tools) == 0 {
+		return userError(errors.New("a grant's tool list is empty; leave it nil for every tool"))
+	}
+	seen := make(map[string]bool, len(tools))
+	for _, tool := range tools {
+		if tool.Name == "" {
+			return userError(errors.New("a grant's tool list contains an empty tool name"))
+		}
+		if len(tool.Name) > maxToolNameLen {
+			return userError(fmt.Errorf("a tool name is longer than %d bytes", maxToolNameLen))
+		}
+		if seen[tool.Name] {
+			return userError(errors.New("a grant's tool list contains the same tool twice"))
+		}
+		seen[tool.Name] = true
 	}
 	return nil
 }
@@ -179,35 +250,95 @@ func (s *Store) ListTokens() ([]Token, error) {
 }
 
 // GrantsOf returns the grants of one token, ordered by service, principal and
-// actor. A token id with no grants has an empty list.
+// actor, each with its tool list sorted by name (nil when the grant is not
+// limited). A token id with no grants has an empty list.
 func (s *Store) GrantsOf(tokenID int64) ([]Grant, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	var grants []Grant
 	err := s.readLocked(func(tx *sql.Tx) error {
-		rows, err := tx.Query(
-			`SELECT service, principal_id, actor_id, write FROM grants WHERE token_id = ?
-			 ORDER BY service, principal_id, actor_id`, tokenID)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var g Grant
-			var write int64
-			if err := rows.Scan(&g.Service, &g.PrincipalID, &g.ActorID, &write); err != nil {
-				return err
-			}
-			g.Write = write != 0
-			grants = append(grants, g)
-		}
-		return rows.Err()
+		var err error
+		grants, err = scanGrants(tx, tokenID)
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
 	return grants, nil
+}
+
+// scanGrants reads the grants of one token and, for the limited ones, their
+// tool rows.
+func scanGrants(tx *sql.Tx, tokenID int64) ([]Grant, error) {
+	grants, limited, err := scanGrantRows(tx, tokenID)
+	if err != nil {
+		return nil, err
+	}
+	for _, i := range limited {
+		tools, err := scanGrantTools(tx, tokenID, grants[i])
+		if err != nil {
+			return nil, err
+		}
+		grants[i].Tools = tools
+	}
+	return grants, nil
+}
+
+// scanGrantRows reads the grants of one token without their tool lists and
+// returns the indexes of the limited ones.
+func scanGrantRows(tx *sql.Tx, tokenID int64) ([]Grant, []int, error) {
+	rows, err := tx.Query(
+		`SELECT service, principal_id, actor_id, write, limited FROM grants WHERE token_id = ?
+		 ORDER BY service, principal_id, actor_id`, tokenID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	var grants []Grant
+	var limited []int
+	for rows.Next() {
+		var g Grant
+		var write, isLimited int64
+		if err := rows.Scan(&g.Service, &g.PrincipalID, &g.ActorID, &write, &isLimited); err != nil {
+			return nil, nil, err
+		}
+		g.Write = write != 0
+		if isLimited != 0 {
+			limited = append(limited, len(grants))
+		}
+		grants = append(grants, g)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	return grants, limited, nil
+}
+
+// scanGrantTools reads the tool list of one limited grant, sorted by name.
+func scanGrantTools(tx *sql.Tx, tokenID int64, g Grant) ([]ToolAccess, error) {
+	rows, err := tx.Query(
+		`SELECT tool, write FROM grant_tools
+		 WHERE token_id = ? AND service = ? AND principal_id = ? AND actor_id = ?
+		 ORDER BY tool`, tokenID, g.Service, g.PrincipalID, g.ActorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	tools := make([]ToolAccess, 0)
+	for rows.Next() {
+		var tool ToolAccess
+		var write int64
+		if err := rows.Scan(&tool.Name, &write); err != nil {
+			return nil, err
+		}
+		tool.Write = write != 0
+		tools = append(tools, tool)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return tools, nil
 }
 
 // RevokeToken sets revoked_at on a valid token, with its audit row in the same

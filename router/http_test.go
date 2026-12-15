@@ -433,8 +433,15 @@ func TestWithBearerContext(t *testing.T) {
 		t.Errorf("agent has %d grants, want %d", len(got.grants), len(want))
 	} else {
 		for i := range want {
-			if got.grants[i] != want[i] {
-				t.Errorf("grant %d = %v, want %v", i, got.grants[i], want[i])
+			g, w := got.grants[i], want[i]
+			same := g.Service == w.Service && g.PrincipalID == w.PrincipalID &&
+				g.ActorID == w.ActorID && g.Write == w.Write &&
+				(g.Tools == nil) == (w.Tools == nil) && len(g.Tools) == len(w.Tools)
+			for j := 0; same && j < len(w.Tools); j++ {
+				same = g.Tools[j] == w.Tools[j]
+			}
+			if !same {
+				t.Errorf("grant %d differs from the expected grant", i)
 			}
 		}
 	}

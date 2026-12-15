@@ -341,9 +341,11 @@ func TestCreatedTokenIsFindable(t *testing.T) {
 		t.Fatalf("the token has %d grants, want 1", len(grants))
 	}
 	want := store.Grant{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal}
-	if grants[0] != want {
-		t.Errorf("the token's grant is not the one that was checked: service %q, principal %q, actor %q",
-			grants[0].Service, grants[0].PrincipalID, grants[0].ActorID)
+	g := grants[0]
+	if g.Service != want.Service || g.PrincipalID != want.PrincipalID ||
+		g.ActorID != want.ActorID || g.Write != want.Write ||
+		(g.Tools == nil) != (want.Tools == nil) || len(g.Tools) != len(want.Tools) {
+		t.Error("the token's grant is not the one that was checked")
 	}
 }
 
@@ -923,10 +925,15 @@ func wantGrants(t *testing.T, s *store.Store, id int64, want []store.Grant) {
 		t.Fatalf("the token has %d grants, want %d", len(got), len(want))
 	}
 	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("grant %d is service %q principal %q actor %q with write %v, want service %q principal %q actor %q with write %v",
-				i, got[i].Service, got[i].PrincipalID, got[i].ActorID, got[i].Write,
-				want[i].Service, want[i].PrincipalID, want[i].ActorID, want[i].Write)
+		g, w := got[i], want[i]
+		same := g.Service == w.Service && g.PrincipalID == w.PrincipalID &&
+			g.ActorID == w.ActorID && g.Write == w.Write &&
+			(g.Tools == nil) == (w.Tools == nil) && len(g.Tools) == len(w.Tools)
+		for j := 0; same && j < len(w.Tools); j++ {
+			same = g.Tools[j] == w.Tools[j]
+		}
+		if !same {
+			t.Errorf("grant %d differs in service, principal, actor, write or tools from the wanted grant", i)
 		}
 	}
 }

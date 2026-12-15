@@ -474,7 +474,7 @@ func (d *Dashboard) tokenGrants(values []string) ([]store.Grant, []string) {
 func (d *Dashboard) parseGrants(values []string) ([]store.Grant, []string) {
 	var grants []store.Grant
 	var problems []string
-	seen := make(map[store.Grant]bool, len(values))
+	seen := make(map[grantTriple]bool, len(values))
 
 	for _, value := range values {
 		parts := strings.Split(value, grantSeparator)
@@ -526,12 +526,12 @@ func (d *Dashboard) parseGrants(values []string) ([]store.Grant, []string) {
 			continue
 		}
 
-		grant := store.Grant{Service: service, PrincipalID: principalID, ActorID: actorID}
-		if seen[grant] {
+		triple := grantTriple{service, principalID, actorID}
+		if seen[triple] {
 			continue
 		}
-		seen[grant] = true
-		grants = append(grants, grant)
+		seen[triple] = true
+		grants = append(grants, store.Grant{Service: service, PrincipalID: principalID, ActorID: actorID})
 	}
 	return grants, problems
 }

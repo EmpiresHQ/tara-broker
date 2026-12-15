@@ -84,3 +84,15 @@ CREATE INDEX audit_at ON audit(at);
 const schemaV2 = `
 ALTER TABLE grants ADD COLUMN write INTEGER NOT NULL DEFAULT 0 CHECK (write IN (0, 1));
 `
+
+// schemaV3 adds a grant's tool list, as the whole step from version 2 to
+// version 3. A grant with limited = 1 is restricted to its rows in grant_tools.
+const schemaV3 = `
+CREATE TABLE grant_tools (
+	token_id INTEGER NOT NULL, service TEXT NOT NULL, principal_id TEXT NOT NULL, actor_id TEXT NOT NULL,
+	tool TEXT NOT NULL, write INTEGER NOT NULL DEFAULT 0 CHECK (write IN (0, 1)),
+	PRIMARY KEY (token_id, service, principal_id, actor_id, tool),
+	FOREIGN KEY (token_id, service, principal_id, actor_id) REFERENCES grants(token_id, service, principal_id, actor_id) ON DELETE CASCADE
+);
+ALTER TABLE grants ADD COLUMN limited INTEGER NOT NULL DEFAULT 0 CHECK (limited IN (0, 1));
+`
