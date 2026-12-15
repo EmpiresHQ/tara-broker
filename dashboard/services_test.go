@@ -741,3 +741,98 @@ func TestFlashPrunedWithItsSession(t *testing.T) {
 		t.Errorf("the dashboard keeps %d unread codes, want 1: the codes of the sessions that are gone must be dropped", n)
 	}
 }
+
+// TestServicesShowsNextStep: once a service is connected and no live agent
+// token exists, the services page shows the one command the owner runs next,
+// above the service list. The box runs nothing and writes nothing.
+func TestServicesShowsNextStep(t *testing.T) {
+	fx := newServicesFixture(t, healthService(tara.StateConnected))
+
+	auditBefore, err := fx.store.AuditList(0, 200)
+	if err != nil {
+		t.Fatalf("AuditList: %v", err)
+	}
+	page := fx.getServicesPage(t)
+
+	for _, want := range []string{
+		"Next: connect an agent",
+		"Run this in a terminal on this computer:",
+		"<code>tara-brokerd agents install</code>",
+		`id="copy-token"`,
+		`/static/copy.js`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the services page with a connected service and no token does not contain %q", want)
+		}
+	}
+	box := strings.Index(page, "Next: connect an agent")
+	list := strings.Index(page, `class="service"`)
+	if box < 0 || list < 0 || box > list {
+		t.Errorf("the next-step box is not above the service list (box at %d, list at %d)", box, list)
+	}
+	auditAfter, err := fx.store.AuditList(0, 200)
+	if err != nil {
+		t.Fatalf("AuditList: %v", err)
+	}
+	if len(auditAfter) != len(auditBefore) {
+		t.Errorf("reading the services page wrote %d audit rows, want 0", len(auditAfter)-len(auditBefore))
+	}
+
+	// A revoked token is not a token an agent can use: the box stays.
+	tok, _ := seedToken(t, fx.store, "old")
+	if err := fx.store.RevokeToken(tok.ID, testStart.Unix(), nil); err != nil {
+		t.Fatalf("RevokeToken: %v", err)
+	}
+	page = fx.getServicesPage(t)
+	if !strings.Contains(page, "Next: connect an agent") {
+		t.Error("the services page with only a revoked token does not show the next step")
+	}
+}
+
+// TestServicesHidesNextStepWithToken: a live token already connects an agent,
+// so the services page offers no next step.
+func TestServicesHidesNextStepWithToken(t *testing.T) {
+	fx := newServicesFixture(t, healthService(tara.StateConnected))
+	if page := fx.getServicesPage(t); !strings.Contains(page, "Next: connect an agent") {
+		t.Fatal("the services page with a connected service and no token does not show the next step")
+	}
+	seedToken(t, fx.store, "laptop")
+
+	page := fx.getServicesPage(t)
+	for _, notWant := range []string{
+		"Next: connect an agent",
+		"Run this in a terminal on this computer:",
+		"tara-brokerd agents install",
+	} {
+		if strings.Contains(page, notWant) {
+			t.Errorf("the services page with a live token contains %q", notWant)
+		}
+	}
+	if !strings.Contains(page, "Terviseportaal") {
+		t.Error("the services page does not show the connected service")
+	}
+}
+
+// TestServicesHidesNextStepNotConnected: nothing is connected yet, so the next
+// step is to connect a service, not to connect an agent.
+func TestServicesHidesNextStepNotConnected(t *testing.T) {
+	fx := newServicesFixture(t, healthService(tara.StateConnected))
+	if page := fx.getServicesPage(t); !strings.Contains(page, "Next: connect an agent") {
+		t.Fatal("the services page with a connected service and no token does not show the next step")
+	}
+	fx.setHealthStatus(tara.StateNotConnected, nil)
+
+	page := fx.getServicesPage(t)
+	for _, notWant := range []string{
+		"Next: connect an agent",
+		"Run this in a terminal on this computer:",
+		"tara-brokerd agents install",
+	} {
+		if strings.Contains(page, notWant) {
+			t.Errorf("the services page with no connected service contains %q", notWant)
+		}
+	}
+	if !strings.Contains(page, "Terviseportaal") {
+		t.Error("the services page does not show the service")
+	}
+}
