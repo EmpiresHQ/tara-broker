@@ -1470,3 +1470,131 @@ func TestTokenLabel(t *testing.T) {
 		t.Error("twenty labels of the same second are all equal")
 	}
 }
+
+// writeSavedDashboardFile writes addresses.json into dir naming dashboardAddr
+// as the dashboard, and returns the path of the file.
+func writeSavedDashboardFile(t *testing.T, dir, dashboardAddr string) string {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("creating the state directory: %v", err)
+	}
+	path := filepath.Join(dir, "addresses.json")
+	content := `{"mcp_addr":"127.0.0.1:8787","dashboard_addr":"` + dashboardAddr + `"}` + "\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("writing addresses.json: %v", err)
+	}
+	return path
+}
+
+// hostOfURL is the host:port part of an http URL.
+func hostOfURL(t *testing.T, url string) string {
+	t.Helper()
+	host, ok := strings.CutPrefix(url, "http://")
+	if !ok || host == "" {
+		t.Fatalf("the fake dashboard URL %q has no http host", url)
+	}
+	return host
+}
+
+func TestInstallReadsSavedDashboard(t *testing.T) {
+	t.Run("state-dir flag", func(t *testing.T) {
+		fd := newFakeDashboard(t)
+		runner := &agentRunner{}
+		env := newFakeEnv(t, runner, "claude")
+		t.Setenv("TARA_BROKERD_DASHBOARD_ADDR", "")
+		stateDir := filepath.Join(t.TempDir(), "state")
+		writeSavedDashboardFile(t, stateDir, hostOfURL(t, fd.url()))
+
+		res := runInstall(t, env, []string{"--agent", "claude", "--everyone", "--state-dir", stateDir}, "", testPassword)
+		if res.code != 0 {
+			t.Fatalf("exit code = %d, want 0; stderr=%q", res.code, safe(res.stderr))
+		}
+		if got := countRequests(fd, http.MethodPost, "/api/login"); got != 1 {
+			t.Errorf("login requests at the saved dashboard address = %d, want 1", got)
+		}
+		if len(fd.tokenCreations()) != 1 {
+			t.Errorf("token creations = %d, want 1", len(fd.tokenCreations()))
+		}
+	})
+
+	t.Run("default state dir", func(t *testing.T) {
+		fd := newFakeDashboard(t)
+		runner := &agentRunner{}
+		env := newFakeEnv(t, runner, "claude")
+		base := t.TempDir()
+		t.Setenv("XDG_STATE_HOME", base)
+		t.Setenv("TARA_BROKERD_DASHBOARD_ADDR", "")
+		t.Setenv("TARA_BROKERD_STATE_DIR", "")
+		writeSavedDashboardFile(t, filepath.Join(base, "tara-brokerd"), hostOfURL(t, fd.url()))
+
+		res := runInstall(t, env, []string{"--agent", "claude", "--everyone"}, "", testPassword)
+		if res.code != 0 {
+			t.Fatalf("exit code = %d, want 0; stderr=%q", res.code, safe(res.stderr))
+		}
+		if got := countRequests(fd, http.MethodPost, "/api/login"); got != 1 {
+			t.Errorf("login requests at the saved dashboard address = %d, want 1", got)
+		}
+		if len(fd.tokenCreations()) != 1 {
+			t.Errorf("token creations = %d, want 1", len(fd.tokenCreations()))
+		}
+	})
+
+	t.Run("damaged file", func(t *testing.T) {
+		runner := &agentRunner{}
+		env := newFakeEnv(t, runner, "claude")
+		t.Setenv("TARA_BROKERD_DASHBOARD_ADDR", "")
+		stateDir := filepath.Join(t.TempDir(), "state")
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatalf("creating the state directory: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(stateDir, "addresses.json"), []byte("{"), 0o600); err != nil {
+			t.Fatalf("writing addresses.json: %v", err)
+		}
+
+		res := runInstall(t, env, []string{"--agent", "claude", "--everyone", "--state-dir", stateDir}, "", testPassword)
+		if res.code != 1 {
+			t.Fatalf("exit code = %d, want 1", res.code)
+		}
+		want := "tara-brokerd: addresses.json in " + stateDir + " is damaged; remove it or start with -mcp-addr and -dashboard-addr\n"
+		if res.stderr != want {
+			t.Errorf("stderr = %q, want %q", safe(res.stderr), want)
+		}
+		if len(runner.snapshot()) != 0 {
+			t.Errorf("runner calls = %d, want 0 for a damaged addresses file", len(runner.snapshot()))
+		}
+	})
+}
+
+func TestInstallDashboardFlagWins(t *testing.T) {
+	chosen := newFakeDashboard(t)
+	other := newFakeDashboard(t)
+	runner := &agentRunner{}
+	env := newFakeEnv(t, runner, "claude")
+	stateDir := filepath.Join(t.TempDir(), "state")
+	savedPath := writeSavedDashboardFile(t, stateDir, hostOfURL(t, other.url()))
+	before, err := os.ReadFile(savedPath)
+	if err != nil {
+		t.Fatalf("reading the saved addresses file: %v", err)
+	}
+
+	res := runInstall(t, env, []string{"--dashboard", chosen.url(), "--agent", "claude", "--everyone", "--state-dir", stateDir}, "", testPassword)
+	if res.code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", res.code, safe(res.stderr))
+	}
+	if got := countRequests(chosen, http.MethodPost, "/api/login"); got != 1 {
+		t.Errorf("login requests to the -dashboard address = %d, want 1", got)
+	}
+	if got := len(other.requestSnapshot()); got != 0 {
+		t.Errorf("requests to the saved dashboard = %d, want 0 when -dashboard is given", got)
+	}
+	if len(chosen.tokenCreations()) != 1 {
+		t.Errorf("token creations = %d, want 1", len(chosen.tokenCreations()))
+	}
+	after, err := os.ReadFile(savedPath)
+	if err != nil {
+		t.Fatalf("reading the saved addresses file after install: %v", err)
+	}
+	if string(after) != string(before) {
+		t.Errorf("agents install changed addresses.json = %q, want it unchanged %q", string(after), string(before))
+	}
+}

@@ -22,6 +22,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/EmpiresHQ/tara-broker/agents"
+	"github.com/EmpiresHQ/tara-broker/daemon"
 	"github.com/EmpiresHQ/tara-broker/tara"
 )
 
@@ -404,7 +405,8 @@ func groupPeople(connected []grantService) []personChoice {
 func agentsInstall(args []string, stdin io.Reader, stdout, stderr io.Writer, env agents.Env, readPassword func(io.Reader, *bufio.Reader, io.Writer) (string, bool, error)) int {
 	fs := flag.NewFlagSet("tara-brokerd agents install", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	dashboardFlag := fs.String("dashboard", "", "address of the running daemon's dashboard (default http://127.0.0.1:8788)")
+	dashboardFlag := fs.String("dashboard", "", "address of the running daemon's dashboard (default: the saved address, else http://127.0.0.1:8788)")
+	stateDir := fs.String("state-dir", "", "state directory of the daemon (default: the user's state directory)")
 	dryRun := fs.Bool("dry-run", false, "show what would be done without creating tokens or changing files")
 	everyone := fs.Bool("everyone", false, "grant every person without asking")
 	var agentFlags stringList
@@ -422,7 +424,23 @@ func agentsInstall(args []string, stdin io.Reader, stdout, stderr io.Writer, env
 		if v := strings.TrimSpace(os.Getenv("TARA_BROKERD_DASHBOARD_ADDR")); v != "" {
 			addr = "http://" + v
 		} else {
-			addr = defaultDashboardAddr
+			dir := flagOrEnv(*stateDir, "TARA_BROKERD_STATE_DIR")
+			if dir == "" {
+				defaultDir, err := daemon.DefaultStateDir()
+				if err != nil {
+					return fail(stderr, err)
+				}
+				dir = defaultDir
+			}
+			saved, err := daemon.ReadAddresses(dir)
+			if err != nil {
+				return fail(stderr, err)
+			}
+			if saved.DashboardAddr != "" {
+				addr = "http://" + saved.DashboardAddr
+			} else {
+				addr = defaultDashboardAddr
+			}
 		}
 	}
 	client, err := newDashboardClient(addr)
