@@ -1,8 +1,11 @@
 package dashboard
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -12,11 +15,13 @@ import (
 	"github.com/EmpiresHQ/tara-broker/tara"
 )
 
-// The tokens page: the agent tokens the store holds, the form that creates one
-// and the POST that revokes one. A token string is written to exactly one
-// response and to nothing else: not to the audit, not to a log, not to a URL.
-// The router is the only reader of the tokens table that ever sees a hash; this
-// page sees the label, the grants and the times.
+// The tokens page: the agent tokens the store holds, the form that creates one,
+// the form that edits the grants of one and the POST that revokes one. A token
+// string is written to exactly one response and to nothing else: not to the
+// audit, not to a log, not to a URL, and never to the edit page, which changes
+// only the grants of the token it already has. The router is the only reader of
+// the tokens table that ever sees a hash; this page sees the label, the grants
+// and the times.
 
 const (
 	// tokenLabelMax is the longest label the creation form accepts.
@@ -49,6 +54,15 @@ const (
 	stalePrincipalText = "The service was connected as someone else meanwhile. Reload the page."
 	// tokenNotCreatedText is shown when the store refused the token.
 	tokenNotCreatedText = "The token was not created."
+	// writeWithoutGrantText is shown when a "write" checkbox is sent without
+	// the "grant" checkbox of the same identity: write is a property of a
+	// grant, never of a token on its own.
+	writeWithoutGrantText = "Write access needs the identity to be chosen too."
+	// staleFormText is shown when an edit form is submitted from an older page
+	// than the identities the broker offers now: background discovery changed
+	// the set of choices meanwhile, so the submission is refused rather than
+	// applied to a set of grants the owner did not see.
+	staleFormText = "The identities offered here changed meanwhile. Reload the page and choose again."
 )
 
 // tokensPage is what tokens.html renders.
@@ -70,23 +84,32 @@ type tokenView struct {
 	Label     string
 	CreatedAt string
 	// RevokedAt is empty while the token is valid; a valid token is the one
-	// with a Revoke button.
+	// with a Revoke form and an Edit link.
 	RevokedAt string
 	Grants    []grantView
 }
 
 // grantView is one grant as the page shows it: "service: actor name
-// (relation)". The actor is named when the broker knows it and shown by its id
-// when it does not, which happens for a grant of a principal the session no
-// longer resolves to.
+// (relation), read" or "..., read and write". The actor is named when the
+// broker knows it and shown by its id when it does not, which happens for a
+// grant of a principal the session no longer resolves to.
 type grantView struct {
 	Service  string
 	Actor    string
 	Relation string
+	Write    bool
 }
 
-// grantServiceView is one block of the creation form: the identities one
-// service offers a token.
+// Access is how the page ends the grant: "read" or "read and write".
+func (v grantView) Access() string {
+	if v.Write {
+		return "read and write"
+	}
+	return "read"
+}
+
+// grantServiceView is one block of the grant form (creation and edit): the
+// identities one service offers a token.
 type grantServiceView struct {
 	Name   string
 	Title  string
@@ -103,10 +126,34 @@ type grantServiceView struct {
 	ActorsError tara.Code
 }
 
-// grantActorView is one checkbox of the creation form.
+// grantActorView is one checkbox of the creation form or the edit form.
 type grantActorView struct {
 	Value string // service|principal|actor
 	Label string // "Mari Tamm (SELF)"
+	// Checked and Write are the state of the boxes on the edit form: whether
+	// the token already holds the grant and whether it may write. The creation
+	// form leaves both false.
+	Checked bool
+	Write   bool
+}
+
+// tokenEditPage is what token_edit.html renders: one token's label, the form
+// of the identities it may be granted, and the grants the form cannot show.
+type tokenEditPage struct {
+	ID       int64
+	Label    string
+	Services []grantServiceView
+	// Kept are the token's grants the form cannot show: a service without a
+	// connected principal, or a grant of another principal than the connected
+	// one. An edit leaves them unchanged.
+	Kept []grantView
+	// Shown is the digest of the identity checkboxes the form offered, carried
+	// by the form in its "shown" field: a submission whose current set of
+	// offered identities differs was rendered from an older page and is
+	// refused.
+	Shown string
+	// Errors are the sentences of a refused submission.
+	Errors []string
 }
 
 // createdTokenPage is what token_created.html renders: the token string, once.
@@ -136,8 +183,12 @@ func (d *Dashboard) getTokens(w http.ResponseWriter, r *http.Request) {
 // and no audit row, so the audit cannot announce a token that does not exist.
 func (d *Dashboard) postTokens(w http.ResponseWriter, r *http.Request) {
 	label := r.PostFormValue("label")
+	grantValues := r.PostForm["grant"]
+	writeValues := r.PostForm["write"]
 
-	grants, problems := d.tokenGrants(r.PostForm["grant"])
+	grants, problems := d.tokenGrants(grantValues)
+	problems = append(problems, writeWithoutGrant(writeValues, grantValues)...)
+	grants = applyWrite(grants, writeValues)
 	if !validTokenLabel(label) {
 		problems = append([]string{labelText}, problems...)
 	}
@@ -279,7 +330,7 @@ type actorName struct{ Name, Relation string }
 // the current list can give the same actor id another name and another relation.
 // names caches that read for the rest of the page.
 func (d *Dashboard) grantView(g store.Grant, names map[grantKey]map[string]actorName) grantView {
-	v := grantView{Service: g.Service, Actor: g.ActorID}
+	v := grantView{Service: g.Service, Actor: g.ActorID, Write: g.Write}
 	key := grantKey{service: g.Service, principalID: g.PrincipalID}
 	known, read := names[key]
 	if !read {
@@ -348,7 +399,10 @@ func (d *Dashboard) grantServices() []grantServiceView {
 	views := make([]grantServiceView, 0, len(statuses))
 	for _, st := range statuses {
 		v := grantServiceView{Name: st.Service, Title: st.Title}
-		if st.Principal == nil {
+		// A service that is not connected may keep its principal and its
+		// cached identities; it still offers no grant, because the session
+		// behind them may be gone.
+		if st.State != tara.StateConnected || st.Principal == nil {
 			v.NoPrincipal = true
 			views = append(views, v)
 			continue
@@ -373,7 +427,12 @@ func (d *Dashboard) grantServices() []grantServiceView {
 			views = append(views, v)
 			continue
 		}
-		if principalID(after) != st.Principal.ID {
+		if after.State != tara.StateConnected || after.Principal == nil {
+			v.NoPrincipal = true
+			views = append(views, v)
+			continue
+		}
+		if after.Principal.ID != st.Principal.ID {
 			v.PrincipalChanged = true
 			views = append(views, v)
 			continue
@@ -397,11 +456,22 @@ func actorLabel(a tara.KnownActor) string {
 	return a.Name + " (" + a.Relation + ")"
 }
 
-// tokenGrants checks the grant values of one submission against the broker as
+// tokenGrants is parseGrants plus the creation form's rule that at least one
+// identity be chosen.
+func (d *Dashboard) tokenGrants(values []string) ([]store.Grant, []string) {
+	grants, problems := d.parseGrants(values)
+	if len(grants) == 0 && len(problems) == 0 {
+		problems = append(problems, grantRequiredText)
+	}
+	return grants, problems
+}
+
+// parseGrants checks the grant values of one submission against the broker as
 // it is now. Every value is checked, so one stale grant refuses the whole
 // submission: a token with the rest would act differently from the form the
-// owner read.
-func (d *Dashboard) tokenGrants(values []string) ([]store.Grant, []string) {
+// owner read. An empty list is allowed here; the creation form refuses it
+// itself and an edit form accepts it.
+func (d *Dashboard) parseGrants(values []string) ([]store.Grant, []string) {
 	var grants []store.Grant
 	var problems []string
 	seen := make(map[store.Grant]bool, len(values))
@@ -425,7 +495,7 @@ func (d *Dashboard) tokenGrants(values []string) ([]store.Grant, []string) {
 			}
 			continue
 		}
-		if st.Principal == nil || st.Principal.ID != principalID {
+		if st.State != tara.StateConnected || st.Principal == nil || st.Principal.ID != principalID {
 			problems = append(problems, stalePrincipalText)
 			continue
 		}
@@ -447,7 +517,7 @@ func (d *Dashboard) tokenGrants(values []string) ([]store.Grant, []string) {
 			problems = append(problems, unreadableServiceText)
 			continue
 		}
-		if after.Principal == nil || after.Principal.ID != principalID {
+		if after.State != tara.StateConnected || after.Principal == nil || after.Principal.ID != principalID {
 			problems = append(problems, stalePrincipalText)
 			continue
 		}
@@ -463,11 +533,276 @@ func (d *Dashboard) tokenGrants(values []string) ([]store.Grant, []string) {
 		seen[grant] = true
 		grants = append(grants, grant)
 	}
-
-	if len(grants) == 0 && len(problems) == 0 {
-		problems = append(problems, grantRequiredText)
-	}
 	return grants, problems
+}
+
+// grantValueOf is the value of the two checkboxes of one grant: service,
+// principal and actor, separated.
+func grantValueOf(g store.Grant) string {
+	return strings.Join([]string{g.Service, g.PrincipalID, g.ActorID}, grantSeparator)
+}
+
+// writeWithoutGrant reports a "write" value that has no "grant" value beside
+// it. A write permission belongs to a grant, so ticking it without the identity
+// is refused rather than stored or silently dropped.
+func writeWithoutGrant(writeValues, grantValues []string) []string {
+	if len(writeValues) == 0 {
+		return nil
+	}
+	chosen := make(map[string]bool, len(grantValues))
+	for _, v := range grantValues {
+		chosen[v] = true
+	}
+	for _, v := range writeValues {
+		if !chosen[v] {
+			return []string{writeWithoutGrantText}
+		}
+	}
+	return nil
+}
+
+// applyWrite marks the grants whose identity was also sent as a "write" value.
+func applyWrite(grants []store.Grant, writeValues []string) []store.Grant {
+	if len(writeValues) == 0 {
+		return grants
+	}
+	writes := make(map[string]bool, len(writeValues))
+	for _, v := range writeValues {
+		writes[v] = true
+	}
+	for i := range grants {
+		if writes[grantValueOf(grants[i])] {
+			grants[i].Write = true
+		}
+	}
+	return grants
+}
+
+// offeredGrantValues is the set of the checkbox values the grant form shows.
+func offeredGrantValues(services []grantServiceView) map[string]bool {
+	offered := make(map[string]bool)
+	for _, s := range services {
+		for _, a := range s.Actors {
+			offered[a.Value] = true
+		}
+	}
+	return offered
+}
+
+// validToken resolves the id of the request to a token that exists and is not
+// revoked. A malformed id and an id that names no valid token are both a 404:
+// a revoked token is no more editable than one that never existed. It answers
+// the request itself when there is no token to return.
+func (d *Dashboard) validToken(w http.ResponseWriter, r *http.Request) (store.Token, bool) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeText(w, http.StatusNotFound, notFoundText)
+		return store.Token{}, false
+	}
+	tokens, err := d.store.ListTokens()
+	if err != nil {
+		d.logger.Error("dashboard: cannot read the tokens")
+		writeText(w, http.StatusServiceUnavailable, storageFailureText)
+		return store.Token{}, false
+	}
+	for _, tok := range tokens {
+		if tok.ID == id && tok.RevokedAt == 0 {
+			return tok, true
+		}
+	}
+	writeText(w, http.StatusNotFound, notFoundText)
+	return store.Token{}, false
+}
+
+// tokenEditPage reads everything token_edit.html shows for one token. A grant
+// the form can show is ticked in the block of its identity; a grant the form
+// cannot show is listed as kept.
+func (d *Dashboard) tokenEditPage(tok store.Token) (tokenEditPage, error) {
+	grants, err := d.store.GrantsOf(tok.ID)
+	if err != nil {
+		return tokenEditPage{}, err
+	}
+	services := d.grantServices()
+	offered := offeredGrantValues(services)
+
+	names := make(map[grantKey]map[string]actorName)
+	page := tokenEditPage{
+		ID:       tok.ID,
+		Label:    tok.Label,
+		Services: services,
+		Shown:    identitySetDigest(services),
+	}
+	held := make(map[string]store.Grant, len(grants))
+	for _, g := range grants {
+		value := grantValueOf(g)
+		held[value] = g
+		if !offered[value] {
+			page.Kept = append(page.Kept, d.grantView(g, names))
+		}
+	}
+	for i := range page.Services {
+		for j := range page.Services[i].Actors {
+			a := &page.Services[i].Actors[j]
+			g, ok := held[a.Value]
+			if !ok {
+				continue
+			}
+			a.Checked = true
+			a.Write = g.Write
+		}
+	}
+	return page, nil
+}
+
+// getTokenEdit shows the edit form of one valid token. An id that is not a
+// number, names no token or names a revoked one is a 404.
+func (d *Dashboard) getTokenEdit(w http.ResponseWriter, r *http.Request) {
+	tok, ok := d.validToken(w, r)
+	if !ok {
+		return
+	}
+	page, err := d.tokenEditPage(tok)
+	if err != nil {
+		d.logger.Error("dashboard: cannot read the tokens")
+		writeText(w, http.StatusServiceUnavailable, storageFailureText)
+		return
+	}
+	d.render(w, r, http.StatusOK, "token_edit", page)
+}
+
+// postTokenEdit saves the grants of one token. The label and the token string
+// are not part of the form and never change: the store replaces the grants of
+// the token it already has.
+func (d *Dashboard) postTokenEdit(w http.ResponseWriter, r *http.Request) {
+	tok, ok := d.validToken(w, r)
+	if !ok {
+		return
+	}
+	current, err := d.store.GrantsOf(tok.ID)
+	if err != nil {
+		d.logger.Error("dashboard: cannot read the grants of an agent token")
+		writeText(w, http.StatusServiceUnavailable, storageFailureText)
+		return
+	}
+
+	services := d.grantServices()
+	if !formMatchesShown(r.PostForm["shown"], services) {
+		d.renderTokenEditProblems(w, r, tok, []string{staleFormText})
+		return
+	}
+
+	grants, problems := d.editGrants(offeredGrantValues(services), current, r.PostForm["grant"], r.PostForm["write"])
+	if len(problems) > 0 {
+		d.renderTokenEditProblems(w, r, tok, problems)
+		return
+	}
+
+	now := d.clock.Now()
+	err = d.store.ReplaceGrants(tok.ID, grants, now.Unix(), &store.AuditRow{
+		At:             now.Unix(),
+		Kind:           "admin",
+		Agent:          adminAgent,
+		Tool:           "edit-token",
+		RequestedActor: tok.Label,
+		Outcome:        "ok",
+	})
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeText(w, http.StatusNotFound, notFoundText)
+		return
+	case err != nil:
+		// The store's message may quote a label or the database; neither the
+		// owner nor the log gets it.
+		d.logger.Error("dashboard: cannot store the grants of an agent token")
+		writeText(w, http.StatusInternalServerError, "Internal Server Error")
+		return
+	}
+	redirect(w, "/tokens")
+}
+
+// grantTriple is the identity a grant names: two grants of the same triple are
+// the same grant, whatever their write flag says.
+type grantTriple struct{ service, principalID, actorID string }
+
+// identitySetDigest is a stable digest of the identity checkboxes a grant form
+// offers. The edit form carries it in its "shown" field so that a submission
+// built from an older page is refused when background discovery changed the
+// offered identities meanwhile.
+func identitySetDigest(services []grantServiceView) string {
+	offered := offeredGrantValues(services)
+	values := make([]string, 0, len(offered))
+	for v := range offered {
+		values = append(values, v)
+	}
+	sort.Strings(values)
+	h := sha256.New()
+	for _, v := range values {
+		h.Write([]byte(strconv.Itoa(len(v)) + ":"))
+		h.Write([]byte(v))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// formMatchesShown reports whether the submitted edit form was rendered from
+// the identities the broker offers now: it must carry exactly one "shown"
+// value and that value must be the digest of services.
+func formMatchesShown(shownValues []string, services []grantServiceView) bool {
+	if len(shownValues) != 1 || shownValues[0] == "" {
+		return false
+	}
+	return shownValues[0] == identitySetDigest(services)
+}
+
+// editGrants validates the grants an edit form sends exactly like the creation
+// form and returns the grants of the token afterwards: the ones the form could
+// not show, unchanged, plus the ones it sent. offered is the set of identities
+// the submitted form was rendered with, which the caller confirmed still
+// matches the broker's choices now.
+func (d *Dashboard) editGrants(offered map[string]bool, current []store.Grant, grantValues, writeValues []string) ([]store.Grant, []string) {
+	problems := writeWithoutGrant(writeValues, grantValues)
+	sent, grantProblems := d.parseGrants(grantValues)
+	problems = append(problems, grantProblems...)
+	if len(problems) > 0 {
+		return nil, problems
+	}
+	sent = applyWrite(sent, writeValues)
+
+	next := make([]store.Grant, 0, len(current)+len(sent))
+	seen := make(map[grantTriple]bool, len(current)+len(sent))
+	for _, g := range current {
+		if offered[grantValueOf(g)] {
+			// The form showed this grant: the submission decides whether it stays.
+			continue
+		}
+		triple := grantTriple{g.Service, g.PrincipalID, g.ActorID}
+		if seen[triple] {
+			continue
+		}
+		seen[triple] = true
+		next = append(next, g)
+	}
+	for _, g := range sent {
+		triple := grantTriple{g.Service, g.PrincipalID, g.ActorID}
+		if seen[triple] {
+			continue
+		}
+		seen[triple] = true
+		next = append(next, g)
+	}
+	return next, nil
+}
+
+// renderTokenEditProblems shows the edit form again with what was wrong with
+// the submission. Nothing changed, so the boxes show the token's stored grants.
+func (d *Dashboard) renderTokenEditProblems(w http.ResponseWriter, r *http.Request, tok store.Token, problems []string) {
+	page, err := d.tokenEditPage(tok)
+	if err != nil {
+		d.logger.Error("dashboard: cannot read the tokens")
+		writeText(w, http.StatusServiceUnavailable, storageFailureText)
+		return
+	}
+	page.Errors = problems
+	d.render(w, r, http.StatusBadRequest, "token_edit", page)
 }
 
 // hasActor reports whether the service lists the identity.

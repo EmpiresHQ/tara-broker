@@ -12,9 +12,9 @@
 {{range .Data.Tokens}}<tr>
 <td>{{.Label}}</td>
 <td>{{.CreatedAt}}</td>
-<td>{{if .RevokedAt}}Revoked at {{.RevokedAt}}{{else}}<form method="post" action="/tokens/{{.ID}}/revoke"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Revoke</button></form>{{end}}</td>
+<td>{{if .RevokedAt}}Revoked at {{.RevokedAt}}{{else}}<form method="post" action="/tokens/{{.ID}}/revoke"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Revoke</button></form> <a href="/tokens/{{.ID}}/edit">Edit</a>{{end}}</td>
 <td>{{if .Grants}}<ul class="grants">
-{{range .Grants}}<li>{{.Service}}: {{.Actor}}{{if .Relation}} ({{.Relation}}){{end}}</li>
+{{range .Grants}}<li>{{.Service}}: {{.Actor}}{{if .Relation}} ({{.Relation}}){{end}}, {{.Access}}</li>
 {{end}}</ul>{{end}}</td>
 </tr>
 {{end}}</tbody>
@@ -33,6 +33,7 @@
 {{else if .PrincipalChanged}}<p class="stale">The service was connected as someone else meanwhile. Reload the page.</p>
 {{else if .ActorsError}}<p class="actors-error">Identities unavailable: {{.ActorsError}}</p>
 {{else}}{{range .Actors}}<label class="grant"><input type="checkbox" name="grant" value="{{.Value}}"> {{.Label}}</label>
+<label class="write"><input type="checkbox" name="write" value="{{.Value}}"> May write</label>
 {{end}}{{end}}</fieldset>
 {{end}}<button type="submit">Create token</button>
 </form>

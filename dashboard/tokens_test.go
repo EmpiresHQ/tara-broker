@@ -36,6 +36,10 @@ const (
 // base64url. A failure message never prints what it found.
 var tokenPattern = regexp.MustCompile(`tb_[A-Za-z0-9_-]{43}`)
 
+// shownPattern matches the hidden "shown" field of the edit form: the digest
+// of the identities the form offered.
+var shownPattern = regexp.MustCompile(`name="shown" value="([^"]*)"`)
+
 // newTokensFixture is a dashboard with a logged-in owner over a health service
 // that is connected as tokenPrincipal and may also act as tokenChild.
 func newTokensFixture(t *testing.T) *servicesFixture {
@@ -47,6 +51,21 @@ func newTokensFixture(t *testing.T) *servicesFixture {
 // closes the store, changes the database by hand and opens it again needs to
 // know where it lives.
 func openTokensFixture(t *testing.T, stateDir string) *servicesFixture {
+	t.Helper()
+	broker := taratest.NewFakeBroker(taratest.FakeService{
+		Name:      "health",
+		Title:     "Terviseportaal",
+		State:     tara.StateConnected,
+		Principal: &tara.Actor{ID: tokenPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
+	})
+	broker.SetActors("health", tokensBrokerActors())
+	return openTokensFixtureOver(t, stateDir, broker)
+}
+
+// openTokensFixtureOver builds the tokens fixture over the store in stateDir
+// and the broker the test made, with the identities of the health principal
+// cached the way the store caches them.
+func openTokensFixtureOver(t *testing.T, stateDir string, broker *taratest.FakeBroker) *servicesFixture {
 	t.Helper()
 	s, err := store.Open(stateDir)
 	if err != nil {
@@ -63,17 +82,30 @@ func openTokensFixture(t *testing.T, stateDir string) *servicesFixture {
 		t.Fatalf("ReplaceActors: %v", err)
 	}
 
-	broker := taratest.NewFakeBroker(taratest.FakeService{
-		Name:      "health",
-		Title:     "Terviseportaal",
-		State:     tara.StateConnected,
-		Principal: &tara.Actor{ID: tokenPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
-	})
-	broker.SetActors("health", tokensBrokerActors())
-
 	fx := &servicesFixture{clock: fakeportal.NewFakeClock(testStart), broker: broker}
 	fx.attachDashboard(t, s)
 	return fx
+}
+
+// hiddenGrantsFixture is a tokens fixture with a health service connected as
+// tokenPrincipal and an emta service that is not connected.
+func hiddenGrantsFixture(t *testing.T) *servicesFixture {
+	t.Helper()
+	broker := taratest.NewFakeBroker(
+		taratest.FakeService{
+			Name:      "health",
+			Title:     "Terviseportaal",
+			State:     tara.StateConnected,
+			Principal: &tara.Actor{ID: tokenPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
+		},
+		taratest.FakeService{
+			Name:  "emta",
+			Title: "e-MTA",
+			State: tara.StateNotConnected,
+		},
+	)
+	broker.SetActors("health", tokensBrokerActors())
+	return openTokensFixtureOver(t, filepath.Join(t.TempDir(), "state"), broker)
 }
 
 // tokensCachedActors are the identities the store has cached for tokenPrincipal
@@ -836,4 +868,809 @@ func TestTokensPageForm(t *testing.T) {
 	if strings.Contains(page, `value="emta|`) {
 		t.Error("the creation form offers a grant of a service without a principal")
 	}
+}
+
+// checkboxIn reports whether the page has a checkbox input of the named field
+// and value, and whether it is ticked. It reads the input tags of the page, so
+// that text elsewhere cannot satisfy the question.
+func checkboxIn(t *testing.T, page, field, value string) (found, checked bool) {
+	t.Helper()
+	for _, chunk := range strings.Split(page, "<input")[1:] {
+		end := strings.Index(chunk, ">")
+		if end < 0 {
+			continue
+		}
+		tag := chunk[:end]
+		if !strings.Contains(tag, `type="checkbox"`) {
+			continue
+		}
+		if !strings.Contains(tag, `name="`+field+`"`) {
+			continue
+		}
+		if !strings.Contains(tag, `value="`+value+`"`) {
+			continue
+		}
+		return true, strings.Contains(tag, "checked")
+	}
+	return false, false
+}
+
+// seedToken stores one token with the given grants directly, without the
+// creation form, and returns it with its hash. No failure message prints the
+// hash.
+func seedToken(t *testing.T, s *store.Store, label string, grants ...store.Grant) (store.Token, []byte) {
+	t.Helper()
+	_, hash, err := tara.NewAgentToken()
+	if err != nil {
+		t.Fatalf("NewAgentToken: %v", err)
+	}
+	tok, err := s.CreateToken(label, hash, grants, testStart.Unix(), nil)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+	return tok, hash
+}
+
+// wantGrants fails unless the store holds exactly want, in the order GrantsOf
+// returns them. The failure message names the fields, never the whole structs.
+func wantGrants(t *testing.T, s *store.Store, id int64, want []store.Grant) {
+	t.Helper()
+	got, err := s.GrantsOf(id)
+	if err != nil {
+		t.Fatalf("GrantsOf returned an error: %v", err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("the token has %d grants, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("grant %d is service %q principal %q actor %q with write %v, want service %q principal %q actor %q with write %v",
+				i, got[i].Service, got[i].PrincipalID, got[i].ActorID, got[i].Write,
+				want[i].Service, want[i].PrincipalID, want[i].ActorID, want[i].Write)
+		}
+	}
+}
+
+// getEdit fetches the edit page of the token with this id.
+func (fx *servicesFixture) getEdit(t *testing.T, id int64) *httptest.ResponseRecorder {
+	t.Helper()
+	return fx.send(t, http.MethodGet, "/tokens/"+strconv.FormatInt(id, 10)+"/edit", nil)
+}
+
+// postEdit sends one edit form for the token with this id.
+func (fx *servicesFixture) postEdit(t *testing.T, id int64, form url.Values) *httptest.ResponseRecorder {
+	t.Helper()
+	return fx.send(t, http.MethodPost, "/tokens/"+strconv.FormatInt(id, 10)+"/edit", form)
+}
+
+// editPage fetches the edit page of a valid token and returns its text.
+func (fx *servicesFixture) editPage(t *testing.T, id int64) string {
+	t.Helper()
+	rec := fx.getEdit(t, id)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /tokens/%d/edit: status %d, want 200", id, rec.Code)
+	}
+	return body(t, rec)
+}
+
+// editCSRF returns the CSRF token of the owner's session, taken from the
+// tokens page, for a POST that does not read the edit page first.
+func (fx *servicesFixture) editCSRF(t *testing.T) string {
+	t.Helper()
+	return csrfOfPage(t, fx.getTokens(t))
+}
+
+// shownField returns the value of the hidden "shown" field of an edit page: the
+// digest of the identities the form offered.
+func shownField(t *testing.T, page string) string {
+	t.Helper()
+	m := shownPattern.FindStringSubmatch(page)
+	if m == nil || m[1] == "" {
+		t.Fatal("the edit page carries no shown identity set")
+	}
+	return m[1]
+}
+
+// editForm builds one submission of the edit page of a token: the page's CSRF
+// token and shown identity set, plus the grant and write values the test
+// ticked.
+func (fx *servicesFixture) editForm(t *testing.T, id int64, grants, writes []string) url.Values {
+	t.Helper()
+	page := fx.editPage(t, id)
+	form := url.Values{
+		"csrf":  {csrfOfPage(t, page)},
+		"shown": {shownField(t, page)},
+	}
+	for _, g := range grants {
+		form.Add("grant", g)
+	}
+	for _, w := range writes {
+		form.Add("write", w)
+	}
+	return form
+}
+
+// assertNoEditAudit fails when the audit gained a row since rowsBefore or holds
+// any edit-token row.
+func assertNoEditAudit(t *testing.T, s *store.Store, rowsBefore int) {
+	t.Helper()
+	rows := auditRows(t, s)
+	if len(rows) != rowsBefore {
+		t.Errorf("the audit holds %d rows after a refused edit, want %d", len(rows), rowsBefore)
+	}
+	for _, row := range rows {
+		if row.Tool == "edit-token" {
+			t.Error("a refused edit wrote an edit-token audit row")
+		}
+	}
+}
+
+func TestCreateTokenWithWrite(t *testing.T) {
+	fx := newTokensFixture(t)
+
+	readValue := grantValue("health", tokenPrincipal, tokenPrincipal)
+	writeValue := grantValue("health", tokenPrincipal, tokenChild)
+
+	// The creation form offers a write checkbox beside every identity
+	// checkbox, with the same value as the grant checkbox beside it.
+	page := fx.getTokens(t)
+	for _, value := range []string{readValue, writeValue} {
+		found, checked := checkboxIn(t, page, "write", value)
+		if !found {
+			t.Errorf("the creation form has no write checkbox for the identity of %q", value)
+		}
+		if checked {
+			t.Error("a fresh creation form has a write checkbox ticked")
+		}
+	}
+
+	form := fx.tokensForm(t, tokenLabel, readValue, writeValue)
+	form.Add("write", writeValue)
+	rec := fx.send(t, http.MethodPost, "/tokens", form)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /tokens with a write grant: status %d, want 200", rec.Code)
+	}
+	created := body(t, rec)
+	if !strings.Contains(created, "health: Mari Tamm (SELF), read") {
+		t.Error("the created page does not end the read grant with read")
+	}
+	if !strings.Contains(created, "health: Jaan Tamm (CHILD1), read and write") {
+		t.Error("the created page does not end the write grant with read and write")
+	}
+
+	token := tokenFromPage(t, created)
+	tok, err := fx.store.FindToken(tara.HashAgentToken(token))
+	if err != nil {
+		t.Fatalf("FindToken with the hash of the created token: %v", err)
+	}
+	wantGrants(t, fx.store, tok.ID, []store.Grant{
+		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild, Write: true},
+		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal, Write: false},
+	})
+}
+
+func TestCreateTokenWriteWithoutGrant(t *testing.T) {
+	fx := newTokensFixture(t)
+	chosen := grantValue("health", tokenPrincipal, tokenPrincipal)
+	unchosen := grantValue("health", tokenPrincipal, tokenChild)
+
+	// A write checkbox for an identity whose grant checkbox is not ticked.
+	form := fx.tokensForm(t, tokenLabel, chosen)
+	form.Add("write", unchosen)
+	rec := fx.send(t, http.MethodPost, "/tokens", form)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /tokens with a write checkbox without its grant: status %d, want 400", rec.Code)
+	}
+	page := body(t, rec)
+	if !strings.Contains(page, "Write access needs the identity to be chosen too.") {
+		t.Error("the refused creation does not carry the sentence of a write without a grant")
+	}
+	if !strings.Contains(page, `action="/tokens"`) {
+		t.Error("the refused creation does not show the creation form again")
+	}
+	if n := tokenCount(t, fx.store); n != 0 {
+		t.Errorf("the store holds %d tokens after a write without a grant, want 0", n)
+	}
+	if rows := auditRows(t, fx.store); len(rows) != 1 {
+		t.Errorf("the audit holds %d rows after a refused creation, want only the login row", len(rows))
+	}
+
+	// A write checkbox with no grant checkbox at all.
+	form = url.Values{
+		"csrf":  {fx.editCSRF(t)},
+		"label": {tokenLabel},
+		"write": {chosen},
+	}
+	rec = fx.send(t, http.MethodPost, "/tokens", form)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /tokens with only a write checkbox: status %d, want 400", rec.Code)
+	}
+	if page := body(t, rec); !strings.Contains(page, "Write access needs the identity to be chosen too.") {
+		t.Error("the refused creation with only a write checkbox does not carry the sentence")
+	}
+	if n := tokenCount(t, fx.store); n != 0 {
+		t.Errorf("the store holds %d tokens after a creation with only a write, want 0", n)
+	}
+}
+
+func TestTokensPageShowsAccess(t *testing.T) {
+	fx := newTokensFixture(t)
+
+	readTok, _ := seedToken(t, fx.store, "reader", store.Grant{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal,
+	})
+	writeTok, _ := seedToken(t, fx.store, "writer", store.Grant{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild, Write: true,
+	})
+	retiredTok, _ := seedToken(t, fx.store, "retired", store.Grant{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild,
+	})
+	if err := fx.store.RevokeToken(retiredTok.ID, testStart.Unix(), nil); err != nil {
+		t.Fatalf("RevokeToken: %v", err)
+	}
+
+	page := fx.getTokens(t)
+	readRow := tokenRow(t, page, "reader")
+	if !strings.Contains(readRow, "health: Mari Tamm (SELF), read") {
+		t.Error("the row of a read-only grant does not end it with read")
+	}
+	if strings.Contains(readRow, "read and write") {
+		t.Error("the row of a read-only grant shows read and write")
+	}
+	writeRow := tokenRow(t, page, "writer")
+	if !strings.Contains(writeRow, "health: Jaan Tamm (CHILD1), read and write") {
+		t.Error("the row of a write grant does not end it with read and write")
+	}
+
+	// Every valid token links to its edit page; a revoked one does not.
+	if !strings.Contains(readRow, `href="/tokens/`+strconv.FormatInt(readTok.ID, 10)+`/edit"`) {
+		t.Error("the row of a valid token does not link to its edit page")
+	}
+	if !strings.Contains(readRow, ">Edit<") {
+		t.Error("the edit link of a valid token is not called Edit")
+	}
+	if !strings.Contains(writeRow, `href="/tokens/`+strconv.FormatInt(writeTok.ID, 10)+`/edit"`) {
+		t.Error("the row of a second valid token does not link to its edit page")
+	}
+	if retiredRow := tokenRow(t, page, "retired"); strings.Contains(retiredRow, "/edit") {
+		t.Error("the row of a revoked token still links to its edit page")
+	}
+}
+
+func TestEditPageShowsCurrentGrants(t *testing.T) {
+	fx := newTokensFixture(t)
+	// A third identity no grant of the token names, so that the page shows an
+	// unticked box beside the ticked ones.
+	fx.broker.SetActors("health", append(tokensBrokerActors(), tara.KnownActor{
+		Actor:      tara.Actor{ID: "actor-koit", Name: "Koit Tamm", Kind: "person", Relation: "CHILD2"},
+		Switchable: tara.SwitchYes,
+	}))
+
+	tok, _ := seedToken(t, fx.store, tokenLabel,
+		store.Grant{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal},
+		store.Grant{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild, Write: true},
+	)
+
+	page := fx.editPage(t, tok.ID)
+	if !strings.Contains(page, "Edit token") {
+		t.Error("the edit page has no heading Edit token")
+	}
+	if !strings.Contains(page, tokenLabel) {
+		t.Errorf("the edit page does not show the label %q as plain text", tokenLabel)
+	}
+	if strings.Contains(page, `name="label"`) {
+		t.Error("the edit page offers to change the label; it cannot be changed")
+	}
+	if !strings.Contains(page, ">Save<") {
+		t.Error("the edit page has no Save button")
+	}
+	if !strings.Contains(page, `href="/tokens"`) || !strings.Contains(page, ">Cancel<") {
+		t.Error("the edit page has no Cancel link back to /tokens")
+	}
+	if strings.Contains(page, "Kept as they are:") {
+		t.Error("the edit page lists kept grants although every grant of the token is shown")
+	}
+
+	cases := []struct {
+		field   string
+		value   string
+		checked bool
+	}{
+		{"grant", grantValue("health", tokenPrincipal, tokenPrincipal), true},
+		{"write", grantValue("health", tokenPrincipal, tokenPrincipal), false},
+		{"grant", grantValue("health", tokenPrincipal, tokenChild), true},
+		{"write", grantValue("health", tokenPrincipal, tokenChild), true},
+		{"grant", grantValue("health", tokenPrincipal, "actor-koit"), false},
+		{"write", grantValue("health", tokenPrincipal, "actor-koit"), false},
+	}
+	for _, tc := range cases {
+		found, checked := checkboxIn(t, page, tc.field, tc.value)
+		if !found {
+			t.Errorf("the edit page has no %s checkbox for the identity of %q", tc.field, tc.value)
+			continue
+		}
+		if checked != tc.checked {
+			t.Errorf("the %s checkbox for the identity of %q is ticked %v, want %v",
+				tc.field, tc.value, checked, tc.checked)
+		}
+	}
+}
+
+func TestEditPageNotFound(t *testing.T) {
+	fx := newTokensFixture(t)
+	valid, _ := seedToken(t, fx.store, "valid", store.Grant{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal,
+	})
+	revoked, _ := seedToken(t, fx.store, "revoked", store.Grant{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal,
+	})
+	if err := fx.store.RevokeToken(revoked.ID, testStart.Unix(), nil); err != nil {
+		t.Fatalf("RevokeToken: %v", err)
+	}
+
+	// The route exists: a valid token has a page.
+	if rec := fx.getEdit(t, valid.ID); rec.Code != http.StatusOK {
+		t.Fatalf("GET /tokens/%d/edit for a valid token: status %d, want 200", valid.ID, rec.Code)
+	}
+
+	for _, target := range []string{
+		"/tokens/9999/edit",
+		"/tokens/" + strconv.FormatInt(revoked.ID, 10) + "/edit",
+		"/tokens/abc/edit",
+		"/tokens/0/edit",
+		"/tokens/-1/edit",
+	} {
+		rec := fx.send(t, http.MethodGet, target, nil)
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("GET %s: status %d, want 404", target, rec.Code)
+		}
+	}
+}
+
+func TestEditTokenAddsAndRemoves(t *testing.T) {
+	fx := newTokensFixture(t)
+	_, hash, err := tara.NewAgentToken()
+	if err != nil {
+		t.Fatalf("NewAgentToken: %v", err)
+	}
+	tok, err := fx.store.CreateToken(tokenLabel, hash, []store.Grant{
+		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal},
+	}, testStart.Unix(), nil)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+
+	// The edit page never shows the token string; the CSRF token comes from it.
+	page := fx.editPage(t, tok.ID)
+	if tokenPattern.MatchString(page) {
+		t.Error("the edit page shows an agent token string; an edit must never show one")
+	}
+
+	form := url.Values{
+		"csrf":  {csrfOfPage(t, page)},
+		"shown": {shownField(t, page)},
+		"grant": {grantValue("health", tokenPrincipal, tokenChild)},
+	}
+	rec := fx.postEdit(t, tok.ID, form)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /tokens/%d/edit: status %d, want 303", tok.ID, rec.Code)
+	}
+	if loc := rec.Result().Header.Get("Location"); loc != "/tokens" {
+		t.Errorf("POST /tokens/%d/edit: Location %q, want /tokens", tok.ID, loc)
+	}
+
+	// The store holds exactly the new set: the old grant is gone, the new one
+	// is read-only.
+	wantGrants(t, fx.store, tok.ID, []store.Grant{
+		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild},
+	})
+
+	// The audit row names the edit.
+	rows := auditRows(t, fx.store)
+	if len(rows) != 2 {
+		t.Fatalf("the audit holds %d rows after one edit, want 2", len(rows))
+	}
+	got := rows[0]
+	if got.Kind != "admin" || got.Agent != "admin" || got.Tool != "edit-token" || got.Outcome != "ok" {
+		t.Errorf("the edit audit row is kind %q agent %q tool %q outcome %q, want admin, admin, edit-token, ok",
+			got.Kind, got.Agent, got.Tool, got.Outcome)
+	}
+	if want := testStart.Unix(); got.At != want {
+		t.Errorf("the edit audit row's at is %d, want the clock's time %d", got.At, want)
+	}
+
+	// The token itself did not change: its hash still finds it with the same id,
+	// label and creation time.
+	found, err := fx.store.FindToken(hash)
+	if err != nil {
+		t.Fatalf("FindToken with the old hash after an edit: %v", err)
+	}
+	if found.ID != tok.ID || found.Label != tok.Label || found.CreatedAt != tok.CreatedAt {
+		t.Error("the token changed by an edit; an edit may change only its grants")
+	}
+}
+
+func TestEditTokenTogglesWrite(t *testing.T) {
+	fx := newTokensFixture(t)
+	tok, _ := seedToken(t, fx.store, tokenLabel, store.Grant{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild,
+	})
+
+	child := grantValue("health", tokenPrincipal, tokenChild)
+	principal := grantValue("health", tokenPrincipal, tokenPrincipal)
+
+	// A write checkbox without the grant of that identity is refused, with the
+	// creation form's sentence, and changes nothing.
+	form := fx.editForm(t, tok.ID, []string{child}, []string{principal})
+	rec := fx.postEdit(t, tok.ID, form)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /tokens/%d/edit with a write without its grant: status %d, want 400", tok.ID, rec.Code)
+	}
+	if page := body(t, rec); !strings.Contains(page, "Write access needs the identity to be chosen too.") {
+		t.Error("the refused edit does not carry the sentence of a write without a grant")
+	}
+	wantGrants(t, fx.store, tok.ID, []store.Grant{
+		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild},
+	})
+
+	// Ticking the write checkbox gives the grant write access.
+	form = fx.editForm(t, tok.ID, []string{child}, []string{child})
+	if rec := fx.postEdit(t, tok.ID, form); rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /tokens/%d/edit with write ticked: status %d, want 303", tok.ID, rec.Code)
+	}
+	wantGrants(t, fx.store, tok.ID, []store.Grant{
+		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild, Write: true},
+	})
+
+	// Unticking it takes write access away again.
+	form = fx.editForm(t, tok.ID, []string{child}, nil)
+	if rec := fx.postEdit(t, tok.ID, form); rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /tokens/%d/edit with write unticked: status %d, want 303", tok.ID, rec.Code)
+	}
+	wantGrants(t, fx.store, tok.ID, []store.Grant{
+		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild},
+	})
+}
+
+func TestEditTokenKeepsHiddenGrants(t *testing.T) {
+	fx := hiddenGrantsFixture(t)
+
+	hiddenOther := store.Grant{Service: "health", PrincipalID: "actor-kadri", ActorID: tokenChild}
+	hiddenOff := store.Grant{Service: "emta", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal}
+	tok, _ := seedToken(t, fx.store, tokenLabel, hiddenOther, hiddenOff)
+
+	// The edit page lists the grants it cannot show under "Kept as they are:".
+	page := fx.editPage(t, tok.ID)
+	if !strings.Contains(page, "Kept as they are:") {
+		t.Error("the edit page does not list the grants it cannot show")
+	}
+	for _, want := range []string{"emta: actor-mari, read", "health: actor-jaan, read"} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the kept grants do not show %q", want)
+		}
+	}
+
+	// An edit adds a visible grant and leaves both hidden ones unchanged.
+	form := url.Values{
+		"csrf":  {csrfOfPage(t, page)},
+		"shown": {shownField(t, page)},
+		"grant": {grantValue("health", tokenPrincipal, tokenChild)},
+	}
+	rec := fx.postEdit(t, tok.ID, form)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /tokens/%d/edit: status %d, want 303", tok.ID, rec.Code)
+	}
+
+	wantGrants(t, fx.store, tok.ID, []store.Grant{
+		{Service: "emta", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal},
+		{Service: "health", PrincipalID: "actor-kadri", ActorID: tokenChild},
+		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild},
+	})
+}
+
+func TestEditTokenAllowsEmpty(t *testing.T) {
+	fx := newTokensFixture(t)
+	tok, _ := seedToken(t, fx.store, tokenLabel, store.Grant{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal,
+	})
+
+	form := fx.editForm(t, tok.ID, nil, nil)
+	rec := fx.postEdit(t, tok.ID, form)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /tokens/%d/edit with no identity chosen: status %d, want 303", tok.ID, rec.Code)
+	}
+	if loc := rec.Result().Header.Get("Location"); loc != "/tokens" {
+		t.Errorf("POST /tokens/%d/edit with no identity chosen: Location %q, want /tokens", tok.ID, loc)
+	}
+	wantGrants(t, fx.store, tok.ID, nil)
+
+	// The page of a token with no grants still renders, with no box ticked.
+	page := fx.editPage(t, tok.ID)
+	found, checked := checkboxIn(t, page, "grant", grantValue("health", tokenPrincipal, tokenPrincipal))
+	if !found || checked {
+		t.Error("the edit page of a token with no grants has the identity box ticked or missing")
+	}
+}
+
+func TestEditTokenNeedsCSRF(t *testing.T) {
+	fx := newTokensFixture(t)
+	tok, _ := seedToken(t, fx.store, tokenLabel, store.Grant{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal,
+	})
+	child := grantValue("health", tokenPrincipal, tokenChild)
+	principal := grantValue("health", tokenPrincipal, tokenPrincipal)
+
+	// A request with the session's CSRF token changes the grants, so the route
+	// is reachable and the refusals below are the CSRF check's own.
+	good := fx.editForm(t, tok.ID, []string{child}, nil)
+	if rec := fx.postEdit(t, tok.ID, good); rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /tokens/%d/edit with a valid CSRF token: status %d, want 303", tok.ID, rec.Code)
+	}
+	rowsBefore := len(auditRows(t, fx.store))
+
+	// Without the CSRF field.
+	if rec := fx.postEdit(t, tok.ID, url.Values{"grant": {principal}}); rec.Code != http.StatusForbidden {
+		t.Errorf("POST /tokens/%d/edit without a CSRF token: status %d, want 403", tok.ID, rec.Code)
+	}
+	// With a CSRF token that is not the session's.
+	wrong := url.Values{"csrf": {"not-the-session-token"}, "grant": {principal}}
+	if rec := fx.postEdit(t, tok.ID, wrong); rec.Code != http.StatusForbidden {
+		t.Errorf("POST /tokens/%d/edit with a wrong CSRF token: status %d, want 403", tok.ID, rec.Code)
+	}
+
+	wantGrants(t, fx.store, tok.ID, []store.Grant{
+		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild},
+	})
+	if rows := auditRows(t, fx.store); len(rows) != rowsBefore {
+		t.Errorf("the audit holds %d rows after two refused edits, want %d", len(rows), rowsBefore)
+	}
+}
+
+func TestEditTokenRevoked(t *testing.T) {
+	fx := newTokensFixture(t)
+	valid, _ := seedToken(t, fx.store, "valid", store.Grant{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal,
+	})
+	revoked, _ := seedToken(t, fx.store, "revoked", store.Grant{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal,
+	})
+	if err := fx.store.RevokeToken(revoked.ID, testStart.Unix(), nil); err != nil {
+		t.Fatalf("RevokeToken: %v", err)
+	}
+
+	// The route works for a valid token; the revoked one is gone for it.
+	if rec := fx.getEdit(t, valid.ID); rec.Code != http.StatusOK {
+		t.Fatalf("GET /tokens/%d/edit for a valid token: status %d, want 200", valid.ID, rec.Code)
+	}
+	if rec := fx.getEdit(t, revoked.ID); rec.Code != http.StatusNotFound {
+		t.Errorf("GET /tokens/%d/edit for a revoked token: status %d, want 404", revoked.ID, rec.Code)
+	}
+
+	rowsBefore := len(auditRows(t, fx.store))
+	form := url.Values{
+		"csrf":  {fx.editCSRF(t)},
+		"grant": {grantValue("health", tokenPrincipal, tokenChild)},
+	}
+	if rec := fx.postEdit(t, revoked.ID, form); rec.Code != http.StatusNotFound {
+		t.Errorf("POST /tokens/%d/edit for a revoked token: status %d, want 404", revoked.ID, rec.Code)
+	}
+	wantGrants(t, fx.store, revoked.ID, []store.Grant{
+		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal},
+	})
+	if rows := auditRows(t, fx.store); len(rows) != rowsBefore {
+		t.Errorf("the audit holds %d rows after an edit of a revoked token, want %d", len(rows), rowsBefore)
+	}
+}
+
+func TestEditEscapes(t *testing.T) {
+	fx := newTokensFixture(t)
+	// The label is seeded through the store: the creation form's label rule
+	// would refuse it, and the pages render whatever the store holds.
+	rawLabel := "<script>alert(1)</script>"
+	rawName := "<b>Mari</b>"
+	if err := fx.store.ReplaceActors("health", tokenPrincipal, []store.ActorRow{
+		{ID: tokenPrincipal, Name: rawName, Kind: "person", Relation: "SELF",
+			Switchable: "yes", CheckedAt: testStart.Unix()},
+		{ID: tokenChild, Name: "Jaan Tamm", Kind: "person", Relation: "CHILD1",
+			Switchable: "yes", CheckedAt: testStart.Unix()},
+	}); err != nil {
+		t.Fatalf("ReplaceActors: %v", err)
+	}
+	fx.broker.SetActors("health", []tara.KnownActor{
+		{Actor: tara.Actor{ID: tokenPrincipal, Name: rawName, Kind: "person", Relation: "SELF"},
+			Switchable: tara.SwitchYes},
+		{Actor: tara.Actor{ID: tokenChild, Name: "Jaan Tamm", Kind: "person", Relation: "CHILD1"},
+			Switchable: tara.SwitchYes},
+	})
+	tok, _ := seedToken(t, fx.store, rawLabel, store.Grant{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal,
+	})
+
+	edit := fx.editPage(t, tok.ID)
+	list := fx.getTokens(t)
+	for _, page := range []struct{ name, text string }{
+		{"edit page", edit},
+		{"tokens page", list},
+	} {
+		if strings.Contains(page.text, rawLabel) {
+			t.Errorf("the %s shows the label unescaped", page.name)
+		}
+		if strings.Contains(page.text, rawName) {
+			t.Errorf("the %s shows the identity name unescaped", page.name)
+		}
+		if !strings.Contains(page.text, "&lt;script&gt;alert(1)&lt;/script&gt;") {
+			t.Errorf("the %s does not carry the escaped label", page.name)
+		}
+	}
+	if !strings.Contains(edit, "&lt;b&gt;Mari&lt;/b&gt;") {
+		t.Error("the edit page does not carry the escaped identity name")
+	}
+}
+
+// TestEditTokenKeepsGrantOfDisconnectedService: a service that is not connected
+// can keep its principal and its cached actors. Its grants are grants the form
+// cannot show: the form offers no identity for it, refuses a submitted grant
+// for it, and an empty edit leaves its grant, write flag included, unchanged.
+func TestEditTokenKeepsGrantOfDisconnectedService(t *testing.T) {
+	fx := newTokensFixture(t)
+	tok, _ := seedToken(t, fx.store, tokenLabel, store.Grant{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild, Write: true,
+	})
+
+	// The session is gone, but the status still names the principal and the
+	// broker still lists the cached identities.
+	fx.broker.SetStatus(tara.Status{
+		Service: "health", Title: "Terviseportaal", State: tara.StateNotConnected, Reason: "expired",
+		Principal: &tara.Actor{ID: tokenPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
+	})
+
+	page := fx.editPage(t, tok.ID)
+	if strings.Contains(page, `value="`+grantValue("health", tokenPrincipal, tokenChild)+`"`) {
+		t.Error("the edit form offers an identity of a service that is not connected")
+	}
+	if !strings.Contains(page, "Kept as they are:") {
+		t.Error("the edit page does not list the grant of the disconnected service as kept")
+	}
+	if !strings.Contains(page, "health: Jaan Tamm (CHILD1), read and write") {
+		t.Error("the kept grant of the disconnected service is not shown with its write access")
+	}
+
+	// A grant value of the disconnected service is refused like a stale
+	// principal, and nothing changes.
+	form := url.Values{
+		"csrf":  {csrfOfPage(t, page)},
+		"shown": {shownField(t, page)},
+		"grant": {grantValue("health", tokenPrincipal, tokenChild)},
+	}
+	rec := fx.postEdit(t, tok.ID, form)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /tokens/%d/edit with a grant of a disconnected service: status %d, want 400", tok.ID, rec.Code)
+	}
+	if got := body(t, rec); !strings.Contains(got, stalePrincipalText) {
+		t.Error("the refused grant of a disconnected service does not say the principal is stale")
+	}
+	wantGrants(t, fx.store, tok.ID, []store.Grant{
+		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild, Write: true},
+	})
+
+	// An empty edit leaves the grant, write flag included, unchanged.
+	rec = fx.postEdit(t, tok.ID, url.Values{
+		"csrf":  {csrfOfPage(t, page)},
+		"shown": {shownField(t, page)},
+	})
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /tokens/%d/edit with no identity chosen: status %d, want 303", tok.ID, rec.Code)
+	}
+	wantGrants(t, fx.store, tok.ID, []store.Grant{
+		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild, Write: true},
+	})
+}
+
+// TestEditTokenStaleFormKeptGrant: the edit form carries the set of identities
+// it was rendered with. When background discovery changes that set after the
+// page was read, a submission that would now delete a grant the form listed as
+// kept is refused: nothing changes and no success audit row is written.
+func TestEditTokenStaleFormKeptGrant(t *testing.T) {
+	fx := newTokensFixture(t)
+	tok, _ := seedToken(t, fx.store, tokenLabel, store.Grant{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild,
+	})
+
+	// The child is not listed yet, so the grant is one the form cannot show.
+	fx.broker.SetActors("health", []tara.KnownActor{
+		{Actor: tara.Actor{ID: tokenPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
+			Switchable: tara.SwitchYes},
+	})
+	page := fx.editPage(t, tok.ID)
+	if !strings.Contains(page, "Kept as they are:") {
+		t.Fatal("the edit page does not list the grant it cannot show")
+	}
+	rowsBefore := len(auditRows(t, fx.store))
+
+	// Discovery finds the child while the owner has the old page open. The old
+	// page, submitted empty, would delete the grant it showed as kept.
+	fx.broker.SetActors("health", tokensBrokerActors())
+	form := url.Values{
+		"csrf":  {csrfOfPage(t, page)},
+		"shown": {shownField(t, page)},
+	}
+	rec := fx.postEdit(t, tok.ID, form)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /tokens/%d/edit from a stale identity set: status %d, want 400", tok.ID, rec.Code)
+	}
+	if got := body(t, rec); !strings.Contains(got, "The identities offered here changed meanwhile. Reload the page and choose again.") {
+		t.Error("the refused stale edit does not carry the sentence of a changed identity set")
+	}
+	wantGrants(t, fx.store, tok.ID, []store.Grant{
+		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild},
+	})
+	assertNoEditAudit(t, fx.store, rowsBefore)
+
+	// A submission without the rendered set, or with it twice, is refused too.
+	current := fx.editPage(t, tok.ID)
+	shown := shownField(t, current)
+	csrf := csrfOfPage(t, current)
+	noShown := url.Values{
+		"csrf":  {csrf},
+		"grant": {grantValue("health", tokenPrincipal, tokenPrincipal)},
+	}
+	if rec := fx.postEdit(t, tok.ID, noShown); rec.Code != http.StatusBadRequest {
+		t.Errorf("POST /tokens/%d/edit without the shown identity set: status %d, want 400", tok.ID, rec.Code)
+	}
+	twice := url.Values{
+		"csrf":  {csrf},
+		"shown": {shown, shown},
+		"grant": {grantValue("health", tokenPrincipal, tokenPrincipal)},
+	}
+	if rec := fx.postEdit(t, tok.ID, twice); rec.Code != http.StatusBadRequest {
+		t.Errorf("POST /tokens/%d/edit with two shown identity sets: status %d, want 400", tok.ID, rec.Code)
+	}
+	wantGrants(t, fx.store, tok.ID, []store.Grant{
+		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild},
+	})
+	assertNoEditAudit(t, fx.store, rowsBefore)
+}
+
+// TestEditTokenStaleFormUncheckedWrite: when the owner unticked the write
+// grant and chose another identity, and discovery changed the identities
+// offered before the POST arrived, the old write grant must not be kept as if
+// the owner had never unticked it: the stale submission is refused, nothing
+// changes and no success audit row is written.
+func TestEditTokenStaleFormUncheckedWrite(t *testing.T) {
+	fx := newTokensFixture(t)
+	tok, _ := seedToken(t, fx.store, tokenLabel, store.Grant{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild, Write: true,
+	})
+
+	page := fx.editPage(t, tok.ID)
+	shown := shownField(t, page)
+	csrf := csrfOfPage(t, page)
+	rowsBefore := len(auditRows(t, fx.store))
+
+	// Discovery no longer lists the child before the form the owner read is
+	// posted, while the principal and its cached identities stay.
+	fx.broker.SetActors("health", []tara.KnownActor{
+		{Actor: tara.Actor{ID: tokenPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
+			Switchable: tara.SwitchYes},
+	})
+
+	// The owner unticked the child's grant and write boxes and chose the
+	// principal instead. Treated as a fresh page, the form would keep the old
+	// write grant unchanged because its identity is no longer offered.
+	form := url.Values{
+		"csrf":  {csrf},
+		"shown": {shown},
+		"grant": {grantValue("health", tokenPrincipal, tokenPrincipal)},
+	}
+	rec := fx.postEdit(t, tok.ID, form)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /tokens/%d/edit from a stale identity set: status %d, want 400", tok.ID, rec.Code)
+	}
+	if got := body(t, rec); !strings.Contains(got, "The identities offered here changed meanwhile. Reload the page and choose again.") {
+		t.Error("the refused stale edit does not carry the sentence of a changed identity set")
+	}
+	wantGrants(t, fx.store, tok.ID, []store.Grant{
+		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild, Write: true},
+	})
+	assertNoEditAudit(t, fx.store, rowsBefore)
 }
