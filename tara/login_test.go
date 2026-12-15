@@ -1,6 +1,7 @@
 package tara
 
 import (
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -25,6 +26,94 @@ func newLoginTest(t *testing.T) (*Core, *fakeportal.Portal) {
 		t.Fatalf("enabling the service: %v", err)
 	}
 	return c, p
+}
+
+// newLoginTestWith builds a started core for one login test whose transport
+// is rec instead of the fake portal's own, and whose AllowInsecureHTTP is
+// insecure. The one service is enabled and waiting for a login.
+func newLoginTestWith(t *testing.T, p *fakeportal.Portal, rec http.RoundTripper, insecure bool) *Core {
+	t.Helper()
+	opts := testCoreOptions(testStore(t), p, newTestService(p))
+	opts.Transport = rec
+	opts.AllowInsecureHTTP = insecure
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	if err := c.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service: %v", err)
+	}
+	return c
+}
+
+// recordedHop is one request as it reached the transport: the URL pieces and
+// the Host field the login tests assert on.
+type recordedHop struct {
+	method      string
+	scheme      string
+	host        string // the URL's host as sent, including a port
+	requestHost string // the request's own Host field as sent
+	path        string
+}
+
+// hopTransport wraps the fake portal's transport, records every request that
+// reaches it, and can replace the Location of the portal's login callback so
+// that the last hop of the login chain is the URL a test asks for instead of
+// the portal's own landing page.
+type hopTransport struct {
+	base    http.RoundTripper
+	landing string // when set, the portal's callback redirects here
+
+	mu   sync.Mutex
+	hops []recordedHop
+}
+
+func (h *hopTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r == nil || r.URL == nil {
+		return nil, errors.New("hopTransport: request without a URL")
+	}
+	h.mu.Lock()
+	h.hops = append(h.hops, recordedHop{
+		method:      r.Method,
+		scheme:      r.URL.Scheme,
+		host:        r.URL.Host,
+		requestHost: r.Host,
+		path:        r.URL.Path,
+	})
+	h.mu.Unlock()
+	resp, err := h.base.RoundTrip(r)
+	if err != nil || h.landing == "" {
+		return resp, err
+	}
+	if r.Method == http.MethodGet && r.URL.Hostname() == "portal.test" &&
+		r.URL.Path == "/sso/callback" && resp != nil && resp.Header.Get("Location") != "" {
+		resp.Header.Set("Location", h.landing)
+	}
+	return resp, nil
+}
+
+// hopsTo returns the recorded requests whose path is path, in order.
+func (h *hopTransport) hopsTo(path string) []recordedHop {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []recordedHop
+	for _, hop := range h.hops {
+		if hop.path == path {
+			out = append(out, hop)
+		}
+	}
+	return out
+}
+
+// allHops returns every recorded request, in order.
+func (h *hopTransport) allHops() []recordedHop {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]recordedHop(nil), h.hops...)
 }
 
 // beginTestLogin starts a QR login that has to be accepted and returns its id.
@@ -684,5 +773,136 @@ func TestStatusReasonOnlyWhenNotConnected(t *testing.T) {
 	}
 	if status.State != StateNotConnected || status.Reason != "never" {
 		t.Fatalf("the service reports state %q with reason %q after a cancelled login", status.State, status.Reason)
+	}
+}
+
+func TestLoginUpgradesHTTPRedirect(t *testing.T) {
+	cases := []struct {
+		name    string
+		landing string
+	}{
+		{name: "no port", landing: "http://portal.test/toolaud/et/"},
+		{name: "explicit port 80", landing: "http://portal.test:80/toolaud/et/"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := fakeportal.New(t)
+			p.AddPerson(testPrincipalID, runPrincipalName)
+			rec := &hopTransport{base: p.Transport(), landing: tc.landing}
+			c := newLoginTestWith(t, p, rec, false)
+
+			completeLogin(t, c, p, testPrincipalID)
+
+			hops := rec.hopsTo("/toolaud/et/")
+			if len(hops) != 1 {
+				t.Fatalf("the chain's last hop reached the transport %d times, want 1", len(hops))
+			}
+			if hops[0].method != http.MethodGet {
+				t.Fatalf("the chain's last hop was sent with method %q, want %q", hops[0].method, http.MethodGet)
+			}
+			if hops[0].scheme != "https" {
+				t.Fatalf("the chain's last hop was sent with scheme %q, want %q", hops[0].scheme, "https")
+			}
+			if hops[0].host != "portal.test" {
+				t.Fatalf("the chain's last hop has URL host %q, want %q", hops[0].host, "portal.test")
+			}
+			if hops[0].requestHost != "portal.test" {
+				t.Fatalf("the chain's last hop has request Host %q, want %q", hops[0].requestHost, "portal.test")
+			}
+			for _, hop := range rec.allHops() {
+				if hop.scheme != "https" {
+					t.Fatalf("the login sent a %s request with scheme %q, want only https", hop.method, hop.scheme)
+				}
+			}
+		})
+	}
+}
+
+func TestLoginUpgradedHopStillHostChecked(t *testing.T) {
+	c, p := newLoginTest(t)
+	rec := &hopTransport{base: p.Transport()}
+	s := testSvc(t, c)
+	a := &loginAttempt{id: "probe", view: LoginView{State: loginStatePending}}
+	s.mu.Lock()
+	s.state = StateLoggingIn
+	s.login = a
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.login = nil
+		s.state = StateNotConnected
+		s.mu.Unlock()
+	}()
+	l := &loginRun{
+		c:        c,
+		s:        s,
+		a:        a,
+		httpc:    &http.Client{Transport: rec},
+		deadline: c.clock.Now().Add(time.Minute),
+	}
+	req, err := http.NewRequest(http.MethodGet, "http://evil.example/", nil)
+	if err != nil {
+		t.Fatalf("building the hop request returned an error: %v", err)
+	}
+	resp, err := l.do(req)
+	if resp != nil {
+		t.Fatalf("do() returned a response for a hop outside the allowed hosts")
+	}
+	if !errors.Is(err, errLoginStopped) {
+		t.Fatalf("do() returned an error other than stopping the login")
+	}
+	if got := len(rec.allHops()); got != 0 {
+		t.Fatalf("do() sent %d requests for a hop outside the allowed hosts, want 0", got)
+	}
+	view := loginOf(c)
+	if view.State != loginStateFailed {
+		t.Fatalf("the refused hop left the attempt in state %q, want %q", view.State, loginStateFailed)
+	}
+	if view.Error != loginMsgLeftHosts {
+		t.Fatalf("the refused hop failed with %q, want %q", view.Error, loginMsgLeftHosts)
+	}
+	if req.URL.Scheme != "https" {
+		t.Fatalf("the hop's scheme is %q, want it upgraded to %q before the host check", req.URL.Scheme, "https")
+	}
+	if req.URL.Host != "evil.example" {
+		t.Fatalf("the refused hop's URL host is %q, want %q", req.URL.Host, "evil.example")
+	}
+	if req.Host != "evil.example" {
+		t.Fatalf("the refused hop's request Host is %q, want %q", req.Host, "evil.example")
+	}
+}
+
+func TestLoginHTTPUnchangedInInsecureMode(t *testing.T) {
+	cases := []struct {
+		name     string
+		landing  string
+		wantHost string
+	}{
+		{name: "no port", landing: "http://portal.test/toolaud/et/", wantHost: "portal.test"},
+		{name: "explicit port 80", landing: "http://portal.test:80/toolaud/et/", wantHost: "portal.test:80"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := fakeportal.New(t)
+			p.AddPerson(testPrincipalID, runPrincipalName)
+			rec := &hopTransport{base: p.Transport(), landing: tc.landing}
+			c := newLoginTestWith(t, p, rec, true)
+
+			completeLogin(t, c, p, testPrincipalID)
+
+			hops := rec.hopsTo("/toolaud/et/")
+			if len(hops) != 1 {
+				t.Fatalf("the chain's last hop reached the transport %d times, want 1", len(hops))
+			}
+			if hops[0].scheme != "http" {
+				t.Fatalf("in insecure mode the chain's last hop was sent with scheme %q, want %q", hops[0].scheme, "http")
+			}
+			if hops[0].host != tc.wantHost {
+				t.Fatalf("in insecure mode the chain's last hop has URL host %q, want %q", hops[0].host, tc.wantHost)
+			}
+			if hops[0].requestHost != tc.wantHost {
+				t.Fatalf("in insecure mode the chain's last hop has request Host %q, want %q", hops[0].requestHost, tc.wantHost)
+			}
+		})
 	}
 }

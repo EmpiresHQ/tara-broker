@@ -85,6 +85,41 @@ func TestValidateAcceptsPOST(t *testing.T) {
 	}
 }
 
+func TestValidateAcceptsAgentReadablePUT(t *testing.T) {
+	def := goodDeclaration()
+	def.endpoints = append(def.endpoints, Endpoint{
+		Name:          "confirm",
+		Method:        "PUT",
+		Path:          "/api/confirm",
+		AgentReadable: true,
+	})
+	if err := ValidateService(def, false); err != nil {
+		t.Fatalf("ValidateService() with an agent-readable PUT endpoint returned an error, want nil")
+	}
+}
+
+func TestValidateRejectsStateChangingAgentReadablePUT(t *testing.T) {
+	def := goodDeclaration()
+	def.endpoints = append(def.endpoints, Endpoint{
+		Name:          "confirm",
+		Method:        "PUT",
+		Path:          "/api/confirm",
+		AgentReadable: true,
+		StateChanging: true,
+	})
+	err := ValidateService(def, false)
+	if err == nil {
+		t.Fatalf("ValidateService() with a state-changing, agent-readable PUT endpoint = nil, want an error")
+	}
+	if got := CodeOf(err); got != CodeBadRequest {
+		t.Fatalf("CodeOf(ValidateService() error) = %q, want %q", got, CodeBadRequest)
+	}
+	want := "bad_request: endpoint \"confirm\": endpoint is both agent-readable and state-changing"
+	if got := err.Error(); got != want {
+		t.Errorf("ValidateService() error = %q, want %q", got, want)
+	}
+}
+
 func TestValidateRejectsOtherMethods(t *testing.T) {
 	valid := goodDeclaration()
 	valid.endpoints[0].Method = "POST"
@@ -333,15 +368,6 @@ func TestValidateService(t *testing.T) {
 				s.endpoints[2].StateChanging = true
 			},
 			wantInMsg: "both agent-readable",
-		},
-		{
-			name: "a PUT endpoint is agent-readable",
-			mutate: func(s *declService) {
-				// Not state-changing as well: this case must break one rule only.
-				s.endpoints[3].AgentReadable = true
-				s.endpoints[3].StateChanging = false
-			},
-			wantInMsg: "PUT endpoint is not agent-readable",
 		},
 	}
 
