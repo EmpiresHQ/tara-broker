@@ -18,7 +18,7 @@
 <span role="status" id="copy-status"></span>
 </section>
 {{end}}{{range .Data.Services}}
-<section class="service" data-state="{{if .Connected}}connected{{else if .Disabled}}disabled{{else if .NotConnected}}offline{{else}}pending{{end}}">
+<section class="service" data-state="{{if .Degraded}}degraded{{else if .Expired}}expired{{else if .Connected}}connected{{else if .Disabled}}disabled{{else if .NotConnected}}offline{{else}}pending{{end}}">
 <div class="summary">
 <svg aria-hidden="true" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round">
 <path d="m12 3 10 5v1H2V8ZM5 12v5m5-5v5m4-5v5m5-5v5M3 20h18"/>
@@ -32,7 +32,8 @@
 <dt>Valid until</dt><dd>{{.ExpiresAt}}</dd>
 <dt>Last refresh</dt><dd>{{.RefreshedAt}}</dd>
 </dl>
-{{if .Unsettled}}<p class="unsettled">Identity check pending</p>
+{{if .Degraded}}<p class="refresh-note">The last refresh that worked was at {{.RefreshedAt}}. The session ends at {{.ExpiresAt}} unless a refresh works before then.</p>
+{{end}}{{if .Unsettled}}<p class="unsettled">Identity check pending</p>
 {{end}}{{if .LastError}}<p class="last-error">Last error: {{.LastError}}</p>
 {{end}}{{end}}
 {{if .Actors}}<table class="actors">
@@ -45,7 +46,7 @@
 {{end}}<div class="actions">
 {{if .Disabled}}<form method="post" action="/services/{{.Name}}/enable"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Enable</button></form>
 {{else}}<form method="post" action="/services/{{.Name}}/disable"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Disable</button></form>
-{{end}}{{if .NotConnected}}<a class="connect" href="/services/{{.Name}}/login">Connect</a>
+{{end}}{{if or .NotConnected .Expired}}<a class="connect" href="/services/{{.Name}}/login">Connect</a>
 {{end}}{{if .Connected}}<form method="post" action="/services/{{.Name}}/rediscover"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Rediscover identities</button></form>
 {{end}}</div>
 </section>

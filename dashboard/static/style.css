@@ -103,6 +103,8 @@ section, .empty { padding: 24px; }
 .service .summary { grid-column: 1; gap: 16px; }
 .service .actions { grid-area: 1 / 2; flex-wrap: wrap; }
 [data-state="connected"] { --state: var(--green); }
+[data-state="degraded"] { --state: #ffca7c; }
+[data-state="expired"] { --state: var(--danger); }
 [data-state="offline"] { --state: #ffca7c; }
 [data-state="disabled"] { --state: var(--muted); }
 .summary svg {

@@ -230,6 +230,7 @@ func TestServicesPageShowsEachState(t *testing.T) {
 			status: tara.Status{
 				State:     tara.StateConnected,
 				Principal: &tara.Actor{ID: "actor-principal", Name: "Mari Tamm"},
+				ExpiresAt: testStart.Add(time.Hour),
 			},
 			want: []string{
 				"Connected",
@@ -324,6 +325,7 @@ func TestUnsettledShown(t *testing.T) {
 	fx := newServicesFixture(t, healthService(tara.StateConnected))
 	fx.setHealthStatus(tara.StateConnected, func(st *tara.Status) {
 		st.Principal = &tara.Actor{ID: "actor-principal", Name: "Mari Tamm"}
+		st.ExpiresAt = testStart.Add(time.Hour)
 		st.Unsettled = true
 		st.LastError = tara.CodeUpstream
 	})
@@ -338,7 +340,9 @@ func TestUnsettledShown(t *testing.T) {
 	}
 
 	// A settled service shows neither line.
-	fx.setHealthStatus(tara.StateConnected, nil)
+	fx.setHealthStatus(tara.StateConnected, func(st *tara.Status) {
+		st.ExpiresAt = testStart.Add(time.Hour)
+	})
 	page = fx.getServicesPage(t)
 	for _, notWant := range []string{"Identity check pending", "Last error"} {
 		if strings.Contains(page, notWant) {
@@ -511,6 +515,7 @@ func TestPageEscapesNames(t *testing.T) {
 	fx := newServicesFixture(t, healthService(tara.StateConnected))
 	fx.setHealthStatus(tara.StateConnected, func(st *tara.Status) {
 		st.Principal = &tara.Actor{ID: "actor-principal", Name: `Mari <script>alert(1)</script>`}
+		st.ExpiresAt = testStart.Add(time.Hour)
 	})
 	fx.broker.SetActors("health", []tara.KnownActor{
 		{Actor: tara.Actor{ID: "actor-child", Name: `Jaan <b>bold</b>`, Relation: "CHILD1"},
@@ -576,6 +581,7 @@ func TestPrincipalChangeDropsActors(t *testing.T) {
 	fake.SetStatus(tara.Status{
 		Service: "health", Title: "Terviseportaal", State: tara.StateConnected,
 		Principal: &tara.Actor{ID: "actor-mari", Name: "Mari Tamm"},
+		ExpiresAt: testStart.Add(time.Hour),
 	})
 	// The identities belong to the principal the session resolves to now.
 	fake.SetActors("health", []tara.KnownActor{{
@@ -587,6 +593,7 @@ func TestPrincipalChangeDropsActors(t *testing.T) {
 		after: tara.Status{
 			Service: "health", Title: "Terviseportaal", State: tara.StateConnected,
 			Principal: &tara.Actor{ID: "actor-jaan", Name: "Jaan Tamm"},
+			ExpiresAt: testStart.Add(time.Hour),
 		},
 	}
 	fx := newServicesFixtureOver(t, broker, fake)
@@ -1099,6 +1106,125 @@ func TestServicesBothCopyPrompts(t *testing.T) {
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("the services page does not bind the copy button as %q", want)
+		}
+	}
+}
+
+// TestServiceConnectedIsGreen: a service that is connected, last refreshed
+// without error and whose session has not expired is shown as green.
+func TestServiceConnectedIsGreen(t *testing.T) {
+	fx := newServicesFixture(t, healthService(tara.StateConnected))
+	expires := testStart.Add(30 * time.Minute)
+	refreshed := testStart.Add(-5 * time.Minute)
+	fx.setHealthStatus(tara.StateConnected, func(st *tara.Status) {
+		st.Principal = &tara.Actor{ID: "actor-principal", Name: "Mari Tamm"}
+		st.ExpiresAt = expires
+		st.RefreshedAt = refreshed
+	})
+
+	page := fx.getServicesPage(t)
+	for _, want := range []string{
+		`data-state="connected"`,
+		">Connected<",
+		expires.Local().Format("2006-01-02 15:04"),
+		refreshed.Local().Format("2006-01-02 15:04"),
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the page of a healthy connected service does not contain %q", want)
+		}
+	}
+	for _, notWant := range []string{
+		`data-state="degraded"`,
+		`data-state="expired"`,
+		"Connected, refresh failing",
+		"Expired",
+		"The last refresh that worked was at",
+		"Last error",
+	} {
+		if strings.Contains(page, notWant) {
+			t.Errorf("the page of a healthy connected service contains %q", notWant)
+		}
+	}
+}
+
+// TestServiceDegradedWhenRefreshFails: a connected service whose last refresh
+// failed is shown as degraded, in the warning colour, with the two moments
+// that say how long the session still works.
+func TestServiceDegradedWhenRefreshFails(t *testing.T) {
+	fx := newServicesFixture(t, healthService(tara.StateConnected))
+	expires := testStart.Add(30 * time.Minute)
+	refreshed := testStart.Add(-10 * time.Minute)
+	fx.setHealthStatus(tara.StateConnected, func(st *tara.Status) {
+		st.Principal = &tara.Actor{ID: "actor-principal", Name: "Mari Tamm"}
+		st.ExpiresAt = expires
+		st.RefreshedAt = refreshed
+		st.LastError = tara.CodeUpstream
+	})
+
+	page := fx.getServicesPage(t)
+	sentence := "The last refresh that worked was at " + refreshed.Local().Format("2006-01-02 15:04") +
+		". The session ends at " + expires.Local().Format("2006-01-02 15:04") +
+		" unless a refresh works before then."
+	for _, want := range []string{
+		`data-state="degraded"`,
+		"Connected, refresh failing",
+		sentence,
+		"Last error: " + string(tara.CodeUpstream),
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the page of a degrading service does not contain %q", want)
+		}
+	}
+	for _, notWant := range []string{
+		`data-state="connected"`,
+		`data-state="expired"`,
+		">Connected<",
+	} {
+		if strings.Contains(page, notWant) {
+			t.Errorf("the page of a degrading service contains %q", notWant)
+		}
+	}
+
+	rec := fx.send(t, http.MethodGet, "/static/style.css", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /static/style.css: status %d, want 200", rec.Code)
+	}
+	css := body(t, rec)
+	if !strings.Contains(css, `[data-state="degraded"]`) {
+		t.Error("the stylesheet has no amber rule for a degraded service")
+	}
+}
+
+// TestServicePastExpiryNotGreen: a connected service whose session is past its
+// expiry is shown as Expired in the danger colour with the Connect link, not as
+// connected.
+func TestServicePastExpiryNotGreen(t *testing.T) {
+	fx := newServicesFixture(t, healthService(tara.StateConnected))
+	fx.setHealthStatus(tara.StateConnected, func(st *tara.Status) {
+		st.Principal = &tara.Actor{ID: "actor-principal", Name: "Mari Tamm"}
+		st.ExpiresAt = testStart.Add(-1 * time.Minute)
+		st.RefreshedAt = testStart.Add(-30 * time.Minute)
+	})
+
+	page := fx.getServicesPage(t)
+	for _, want := range []string{
+		`data-state="expired"`,
+		">Expired<",
+		`href="/services/health/login"`,
+		">Connect<",
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the page of a service past its expiry does not contain %q", want)
+		}
+	}
+	for _, notWant := range []string{
+		`data-state="connected"`,
+		`data-state="degraded"`,
+		">Connected<",
+		`action="/services/health/rediscover"`,
+	} {
+		if strings.Contains(page, notWant) {
+			t.Errorf("the page of a service past its expiry contains %q", notWant)
 		}
 	}
 }

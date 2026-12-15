@@ -66,6 +66,12 @@ type serviceView struct {
 	// progress is the same attempt again.
 	NotConnected bool
 	Connected    bool
+	// Degraded is a connected service whose last refresh failed: it is still
+	// connected, but the next failure may end the session.
+	Degraded bool
+	// Expired is a connected service whose expiry has already passed. The page
+	// shows it as Expired and offers Connect, not as connected.
+	Expired bool
 
 	PrincipalName string
 	ExpiresAt     string
@@ -212,7 +218,7 @@ func (d *Dashboard) servicesPage() servicesPage {
 		if st.State == tara.StateConnected {
 			connected = true
 		}
-		view := newServiceView(st)
+		view := newServiceView(st, d.clock.Now())
 		view.Actors, view.ActorsError = d.serviceActors(st)
 		page.Services = append(page.Services, view)
 	}
@@ -277,8 +283,10 @@ func principalID(st tara.Status) string {
 	return st.Principal.ID
 }
 
-// newServiceView turns a status into what one block of the page shows.
-func newServiceView(st tara.Status) serviceView {
+// newServiceView turns a status into what one block of the page shows. A
+// connected service is green only when the last refresh worked and the session
+// has not expired; a failed refresh is degraded and a past expiry is Expired.
+func newServiceView(st tara.Status, now time.Time) serviceView {
 	v := serviceView{
 		Name:         st.Service,
 		Title:        st.Title,
@@ -292,6 +300,17 @@ func newServiceView(st tara.Status) serviceView {
 	}
 	if st.Principal != nil {
 		v.PrincipalName = st.Principal.Name
+	}
+	if st.State == tara.StateConnected {
+		switch {
+		case !st.ExpiresAt.After(now):
+			v.Connected = false
+			v.Expired = true
+			v.StateText = "Expired"
+		case st.LastError != "":
+			v.Degraded = true
+			v.StateText = "Connected, refresh failing"
+		}
 	}
 	if v.Connected {
 		// The two moments mean nothing for a service that has no session.
