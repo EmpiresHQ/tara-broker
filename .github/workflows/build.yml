@@ -30,6 +30,8 @@ jobs:
         run: go test -race -count=1 ./...
       - name: import rules
         run: sh scripts/check-imports.sh
+      - name: formula script
+        run: sh scripts/formula_test.sh
 
   build:
     needs: test
@@ -52,7 +54,7 @@ jobs:
           mkdir -p dist
           # the daemon (in development)
           go build -trimpath -ldflags "-s -w -X main.version=${version}" -o dist/tara-brokerd ./cmd/tara-brokerd
-          cp deploy/tara-brokerd.service dist/ 2>/dev/null || true
+          cp cmd/tara-brokerd/tara-brokerd.service dist/ 2>/dev/null || true
           (cd dist && sha256sum * > SHA256SUMS)
       - uses: actions/upload-artifact@v7
         with:

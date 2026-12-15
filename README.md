@@ -45,19 +45,35 @@ The names and personal codes in the pictures are invented.
 
 ## Try it
 
-Download the archive for your system — Linux, macOS or Windows — from the [releases page](https://github.com/EmpiresHQ/tara-broker/releases), unpack it and run in a terminal:
+**macOS (Homebrew):**
 
 ```
-./tara-brokerd run
+brew tap EmpiresHQ/tara-broker https://github.com/EmpiresHQ/tara-broker
+brew install tara-broker
+brew services start tara-broker
 ```
 
-On Windows the program is `tara-brokerd.exe`. To build it yourself instead: `go build ./cmd/tara-brokerd`, with Go 1.26 or newer.
-
-Open the URL printed after `dashboard:` by `tara-brokerd run`. The first time it asks you to choose a password for this page; then connect a portal. The password can be changed later on the Password page. Then connect the AI assistants installed on the same machine (Claude Code, Codex, Hermes, pi):
+**Linux:** download the archive for your architecture from the [releases page](https://github.com/EmpiresHQ/tara-broker/releases) (the fixed names mean the newest release is always at `https://github.com/EmpiresHQ/tara-broker/releases/latest/download/tara-broker-linux-amd64.tar.gz`, or `tara-broker-linux-arm64.tar.gz`), unpack it and install the user service:
 
 ```
-./tara-brokerd agents install
+./tara-brokerd service install
 ```
+
+It copies the binary to `~/.local/bin/tara-brokerd`, writes and starts the systemd user unit, and prints the dashboard address once the daemon has written it. `tara-brokerd service uninstall` stops and removes the unit but keeps the binary and the state directory. On macOS `service install` points to Homebrew; Windows is not supported yet. To build it yourself instead: `go build ./cmd/tara-brokerd`, with Go 1.26 or newer. To run the daemon in the foreground: `./tara-brokerd run`.
+
+The daemon writes the addresses it listens on to `~/.local/state/tara-brokerd/addresses.json`; the dashboard is at `http://<dashboard_addr>/`. On macOS Homebrew starts the daemon in the background and prints no URL, so read `dashboard_addr` from that file and open `http://<dashboard_addr>/` (for example `http://127.0.0.1:8788/`):
+
+```
+cat ~/.local/state/tara-brokerd/addresses.json
+```
+
+On Linux `tara-brokerd service install` prints the dashboard address, and `tara-brokerd run` prints it in the foreground. The first time the dashboard opens it asks you to choose a password for this page; then connect a portal. The password can be changed later on the Password page. Then connect the AI assistants installed on the same machine (Claude Code, Codex, Hermes, pi) on macOS with `tara-brokerd agents install`:
+
+```
+tara-brokerd agents install
+```
+
+On Linux the binary installed by `service install` is `~/.local/bin/tara-brokerd`; use that path if `~/.local/bin` is not in your `PATH`.
 
 It asks for each person found in the connected portals whether the assistants may read their data (`-everyone` answers yes to all without asking). On its first start the daemon listens on `127.0.0.1:8787` and `127.0.0.1:8788` (or the next free port by twos if one is already in use) and saves the addresses it actually bound in `addresses.json` in its state directory; later starts reuse them, and `agents install` reads the dashboard address from that file (use `-state-dir` if the daemon uses another state directory). If another program already uses a saved or flagged port, start the daemon with `-mcp-addr` and `-dashboard-addr`, and give the dashboard address to `agents install -dashboard`. If `addresses.json` is damaged, remove it or start with both flags. A Tailscale address or a loopback address other than `127.0.0.1` or `[::1]` is not saved in `addresses.json`; give those binds with the flags on every start.
 
