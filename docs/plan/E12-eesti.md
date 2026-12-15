@@ -129,3 +129,4 @@ These override the task texts above where they differ.
 3. **E12-T3 may also edit `services/eesti/tools.go`**, only to add the new tools to what `Tools()` returns (the tool literals live in `tools_person.go`, for example a `personTools()` helper that `Tools()` appends).
 4. **`person` returns `first_name` and `last_name`** separately, values unchanged, instead of one `name` (the portal has two fields; the plugin does not join them).
 5. **`health_insurance` `unavailable`** lists the endpoint names of E12-T3 step 1 (`insurance`, `ehic`, `dental`, `prosthetics`, `payout_account`, `health_certificates`, `work_ability`).
+6. **E12-T3 may also edit `daemon/daemon_test.go`**, only to update `TestDaemonRegistersEesti` to the new counts of endpoints and tools and the full list of tool names.
