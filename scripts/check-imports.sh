@@ -90,7 +90,7 @@ row services/health        tara service
 row services/fines         tara service
 row services/eesti         tara service
 row router                 tara service store
-row dashboard              tara store
+row dashboard              tara store service
 row daemon                 tara service store services/health services/fines services/eesti router dashboard
 row cmd/tara-brokerd       daemon store dashboard tara agents
 row testutil/fakeportal    # may import no package of this module

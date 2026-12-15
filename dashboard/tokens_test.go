@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"net/http"
@@ -11,7 +12,9 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
@@ -135,11 +138,19 @@ func tokensBrokerActors() []tara.KnownActor {
 // Dashboard of its own.
 func (fx *servicesFixture) attachDashboard(t *testing.T, s *store.Store) {
 	t.Helper()
+	fx.attachDashboardWithServices(t, s, nil)
+}
+
+// attachDashboardWithServices is attachDashboard with the service providers
+// whose tools the grant forms show.
+func (fx *servicesFixture) attachDashboardWithServices(t *testing.T, s *store.Store, providers []service.Provider) {
+	t.Helper()
 	d, err := New(Options{
-		Broker: fx.broker,
-		Store:  s,
-		Clock:  fx.clock,
-		Hosts:  []string{testHost},
+		Broker:   fx.broker,
+		Store:    s,
+		Services: providers,
+		Clock:    fx.clock,
+		Hosts:    []string{testHost},
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -1707,4 +1718,378 @@ func hasGrant(page, name, relation, service, access string) bool {
 		}
 	}
 	return false
+}
+
+// tokensToolProvider is the provider the tool-list tests hand the dashboard.
+// Its service name is health, so it matches the broker of the tokens fixture.
+type tokensToolProvider struct {
+	name  string
+	tools []service.Tool
+}
+
+func (p tokensToolProvider) Name() string  { return p.name }
+func (p tokensToolProvider) Title() string { return "Terviseportaal" }
+func (p tokensToolProvider) Origin() string {
+	return "https://minu.terviseportaal.ee"
+}
+
+func (p tokensToolProvider) Endpoints() []tara.Endpoint { return nil }
+func (p tokensToolProvider) LoginStart() string {
+	return "https://minu.terviseportaal.ee/login"
+}
+func (p tokensToolProvider) LoginHosts() []string { return nil }
+
+func (p tokensToolProvider) CompleteLogin(context.Context, tara.Client) (tara.Actor, time.Time, error) {
+	return tara.Actor{}, time.Time{}, nil
+}
+
+func (p tokensToolProvider) Refresh(context.Context, tara.Client) (time.Time, error) {
+	return time.Time{}, nil
+}
+
+func (p tokensToolProvider) Liveness(context.Context, tara.Client) (time.Time, error) {
+	return time.Time{}, nil
+}
+
+func (p tokensToolProvider) Tools() []service.Tool { return p.tools }
+
+// healthTools are the tools the dashboard tests read: two read tools and one
+// write tool.
+func healthTools() []service.Tool {
+	return []service.Tool{
+		{Name: "person", Description: "Reads the person's own data. It changes nothing."},
+		{Name: "tax_debt", Description: "Reads the tax debt of the person. Nothing is paid."},
+		{Name: "pay", Description: "Pays a bill. It changes the portal.", Write: true},
+	}
+}
+
+// healthProvider is the health provider with healthTools.
+func healthProvider() service.Provider {
+	return tokensToolProvider{name: "health", tools: healthTools()}
+}
+
+// newToolTokensFixture is newTokensFixture with the service providers whose
+// tools the grant forms show.
+func newToolTokensFixture(t *testing.T, providers ...service.Provider) *servicesFixture {
+	t.Helper()
+	broker := taratest.NewFakeBroker(taratest.FakeService{
+		Name:      "health",
+		Title:     "Terviseportaal",
+		State:     tara.StateConnected,
+		Principal: &tara.Actor{ID: tokenPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
+	})
+	broker.SetActors("health", tokensBrokerActors())
+	s, err := store.Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+	if err := s.SetAdminHash(testAdminHash, testStart.Unix(), nil); err != nil {
+		t.Fatalf("SetAdminHash: %v", err)
+	}
+	if err := s.ReplaceActors("health", tokenPrincipal, tokensCachedActors()); err != nil {
+		t.Fatalf("ReplaceActors: %v", err)
+	}
+	fx := &servicesFixture{clock: fakeportal.NewFakeClock(testStart), broker: broker}
+	fx.attachDashboardWithServices(t, s, providers)
+	return fx
+}
+
+// toolCheckValue is the value of one "Use" checkbox: the grant value and the
+// tool name.
+func toolCheckValue(service, principalID, actorID, tool string) string {
+	return grantValue(service, principalID, actorID) + "|" + tool
+}
+
+func TestCreateTokenAllToolsByDefault(t *testing.T) {
+	fx := newToolTokensFixture(t, healthProvider())
+	grant := grantValue("health", tokenPrincipal, tokenPrincipal)
+
+	page := fx.getTokens(t)
+	found, checked := checkboxIn(t, page, "alltools", grant)
+	if !found || !checked {
+		t.Fatal("the creation form's All tools checkbox is missing or not ticked by default")
+	}
+	for _, name := range []string{"person", "tax_debt", "pay"} {
+		if found, checked := checkboxIn(t, page, "tool", toolCheckValue("health", tokenPrincipal, tokenPrincipal, name)); !found || checked {
+			t.Errorf("the creation form's Use checkbox for %q is missing or ticked by default", name)
+		}
+	}
+
+	form := fx.tokensForm(t, tokenLabel, grant)
+	form.Add("alltools", grant)
+	rec := fx.send(t, http.MethodPost, "/tokens", form)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /tokens with All tools: status %d, want 200", rec.Code)
+	}
+	tok, err := fx.store.FindToken(tara.HashAgentToken(tokenFromPage(t, body(t, rec))))
+	if err != nil {
+		t.Fatalf("FindToken with the hash of the created token: %v", err)
+	}
+	wantGrants(t, fx.store, tok.ID, []store.Grant{{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal,
+	}})
+}
+
+func TestCreateTokenWithToolList(t *testing.T) {
+	fx := newToolTokensFixture(t, healthProvider())
+	grant := grantValue("health", tokenPrincipal, tokenChild)
+
+	form := fx.tokensForm(t, tokenLabel, grant)
+	form.Add("tool", toolCheckValue("health", tokenPrincipal, tokenChild, "person"))
+	pay := toolCheckValue("health", tokenPrincipal, tokenChild, "pay")
+	form.Add("tool", pay)
+	form.Add("toolwrite", pay)
+	rec := fx.send(t, http.MethodPost, "/tokens", form)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /tokens with a tool list: status %d, want 200", rec.Code)
+	}
+	tok, err := fx.store.FindToken(tara.HashAgentToken(tokenFromPage(t, body(t, rec))))
+	if err != nil {
+		t.Fatalf("FindToken with the hash of the created token: %v", err)
+	}
+	wantGrants(t, fx.store, tok.ID, []store.Grant{{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild, Write: true,
+		Tools: []store.ToolAccess{{Name: "pay", Write: true}, {Name: "person"}},
+	}})
+}
+
+func TestCreateTokenNoToolChosen(t *testing.T) {
+	fx := newToolTokensFixture(t, healthProvider())
+	grant := grantValue("health", tokenPrincipal, tokenPrincipal)
+
+	form := fx.tokensForm(t, tokenLabel, grant)
+	rec := fx.send(t, http.MethodPost, "/tokens", form)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /tokens without All tools and without a tool: status %d, want 400", rec.Code)
+	}
+	if page := body(t, rec); !strings.Contains(page, `Choose at least one tool, or tick &#34;All tools&#34;.`) {
+		t.Error("the refused creation does not carry the sentence of a missing tool choice")
+	}
+	if n := tokenCount(t, fx.store); n != 0 {
+		t.Errorf("the store holds %d tokens after a refused creation, want 0", n)
+	}
+}
+
+func TestCreateTokenUnknownTool(t *testing.T) {
+	fx := newToolTokensFixture(t, healthProvider())
+	grant := grantValue("health", tokenPrincipal, tokenPrincipal)
+
+	form := fx.tokensForm(t, tokenLabel, grant)
+	form.Add("tool", toolCheckValue("health", tokenPrincipal, tokenPrincipal, "ghost"))
+	rec := fx.send(t, http.MethodPost, "/tokens", form)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /tokens with an unknown tool: status %d, want 400", rec.Code)
+	}
+	if page := body(t, rec); !strings.Contains(page, "A tool is unknown to this service. Reload the page.") {
+		t.Error("the refused creation does not carry the sentence of an unknown tool")
+	}
+	if n := tokenCount(t, fx.store); n != 0 {
+		t.Errorf("the store holds %d tokens after a refused creation, want 0", n)
+	}
+}
+
+func TestCreateTokenToolWriteOnReadTool(t *testing.T) {
+	fx := newToolTokensFixture(t, healthProvider())
+	grant := grantValue("health", tokenPrincipal, tokenPrincipal)
+
+	form := fx.tokensForm(t, tokenLabel, grant)
+	person := toolCheckValue("health", tokenPrincipal, tokenPrincipal, "person")
+	form.Add("tool", person)
+	form.Add("toolwrite", person)
+	rec := fx.send(t, http.MethodPost, "/tokens", form)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /tokens with write on a read tool: status %d, want 400", rec.Code)
+	}
+	if page := body(t, rec); !strings.Contains(page, "Write access needs the tool to be chosen and to be a writing tool.") {
+		t.Error("the refused creation does not carry the sentence of a write on a read tool")
+	}
+	if n := tokenCount(t, fx.store); n != 0 {
+		t.Errorf("the store holds %d tokens after a refused creation, want 0", n)
+	}
+}
+
+func TestEditShowsToolList(t *testing.T) {
+	fx := newToolTokensFixture(t, healthProvider())
+	grant := grantValue("health", tokenPrincipal, tokenPrincipal)
+	tok, _ := seedToken(t, fx.store, tokenLabel, store.Grant{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal,
+		Tools: []store.ToolAccess{{Name: "pay", Write: true}, {Name: "person"}},
+	})
+
+	page := fx.editPage(t, tok.ID)
+	if found, checked := checkboxIn(t, page, "alltools", grant); !found || checked {
+		t.Error("the edit page's All tools checkbox is missing or ticked for a limited grant")
+	}
+	if !strings.Contains(page, "2 tools") {
+		t.Error("the tools summary does not say 2 tools for the two stored tools")
+	}
+	for _, tc := range []struct {
+		value   string
+		checked bool
+	}{
+		{toolCheckValue("health", tokenPrincipal, tokenPrincipal, "person"), true},
+		{toolCheckValue("health", tokenPrincipal, tokenPrincipal, "tax_debt"), false},
+		{toolCheckValue("health", tokenPrincipal, tokenPrincipal, "pay"), true},
+	} {
+		found, checked := checkboxIn(t, page, "tool", tc.value)
+		if !found {
+			t.Errorf("the edit page has no Use checkbox for the tool of %q", tc.value)
+			continue
+		}
+		if checked != tc.checked {
+			t.Errorf("the Use checkbox of %q is ticked %v, want %v", tc.value, checked, tc.checked)
+		}
+	}
+	pay := toolCheckValue("health", tokenPrincipal, tokenPrincipal, "pay")
+	if found, checked := checkboxIn(t, page, "toolwrite", pay); !found || !checked {
+		t.Error("the edit page's write checkbox for the stored writing tool is missing or not ticked")
+	}
+	person := toolCheckValue("health", tokenPrincipal, tokenPrincipal, "person")
+	if found, _ := checkboxIn(t, page, "toolwrite", person); found {
+		t.Error("the edit page offers a write checkbox for a read tool")
+	}
+}
+
+func TestEditChangesToolList(t *testing.T) {
+	fx := newToolTokensFixture(t, healthProvider())
+	grant := grantValue("health", tokenPrincipal, tokenPrincipal)
+	tok, _ := seedToken(t, fx.store, tokenLabel, store.Grant{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal,
+		Tools: []store.ToolAccess{{Name: "person"}},
+	})
+
+	form := fx.editForm(t, tok.ID, []string{grant}, nil)
+	form.Add("tool", toolCheckValue("health", tokenPrincipal, tokenPrincipal, "tax_debt"))
+	pay := toolCheckValue("health", tokenPrincipal, tokenPrincipal, "pay")
+	form.Add("tool", pay)
+	form.Add("toolwrite", pay)
+	rec := fx.postEdit(t, tok.ID, form)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /tokens/%d/edit with a new tool list: status %d, want 303", tok.ID, rec.Code)
+	}
+	wantGrants(t, fx.store, tok.ID, []store.Grant{{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal, Write: true,
+		Tools: []store.ToolAccess{{Name: "pay", Write: true}, {Name: "tax_debt"}},
+	}})
+}
+
+func TestEditKeepsUnknownStoredTool(t *testing.T) {
+	fx := newToolTokensFixture(t, healthProvider())
+	grant := grantValue("health", tokenPrincipal, tokenPrincipal)
+	tok, _ := seedToken(t, fx.store, tokenLabel, store.Grant{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal, Write: true,
+		Tools: []store.ToolAccess{{Name: "gone", Write: true}, {Name: "person"}},
+	})
+
+	page := fx.editPage(t, tok.ID)
+	if !strings.Contains(page, "Kept as they are:") {
+		t.Fatal("the edit page does not list the stored tool the service no longer has")
+	}
+	if !strings.Contains(page, `<span class="svc write">health: gone · write</span>`) {
+		t.Error("the kept stored tool is not shown with its service and write access")
+	}
+
+	form := fx.editForm(t, tok.ID, []string{grant}, nil)
+	form.Add("tool", toolCheckValue("health", tokenPrincipal, tokenPrincipal, "person"))
+	rec := fx.postEdit(t, tok.ID, form)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /tokens/%d/edit keeping an unknown tool: status %d, want 303", tok.ID, rec.Code)
+	}
+	wantGrants(t, fx.store, tok.ID, []store.Grant{{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal, Write: true,
+		Tools: []store.ToolAccess{{Name: "gone", Write: true}, {Name: "person"}},
+	}})
+}
+
+func TestEditKeepsStoredToolsWhenProviderOffersNone(t *testing.T) {
+	fx := newToolTokensFixture(t, tokensToolProvider{name: "health"})
+	grant := grantValue("health", tokenPrincipal, tokenPrincipal)
+	tok, _ := seedToken(t, fx.store, tokenLabel, store.Grant{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal,
+		Tools: []store.ToolAccess{{Name: "person"}},
+	})
+
+	page := fx.editPage(t, tok.ID)
+	if !strings.Contains(page, "Kept as they are:") {
+		t.Fatal("the edit page does not list the stored tool of a provider that now offers none")
+	}
+
+	form := fx.editForm(t, tok.ID, []string{grant}, nil)
+	rec := fx.postEdit(t, tok.ID, form)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /tokens/%d/edit with a provider that offers no tools: status %d, want 303", tok.ID, rec.Code)
+	}
+	wantGrants(t, fx.store, tok.ID, []store.Grant{{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal,
+		Tools: []store.ToolAccess{{Name: "person"}},
+	}})
+}
+
+func TestTokensPageShowsTools(t *testing.T) {
+	fx := newToolTokensFixture(t, healthProvider())
+	seedToken(t, fx.store, "limited", store.Grant{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal,
+		Tools: []store.ToolAccess{{Name: "person"}, {Name: "tax_debt"}},
+	})
+	seedToken(t, fx.store, "writing", store.Grant{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild,
+		Tools: []store.ToolAccess{{Name: "pay", Write: true}},
+	})
+	seedToken(t, fx.store, "unlimited", store.Grant{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal, Write: true,
+	})
+
+	page := fx.getTokens(t)
+	limitedRow := tokenRow(t, page, "limited")
+	if !strings.Contains(limitedRow, `<span class="svc">health: person, tax_debt</span>`) {
+		t.Error("the row of a limited grant does not list its tools after the service")
+	}
+	writingRow := tokenRow(t, page, "writing")
+	if !strings.Contains(writingRow, `<span class="svc write">health: pay · write</span>`) {
+		t.Error("the row of a limited writing grant does not mark the service write")
+	}
+	unlimitedRow := tokenRow(t, page, "unlimited")
+	if !hasGrant(unlimitedRow, "Mari Tamm", "you", "health", "write") {
+		t.Error("the row of an unlimited grant no longer shows the service with read and write")
+	}
+}
+
+func TestToolFormEscapes(t *testing.T) {
+	provider := tokensToolProvider{name: "health", tools: []service.Tool{{
+		Name: "person", Description: "Reads <b>data</b>. More text follows.",
+	}}}
+	fx := newToolTokensFixture(t, provider)
+
+	page := fx.getTokens(t)
+	if strings.Contains(page, "<b>data</b>") {
+		t.Error("the tools block shows a tool description unescaped")
+	}
+	if !strings.Contains(page, "Reads &lt;b&gt;data&lt;/b&gt;.") {
+		t.Error("the tools block does not carry the escaped first sentence of the description")
+	}
+}
+
+func TestNoServicesNoToolRows(t *testing.T) {
+	fx := newTokensFixture(t)
+	grant := grantValue("health", tokenPrincipal, tokenPrincipal)
+
+	page := fx.getTokens(t)
+	for _, want := range []string{`name="alltools"`, `<details class="pick-tools"`, `name="tool"`} {
+		if strings.Contains(page, want) {
+			t.Errorf("the E10 form without service providers contains %q", want)
+		}
+	}
+
+	rec := fx.createToken(t, tokenLabel, grant)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /tokens without service providers: status %d, want 200", rec.Code)
+	}
+	tok, err := fx.store.FindToken(tara.HashAgentToken(tokenFromPage(t, body(t, rec))))
+	if err != nil {
+		t.Fatalf("FindToken with the hash of the created token: %v", err)
+	}
+	wantGrants(t, fx.store, tok.ID, []store.Grant{{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal,
+	}})
 }

@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 )
@@ -63,6 +64,15 @@ const (
 	// the set of choices meanwhile, so the submission is refused rather than
 	// applied to a set of grants the owner did not see.
 	staleFormText = "The identities offered here changed meanwhile. Reload the page and choose again."
+	// noToolChosenText is shown when an identity is granted with a tool list
+	// that names no tool and without "All tools".
+	noToolChosenText = `Choose at least one tool, or tick "All tools".`
+	// unknownToolText is shown when a tool value names a tool the service does
+	// not offer.
+	unknownToolText = "A tool is unknown to this service. Reload the page."
+	// toolWriteText is shown when a write is asked for a tool that was not
+	// chosen, or for a tool that only reads.
+	toolWriteText = "Write access needs the tool to be chosen and to be a writing tool."
 )
 
 // tokensPage is what tokens.html renders.
@@ -90,14 +100,16 @@ type tokenView struct {
 }
 
 // grantView is one grant as the page shows it: "service: actor name
-// (relation), read" or "..., read and write". The actor is named when the
-// broker knows it and shown by its id when it does not, which happens for a
-// grant of a principal the session no longer resolves to.
+// (relation), read" or "..., read and write". A limited grant names its tools
+// after the service. The actor is named when the broker knows it and shown by
+// its id when it does not, which happens for a grant of a principal the session
+// no longer resolves to.
 type grantView struct {
 	Service  string
 	Actor    string
 	Relation string
 	Write    bool
+	Tools    []store.ToolAccess // nil: every tool
 }
 
 // Access is how the page ends the grant: "read" or "read and write".
@@ -137,6 +149,37 @@ type grantActorView struct {
 	// form leaves both false.
 	Checked bool
 	Write   bool
+	// AllTools is the state of the identity's "All tools" box. It is ticked
+	// by default and unticked for a stored grant that has a tool list.
+	AllTools bool
+	// Tools are the service's tools, when the daemon has a provider for it. A
+	// service without a provider has none, and its grant form is the E10 form.
+	Tools []grantToolView
+}
+
+// grantToolView is one tool row of an identity's tools block.
+type grantToolView struct {
+	Value        string // service|principal|actor|tool
+	Name         string
+	Description  string // the first sentence of the tool's description
+	Write        bool   // the tool changes something on the portal
+	Checked      bool   // the "Use" box of a stored tool list
+	WriteChecked bool   // the "write" box of a stored tool list
+}
+
+// ToolSummary is the text of the tools block's summary: "All tools" or how
+// many tools the form has ticked.
+func (a grantActorView) ToolSummary() string {
+	if a.AllTools {
+		return "All tools"
+	}
+	n := 0
+	for _, tool := range a.Tools {
+		if tool.Checked {
+			n++
+		}
+	}
+	return strconv.Itoa(n) + " tools"
 }
 
 // tokenEditPage is what token_edit.html renders: one token's label, the form
@@ -188,7 +231,7 @@ func (d *Dashboard) postTokens(w http.ResponseWriter, r *http.Request) {
 	grantValues := r.PostForm["grant"]
 	writeValues := r.PostForm["write"]
 
-	grants, problems := d.tokenGrants(grantValues)
+	grants, problems := d.tokenGrantsWithTools(grantValues, r.PostForm["alltools"], r.PostForm["tool"], r.PostForm["toolwrite"], nil)
 	problems = append(problems, writeWithoutGrant(writeValues, grantValues)...)
 	grants = applyWrite(grants, writeValues)
 	if !validTokenLabel(label) {
@@ -332,7 +375,7 @@ type actorName struct{ Name, Relation string }
 // the current list can give the same actor id another name and another relation.
 // names caches that read for the rest of the page.
 func (d *Dashboard) grantView(g store.Grant, names map[grantKey]map[string]actorName) grantView {
-	v := grantView{Service: g.Service, Actor: g.ActorID, Write: g.Write}
+	v := grantView{Service: g.Service, Actor: g.ActorID, Write: g.Write, Tools: g.Tools}
 	key := grantKey{service: g.Service, principalID: g.PrincipalID}
 	known, read := names[key]
 	if !read {
@@ -440,11 +483,14 @@ func (d *Dashboard) grantServices() []grantServiceView {
 			continue
 		}
 		for _, a := range actors {
+			value := strings.Join([]string{st.Service, st.Principal.ID, a.ID}, grantSeparator)
 			v.Actors = append(v.Actors, grantActorView{
-				Value:    strings.Join([]string{st.Service, st.Principal.ID, a.ID}, grantSeparator),
+				Value:    value,
 				Label:    actorLabel(a),
 				Name:     a.Name,
 				Relation: a.Relation,
+				AllTools: true,
+				Tools:    d.toolViews(st.Service, value, nil),
 			})
 		}
 		views = append(views, v)
@@ -460,10 +506,76 @@ func actorLabel(a tara.KnownActor) string {
 	return a.Name + " (" + a.Relation + ")"
 }
 
-// tokenGrants is parseGrants plus the creation form's rule that at least one
-// identity be chosen.
+// toolViews is the tools block of one identity: one row per tool of the
+// service, in the provider's order. granted marks the tools of a stored list
+// and whether each may write; a nil list leaves every box unticked.
+func (d *Dashboard) toolViews(service, value string, granted []store.ToolAccess) []grantToolView {
+	provider := d.services[service]
+	if provider == nil {
+		return nil
+	}
+	stored := make(map[string]bool, len(granted))
+	for _, entry := range granted {
+		stored[entry.Name] = entry.Write
+	}
+	var views []grantToolView
+	for _, tool := range provider.Tools() {
+		write, checked := stored[tool.Name]
+		views = append(views, grantToolView{
+			Value:        strings.Join([]string{value, tool.Name}, grantSeparator),
+			Name:         tool.Name,
+			Description:  firstSentence(tool.Description),
+			Write:        tool.Write,
+			Checked:      checked,
+			WriteChecked: checked && write,
+		})
+	}
+	return views
+}
+
+// serviceToolNames is the set of tool names a service offers.
+func (d *Dashboard) serviceToolNames(service string) map[string]bool {
+	provider := d.services[service]
+	if provider == nil {
+		return nil
+	}
+	tools := provider.Tools()
+	names := make(map[string]bool, len(tools))
+	for _, tool := range tools {
+		names[tool.Name] = true
+	}
+	return names
+}
+
+// unknownTools keeps the stored entries whose tool the service no longer
+// offers, in their stored order.
+func (d *Dashboard) unknownTools(service string, tools []store.ToolAccess) []store.ToolAccess {
+	if tools == nil {
+		return nil
+	}
+	known := d.serviceToolNames(service)
+	if known == nil {
+		return append([]store.ToolAccess(nil), tools...)
+	}
+	var unknown []store.ToolAccess
+	for _, tool := range tools {
+		if !known[tool.Name] {
+			unknown = append(unknown, tool)
+		}
+	}
+	return unknown
+}
+
+// tokenGrants is the creation path of the JSON installer: it knows no tool
+// rows, so every grant it makes is "All tools".
 func (d *Dashboard) tokenGrants(values []string) ([]store.Grant, []string) {
-	grants, problems := d.parseGrants(values)
+	return d.tokenGrantsWithTools(values, values, nil, nil, nil)
+}
+
+// tokenGrantsWithTools is parseGrants plus the creation form's rule that at
+// least one identity be chosen.
+func (d *Dashboard) tokenGrantsWithTools(values, allToolValues, toolValues, toolWriteValues []string, current []store.Grant) ([]store.Grant, []string) {
+	grants, problems := d.parseGrants(values, allToolValues, toolValues, toolWriteValues, current)
 	if len(grants) == 0 && len(problems) == 0 {
 		problems = append(problems, grantRequiredText)
 	}
@@ -475,10 +587,41 @@ func (d *Dashboard) tokenGrants(values []string) ([]store.Grant, []string) {
 // submission: a token with the rest would act differently from the form the
 // owner read. An empty list is allowed here; the creation form refuses it
 // itself and an edit form accepts it.
-func (d *Dashboard) parseGrants(values []string) ([]store.Grant, []string) {
+//
+// A chosen identity with "All tools" takes no tool list. A limited identity
+// takes its tools from the tool values of the form; a tool value for an
+// identity whose All tools box is ticked is ignored. Stored tools the service
+// no longer offers are kept, so an edit cannot drop them by accident.
+func (d *Dashboard) parseGrants(values, allToolValues, toolValues, toolWriteValues []string, current []store.Grant) ([]store.Grant, []string) {
 	var grants []store.Grant
 	var problems []string
 	seen := make(map[grantTriple]bool, len(values))
+	allTools := valueSet(allToolValues)
+	currentByValue := make(map[string]store.Grant, len(current))
+	for _, g := range current {
+		currentByValue[grantValueOf(g)] = g
+	}
+
+	// selected and writing are the tool values that count, for checking the
+	// write boxes. ignored holds the values of an identity whose tool list does
+	// not come from the form, such as one with All tools ticked.
+	selected := make(map[string]bool)
+	writing := make(map[string]bool)
+	ignored := make(map[string]bool)
+	invalid := make(map[string]bool)
+	ignoreTools := func(value string) {
+		prefix := value + grantSeparator
+		for _, v := range toolValues {
+			if strings.HasPrefix(v, prefix) {
+				ignored[v] = true
+			}
+		}
+		for _, v := range toolWriteValues {
+			if strings.HasPrefix(v, prefix) {
+				ignored[v] = true
+			}
+		}
+	}
 
 	for _, value := range values {
 		parts := strings.Split(value, grantSeparator)
@@ -486,15 +629,15 @@ func (d *Dashboard) parseGrants(values []string) ([]store.Grant, []string) {
 			problems = append(problems, malformedGrantText)
 			continue
 		}
-		service, principalID, actorID := parts[0], parts[1], parts[2]
+		serviceName, principalID, actorID := parts[0], parts[1], parts[2]
 
-		st, err := d.broker.Status(service)
+		st, err := d.broker.Status(serviceName)
 		if err != nil {
 			if tara.CodeOf(err) == tara.CodeBadRequest {
 				problems = append(problems, unknownServiceText)
 			} else {
 				d.logger.Error("dashboard: cannot read a service",
-					"service", service, "code", string(tara.CodeOf(err)))
+					"service", serviceName, "code", string(tara.CodeOf(err)))
 				problems = append(problems, unreadableServiceText)
 			}
 			continue
@@ -504,20 +647,20 @@ func (d *Dashboard) parseGrants(values []string) ([]store.Grant, []string) {
 			continue
 		}
 
-		actors, err := d.broker.Actors(service)
+		actors, err := d.broker.Actors(serviceName)
 		if err != nil {
 			d.logger.Error("dashboard: cannot read the identities of a service",
-				"service", service, "code", string(tara.CodeOf(err)))
+				"service", serviceName, "code", string(tara.CodeOf(err)))
 			problems = append(problems, unreadableServiceText)
 			continue
 		}
 		// The status and the identities are two reads, and the session can be
 		// replaced between them: an identity of the principal connected now
 		// may not be granted under the id of the principal the form named.
-		after, err := d.broker.Status(service)
+		after, err := d.broker.Status(serviceName)
 		if err != nil {
 			d.logger.Error("dashboard: cannot read a service",
-				"service", service, "code", string(tara.CodeOf(err)))
+				"service", serviceName, "code", string(tara.CodeOf(err)))
 			problems = append(problems, unreadableServiceText)
 			continue
 		}
@@ -530,14 +673,146 @@ func (d *Dashboard) parseGrants(values []string) ([]store.Grant, []string) {
 			continue
 		}
 
-		triple := grantTriple{service, principalID, actorID}
+		triple := grantTriple{serviceName, principalID, actorID}
 		if seen[triple] {
 			continue
 		}
 		seen[triple] = true
-		grants = append(grants, store.Grant{Service: service, PrincipalID: principalID, ActorID: actorID})
+
+		g := store.Grant{Service: serviceName, PrincipalID: principalID, ActorID: actorID}
+		provider := d.services[serviceName]
+		switch {
+		case provider == nil || len(provider.Tools()) == 0:
+			// A daemon without a provider, or with a provider that now offers
+			// no tools, cannot show a stored list. It must not widen that list
+			// to every tool, which would grant more than the owner chose.
+			if stored, ok := currentByValue[value]; ok && stored.Tools != nil {
+				g.Tools = append([]store.ToolAccess(nil), stored.Tools...)
+				g.Write = anyToolWrite(g.Tools)
+			}
+			ignoreTools(value)
+		case allTools[value]:
+			// Every tool, including one a later version adds.
+			ignoreTools(value)
+		default:
+			tools := provider.Tools()
+			chosen := make([]store.ToolAccess, 0, len(tools))
+			chosenNames := make(map[string]bool, len(tools))
+			prefix := value + grantSeparator
+			for _, toolValue := range toolValues {
+				if !strings.HasPrefix(toolValue, prefix) {
+					continue
+				}
+				toolParts := strings.Split(toolValue, grantSeparator)
+				if len(toolParts) != 4 || toolParts[3] == "" {
+					invalid[toolValue] = true
+					problems = append(problems, unknownToolText)
+					continue
+				}
+				name := toolParts[3]
+				tool, ok := findServiceTool(tools, name)
+				if !ok {
+					invalid[toolValue] = true
+					problems = append(problems, unknownToolText)
+					continue
+				}
+				if chosenNames[name] {
+					continue
+				}
+				chosenNames[name] = true
+				chosen = append(chosen, store.ToolAccess{Name: name, Write: hasValue(toolWriteValues, toolValue)})
+				selected[toolValue] = true
+				writing[toolValue] = tool.Write
+			}
+			unknown := d.unknownTools(serviceName, currentByValue[value].Tools)
+			if len(chosen) == 0 {
+				if len(unknown) == 0 {
+					problems = append(problems, noToolChosenText)
+					continue
+				}
+				chosen = unknown
+			} else {
+				chosen = mergeToolAccess(chosen, unknown)
+			}
+			g.Tools = sortToolAccess(chosen)
+			g.Write = anyToolWrite(g.Tools)
+		}
+		grants = append(grants, g)
+	}
+
+	for _, value := range toolWriteValues {
+		if ignored[value] || invalid[value] {
+			continue
+		}
+		if !selected[value] || !writing[value] {
+			problems = append(problems, toolWriteText)
+			break
+		}
 	}
 	return grants, problems
+}
+
+// valueSet is the set of the values in a form field.
+func valueSet(values []string) map[string]bool {
+	set := make(map[string]bool, len(values))
+	for _, v := range values {
+		set[v] = true
+	}
+	return set
+}
+
+// hasValue reports whether values holds want.
+func hasValue(values []string, want string) bool {
+	for _, v := range values {
+		if v == want {
+			return true
+		}
+	}
+	return false
+}
+
+// findServiceTool finds the tool of a provider with this name.
+func findServiceTool(tools []service.Tool, name string) (service.Tool, bool) {
+	for _, tool := range tools {
+		if tool.Name == name {
+			return tool, true
+		}
+	}
+	return service.Tool{}, false
+}
+
+// mergeToolAccess adds kept entries to chosen, dropping a name that is already
+// there.
+func mergeToolAccess(chosen, kept []store.ToolAccess) []store.ToolAccess {
+	seen := make(map[string]bool, len(chosen)+len(kept))
+	out := make([]store.ToolAccess, 0, len(chosen)+len(kept))
+	for _, list := range [][]store.ToolAccess{chosen, kept} {
+		for _, tool := range list {
+			if seen[tool.Name] {
+				continue
+			}
+			seen[tool.Name] = true
+			out = append(out, tool)
+		}
+	}
+	return out
+}
+
+// sortToolAccess returns the tools in the order the store reads them back.
+func sortToolAccess(tools []store.ToolAccess) []store.ToolAccess {
+	sorted := append([]store.ToolAccess(nil), tools...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
+	return sorted
+}
+
+// anyToolWrite reports whether any entry of a tool list may write.
+func anyToolWrite(tools []store.ToolAccess) bool {
+	for _, tool := range tools {
+		if tool.Write {
+			return true
+		}
+	}
+	return false
 }
 
 // grantValueOf is the value of the two checkboxes of one grant: service,
@@ -566,6 +841,8 @@ func writeWithoutGrant(writeValues, grantValues []string) []string {
 }
 
 // applyWrite marks the grants whose identity was also sent as a "write" value.
+// A limited grant's write flag comes from its tool entries, not from the
+// identity's box, so only an unlimited grant changes here.
 func applyWrite(grants []store.Grant, writeValues []string) []store.Grant {
 	if len(writeValues) == 0 {
 		return grants
@@ -575,7 +852,7 @@ func applyWrite(grants []store.Grant, writeValues []string) []store.Grant {
 		writes[v] = true
 	}
 	for i := range grants {
-		if writes[grantValueOf(grants[i])] {
+		if grants[i].Tools == nil && writes[grantValueOf(grants[i])] {
 			grants[i].Write = true
 		}
 	}
@@ -642,6 +919,16 @@ func (d *Dashboard) tokenEditPage(tok store.Token) (tokenEditPage, error) {
 		held[value] = g
 		if !offered[value] {
 			page.Kept = append(page.Kept, d.grantView(g, names))
+			continue
+		}
+		// A stored entry whose tool the service no longer offers cannot be
+		// ticked in the form. It is kept as it is, so an edit cannot drop it.
+		unknown := d.unknownTools(g.Service, g.Tools)
+		if len(unknown) > 0 {
+			kept := d.grantView(g, names)
+			kept.Tools = unknown
+			kept.Write = anyToolWrite(unknown)
+			page.Kept = append(page.Kept, kept)
 		}
 	}
 	for i := range page.Services {
@@ -653,6 +940,8 @@ func (d *Dashboard) tokenEditPage(tok store.Token) (tokenEditPage, error) {
 			}
 			a.Checked = true
 			a.Write = g.Write
+			a.AllTools = g.Tools == nil
+			a.Tools = d.toolViews(page.Services[i].Name, a.Value, g.Tools)
 		}
 	}
 	return page, nil
@@ -695,7 +984,8 @@ func (d *Dashboard) postTokenEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	grants, problems := d.editGrants(offeredGrantValues(services), current, r.PostForm["grant"], r.PostForm["write"])
+	grants, problems := d.editGrants(offeredGrantValues(services), current, r.PostForm["grant"], r.PostForm["write"],
+		r.PostForm["alltools"], r.PostForm["tool"], r.PostForm["toolwrite"])
 	if len(problems) > 0 {
 		d.renderTokenEditProblems(w, r, tok, problems)
 		return
@@ -762,9 +1052,9 @@ func formMatchesShown(shownValues []string, services []grantServiceView) bool {
 // not show, unchanged, plus the ones it sent. offered is the set of identities
 // the submitted form was rendered with, which the caller confirmed still
 // matches the broker's choices now.
-func (d *Dashboard) editGrants(offered map[string]bool, current []store.Grant, grantValues, writeValues []string) ([]store.Grant, []string) {
+func (d *Dashboard) editGrants(offered map[string]bool, current []store.Grant, grantValues, writeValues, allToolValues, toolValues, toolWriteValues []string) ([]store.Grant, []string) {
 	problems := writeWithoutGrant(writeValues, grantValues)
-	sent, grantProblems := d.parseGrants(grantValues)
+	sent, grantProblems := d.parseGrants(grantValues, allToolValues, toolValues, toolWriteValues, current)
 	problems = append(problems, grantProblems...)
 	if len(problems) > 0 {
 		return nil, problems

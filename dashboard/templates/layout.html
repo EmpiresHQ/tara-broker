@@ -30,7 +30,7 @@
 </body>
 </html>
 {{define "access"}}<ul class="people">
-{{range people .}}<li class="person"><span class="who">{{person .Name}}</span>{{with relation .Relation}}<span class="rel">{{.}}</span>{{end}}<span class="svcs">{{range .Services}}<span class="svc{{if .Write}} write{{end}}">{{.Name}}{{if .Write}} · write{{end}}</span>{{end}}</span></li>
+{{range people .}}<li class="person"><span class="who">{{person .Name}}</span>{{with relation .Relation}}<span class="rel">{{.}}</span>{{end}}<span class="svcs">{{range .Services}}<span class="svc{{if .Write}} write{{end}}">{{.Name}}{{if .Tools}}: {{range $i, $tool := .Tools}}{{if $i}}, {{end}}{{$tool.Name}}{{end}}{{end}}{{if .Write}} · write{{end}}</span>{{end}}</span></li>
 {{end}}</ul>{{end}}
 {{define "grant-form"}}{{range .}}<fieldset class="grant-service">
 <legend>{{.Title}} <code>{{.Name}}</code></legend>
@@ -41,6 +41,15 @@
 {{range .Actors}}<div class="pick">
 <label class="pick-who"><input type="checkbox" name="grant" value="{{.Value}}"{{if .Checked}} checked{{end}}><span class="who">{{person .Name}}</span>{{with relation .Relation}}<span class="rel">{{.}}</span>{{end}}</label>
 <label class="pick-write"><input type="checkbox" name="write" value="{{.Value}}"{{if .Write}} checked{{end}}>write</label>
+{{if .Tools}}<details class="pick-tools">
+<summary>{{.ToolSummary}}</summary>
+<label class="pick-alltools"><input type="checkbox" name="alltools" value="{{.Value}}"{{if .AllTools}} checked{{end}}>All tools</label>
+{{range .Tools}}<div class="pick-tool">
+<code>{{.Name}}</code><span class="meta">{{.Description}}</span>
+<label class="pick-use"><input type="checkbox" name="tool" value="{{.Value}}"{{if .Checked}} checked{{end}}>Use</label>
+{{if .Write}}<label class="pick-toolwrite"><input type="checkbox" name="toolwrite" value="{{.Value}}"{{if .WriteChecked}} checked{{end}}>write</label>{{end}}
+</div>
+{{end}}</details>{{end}}
 </div>
 {{end}}</div>
 {{end}}</fieldset>

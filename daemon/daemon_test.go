@@ -16,6 +16,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/EmpiresHQ/tara-broker/dashboard"
 	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/services/health"
 	"github.com/EmpiresHQ/tara-broker/store"
@@ -813,5 +814,46 @@ func TestDaemonRegistersEesti(t *testing.T) {
 		if got := tools[i].Name; got != name {
 			t.Errorf("eesti tool %d is %q, want %q", i, got, name)
 		}
+	}
+}
+
+// TestDaemonPassesProvidersToDashboard: the daemon hands the dashboard the same
+// service providers it hands the router, so the grant form can offer their
+// tools. Without them every grant would stay "All tools" and no tool row would
+// ever appear.
+func TestDaemonPassesProvidersToDashboard(t *testing.T) {
+	p := fakeportal.New(t)
+	p.AddPerson(testPrincipalID, testPrincipal)
+	dir := seedDir(t, func(st *store.Store) {
+		hash, err := dashboard.HashPassword(e2eAdminPassword)
+		if err != nil {
+			t.Fatalf("dashboard.HashPassword: %v", err)
+		}
+		if err := st.SetAdminHash(hash, p.Clock.Now().Unix(), nil); err != nil {
+			t.Fatalf("store.SetAdminHash: %v", err)
+		}
+		seedLogin(t, p, st)
+	})
+
+	h := startRun(t, testConfig(dir), testDeps(p))
+	info := h.waitReady(t)
+	d := newE2EDashboard(t, info.DashboardURL)
+	d.login()
+
+	grant := "health|" + testPrincipalID + "|" + testPrincipalID
+	tool := grant + "|whoami"
+	deadline := time.Now().Add(time.Second)
+	for {
+		page := d.page("/tokens")
+		if strings.Contains(page, `name="alltools" value="`+grant+`"`) {
+			if !strings.Contains(page, `name="tool" value="`+tool+`"`) {
+				t.Fatalf("the grant form has the All tools box but no Use row for the health tool %q", "whoami")
+			}
+			return
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatal("the grant form offers no tools one second after the daemon is ready")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

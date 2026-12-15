@@ -4,6 +4,8 @@ import (
 	"html/template"
 	"strings"
 	"unicode"
+
+	"github.com/EmpiresHQ/tara-broker/store"
 )
 
 // pageFuncs are the helpers the templates use to show people: portals send
@@ -55,6 +57,23 @@ type personAccess struct {
 type serviceAccess struct {
 	Name  string
 	Write bool
+	Tools []store.ToolAccess // nil: every tool
+}
+
+// firstSentence is the first sentence of a tool description, for the one-line
+// note beside the tool's name. A description without a full stop is returned
+// whole.
+func firstSentence(text string) string {
+	text = strings.TrimSpace(text)
+	for i, r := range text {
+		if r != '.' {
+			continue
+		}
+		if i+1 == len(text) || text[i+1] == ' ' || text[i+1] == '\n' || text[i+1] == '\t' {
+			return strings.TrimSpace(text[:i+1])
+		}
+	}
+	return text
 }
 
 // groupByPerson turns grants into one entry per person, in the order the
@@ -71,7 +90,7 @@ func groupByPerson(grants []grantView) []personAccess {
 			index[key] = i
 			out = append(out, personAccess{Name: g.Actor, Relation: g.Relation})
 		}
-		out[i].Services = append(out[i].Services, serviceAccess{Name: g.Service, Write: g.Write})
+		out[i].Services = append(out[i].Services, serviceAccess{Name: g.Service, Write: g.Write, Tools: g.Tools})
 	}
 	return out
 }

@@ -179,7 +179,11 @@ func (d *e2eDashboard) loginStatus() e2eLoginStatus {
 // The token is a secret: it is returned and never printed.
 func (d *e2eDashboard) createToken(label, grant string) string {
 	d.t.Helper()
-	status, page := d.postForm("/tokens", url.Values{"label": {label}, "grant": {grant}})
+	status, page := d.postForm("/tokens", url.Values{
+		"label":    {label},
+		"grant":    {grant},
+		"alltools": {grant},
+	})
 	if status != http.StatusOK {
 		d.t.Fatalf("POST /tokens = %d, want %d", status, http.StatusOK)
 	}
