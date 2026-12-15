@@ -113,3 +113,16 @@
 
 **Accept:** `GOPROXY=off go test -race -count=1 ./...` and `sh scripts/check-imports.sh`
 
+
+---
+
+## Additions (SENIOR, 2026-12-15, answers to the coder's questions on E12-T2)
+
+These override the task texts above where they differ.
+
+1. **The status mapping follows `docs/service-contract.md`.** The T1 rule "400, 401, 403 → `tara.ErrExpired`" was wrong for 403. E12-T2 may also change `services/eesti/identity.go`, `services/eesti/service.go` and their tests (including E12-T1's `TestLivenessExpired`) to make it right:
+   - **`Liveness`, `CompleteLogin`, `Refresh`** (the session helper on `userinfo` and `extend`): 400 → `tara.ErrExpired` (the measured answer of eesti.ee's own session check when the session is dead: an empty 400; contract rule 9), 401 → `tara.ErrExpired`, 403 → `tara.ErrMaybeExpired`, anything else → `upstream_failure`.
+   - **The tool helper** (`userinfo` read at the start of a tool): 400, 401, 403 → `tara.ErrMaybeExpired`.
+   - **The data requests of the tools** (Andmejälgija, the personal page): 401, 403 → `tara.ErrMaybeExpired`; 400 → `upstream_failure`, as the contract says, except where a task names a 400 as a `bad_request` of an argument. This replaces "400, 401, 403 → `tara.ErrMaybeExpired`" in E12-T2 and "400 on these requests → `tara.ErrMaybeExpired` as well" in E12-T3.
+   - `taratest.CheckProvider` runs in full, nothing skipped.
+2. **No `Accept-Language` from the plugin.** The core sets `Accept-Language: et,en;q=0.8` on every request and that is enough: Andmejälgija returns the Estonian, English and Russian names in one answer anyway, and the personal page was measured with Estonian. Drop the header from E12-T2 step 1 and E12-T3 step 1; `tara/client.go` is not changed. `X-Correlation-Id` stays.
