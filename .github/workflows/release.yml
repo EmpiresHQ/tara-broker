@@ -30,12 +30,12 @@ jobs:
           mkdir -p dist
           for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
             os=${target%/*}; arch=${target#*/}
-            dir="tara-broker-${TAG}-${os}-${arch}"
+            dir="tara-broker-${os}-${arch}"
             exe=tara-brokerd; [ "$os" = windows ] && exe=tara-brokerd.exe
             mkdir -p "build/${dir}"
             GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.version=${TAG}" -o "build/${dir}/${exe}" ./cmd/tara-brokerd
             cp README.md "build/${dir}/"
-            if [ "$os" = linux ]; then cp deploy/tara-brokerd.service "build/${dir}/" 2>/dev/null || true; fi
+            if [ "$os" = linux ]; then cp cmd/tara-brokerd/tara-brokerd.service "build/${dir}/" 2>/dev/null || true; fi
             if [ "$os" = windows ]; then
               (cd build && zip -qr "../dist/${dir}.zip" "${dir}")
             else
@@ -51,3 +51,27 @@ jobs:
           flags=""
           case "$TAG" in *-*) flags="--prerelease" ;; esac
           gh release create "$TAG" dist/* --title "$TAG" --generate-notes --verify-tag $flags
+
+  formula:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: master
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: update formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist Formula
+          gh release download "$TAG" --pattern SHA256SUMS --dir dist
+          sh scripts/formula.sh "$TAG" dist/SHA256SUMS > Formula/tara-broker.rb
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/tara-broker.rb
+          git commit -m "Formula: $TAG"
+          git push origin HEAD:master
