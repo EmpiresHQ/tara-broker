@@ -127,6 +127,8 @@ The owner adds work here; it is done in this order, one task at a time.
 4. [E13-tool-permissions.md](E13-tool-permissions.md) — a token limited to chosen tools of a service, each with read or write access (owner, 2026-12-15; replaces the E10 rule "no finer level").
 5. [E14-install.md](E14-install.md) — a one-link install: an agent installs and sets up everything from one page (macOS through Homebrew, Linux through a download, no Windows yet), `agents install` asks about people (issue #1, owner 2026-12-15).
 6. [E15-updates.md](E15-updates.md) — updates of the daemon: Linux installs signed releases itself at 04:00, macOS reports the brew command (owner, 2026-12-15).
-7. [E8-emta.md](E8-emta.md), the tax office, comes after these: a private person opens it once a year, so it is a plugin for people who run a company.
+7. [E16-cli-login.md](E16-cli-login.md) — login from the terminal (QR drawn in it) and a JSON stream for a tray app, over a unix socket (owner, 2026-12-15).
+8. [E17-id-card.md](E17-id-card.md) — the daemon logs in by itself with the owner's ID card in a reader and stored PIN1, never risking the card's lock (owner, 2026-12-15).
+9. [E8-emta.md](E8-emta.md), the tax office, comes after these: a private person opens it once a year, so it is a plugin for people who run a company.
 
 A measurement needs the owner's own login and is done with the owner.
