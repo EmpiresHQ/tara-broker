@@ -29,3 +29,19 @@
 </main>
 </body>
 </html>
+{{define "access"}}<ul class="people">
+{{range people .}}<li class="person"><span class="who">{{person .Name}}</span>{{with relation .Relation}}<span class="rel">{{.}}</span>{{end}}<span class="svcs">{{range .Services}}<span class="svc{{if .Write}} write{{end}}">{{.Name}}{{if .Write}} · write{{end}}</span>{{end}}</span></li>
+{{end}}</ul>{{end}}
+{{define "grant-form"}}{{range .}}<fieldset class="grant-service">
+<legend>{{.Title}} <code>{{.Name}}</code></legend>
+{{if .NoPrincipal}}<p>Connect this service first</p>
+{{else if .PrincipalChanged}}<p class="stale">The service was connected as someone else meanwhile. Reload the page.</p>
+{{else if .ActorsError}}<p class="actors-error">Identities unavailable: {{.ActorsError}}</p>
+{{else}}<div class="pick-list">
+{{range .Actors}}<div class="pick">
+<label class="pick-who"><input type="checkbox" name="grant" value="{{.Value}}"{{if .Checked}} checked{{end}}><span class="who">{{person .Name}}</span>{{with relation .Relation}}<span class="rel">{{.}}</span>{{end}}</label>
+<label class="pick-write"><input type="checkbox" name="write" value="{{.Value}}"{{if .Write}} checked{{end}}>write</label>
+</div>
+{{end}}</div>
+{{end}}</fieldset>
+{{end}}{{end}}

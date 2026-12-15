@@ -322,7 +322,7 @@ func parsePages(fsys fs.FS) (map[string]*template.Template, error) {
 	if err != nil {
 		return nil, err
 	}
-	base, err := template.New("layout").Parse(text)
+	base, err := template.New("layout").Funcs(pageFuncs).Parse(text)
 	if err != nil {
 		return nil, fmt.Errorf("dashboard: parsing %s: %w", layoutFile, err)
 	}

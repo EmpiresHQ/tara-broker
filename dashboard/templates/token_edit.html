@@ -5,24 +5,14 @@
 {{if .Data.Errors}}<ul class="errors">
 {{range .Data.Errors}}<li class="failure" role="alert">{{.}}</li>
 {{end}}</ul>
-{{end}}<p>Label: {{.Data.Label}}</p>
+{{end}}<p class="meta">{{.Data.Label}}</p>
 <form method="post" action="/tokens/{{.Data.ID}}/edit">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <input type="hidden" name="shown" value="{{.Data.Shown}}">
-{{range .Data.Services}}<fieldset class="grant-service">
-<legend>{{.Title}} <code>{{.Name}}</code></legend>
-{{if .NoPrincipal}}<p>Connect this service first</p>
-{{else if .PrincipalChanged}}<p class="stale">The service was connected as someone else meanwhile. Reload the page.</p>
-{{else if .ActorsError}}<p class="actors-error">Identities unavailable: {{.ActorsError}}</p>
-{{else}}{{range .Actors}}<label class="grant"><input type="checkbox" name="grant" value="{{.Value}}"{{if .Checked}} checked{{end}}> {{.Label}}</label>
-<label class="write"><input type="checkbox" name="write" value="{{.Value}}"{{if .Write}} checked{{end}}> May write</label>
-{{end}}{{end}}</fieldset>
-{{end}}<button type="submit">Save</button>
-<a href="/tokens">Cancel</a>
+{{template "grant-form" .Data.Services}}<div class="form-actions"><button type="submit">Save</button>
+<a href="/tokens">Cancel</a></div>
 </form>
 {{if .Data.Kept}}<h2>Kept as they are:</h2>
-<ul class="grants">
-{{range .Data.Kept}}<li>{{.Service}}: {{.Actor}}{{if .Relation}} ({{.Relation}}){{end}}, {{.Access}}</li>
-{{end}}</ul>
+{{template "access" .Data.Kept}}
 {{end}}</section>
 {{end}}
