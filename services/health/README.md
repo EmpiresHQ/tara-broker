@@ -14,13 +14,13 @@ flowchart LR
 
 ## What an assistant can read
 
-These are the commands this plugin exports. The core does not list them: an assistant gets them from `describe_service health` and runs one with `call` (see [Three commands](../../README.md#three-commands-however-many-portals)).
+These are the commands this plugin exports. The core does not list them: an assistant gets them from `describe_service health` and runs one with `call` (see [Three commands](../../docs/how-it-works.md#three-commands-however-many-portals)).
 
 | Command | What it returns |
 | --- | --- |
 | `whoami` | whose records the session is looking at right now |
 | `overview` | a short summary: family doctor, upcoming appointments, open referrals, recent prescriptions |
-| `appointments` | booked appointments |
+| `appointments` | booked appointments, also those made through digiregistratuur |
 | `referrals` | referrals to specialists |
 | `prescriptions` | prescriptions written and bought |
 | `history` | the list of visits and documents |
@@ -30,6 +30,9 @@ These are the commands this plugin exports. The core does not list them: an assi
 | `dental` | dental status and visits |
 | `work` | sick leave and work ability decisions |
 | `certificates` | health certificates |
+| `services` | services that can be booked through digiregistratuur |
+| `providers` | where one of those services is offered |
+| `slots` | free appointment times for a service |
 | `profile` | family doctor, contact details, European health insurance card |
 
 ## Reading for someone else
@@ -42,7 +45,7 @@ Some parts of the portal are left out on purpose: bank accounts, consents and de
 
 ## State
 
-Being built, as a plugin behind the [plugin contract](../../docs/service-contract.md). Plan: [E4](../../docs/plan/E4-health.md).
+Works, as a plugin behind the [plugin contract](../../docs/service-contract.md). Plan: [E4](../../docs/plan/E4-health.md).
 
 Everything in the table above was already read successfully by the earlier command-line version of tara-broker (last commit with its code: `52c62b3`, directory `mvp/internal/health/`). The facts below were measured with it.
 
