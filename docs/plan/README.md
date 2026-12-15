@@ -123,7 +123,8 @@ The owner adds work here; it is done in this order, one task at a time.
 
 1. [E10-permissions.md](E10-permissions.md) — read and write access of a token, editing a token.
 2. [E11-fines.md](E11-fines.md) — the plugin for `hoiatustrahv.politsei.ee` (warning fines from traffic cameras), measured 2026-12-15. An agent that opens a fine confirms it as received (owner, 2026-12-15); paying is not declared.
-3. Measure `eesti.ee`: Andmejälgija (who asked for the owner's data in the state registers), the official mailbox, validity of documents. Then a plugin.
-4. [E8-emta.md](E8-emta.md), the tax office, comes after these: a private person opens it once a year, so it is a plugin for people who run a company.
+3. [E12-eesti.md](E12-eesti.md) — the plugin for `www.eesti.ee`, measured 2026-12-15: Andmejälgija and the personal page (registers, documents, vehicles, real estate, health insurance, tax debt), read through the portal's own proxies. Only the person: no company operations for now (owner, 2026-12-15). The mailbox did not answer and is left out.
+4. [E13-tool-permissions.md](E13-tool-permissions.md) — a token limited to chosen tools of a service, each with read or write access (owner, 2026-12-15; replaces the E10 rule "no finer level").
+5. [E8-emta.md](E8-emta.md), the tax office, comes after these: a private person opens it once a year, so it is a plugin for people who run a company.
 
 A measurement needs the owner's own login and is done with the owner.
