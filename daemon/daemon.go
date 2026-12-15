@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"runtime"
 	"strconv"
 	"sync"
@@ -86,6 +87,7 @@ type deps struct {
 	// leaves the loop off. onUpdate hands the updater to a test.
 	updates  updateDeps
 	onUpdate func(*updater)
+	logger   *slog.Logger
 }
 
 // productionDeps is what the real daemon is built of.
@@ -134,6 +136,10 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	hook := d.core
 	if hook == nil {
 		hook = func(*tara.Options) {}
+	}
+	logger := d.logger
+	if logger == nil {
+		logger = slog.Default()
 	}
 
 	mcpGiven, dashGiven := cfg.MCPAddr != "", cfg.DashboardAddr != ""
@@ -290,12 +296,31 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 		}
 	}
 
+	// The control socket is opened after both TCP listeners are open. A path
+	// too long for a unix socket leaves the daemon running without it.
+	ctrlLn, err := listenControlSocket(cfg.StateDir, logger)
+	if err != nil {
+		return err
+	}
+	if ctrlLn != nil {
+		ctrlPath := controlSocketPath(cfg.StateDir)
+		cleanup = append(cleanup, func() {
+			_ = ctrlLn.Close()
+			_ = os.Remove(ctrlPath)
+		})
+	}
+
 	// httpCtx is the context of every handler. It is not derived from ctx: a
 	// cancelled context asks for a shutdown, it does not abort the operations
 	// that are already running. It is cancelled below, once nothing is left but
 	// handlers the grace period did not finish.
 	httpCtx, cancelHTTP := context.WithCancel(context.Background())
 	defer cancelHTTP()
+	// controlCtx is the context of the control socket's handlers. It is
+	// cancelled as soon as the shutdown begins, so that an events stream ends
+	// instead of holding the shutdown open.
+	controlCtx, cancelControl := context.WithCancel(context.Background())
+	defer cancelControl()
 
 	gate := &handlerGate{}
 	newServer := func(handler http.Handler) *http.Server {
@@ -308,11 +333,19 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	mcpMux := http.NewServeMux()
 	mcpMux.Handle("/mcp", http.StripPrefix("/mcp", rt.Handler()))
 	mcpSrv, dashSrv := newServer(mcpMux), newServer(box.Handler())
+	var ctrlSrv *http.Server
+	if ctrlLn != nil {
+		ctrlSrv = &http.Server{
+			Handler:           gate.wrap(newControl(core, st, d.clock, logger)),
+			ReadHeaderTimeout: 10 * time.Second,
+			BaseContext:       func(net.Listener) context.Context { return controlCtx },
+		}
+	}
 
 	// fatal carries the first error of a server that stopped for a reason of its
 	// own. It is buffered, so the reporting goroutine never blocks after the
 	// daemon has stopped reading it.
-	fatal := make(chan error, 2)
+	fatal := make(chan error, 3)
 	serve := func(srv *http.Server, ln net.Listener) {
 		go func() {
 			err := srv.Serve(ln)
@@ -323,6 +356,9 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	}
 	serve(mcpSrv, mcpLn)
 	serve(dashSrv, dashLn)
+	if ctrlSrv != nil {
+		serve(ctrlSrv, ctrlLn)
+	}
 
 	// From here on the shutdown path below owns every resource.
 	cleanup = nil
@@ -353,6 +389,10 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	case <-installed:
 	}
 
+	// The control socket's streams end now, before the servers are asked to
+	// stop: a pending events stream would otherwise hold the shutdown open.
+	cancelControl()
+
 	// The core stops admitting operations first and waits for the ones that run,
 	// at the same time as the servers wait for the handlers that are waiting for
 	// those operations.
@@ -373,9 +413,16 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 		return done
 	}
 	mcpStopped, dashStopped := stopped(mcpSrv), stopped(dashSrv)
+	var ctrlStopped <-chan struct{}
+	if ctrlSrv != nil {
+		ctrlStopped = stopped(ctrlSrv)
+	}
 	<-coreDone
 	<-mcpStopped
 	<-dashStopped
+	if ctrlStopped != nil {
+		<-ctrlStopped
+	}
 
 	// Shutdown returns when its time is up, not only when every handler is
 	// gone: the handlers' context is cancelled and the servers are closed, and
@@ -383,6 +430,13 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	cancelHTTP()
 	_ = mcpSrv.Close()
 	_ = dashSrv.Close()
+	if ctrlSrv != nil {
+		_ = ctrlSrv.Close()
+	}
+	if ctrlLn != nil {
+		_ = ctrlLn.Close()
+		_ = os.Remove(controlSocketPath(cfg.StateDir))
+	}
 	gate.close()
 
 	if up != nil {
