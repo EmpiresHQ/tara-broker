@@ -197,7 +197,7 @@ tr:has(.revoked) { opacity: .55; }
 	border-radius: 12px;
 	background: #ffffff05;
 }
-.pick { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 14px; }
+.pick { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 0 14px; }
 .pick + .pick { border-top: 1px solid var(--line); }
 .pick-who, .pick-write { display: flex; align-items: center; gap: 10px; padding: 11px 0; cursor: pointer; }
 .pick-who { flex: 1; min-width: 0; }
@@ -205,6 +205,15 @@ tr:has(.revoked) { opacity: .55; }
 .pick-write { gap: 7px; font-size: 13px; color: var(--muted); white-space: nowrap; }
 .pick-write input { width: 16px; height: 16px; }
 .pick:not(:has(.pick-who input:checked)) .pick-write { opacity: .35; }
+.pick-tools { flex-basis: 100%; border-top: 1px solid var(--line); padding: 8px 0 10px; }
+.pick-tools summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+.pick-alltools, .pick-use, .pick-toolwrite { display: flex; align-items: center; gap: 7px; font-size: 13px; color: var(--muted); white-space: nowrap; cursor: pointer; }
+.pick-alltools { padding: 8px 0 4px; }
+.pick-alltools input, .pick-use input, .pick-toolwrite input { width: 16px; height: 16px; }
+.pick-tool { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 0; border-top: 1px solid var(--line); }
+.pick-tool code { font: 12px ui-monospace, monospace; color: var(--accent); }
+.pick-tool .meta { flex: 1; min-width: 12em; margin: 0; }
+.pick:not(:has(.pick-alltools input:checked)) .pick-use { opacity: .75; }
 .form-actions { display: flex; align-items: center; gap: 16px; }
 .edit-token { max-width: 560px; margin-top: 32px; }
 .edit-token h1 { margin-top: 0; }

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 )
@@ -46,12 +47,13 @@ const (
 // that changes state, the store for tokens and the audit, the clock for
 // anything that waits, and the Host headers the dashboard answers to.
 type Options struct {
-	Broker tara.Broker
-	Store  *store.Store
-	Clock  tara.Clock
-	Hosts  []string // Host header values the dashboard answers to
-	MCPURL string   // the address agents connect to, as daemon.Info reports it; "" is allowed
-	Logger *slog.Logger
+	Broker   tara.Broker
+	Store    *store.Store
+	Services []service.Provider // nil: no tool rows in the grant forms
+	Clock    tara.Clock
+	Hosts    []string // Host header values the dashboard answers to
+	MCPURL   string   // the address agents connect to, as daemon.Info reports it; "" is allowed
+	Logger   *slog.Logger
 }
 
 // Dashboard is the owner's web interface. Every value it shows comes from the
@@ -63,6 +65,11 @@ type Dashboard struct {
 	hosts  []string // lower case, for the host check
 	mcpURL string   // the address agents connect to, as the daemon reports it
 	logger *slog.Logger
+
+	// services holds the providers by Name(), so a grant form can offer the
+	// tools of the service of each identity. A service without a provider
+	// offers no tool rows.
+	services map[string]service.Provider
 
 	pages  map[string]*template.Template // by page name, without the suffix
 	static fs.FS
@@ -117,6 +124,21 @@ func New(opt Options) (*Dashboard, error) {
 		return nil, fmt.Errorf("dashboard: static files: %w", err)
 	}
 
+	services := make(map[string]service.Provider, len(opt.Services))
+	for i, provider := range opt.Services {
+		if provider == nil {
+			return nil, fmt.Errorf("dashboard: Services[%d] is nil", i)
+		}
+		name := provider.Name()
+		if name == "" {
+			return nil, fmt.Errorf("dashboard: Services[%d] has no name", i)
+		}
+		if _, duplicate := services[name]; duplicate {
+			return nil, fmt.Errorf("dashboard: Services[%d] repeats the service %q", i, name)
+		}
+		services[name] = provider
+	}
+
 	logger := opt.Logger
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -129,6 +151,7 @@ func New(opt Options) (*Dashboard, error) {
 		hosts:         hosts,
 		mcpURL:        opt.MCPURL,
 		logger:        logger,
+		services:      services,
 		pages:         pages,
 		static:        static,
 		auth:          newAdminAuth(opt.Clock),

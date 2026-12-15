@@ -181,11 +181,12 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	}
 	mcpURL := "http://" + mcpLn.Addr().String() + "/mcp"
 	box, err := dashboard.New(dashboard.Options{
-		Broker: core,
-		Store:  st,
-		Clock:  d.clock,
-		Hosts:  allowedHosts(dashLn, cfg.ExtraHosts),
-		MCPURL: mcpURL,
+		Broker:   core,
+		Store:    st,
+		Services: providers,
+		Clock:    d.clock,
+		Hosts:    allowedHosts(dashLn, cfg.ExtraHosts),
+		MCPURL:   mcpURL,
 	})
 	if err != nil {
 		return err
