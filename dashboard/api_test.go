@@ -605,16 +605,19 @@ func TestAPICreateToken(t *testing.T) {
 	if len(grants) != 2 {
 		t.Fatalf("the token has %d grants, want 2", len(grants))
 	}
-	wantGrants := map[store.Grant]bool{
-		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal}: true,
-		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild}:     true,
+	type grantKey struct{ service, principalID, actorID string }
+	key := func(g store.Grant) grantKey {
+		return grantKey{g.Service, g.PrincipalID, g.ActorID}
+	}
+	wantGrants := map[grantKey]bool{
+		{service: "health", principalID: tokenPrincipal, actorID: tokenPrincipal}: true,
+		{service: "health", principalID: tokenPrincipal, actorID: tokenChild}:     true,
 	}
 	for _, g := range grants {
-		if !wantGrants[g] {
-			t.Errorf("the token carries an unexpected grant: service %q, principal %q, actor %q",
-				g.Service, g.PrincipalID, g.ActorID)
+		if !wantGrants[key(g)] || g.Write || g.Tools != nil {
+			t.Errorf("the token carries an unexpected grant: service %q", g.Service)
 		}
-		delete(wantGrants, g)
+		delete(wantGrants, key(g))
 	}
 	if len(wantGrants) != 0 {
 		t.Errorf("the token is missing %d of the requested grants", len(wantGrants))

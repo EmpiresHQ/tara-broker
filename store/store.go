@@ -208,7 +208,7 @@ func (s *Store) checkPragmas() error {
 	return nil
 }
 
-// migrate brings the schema up to version 2, or refuses a newer database.
+// migrate brings the schema up to version 3, or refuses a newer database.
 func (s *Store) migrate() error {
 	ctx := context.Background()
 	var raw string
@@ -226,18 +226,26 @@ func (s *Store) migrate() error {
 	}
 
 	switch {
-	case version == 2:
+	case version == 3:
 		return nil
-	case version > 2:
+	case version > 3:
 		return fmt.Errorf("database is newer than this binary (schema version %d)", version)
+	case version == 2:
+		return s.immediateTx(ctx, s.applySchemaV3)
 	case version == 1:
-		return s.immediateTx(ctx, s.applySchemaV2)
+		if err := s.immediateTx(ctx, s.applySchemaV2); err != nil {
+			return err
+		}
+		return s.immediateTx(ctx, s.applySchemaV3)
 	}
 
 	if err := s.immediateTx(ctx, s.applySchemaV1); err != nil {
 		return err
 	}
-	return s.immediateTx(ctx, s.applySchemaV2)
+	if err := s.immediateTx(ctx, s.applySchemaV2); err != nil {
+		return err
+	}
+	return s.immediateTx(ctx, s.applySchemaV3)
 }
 
 // applySchemaV1 runs the two statements of migrate's first transaction.
@@ -257,6 +265,16 @@ func (s *Store) applySchemaV2(ctx context.Context) error {
 	}
 	_, err := s.conn.ExecContext(ctx,
 		`INSERT INTO meta(key, value) VALUES('schema_version', '2') ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+	return err
+}
+
+// applySchemaV3 runs the two statements of migrate's version-3 transaction.
+func (s *Store) applySchemaV3(ctx context.Context) error {
+	if _, err := s.conn.ExecContext(ctx, schemaV3); err != nil {
+		return err
+	}
+	_, err := s.conn.ExecContext(ctx,
+		`INSERT INTO meta(key, value) VALUES('schema_version', '3') ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
 	return err
 }
 

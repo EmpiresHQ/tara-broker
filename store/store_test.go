@@ -75,7 +75,7 @@ func TestOpenCreatesSchema(t *testing.T) {
 	s := openTest(t)
 	for _, name := range []string{
 		"meta", "services", "principals", "sessions", "actors",
-		"tokens", "grants", "admin", "audit",
+		"tokens", "grants", "grant_tools", "admin", "audit",
 	} {
 		if n := tableCount(t, s, name); n != 1 {
 			t.Errorf("table %q exists %d times, want 1", name, n)
@@ -123,8 +123,8 @@ func TestMigrateV1ToV2(t *testing.T) {
 	}
 	defer s.Close()
 
-	if v := metaValue(t, s, "schema_version"); v != "2" {
-		t.Errorf("schema_version is %q after the migration, want \"2\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "3" {
+		t.Errorf("schema_version is %q after the migration, want \"3\"", v)
 	}
 	got, err := s.GrantsOf(tokenID)
 	if err != nil {
@@ -137,16 +137,99 @@ func TestMigrateV1ToV2(t *testing.T) {
 		if g.Write {
 			t.Errorf("a grant of the version-1 database has Write true after the migration, want false")
 		}
+		if g.Tools != nil {
+			t.Errorf("a grant of the version-1 database has a tool list after the migration, want nil")
+		}
 	}
 	if diff := grantDiff(got, want); len(diff) > 0 {
 		t.Errorf("GrantsOf after the migration returned grants that differ in %s", strings.Join(diff, ", "))
 	}
 }
 
-func TestOpenNewDatabaseIsV2(t *testing.T) {
+func TestMigrateV2ToV3(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("creating %s: %v", dir, err)
+	}
+	raw, err := sql.Open("sqlite", filepath.Join(dir, "broker.db"))
+	if err != nil {
+		t.Fatalf("opening a raw database: %v", err)
+	}
+	mustExec := func(query string, args ...any) sql.Result {
+		t.Helper()
+		res, err := raw.Exec(query, args...)
+		if err != nil {
+			t.Fatalf("running a statement on the version-2 database: %v", err)
+		}
+		return res
+	}
+	mustExec(schemaV1)
+	mustExec(schemaV2)
+	mustExec(`INSERT INTO meta(key, value) VALUES('schema_version', '2')`)
+	res := mustExec(`INSERT INTO tokens(label, hash, created_at) VALUES(?, ?, ?)`, tokenTestLabel, testTokenHash(41), tokenTestAt)
+	tokenID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("reading the token id: %v", err)
+	}
+	want := []Grant{
+		{Service: "health", PrincipalID: "60001019906", ActorID: "60001019906", Write: true},
+		{Service: "health", PrincipalID: "60001019906", ActorID: "51203011234"},
+	}
+	for _, g := range want {
+		write := 0
+		if g.Write {
+			write = 1
+		}
+		mustExec(`INSERT INTO grants(token_id, service, principal_id, actor_id, write) VALUES(?, ?, ?, ?, ?)`,
+			tokenID, g.Service, g.PrincipalID, g.ActorID, write)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("closing the raw database: %v", err)
+	}
+
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open of a version-2 database: %v", err)
+	}
+	defer s.Close()
+
+	if v := metaValue(t, s, "schema_version"); v != "3" {
+		t.Errorf("schema_version is %q after the migration, want \"3\"", v)
+	}
+	got, err := s.GrantsOf(tokenID)
+	if err != nil {
+		t.Fatalf("GrantsOf after the migration: %v", err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("GrantsOf returned %d grants after the migration, want %d", len(got), len(want))
+	}
+	for _, g := range got {
+		if g.Tools != nil {
+			t.Errorf("a grant of the version-2 database has a tool list after the migration, want nil")
+		}
+	}
+	if diff := grantDiff(got, want); len(diff) > 0 {
+		t.Errorf("GrantsOf after the migration returned grants that differ in %s", strings.Join(diff, ", "))
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM grant_tools`); n != 0 {
+		t.Errorf("grant_tools holds %d rows after the migration, want 0", n)
+	}
+}
+
+func TestOpenNewDatabaseIsV3(t *testing.T) {
 	s := openTest(t)
-	if v := metaValue(t, s, "schema_version"); v != "2" {
-		t.Errorf("schema_version of a new database is %q, want \"2\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "3" {
+		t.Errorf("schema_version of a new database is %q, want \"3\"", v)
+	}
+	if n := tableCount(t, s, "grant_tools"); n != 1 {
+		t.Errorf("table \"grant_tools\" exists %d times in a new database, want 1", n)
+	}
+	var limited int64
+	if err := queryOne(s, []any{&limited}, `SELECT count(*) FROM pragma_table_info('grants') WHERE name = 'limited'`); err != nil {
+		t.Fatalf("looking for the limited column of grants: %v", err)
+	}
+	if limited != 1 {
+		t.Errorf("grants has %d limited columns, want 1", limited)
 	}
 }
 
@@ -162,7 +245,7 @@ func TestOpenRefusesNewerSchema(t *testing.T) {
 	if _, err := raw.Exec(`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
 		t.Fatalf("creating meta: %v", err)
 	}
-	if _, err := raw.Exec(`INSERT INTO meta(key, value) VALUES('schema_version', '3')`); err != nil {
+	if _, err := raw.Exec(`INSERT INTO meta(key, value) VALUES('schema_version', '4')`); err != nil {
 		t.Fatalf("writing schema_version: %v", err)
 	}
 	if err := raw.Close(); err != nil {
@@ -171,9 +254,9 @@ func TestOpenRefusesNewerSchema(t *testing.T) {
 
 	_, err = Open(dir)
 	if err == nil {
-		t.Fatal("Open accepted a database at schema version 3")
+		t.Fatal("Open accepted a database at schema version 4")
 	}
-	const want = "database is newer than this binary (schema version 3)"
+	const want = "database is newer than this binary (schema version 4)"
 	if err.Error() != want {
 		t.Errorf("Open returned %q, want %q", err, want)
 	}
@@ -208,8 +291,8 @@ func TestReopenAfterClose(t *testing.T) {
 	}
 	defer s2.Close()
 
-	if v := metaValue(t, s2, "schema_version"); v != "2" {
-		t.Errorf("schema_version is %q after a reopen, want \"2\"", v)
+	if v := metaValue(t, s2, "schema_version"); v != "3" {
+		t.Errorf("schema_version is %q after a reopen, want \"3\"", v)
 	}
 }
 
