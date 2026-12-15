@@ -59,6 +59,8 @@ Open `http://127.0.0.1:8788`. The first time it asks you to choose a password fo
 ./tara-brokerd agents install
 ```
 
+It asks for each person found in the connected portals whether the assistants may read their data (`-everyone` answers yes to all without asking). If another program already uses one of the ports, start the daemon with `-mcp-addr` and `-dashboard-addr`, and give the dashboard address to `agents install -dashboard`.
+
 For an assistant on another machine, see [skills/tara-broker/INSTALL.md](skills/tara-broker/INSTALL.md).
 
 ## Security

@@ -372,9 +372,32 @@ type installResult struct {
 
 func (r installResult) combined() string { return r.stdout + r.stderr }
 
+// scriptedPasswords is a password reader that returns the given values in
+// order and records how many lines were read.
+type scriptedPasswords struct {
+	values      []string
+	interactive bool
+	calls       int
+}
+
+func (s *scriptedPasswords) read(io.Reader, *bufio.Reader, io.Writer) (string, bool, error) {
+	s.calls++
+	if s.calls > len(s.values) {
+		return "", s.interactive, errors.New("test password reader exhausted")
+	}
+	return s.values[s.calls-1], s.interactive, nil
+}
+
 // runInstall runs the install function with the given flags, answers and
 // password reader.
 func runInstall(t *testing.T, env agents.Env, args []string, stdin, password string) installResult {
+	t.Helper()
+	return runInstallWithPasswords(t, env, args, stdin, &scriptedPasswords{values: []string{password}})
+}
+
+// runInstallWithPasswords runs the install function with a scripted password
+// reader.
+func runInstallWithPasswords(t *testing.T, env agents.Env, args []string, stdin string, passwords *scriptedPasswords) installResult {
 	t.Helper()
 	var stdout, stderr bytes.Buffer
 	code := agentsInstall(
@@ -383,9 +406,70 @@ func runInstall(t *testing.T, env agents.Env, args []string, stdin, password str
 		&stdout,
 		&stderr,
 		env,
-		func(io.Reader, *bufio.Reader, io.Writer) (string, error) { return password, nil },
+		passwords.read,
 	)
 	return installResult{code: code, stdout: stdout.String(), stderr: stderr.String()}
+}
+
+// twoServiceGrants is a dashboard answer with the owner in two services and a
+// child in one.
+func twoServiceGrants() testGrants {
+	return testGrants{
+		MCPURL: testMCPURL,
+		Services: []testService{
+			{
+				Name:      "health",
+				Title:     "Terviseportaal",
+				Connected: true,
+				Actors: []testActor{
+					{ID: "id-self", Name: "Mari Maasikas", Relation: "SELF"},
+					{ID: "id-child", Name: "Laps Maasikas", Relation: "CHILD1"},
+				},
+			},
+			{
+				Name:      "fines",
+				Title:     "Politsei",
+				Connected: true,
+				Actors: []testActor{
+					{ID: "id-self", Name: "Mari Maasikas", Relation: "SELF"},
+				},
+			},
+		},
+	}
+}
+
+const (
+	personOwnerPrompt = "Give the agents access to Mari Maasikas (SELF) — health, fines? [Y/n] "
+	personChildPrompt = "Give the agents access to Laps Maasikas (CHILD1) — health? [Y/n] "
+)
+
+// grantsString describes grants as service/actor pairs without printing any
+// struct.
+func grantsString(grants []testGrant) string {
+	parts := make([]string, len(grants))
+	for i, g := range grants {
+		parts[i] = g.Service + "/" + g.Actor
+	}
+	return strings.Join(parts, ", ")
+}
+
+// countRequests counts the requests the fake dashboard saw for one method and
+// path.
+func countRequests(fd *fakeDashboard, method, path string) int {
+	n := 0
+	for _, r := range fd.requestSnapshot() {
+		if r.Method == method && r.Path == path {
+			n++
+		}
+	}
+	return n
+}
+
+func assertGrants(t *testing.T, got []testGrant, want ...testGrant) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Errorf("grants = %s, want %s", grantsString(got), grantsString(want))
+	}
 }
 
 func installArgs(url string, extra ...string) []string {
@@ -416,7 +500,7 @@ func TestInstallHappyPath(t *testing.T) {
 	runner := &agentRunner{}
 	env := newFakeEnv(t, runner, "claude", "pi")
 
-	res := runInstall(t, env, installArgs(fd.url()), "all\nall\n", testPassword)
+	res := runInstall(t, env, installArgs(fd.url()), "all\ny\ny\n", testPassword)
 	if res.code != 0 {
 		t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", res.code, safe(res.stdout), safe(res.stderr))
 	}
@@ -614,7 +698,7 @@ func TestInstallNothingConnected(t *testing.T) {
 	runner := &agentRunner{}
 	env := newFakeEnv(t, runner, "claude")
 
-	res := runInstall(t, env, installArgs(fd.url()), "all\nall\n", testPassword)
+	res := runInstall(t, env, installArgs(fd.url()), "all\n", testPassword)
 	if res.code != 1 {
 		t.Fatalf("exit code = %d, want 1", res.code)
 	}
@@ -631,7 +715,7 @@ func TestInstallAgentFlagUnknown(t *testing.T) {
 	runner := &agentRunner{}
 	env := newFakeEnv(t, runner, "claude")
 
-	res := runInstall(t, env, installArgs(fd.url(), "--agent", "nope"), "all\nall\n", testPassword)
+	res := runInstall(t, env, installArgs(fd.url(), "--agent", "nope"), "", testPassword)
 	if res.code != 1 {
 		t.Fatalf("exit code = %d, want 1", res.code)
 	}
@@ -651,7 +735,7 @@ func TestInstallAgentFlagNotDetected(t *testing.T) {
 	runner := &agentRunner{}
 	env := newFakeEnv(t, runner, "claude")
 
-	res := runInstall(t, env, installArgs(fd.url(), "--agent", "codex"), "all\nall\n", testPassword)
+	res := runInstall(t, env, installArgs(fd.url(), "--agent", "codex"), "", testPassword)
 	if res.code != 1 {
 		t.Fatalf("exit code = %d, want 1", res.code)
 	}
@@ -672,7 +756,7 @@ func TestInstallEmptyAnswerAsksAgain(t *testing.T) {
 	runner := &agentRunner{}
 	env := newFakeEnv(t, runner, "claude", "pi")
 
-	res := runInstall(t, env, installArgs(fd.url()), "\n1\n\n1\n", testPassword)
+	res := runInstall(t, env, installArgs(fd.url()), "\n1\nmaybe\ny\nn\n", testPassword)
 	if res.code != 0 {
 		t.Fatalf("exit code = %d, want 0; stderr=%q", res.code, safe(res.stderr))
 	}
@@ -683,14 +767,349 @@ func TestInstallEmptyAnswerAsksAgain(t *testing.T) {
 	if labelAgent(creations[0].Label) != "claude" {
 		t.Errorf("creation label = %q, want claude", creations[0].Label)
 	}
-	if len(creations[0].Grants) != 1 || creations[0].Grants[0].Service != "health" || creations[0].Grants[0].Actor != "id-self" {
-		t.Errorf("creation grants = %d entries, want exactly health/id-self", len(creations[0].Grants))
-	}
+	assertGrants(t, creations[0].Grants, testGrant{Service: "health", Actor: "id-self"})
 	if got := strings.Count(res.stderr, "Agents to connect"); got < 2 {
 		t.Errorf("the agents question was printed %d times, want at least 2 after an empty answer", got)
 	}
-	if got := strings.Count(res.stderr, "Whose data"); got < 2 {
-		t.Errorf("the data question was printed %d times, want at least 2 after an empty answer", got)
+	if got := strings.Count(res.stderr, "Give the agents access"); got < 3 {
+		t.Errorf("the people question was printed %d times, want at least 3 (one repeated answer)", got)
+	}
+}
+
+func TestInstallAsksPerPerson(t *testing.T) {
+	fd := newFakeDashboard(t)
+	fd.grants = twoServiceGrants()
+	runner := &agentRunner{}
+	env := newFakeEnv(t, runner, "claude")
+
+	res := runInstall(t, env, installArgs(fd.url(), "--agent", "claude"), "y\ny\n", testPassword)
+	if res.code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", res.code, safe(res.stderr))
+	}
+	if want := personOwnerPrompt + personChildPrompt; res.stderr != want {
+		t.Errorf("stderr = %q, want %q", safe(res.stderr), want)
+	}
+	creations := fd.tokenCreations()
+	if len(creations) != 1 {
+		t.Fatalf("token creations = %d, want 1", len(creations))
+	}
+	assertGrants(t, creations[0].Grants,
+		testGrant{Service: "health", Actor: "id-self"},
+		testGrant{Service: "fines", Actor: "id-self"},
+		testGrant{Service: "health", Actor: "id-child"},
+	)
+}
+
+func TestInstallPersonEnterIsYes(t *testing.T) {
+	fd := newFakeDashboard(t)
+	fd.grants = twoServiceGrants()
+	runner := &agentRunner{}
+	env := newFakeEnv(t, runner, "claude")
+
+	res := runInstall(t, env, installArgs(fd.url(), "--agent", "claude"), "\n\n", testPassword)
+	if res.code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", res.code, safe(res.stderr))
+	}
+	if want := personOwnerPrompt + personChildPrompt; res.stderr != want {
+		t.Errorf("stderr = %q, want %q", safe(res.stderr), want)
+	}
+	creations := fd.tokenCreations()
+	if len(creations) != 1 {
+		t.Fatalf("token creations = %d, want 1", len(creations))
+	}
+	assertGrants(t, creations[0].Grants,
+		testGrant{Service: "health", Actor: "id-self"},
+		testGrant{Service: "fines", Actor: "id-self"},
+		testGrant{Service: "health", Actor: "id-child"},
+	)
+}
+
+func TestInstallPersonNo(t *testing.T) {
+	for _, answer := range []string{"n", "no", "NO"} {
+		t.Run(answer, func(t *testing.T) {
+			fd := newFakeDashboard(t)
+			fd.grants = twoServiceGrants()
+			runner := &agentRunner{}
+			env := newFakeEnv(t, runner, "claude")
+
+			res := runInstall(t, env, installArgs(fd.url(), "--agent", "claude"), "y\n"+answer+"\n", testPassword)
+			if res.code != 0 {
+				t.Fatalf("exit code = %d, want 0; stderr=%q", res.code, safe(res.stderr))
+			}
+			if want := personOwnerPrompt + personChildPrompt; res.stderr != want {
+				t.Errorf("stderr = %q, want %q", safe(res.stderr), want)
+			}
+			creations := fd.tokenCreations()
+			if len(creations) != 1 {
+				t.Fatalf("token creations = %d, want 1", len(creations))
+			}
+			assertGrants(t, creations[0].Grants,
+				testGrant{Service: "health", Actor: "id-self"},
+				testGrant{Service: "fines", Actor: "id-self"},
+			)
+		})
+	}
+}
+
+func TestInstallPersonAskedAgain(t *testing.T) {
+	fd := newFakeDashboard(t)
+	fd.grants = twoServiceGrants()
+	runner := &agentRunner{}
+	env := newFakeEnv(t, runner, "claude")
+
+	res := runInstall(t, env, installArgs(fd.url(), "--agent", "claude"), "maybe\ny\nn\n", testPassword)
+	if res.code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", res.code, safe(res.stderr))
+	}
+	if want := personOwnerPrompt + personOwnerPrompt + personChildPrompt; res.stderr != want {
+		t.Errorf("stderr = %q, want %q", safe(res.stderr), want)
+	}
+	creations := fd.tokenCreations()
+	if len(creations) != 1 {
+		t.Fatalf("token creations = %d, want 1", len(creations))
+	}
+	assertGrants(t, creations[0].Grants,
+		testGrant{Service: "health", Actor: "id-self"},
+		testGrant{Service: "fines", Actor: "id-self"},
+	)
+}
+
+func TestInstallNoPersonChosen(t *testing.T) {
+	fd := newFakeDashboard(t)
+	fd.grants = twoServiceGrants()
+	runner := &agentRunner{}
+	env := newFakeEnv(t, runner, "claude")
+
+	res := runInstall(t, env, installArgs(fd.url(), "--agent", "claude"), "n\nn\n", testPassword)
+	if res.code != 1 {
+		t.Fatalf("exit code = %d, want 1", res.code)
+	}
+	want := personOwnerPrompt + personChildPrompt + "tara-brokerd: no person chosen; nothing was created\n"
+	if res.stderr != want {
+		t.Errorf("stderr = %q, want %q", safe(res.stderr), want)
+	}
+	for _, want := range []string{"connected", "granted", "restarted"} {
+		if strings.Contains(res.stdout, want) {
+			t.Errorf("stdout = %q, want it not to mention %q", safe(res.stdout), want)
+		}
+	}
+	if len(fd.tokenCreations()) != 0 {
+		t.Errorf("token creations = %d, want 0", len(fd.tokenCreations()))
+	}
+	if len(runner.snapshot()) != 0 {
+		t.Errorf("runner calls = %d, want 0", len(runner.snapshot()))
+	}
+	if fileExists(skillPath(env.Home, "claude")) {
+		t.Error("the claude skill file was written with no person chosen")
+	}
+}
+
+func TestInstallEveryoneFlag(t *testing.T) {
+	fd := newFakeDashboard(t)
+	fd.grants = twoServiceGrants()
+	runner := &agentRunner{}
+	env := newFakeEnv(t, runner, "claude")
+
+	res := runInstall(t, env, installArgs(fd.url(), "--agent", "claude", "--everyone"), "", testPassword)
+	if res.code != 0 {
+		t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q", res.code, safe(res.stdout), safe(res.stderr))
+	}
+	if res.stderr != "" {
+		t.Errorf("stderr = %q, want no question and nothing else", safe(res.stderr))
+	}
+	creations := fd.tokenCreations()
+	if len(creations) != 1 {
+		t.Fatalf("token creations = %d, want 1", len(creations))
+	}
+	assertGrants(t, creations[0].Grants,
+		testGrant{Service: "health", Actor: "id-self"},
+		testGrant{Service: "fines", Actor: "id-self"},
+		testGrant{Service: "health", Actor: "id-child"},
+	)
+	want := "granted: Mari Maasikas (SELF) — health, fines\ngranted: Laps Maasikas (CHILD1) — health\n"
+	if !strings.Contains(res.stdout, want) {
+		t.Errorf("stdout = %q, want it to contain %q", safe(res.stdout), want)
+	}
+}
+
+func TestInstallEveryoneNoGrantedWhenInstallFails(t *testing.T) {
+	fd := newFakeDashboard(t)
+	fd.grants = twoServiceGrants()
+	runner := &agentRunner{failName: "claude"}
+	env := newFakeEnv(t, runner, "claude")
+
+	res := runInstall(t, env, installArgs(fd.url(), "--agent", "claude", "--everyone"), "", testPassword)
+	if res.code != 1 {
+		t.Fatalf("exit code = %d, want 1", res.code)
+	}
+	if strings.Contains(res.stdout, "granted:") {
+		t.Errorf("stdout = %q, want no granted: line when the only installation failed", safe(res.stdout))
+	}
+	creations := fd.tokenCreations()
+	if len(creations) != 1 {
+		t.Fatalf("token creations = %d, want 1", len(creations))
+	}
+	revoked := fd.revokedIDs()
+	if len(revoked) != 1 || revoked[0] != creations[0].ID {
+		t.Errorf("revoked ids = %d entries, want the failed token's id", len(revoked))
+	}
+	if !strings.Contains(res.stdout, "claude: failed:") {
+		t.Errorf("stdout = %q, want the installation failure", safe(res.stdout))
+	}
+}
+
+func TestInstallWrongPasswordRetries(t *testing.T) {
+	const (
+		wrong1 = "wrong-SENTINEL-password-0002"
+		wrong2 = "wrong-SENTINEL-password-0003"
+		wrong3 = "wrong-SENTINEL-password-0004"
+	)
+
+	t.Run("two wrong then right", func(t *testing.T) {
+		fd := newFakeDashboard(t)
+		fd.grants = twoServiceGrants()
+		runner := &agentRunner{}
+		env := newFakeEnv(t, runner, "claude")
+		passwords := &scriptedPasswords{
+			interactive: true,
+			values:      []string{wrong1, wrong2, testPassword},
+		}
+
+		res := runInstallWithPasswords(t, env, installArgs(fd.url(), "--agent", "claude"), "y\ny\n", passwords)
+		if res.code != 0 {
+			t.Fatalf("exit code = %d, want 0; stderr=%q", res.code, safe(res.stderr))
+		}
+		if passwords.calls != 3 {
+			t.Errorf("password reads = %d, want 3", passwords.calls)
+		}
+		if got := countRequests(fd, http.MethodPost, "/api/login"); got != 3 {
+			t.Errorf("login requests = %d, want 3", got)
+		}
+		if len(fd.tokenCreations()) != 1 {
+			t.Errorf("token creations = %d, want 1", len(fd.tokenCreations()))
+		}
+		want := "wrong password\nwrong password\n" + personOwnerPrompt + personChildPrompt
+		if res.stderr != want {
+			t.Errorf("stderr = %q, want %q", safe(res.stderr), want)
+		}
+		for _, secret := range []string{wrong1, wrong2, testPassword} {
+			if strings.Contains(res.combined(), secret) {
+				t.Error("a password appeared in the output")
+			}
+		}
+	})
+
+	t.Run("three wrong", func(t *testing.T) {
+		fd := newFakeDashboard(t)
+		runner := &agentRunner{}
+		env := newFakeEnv(t, runner, "claude")
+		passwords := &scriptedPasswords{
+			interactive: true,
+			values:      []string{wrong1, wrong2, wrong3},
+		}
+
+		res := runInstallWithPasswords(t, env, installArgs(fd.url(), "--agent", "claude"), "", passwords)
+		if res.code != 1 {
+			t.Fatalf("exit code = %d, want 1", res.code)
+		}
+		if passwords.calls != 3 {
+			t.Errorf("password reads = %d, want 3", passwords.calls)
+		}
+		if got := countRequests(fd, http.MethodPost, "/api/login"); got != 3 {
+			t.Errorf("login requests = %d, want 3", got)
+		}
+		if len(fd.tokenCreations()) != 0 {
+			t.Errorf("token creations = %d, want 0", len(fd.tokenCreations()))
+		}
+		want := "wrong password\nwrong password\ntara-brokerd: wrong password\n"
+		if res.stderr != want {
+			t.Errorf("stderr = %q, want %q", safe(res.stderr), want)
+		}
+		for _, secret := range []string{wrong1, wrong2, wrong3} {
+			if strings.Contains(res.combined(), secret) {
+				t.Error("a password appeared in the output")
+			}
+		}
+	})
+}
+
+func TestInstallThrottledNoRetry(t *testing.T) {
+	fd := newFakeDashboard(t)
+	fd.throttled = true
+	fd.retryAfter = 42
+	runner := &agentRunner{}
+	env := newFakeEnv(t, runner, "claude")
+	passwords := &scriptedPasswords{
+		interactive: true,
+		values:      []string{testPassword, testPassword, testPassword},
+	}
+
+	res := runInstallWithPasswords(t, env, installArgs(fd.url(), "--agent", "claude"), "", passwords)
+	if res.code != 1 {
+		t.Fatalf("exit code = %d, want 1", res.code)
+	}
+	if passwords.calls != 1 {
+		t.Errorf("password reads = %d, want 1", passwords.calls)
+	}
+	if got := countRequests(fd, http.MethodPost, "/api/login"); got != 1 {
+		t.Errorf("login requests = %d, want 1", got)
+	}
+	if len(fd.tokenCreations()) != 0 {
+		t.Errorf("token creations = %d, want 0", len(fd.tokenCreations()))
+	}
+	want := "tara-brokerd: too many attempts; try again in 42 seconds\n"
+	if res.stderr != want {
+		t.Errorf("stderr = %q, want %q", safe(res.stderr), want)
+	}
+}
+
+func TestInstallPipedPasswordOneAttempt(t *testing.T) {
+	fd := newFakeDashboard(t)
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, ".pi", "agent"), 0o755); err != nil {
+		t.Fatalf("mkdir .pi/agent: %v", err)
+	}
+	pathDir := t.TempDir()
+	const wrong = "wrong-SENTINEL-password-0005"
+	answerFile := filepath.Join(t.TempDir(), "answers")
+	if err := os.WriteFile(answerFile, []byte(wrong+"\n"+testPassword+"\ny\ny\n"), 0o600); err != nil {
+		t.Fatalf("write answers file: %v", err)
+	}
+	stdin, err := os.Open(answerFile)
+	if err != nil {
+		t.Fatalf("open answers file: %v", err)
+	}
+	defer stdin.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), runTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binaryPath, "agents", "install", "--dashboard", fd.url(), "--agent", "pi")
+	cmd.Env = []string{"HOME=" + home, "PATH=" + pathDir}
+	cmd.Stdin = stdin
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+
+	err = cmd.Run()
+	if err == nil {
+		t.Fatalf("agents install succeeded on a wrong piped password; stdout=%q stderr=%q",
+			safe(stdout.String()), safe(stderr.String()))
+	}
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("agents install error = %v, want exit code 1", err)
+	}
+	if got := countRequests(fd, http.MethodPost, "/api/login"); got != 1 {
+		t.Errorf("login requests = %d, want 1 from a pipe", got)
+	}
+	if len(fd.tokenCreations()) != 0 {
+		t.Errorf("token creations = %d, want 0", len(fd.tokenCreations()))
+	}
+	out := stdout.String() + stderr.String()
+	if !strings.Contains(out, "wrong password") {
+		t.Errorf("output = %q, want it to say the password was wrong", safe(out))
+	}
+	if strings.Contains(out, wrong) || strings.Contains(out, testPassword) {
+		t.Error("a password appeared in the output")
 	}
 }
 
@@ -699,7 +1118,7 @@ func TestInstallChoosesSubset(t *testing.T) {
 	runner := &agentRunner{}
 	env := newFakeEnv(t, runner, "claude", "pi")
 
-	res := runInstall(t, env, installArgs(fd.url()), "2\nall\n", testPassword)
+	res := runInstall(t, env, installArgs(fd.url()), "2\ny\ny\n", testPassword)
 	if res.code != 0 {
 		t.Fatalf("exit code = %d, want 0; stderr=%q", res.code, safe(res.stderr))
 	}
@@ -728,7 +1147,7 @@ func TestInstallRevokesOnFailure(t *testing.T) {
 	runner := &agentRunner{failName: "claude"}
 	env := newFakeEnv(t, runner, "claude", "pi")
 
-	res := runInstall(t, env, installArgs(fd.url()), "all\nall\n", testPassword)
+	res := runInstall(t, env, installArgs(fd.url()), "all\ny\ny\n", testPassword)
 	if res.code != 1 {
 		t.Fatalf("exit code = %d, want 1", res.code)
 	}
@@ -789,7 +1208,7 @@ func TestInstallRevokeRequiresTokensRedirect(t *testing.T) {
 			runner := &agentRunner{failName: "claude"}
 			env := newFakeEnv(t, runner, "claude", "pi")
 
-			res := runInstall(t, env, installArgs(fd.url()), "all\nall\n", testPassword)
+			res := runInstall(t, env, installArgs(fd.url()), "all\ny\ny\n", testPassword)
 			if res.code != 1 {
 				t.Fatalf("exit code = %d, want 1", res.code)
 			}
@@ -813,7 +1232,7 @@ func TestInstallPipedPasswordAndAnswersShareReader(t *testing.T) {
 	}
 	pathDir := t.TempDir()
 	answerFile := filepath.Join(t.TempDir(), "answers")
-	if err := os.WriteFile(answerFile, []byte(testPassword+"\nall\nall\n"), 0o600); err != nil {
+	if err := os.WriteFile(answerFile, []byte(testPassword+"\nall\ny\ny\n"), 0o600); err != nil {
 		t.Fatalf("write answers file: %v", err)
 	}
 	stdin, err := os.Open(answerFile)
@@ -862,7 +1281,7 @@ func TestInstallDryRun(t *testing.T) {
 	runner := &agentRunner{}
 	env := newFakeEnv(t, runner, "claude", "pi")
 
-	res := runInstall(t, env, installArgs(fd.url(), "--dry-run"), "all\nall\n", testPassword)
+	res := runInstall(t, env, installArgs(fd.url(), "--dry-run"), "all\ny\ny\n", testPassword)
 	if res.code != 0 {
 		t.Fatalf("exit code = %d, want 0; stderr=%q", res.code, safe(res.stderr))
 	}
@@ -887,6 +1306,14 @@ func TestInstallDryRun(t *testing.T) {
 	if !strings.Contains(out, "would") {
 		t.Errorf("output = %q, want it to say what would be done", safe(out))
 	}
+	for _, want := range []string{
+		"would grant health: Mari Tamm (SELF)",
+		"would grant health: Mari Tamm Jr (CHILD1)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output = %q, want it to contain %q", safe(out), want)
+		}
+	}
 	for _, name := range []string{"claude", "pi"} {
 		if !strings.Contains(out, name) {
 			t.Errorf("output = %q, want it to mention %s", safe(out), name)
@@ -902,7 +1329,7 @@ func TestInstallCodexShowsTokenOnce(t *testing.T) {
 	runner := &agentRunner{}
 	env := newFakeEnv(t, runner, "codex")
 
-	res := runInstall(t, env, installArgs(fd.url()), "all\nall\n", testPassword)
+	res := runInstall(t, env, installArgs(fd.url()), "all\ny\ny\n", testPassword)
 	if res.code != 0 {
 		t.Fatalf("exit code = %d, want 0; stderr=%q", res.code, safe(res.stderr))
 	}
@@ -933,7 +1360,7 @@ func TestInstallOutputCarriesNoSecrets(t *testing.T) {
 			runner := &agentRunner{}
 			env := newFakeEnv(t, runner, name)
 
-			res := runInstall(t, env, installArgs(fd.url()), "all\nall\n", testPassword)
+			res := runInstall(t, env, installArgs(fd.url()), "all\ny\ny\n", testPassword)
 			if res.code != 0 {
 				t.Fatalf("exit code = %d, want 0; stdout=%q stderr=%q",
 					res.code, safe(res.stdout), safe(res.stderr))
@@ -961,7 +1388,7 @@ func TestInstallSendsOriginAndCSRF(t *testing.T) {
 	runner := &agentRunner{failName: "codex"}
 	env := newFakeEnv(t, runner, "claude", "codex")
 
-	_ = runInstall(t, env, installArgs(fd.url()), "all\nall\n", testPassword)
+	_ = runInstall(t, env, installArgs(fd.url()), "all\ny\ny\n", testPassword)
 
 	requests := fd.requestSnapshot()
 	var login, grants, revoke *requestRecord

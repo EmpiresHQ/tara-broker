@@ -36,13 +36,20 @@ const (
 	defaultDashboardAddr = "http://127.0.0.1:8788"
 
 	agentsPrompt = "Agents to connect (numbers, or all): "
-	grantsPrompt = "Whose data (numbers, or all): "
+
+	terminalPasswordAttempts = 3
+	pipedPasswordAttempts    = 1
 
 	dashboardRequestTimeout = 30 * time.Second
 	dashboardAnswerLimit    = 1 << 20
 
 	restartSentence = "Agents that were already running must be restarted to see the new server."
 )
+
+// errWrongPassword is the dashboard's refusal of a wrong password (HTTP 401).
+// It is a sentinel so that a terminal gets another attempt, while any other
+// login failure ends the command at once.
+var errWrongPassword = errors.New("wrong password")
 
 // runAgents dispatches "tara-brokerd agents ...".
 func runAgents(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -66,15 +73,16 @@ func runAgents(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 // reads once without echo; from a pipe it reads the first line through the
 // same buffered reader the questions use, so selections that arrived in the
 // same pipe are not lost.
-func readAdminPassword(stdin io.Reader, br *bufio.Reader, stderr io.Writer) (string, error) {
+func readAdminPassword(stdin io.Reader, br *bufio.Reader, stderr io.Writer) (string, bool, error) {
 	if f, ok := stdin.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
-		return readPasswordOnce(stderr, int(f.Fd()), "Admin password: ")
+		password, err := readPasswordOnce(stderr, int(f.Fd()), "Admin password: ")
+		return password, true, err
 	}
 	line, err := br.ReadString('\n')
 	if err != nil && !errors.Is(err, io.EOF) {
-		return "", fmt.Errorf("cannot read the password: %w", err)
+		return "", false, fmt.Errorf("cannot read the password: %w", err)
 	}
-	return strings.TrimRight(line, "\r\n"), nil
+	return strings.TrimRight(line, "\r\n"), false, nil
 }
 
 // runAgentCommand runs one agent program. The token reaches the program only
@@ -237,7 +245,7 @@ func (dc *dashboardClient) login(password string) error {
 		dc.cookie = strings.Join(cookies, "; ")
 		return nil
 	case http.StatusUnauthorized:
-		return errors.New("wrong password")
+		return errWrongPassword
 	case http.StatusTooManyRequests:
 		var answer struct {
 			RetryAfterSeconds int `json:"retry_after_seconds"`
@@ -338,14 +346,67 @@ type actorChoice struct {
 	label   string
 }
 
+// personChoice is one person found in the connected services. The same id is
+// the same person in every service; the name and relation come from the first
+// service the person appears in.
+type personChoice struct {
+	name     string
+	relation string
+	services []string
+	pairs    []actorChoice
+}
+
+// line is the question's subject: "Mari Maasikas (SELF) — health, fines".
+func (p personChoice) line() string {
+	return fmt.Sprintf("%s (%s) — %s", p.name, p.relation, strings.Join(p.services, ", "))
+}
+
+// groupPeople groups the identities of the connected services by actor id,
+// keeping the order of first appearance.
+func groupPeople(connected []grantService) []personChoice {
+	byID := make(map[string]int)
+	var people []personChoice
+	for _, svc := range connected {
+		for _, actor := range svc.Actors {
+			idx, ok := byID[actor.ID]
+			if !ok {
+				idx = len(people)
+				byID[actor.ID] = idx
+				people = append(people, personChoice{
+					name:     actor.Name,
+					relation: actor.Relation,
+				})
+			}
+			p := &people[idx]
+			haveService := false
+			for _, name := range p.services {
+				if name == svc.Name {
+					haveService = true
+					break
+				}
+			}
+			if !haveService {
+				p.services = append(p.services, svc.Name)
+			}
+			p.pairs = append(p.pairs, actorChoice{
+				service: svc.Name,
+				actor:   actor.ID,
+				label:   fmt.Sprintf("%s: %s (%s)", svc.Name, actor.Name, actor.Relation),
+			})
+		}
+	}
+	return people
+}
+
 // agentsInstall implements "tara-brokerd agents install". Questions and
 // prompts go to stderr, results to stdout; stdin and the password reader are
 // injected so tests need no terminal.
-func agentsInstall(args []string, stdin io.Reader, stdout, stderr io.Writer, env agents.Env, readPassword func(io.Reader, *bufio.Reader, io.Writer) (string, error)) int {
+func agentsInstall(args []string, stdin io.Reader, stdout, stderr io.Writer, env agents.Env, readPassword func(io.Reader, *bufio.Reader, io.Writer) (string, bool, error)) int {
 	fs := flag.NewFlagSet("tara-brokerd agents install", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	dashboardFlag := fs.String("dashboard", "", "address of the running daemon's dashboard (default http://127.0.0.1:8788)")
 	dryRun := fs.Bool("dry-run", false, "show what would be done without creating tokens or changing files")
+	everyone := fs.Bool("everyone", false, "grant every person without asking")
 	var agentFlags stringList
 	fs.Var(&agentFlags, "agent", "connect only this agent; repeatable")
 	if err := fs.Parse(args); err != nil {
@@ -418,15 +479,29 @@ func agentsInstall(args []string, stdin io.Reader, stdout, stderr io.Writer, env
 	}
 
 	br := bufio.NewReader(stdin)
-	password, err := readPassword(stdin, br, stderr)
-	if err != nil {
-		return fail(stderr, err)
-	}
-	if password == "" {
-		return fail(stderr, errors.New("the password is empty"))
-	}
-	if err := client.login(password); err != nil {
-		return fail(stderr, err)
+	var password string
+	attempts := pipedPasswordAttempts
+	for attempt := 1; ; attempt++ {
+		var interactive bool
+		var err error
+		password, interactive, err = readPassword(stdin, br, stderr)
+		if err != nil {
+			return fail(stderr, err)
+		}
+		if attempt == 1 && interactive {
+			attempts = terminalPasswordAttempts
+		}
+		if password == "" {
+			return fail(stderr, errors.New("the password is empty"))
+		}
+		err = client.login(password)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, errWrongPassword) || attempt >= attempts {
+			return fail(stderr, err)
+		}
+		fmt.Fprintln(stderr, err)
 	}
 
 	grants, err := client.grants()
@@ -435,24 +510,17 @@ func agentsInstall(args []string, stdin io.Reader, stdout, stderr io.Writer, env
 	}
 
 	var connected []grantService
-	var actorChoices []actorChoice
 	for _, svc := range grants.Services {
 		if !svc.Connected {
 			continue
 		}
 		connected = append(connected, svc)
-		for _, actor := range svc.Actors {
-			actorChoices = append(actorChoices, actorChoice{
-				service: svc.Name,
-				actor:   actor.ID,
-				label:   fmt.Sprintf("%s: %s (%s)", svc.Name, actor.Name, actor.Relation),
-			})
-		}
 	}
 	if len(connected) == 0 {
 		return fail(stderr, errors.New("no service is connected; log in on the dashboard first"))
 	}
-	if len(actorChoices) == 0 {
+	people := groupPeople(connected)
+	if len(people) == 0 {
 		return fail(stderr, errors.New("no identities are available to grant"))
 	}
 	if grants.MCPURL == "" {
@@ -474,20 +542,31 @@ func agentsInstall(args []string, stdin io.Reader, stdout, stderr io.Writer, env
 		}
 	}
 
-	fmt.Fprintln(stderr, "Whose data may the agents read?")
-	for i, choice := range actorChoices {
-		fmt.Fprintf(stderr, "  %d. %s\n", i+1, choice.label)
+	var selected []personChoice
+	if *everyone {
+		selected = people
+	} else {
+		for _, person := range people {
+			yes, err := askPerson(br, stderr, person.line())
+			if err != nil {
+				return fail(stderr, err)
+			}
+			if yes {
+				selected = append(selected, person)
+			}
+		}
 	}
-	grantIdxs, err := askSelection(br, stderr, grantsPrompt, len(actorChoices))
-	if err != nil {
-		return fail(stderr, err)
+	if len(selected) == 0 {
+		return fail(stderr, errors.New("no person chosen; nothing was created"))
 	}
-	grantReqs := make([]grantRequest, 0, len(grantIdxs))
-	for _, i := range grantIdxs {
-		grantReqs = append(grantReqs, grantRequest{
-			Service: actorChoices[i].service,
-			Actor:   actorChoices[i].actor,
-		})
+	var grantReqs []grantRequest
+	for _, person := range selected {
+		for _, pair := range person.pairs {
+			grantReqs = append(grantReqs, grantRequest{
+				Service: pair.service,
+				Actor:   pair.actor,
+			})
+		}
 	}
 
 	if *dryRun {
@@ -495,14 +574,17 @@ func agentsInstall(args []string, stdin io.Reader, stdout, stderr io.Writer, env
 		for _, a := range chosen {
 			fmt.Fprintf(stdout, "would connect %s (%s)\n", a.Name, a.Title)
 		}
-		for _, i := range grantIdxs {
-			fmt.Fprintf(stdout, "would grant %s\n", actorChoices[i].label)
+		for _, person := range selected {
+			for _, pair := range person.pairs {
+				fmt.Fprintf(stdout, "would grant %s\n", pair.label)
+			}
 		}
 		return 0
 	}
 
 	ctx := context.Background()
 	allConnected := true
+	grantedReported := false
 	for _, a := range chosen {
 		id, token, err := client.createToken(tokenLabel(a.Name, tara.RealClock{}.Now()), grantReqs)
 		if err != nil {
@@ -519,6 +601,12 @@ func agentsInstall(args []string, stdin io.Reader, stdout, stderr io.Writer, env
 			}
 			fmt.Fprintf(stdout, "%s: failed: %s\n", a.Name, reason)
 			continue
+		}
+		if *everyone && !grantedReported {
+			for _, person := range selected {
+				fmt.Fprintf(stdout, "granted: %s\n", person.line())
+			}
+			grantedReported = true
 		}
 		fmt.Fprintf(stdout, "%s: connected\n", a.Name)
 		if a.Note != "" {
@@ -546,6 +634,27 @@ func tokenLabel(agent string, at time.Time) string {
 	var tail [2]byte
 	_, _ = rand.Read(tail[:])
 	return agent + " " + at.Format("2006-01-02 150405") + " " + hex.EncodeToString(tail[:])
+}
+
+// askPerson asks one yes/no question about a person. Enter, "y" and "yes"
+// (any case) are yes; "n" and "no" are no; anything else asks the same
+// question again.
+func askPerson(br *bufio.Reader, stderr io.Writer, line string) (bool, error) {
+	prompt := "Give the agents access to " + line + "? [Y/n] "
+	for {
+		fmt.Fprint(stderr, prompt)
+		raw, err := readAnswerLine(br)
+		if err != nil {
+			fmt.Fprintln(stderr)
+			return false, errors.New("no answer on standard input")
+		}
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "", "y", "yes":
+			return true, nil
+		case "n", "no":
+			return false, nil
+		}
+	}
 }
 
 // askSelection asks one numbered question until a usable answer arrives. The
