@@ -286,6 +286,8 @@ func (d *Dashboard) postAPILogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	d.auth.cred.Lock()
+	defer d.auth.cred.Unlock()
 	hash, err := d.store.AdminHash()
 	if err != nil {
 		d.logger.Error("dashboard: cannot read the admin password", "error", err)
@@ -293,6 +295,7 @@ func (d *Dashboard) postAPILogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	d.auth.pauseAfterHashRead()
 	sess, result, at, err := d.auth.attempt(hash, *req.Password)
 	if err != nil {
 		d.logger.Error("dashboard: cannot start an admin session", "error", err)

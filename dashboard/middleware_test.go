@@ -153,25 +153,38 @@ func TestNewValidates(t *testing.T) {
 }
 
 func TestNoPasswordSetIs503(t *testing.T) {
-	// A store without an admin row: the dashboard cannot be set up yet.
+	// A store without an admin row: the pages send the owner to the setup page,
+	// the stylesheet and setup page reach the mux, and the JSON routes answer
+	// with the sentence that says what to do.
 	d := newDashboardWithStore(t, openStore(t))
 	h := d.Handler()
 
-	const wantText = "No admin password is set. Run: tara-brokerd admin set-password"
-	for _, path := range []string{"/", "/static/style.css"} {
+	for _, path := range []string{"/", "/tokens", "/login"} {
 		rec := do(t, h, "GET", path, testHost, nil)
-		if rec.Code != http.StatusServiceUnavailable {
-			t.Fatalf("GET %s without an admin password: status %d, want 503", path, rec.Code)
+		if rec.Code != http.StatusSeeOther {
+			t.Fatalf("GET %s without an admin password: status %d, want 303", path, rec.Code)
 		}
-		if got := strings.TrimSpace(body(t, rec)); got != wantText {
-			t.Fatalf("GET %s without an admin password: body %q, want %q", path, got, wantText)
+		if loc := rec.Result().Header.Get("Location"); loc != "/setup" {
+			t.Fatalf("GET %s without an admin password: Location %q, want /setup", path, loc)
 		}
+	}
+	if rec := do(t, h, "GET", "/static/style.css", testHost, nil); rec.Code != http.StatusOK {
+		t.Fatalf("GET /static/style.css without an admin password: status %d, want 200", rec.Code)
+	}
+
+	const wantText = "No admin password is set. Open the dashboard in a browser to set one."
+	rec := do(t, h, "GET", "/api/grants", testHost, nil)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /api/grants without an admin password: status %d, want 503", rec.Code)
+	}
+	if got := strings.TrimSpace(body(t, rec)); got != wantText {
+		t.Fatalf("GET /api/grants without an admin password: body %q, want %q", got, wantText)
 	}
 
 	// With the password set the guards let a request through: a 503 that never
 	// lifts would satisfy the checks above too.
 	d = newDashboard(t)
-	rec := do(t, guardsOfThisTask(d, sentinelHandler), "GET", "/", testHost, nil)
+	rec = do(t, guardsOfThisTask(d, sentinelHandler), "GET", "/", testHost, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET / with an admin password: status %d, want 200", rec.Code)
 	}
@@ -296,7 +309,7 @@ func TestSecurityHeadersOnEveryResponse(t *testing.T) {
 		{"static file not found", h, "GET", "/static/no-such-file.css", testHost, http.StatusNotFound},
 		{"wrong host", h, "GET", "/", "evil.example", http.StatusForbidden},
 		{"foreign origin", h, "POST", "/", testHost, http.StatusForbidden},
-		{"no admin password", noPassword, "GET", "/static/style.css", testHost, http.StatusServiceUnavailable},
+		{"no admin password", noPassword, "GET", "/api/grants", testHost, http.StatusServiceUnavailable},
 	}
 	for _, tc := range cases {
 		extra := http.Header{}

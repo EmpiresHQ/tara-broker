@@ -13,8 +13,9 @@ import (
 // the owner gets a sentence we wrote, and the log gets the code.
 const (
 	// noPasswordText tells the owner the one step that has to happen before
-	// the dashboard can do anything at all.
-	noPasswordText = "No admin password is set. Run: tara-brokerd admin set-password"
+	// the dashboard can do anything at all. The API routes answer with it; the
+	// pages send the owner to the setup page instead.
+	noPasswordText = "No admin password is set. Open the dashboard in a browser to set one."
 	// storageFailureText is the line every page shows while the store cannot
 	// be used.
 	storageFailureText = "Storage failure: the daemon cannot save its state. Agents are not being served."
@@ -85,8 +86,10 @@ func (d *Dashboard) withOriginCheck(next http.Handler) http.Handler {
 	})
 }
 
-// withSetup answers 503 until the owner has set an admin password: without
-// one there is nothing the dashboard could check a login against.
+// withSetup sends the owner to the first-run setup page until an admin password
+// is stored: without one there is nothing the dashboard could check a login
+// against. The setup page and the static files reach the mux, and the JSON
+// routes of the installer answer with the sentence that says what to do.
 func (d *Dashboard) withSetup(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, err := d.store.AdminHash()
@@ -94,7 +97,14 @@ func (d *Dashboard) withSetup(next http.Handler) http.Handler {
 		case err == nil:
 			next.ServeHTTP(w, r)
 		case errors.Is(err, store.ErrNotFound):
-			writeText(w, http.StatusServiceUnavailable, noPasswordText)
+			switch {
+			case strings.HasPrefix(r.URL.Path, "/api/"):
+				writeText(w, http.StatusServiceUnavailable, noPasswordText)
+			case setupReachable(r):
+				next.ServeHTTP(w, r)
+			default:
+				redirect(w, "/setup")
+			}
 		default:
 			// A store that cannot be read is not a missing password: sending
 			// the owner to set one that may already exist would be a lie.
@@ -102,6 +112,19 @@ func (d *Dashboard) withSetup(next http.Handler) http.Handler {
 			writeText(w, http.StatusServiceUnavailable, storageFailureText)
 		}
 	})
+}
+
+// setupReachable reports whether a request may reach the mux while no admin
+// password is stored: the setup page itself and the static files.
+func setupReachable(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet:
+		return r.URL.Path == "/setup" || strings.HasPrefix(r.URL.Path, "/static/")
+	case http.MethodPost:
+		return r.URL.Path == "/setup"
+	default:
+		return false
+	}
 }
 
 // writeText answers with plain text, for the responses this package writes

@@ -263,3 +263,36 @@ func (s *Store) SetAdminHash(hash string, at int64, audit *AuditRow) error {
 		return insertAudit(tx, audit)
 	})
 }
+
+// InitAdminHash stores the administrative password hash only if no admin row
+// exists yet, with its audit row in the same transaction. It reports whether
+// the row was inserted: a false with a nil error means somebody stored a hash
+// first and nothing was changed or audited.
+func (s *Store) InitAdminHash(hash string, at int64, audit *AuditRow) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	inserted := false
+	err := s.writeLocked(func(tx *sql.Tx) error {
+		res, err := tx.Exec(
+			`INSERT INTO admin(id, password_hash, updated_at) VALUES(1, ?, ?)
+			 ON CONFLICT(id) DO NOTHING`,
+			hash, at)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return nil
+		}
+		inserted = true
+		return insertAudit(tx, audit)
+	})
+	if err != nil {
+		return false, err
+	}
+	return inserted, nil
+}

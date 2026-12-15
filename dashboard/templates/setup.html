@@ -1,0 +1,13 @@
+{{define "section"}}login{{end}}
+{{define "content"}}
+<section class="panel">
+<h1>Set the admin password</h1>
+<p>This password opens this dashboard. It must be at least 12 characters.</p>
+{{if .Data.Error}}<p class="failure" role="alert">{{.Data.Error}}</p>
+{{end}}<form method="post" action="/setup">
+<p><label>Password <input type="password" name="password" autocomplete="new-password" required minlength="12"></label></p>
+<p><label>Repeat password <input type="password" name="repeat" autocomplete="new-password" required minlength="12"></label></p>
+<p><button type="submit">Set password</button></p>
+</form>
+</section>
+{{end}}
