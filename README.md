@@ -45,15 +45,15 @@ The names and personal codes in the pictures are invented.
 
 ## Try it
 
-You need Go 1.26 or newer.
+Download the archive for your system — Linux, macOS or Windows — from the [releases page](https://github.com/EmpiresHQ/tara-broker/releases), unpack it and run in a terminal:
 
 ```
-go build -o tara-brokerd ./cmd/tara-brokerd
-./tara-brokerd admin set-password
 ./tara-brokerd run
 ```
 
-Open `http://127.0.0.1:8788`, log in with the password and connect a portal. Then connect the AI assistants installed on the same machine (Claude Code, Codex, Hermes, pi):
+On Windows the program is `tara-brokerd.exe`. To build it yourself instead: `go build ./cmd/tara-brokerd`, with Go 1.26 or newer.
+
+Open `http://127.0.0.1:8788`. The first time it asks you to choose a password for this page; then connect a portal. The password can be changed later on the Password page. Then connect the AI assistants installed on the same machine (Claude Code, Codex, Hermes, pi):
 
 ```
 ./tara-brokerd agents install
@@ -63,7 +63,7 @@ For an assistant on another machine, see [skills/tara-broker/INSTALL.md](skills/
 
 ## Security
 
-A stored session is full access to someone's records. The service keeps its state in one database in a directory only its owner can open, never in the repository. It listens on this machine only, unless you tell it otherwise; do not put it on the public internet. Treat the machine as holding a live bank-grade identity: no shared shells, no backups to public storage.
+A stored session is full access to someone's records. The service keeps its state in one database in a directory only its owner can open, never in the repository. It listens on this machine only. Making it reachable from your other machines, over Tailscale for example, is your own choice and your own setup ([deploy/README.md](deploy/README.md)); never put it on the public internet. Treat the machine as holding a live bank-grade identity: no shared shells, no backups to public storage.
 
 Automating these portals may violate their terms of use even though the traffic is indistinguishable from a browser. Use it on your own accounts, at your own risk.
 
