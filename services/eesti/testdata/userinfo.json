@@ -1,0 +1,22 @@
+{
+  "acr": "substantial",
+  "authMethod": "smartid",
+  "authenticatedAs": "EE48001010001",
+  "currentTimestamp": 1893455000,
+  "firstName": "MARI",
+  "fullName": "MARI MAASIKAS",
+  "lastName": "MAASIKAS",
+  "hash": "synthetic-hash",
+  "loggedInDate": 1893454200000,
+  "loginExpireDate": 1893456000000,
+  "personalCode": "EE48001010001",
+  "govsso": {
+    "sessionId": "synthetic-session",
+    "expiration": 1893456300
+  },
+  "representedParty": {
+    "id": 123456,
+    "type": "CITIZEN",
+    "code": "EE48001010001"
+  }
+}
