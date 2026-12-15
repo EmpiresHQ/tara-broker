@@ -67,3 +67,9 @@
 **Tests:** `TestCreateTokenAllToolsByDefault` (`Tools == nil`), `TestCreateTokenWithToolList` (exact `Tools`, `Write` per entry, `Grant.Write`), `TestCreateTokenNoToolChosen`, `TestCreateTokenUnknownTool`, `TestCreateTokenToolWriteOnReadTool`, `TestEditShowsToolList`, `TestEditChangesToolList`, `TestEditKeepsUnknownStoredTool`, `TestTokensPageShowsTools`, `TestToolFormEscapes` (a description with `<`), `TestNoServicesNoToolRows` (`Options.Services` nil: the form is the E10 form), `TestDaemonPassesProvidersToDashboard`.
 
 **Accept:** `GOPROXY=off go test -race -count=1 ./...` and `sh scripts/check-imports.sh`
+
+---
+
+## Additions (SENIOR, 2026-12-15, answers to the coder's questions)
+
+1. **E13-T1 may also edit `dashboard/tokens.go` and `router/http_test.go`**, only to keep them compiling now that `store.Grant` holds a slice and is no longer comparable: key the `seen` map of `dashboard/tokens.go` by a comparable struct of service, principal and actor (the duplicate rule is about that triple, as `insertGrants` says), and compare grants field by field (or with `reflect.DeepEqual`) in `router/http_test.go`. No change of behaviour.
