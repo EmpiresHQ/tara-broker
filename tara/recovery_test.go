@@ -716,7 +716,9 @@ func TestRecoverClearsRefreshBackoff(t *testing.T) {
 	fakeportal.Eventually(t, func() bool { return clock.requested.Load() == int64(RetryMin) })
 
 	// The machine then sleeps for an hour, which the worker has to see as a
-	// suspend rather than as an ordinary wait.
+	// suspend rather than as an ordinary wait. The failed refresh already asked
+	// the session check once, so only the check of the suspend is counted.
+	p.ResetRequests()
 	p.Clock.Advance(time.Hour)
 
 	// The session check answers, which clears the error the failed refresh left.

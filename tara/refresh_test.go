@@ -672,6 +672,7 @@ func TestRunRefreshesWhenBudgetShort(t *testing.T) {
 func TestBudgetTooSmallAfterFailedRefresh(t *testing.T) {
 	f, _ := newRefreshTest(t)
 	f.p.FailAlways("GET", "/sso/refresh", http.StatusBadGateway, "")
+	f.p.FailAlways("GET", "/sso/token-info", http.StatusBadGateway, "")
 	shortenSession(t, f)
 
 	rec := &rejectRecorder{}

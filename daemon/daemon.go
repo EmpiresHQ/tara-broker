@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 	"runtime"
@@ -97,7 +98,9 @@ func productionDeps() deps {
 				eesti.New(eesti.Options{}),
 			}
 		},
-		core:    func(*tara.Options) {},
+		core: func(o *tara.Options) {
+			o.Logger = slog.Default()
+		},
 		clock:   tara.RealClock{},
 		updates: productionUpdateDeps(),
 	}

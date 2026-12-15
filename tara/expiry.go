@@ -11,9 +11,9 @@ import (
 // is removed and every operation that waited for it is answered. A row that
 // cannot be removed does not keep a dead session alive; the storage failure is
 // recorded instead.
-func (c *Core) expire(s *svc, gen uint64, reason string) {
+func (c *Core) expire(s *svc, gen uint64, reason string) bool {
 	if s == nil || s.def == nil {
-		return
+		return false
 	}
 	name := s.def.Name()
 	dead := Errf(CodeNotConnected, "session expired")
@@ -44,7 +44,7 @@ func (c *Core) expire(s *svc, gen uint64, reason string) {
 	})
 	if !ran {
 		// The session this verdict is about is no longer the live one.
-		return
+		return false
 	}
 	for _, ch := range waiters {
 		select {
@@ -53,6 +53,7 @@ func (c *Core) expire(s *svc, gen uint64, reason string) {
 		}
 	}
 	s.signal()
+	return true
 }
 
 // confirmExpiry asks the portal's own session check what a refusal meant: a

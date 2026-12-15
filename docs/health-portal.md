@@ -18,6 +18,9 @@ spec claims.
 - `/sso/*` needs neither the personal-code header nor a vendor type.
 - Token life: ~15 min (28 min once). `GET /sso/refresh` slides it for another
   15 min using only the cookie; `GET /sso/token-info` reports `expiresAt` + `amr`.
+- GovSSO caps a session at 12 hours from the TARA login whatever the refreshes,
+  per the GovSSO-Session source; past it `/sso/refresh` answers 500; observed
+  twice on 2026-12-14/15.
 
 ## SPA architecture
 
