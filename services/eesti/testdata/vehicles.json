@@ -1,0 +1,40 @@
+[
+  {
+    "registryNumber": "123ABC",
+    "vehicleBrand": "Volvo",
+    "vehicleModel": "V70",
+    "vehicleColor": "Blue",
+    "buildYear": 2005,
+    "vehicleCategory": "M1",
+    "bodyType": "Wagon",
+    "engineType": "Diesel",
+    "engineCapacity": 2400,
+    "enginePower": 120,
+    "transfer": "0",
+    "stolen": "0",
+    "address": "Synthetic 2, Tartu",
+    "ownershipCode": "OWNER",
+    "ownerName": "MARI MAASIKAS",
+    "ownershipText": "Omanik",
+    "vehicleCategoryText": "Sõiduauto"
+  },
+  {
+    "registryNumber": "456DEF",
+    "vehicleBrand": "Toyota",
+    "vehicleModel": "Avensis",
+    "vehicleColor": "Silver",
+    "buildYear": 2010,
+    "vehicleCategory": "M1",
+    "bodyType": "Sedan",
+    "engineType": "Petrol",
+    "engineCapacity": 1800,
+    "enginePower": 95,
+    "transfer": "1",
+    "stolen": "1",
+    "address": "Synthetic 2, Tartu",
+    "ownershipCode": "OWNER",
+    "ownerName": "MARI MAASIKAS",
+    "ownershipText": "Omanik",
+    "vehicleCategoryText": "Sõiduauto"
+  }
+]

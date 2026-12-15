@@ -1,0 +1,17 @@
+{
+  "documentNumber": "EH0000001",
+  "address": "Synthetic 1, Tallinn",
+  "countryCode": "EE",
+  "statusCode": "NOT_VALID",
+  "validFrom": "2020-01-01",
+  "validTo": "2023-01-01",
+  "firstName": "MARI",
+  "lastName": "MAASIKAS",
+  "personalCode": "EE48001010001",
+  "subStatusCode": "EXPIRED",
+  "addressData": {
+    "countryCode": "EE"
+  },
+  "statusText": "Kehtetu",
+  "subStatusText": "Aegunud"
+}

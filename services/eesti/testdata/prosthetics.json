@@ -1,0 +1,14 @@
+{
+  "insured": true,
+  "benefitTypeCode": "PROSTHETICS",
+  "remainingAmount": {
+    "amount": 45.25,
+    "currency": "EUR"
+  },
+  "totalAmount": {
+    "amount": 100.0,
+    "currency": "EUR"
+  },
+  "startDate": "2026-01-01",
+  "endDate": "2026-12-31"
+}

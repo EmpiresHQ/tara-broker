@@ -1,0 +1,17 @@
+{
+  "firstName": "MARI",
+  "lastName": "MAASIKAS",
+  "personalCode": "EE48001010001",
+  "address": "Synthetic 1, Tallinn",
+  "birthDate": "1980-01-01",
+  "citizenship": "Estonian",
+  "email": "mari.maasikas@example.invalid",
+  "phone": "+37250000000",
+  "children": [
+    {
+      "firstName": "JUKU",
+      "lastName": "MAASIKAS",
+      "personalCode": "EE49001010002"
+    }
+  ]
+}

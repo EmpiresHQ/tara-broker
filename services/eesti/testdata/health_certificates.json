@@ -1,0 +1,14 @@
+[
+  {
+    "typeCode": "TERVISETOEND",
+    "decisionTypeCode": "GRANTED",
+    "statusCode": "VALID",
+    "validFrom": "2025-01-01",
+    "validTo": "2026-06-01",
+    "restrictionCodes": ["C1"],
+    "decisionTypeText": "Otsus",
+    "restrictionTexts": ["Piirang"],
+    "statusText": "Kehtiv",
+    "typeText": "Tervisetõend"
+  }
+]
