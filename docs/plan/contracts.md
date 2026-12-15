@@ -16,15 +16,16 @@ Module path: `github.com/EmpiresHQ/tara-broker`. The `go` line in `go.mod` is `1
 | `service/` | `service` | `tara` |
 | `services/health/` | `health` | `tara`, `service` |
 | `services/fines/` | `fines` | `tara`, `service` |
+| `services/eesti/` | `eesti` | `tara`, `service` |
 | `router/` | `router` | `tara`, `service`, `store` |
-| `dashboard/` | `dashboard` | `tara`, `store` |
+| `dashboard/` | `dashboard` | `tara`, `store`, `service` (E13: the tools of a service for the grant form) |
 | `daemon/` | `daemon` | all of the above except `taratest` |
 | `cmd/tara-brokerd/` | `main` | `daemon`, `store`, `dashboard` (only for `HashPassword`), `tara` (only for `RealClock`), `agents` |
 | `testutil/fakeportal/` | `fakeportal` | none |
 | `skills/` | `skills` | none |
 | `agents/` | `agents` | `skills` |
 
-Test files (`*_test.go`) may additionally import `tara/taratest`, `testutil/fakeportal`, `store`, `service`, `services/health`, `services/fines` and the MCP SDK. No file ever imports `mvp/`.
+Test files (`*_test.go`) may additionally import `tara/taratest`, `testutil/fakeportal`, `store`, `service`, `services/health`, `services/fines`, `services/eesti` and the MCP SDK. No file ever imports `mvp/`.
 
 `scripts/check-imports.sh` enforces this table.
 
