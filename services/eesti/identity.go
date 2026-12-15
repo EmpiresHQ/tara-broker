@@ -47,18 +47,38 @@ var (
 		"eesti.ee is acting as a company in this session; switch back to yourself on the portal")
 )
 
-// userinfo reads GET /timur/jwt/userinfo and returns the parsed answer. 400,
-// 401 and 403 mean tara.ErrExpired; anything else, or an answer that does not
-// parse, is an upstream failure that never carries the body.
+// userinfo reads GET /timur/jwt/userinfo for the session methods. 400 and 401
+// mean tara.ErrExpired (the portal's session check answers an empty 400 when
+// the session is dead), 403 means tara.ErrMaybeExpired; anything else, or an
+// answer that does not parse, is an upstream failure that never carries the
+// body.
 func (s *Service) userinfo(ctx context.Context, c tara.Client) (*userinfo, error) {
+	return s.readUserinfo(ctx, c, false)
+}
+
+// toolUserinfo reads GET /timur/jwt/userinfo for a tool: 400, 401 and 403 all
+// mean tara.ErrMaybeExpired, so the core can ask Liveness whether the session
+// is really dead.
+func (s *Service) toolUserinfo(ctx context.Context, c tara.Client) (*userinfo, error) {
+	return s.readUserinfo(ctx, c, true)
+}
+
+// readUserinfo performs the userinfo request and applies the status mapping
+// of the caller.
+func (s *Service) readUserinfo(ctx context.Context, c tara.Client, forTool bool) (*userinfo, error) {
 	resp, err := doGet(ctx, c, "userinfo")
 	if err != nil {
 		return nil, err
 	}
 	switch resp.Status {
 	case http.StatusOK:
-	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden:
+	case http.StatusBadRequest, http.StatusUnauthorized:
+		if forTool {
+			return nil, tara.ErrMaybeExpired
+		}
 		return nil, tara.ErrExpired
+	case http.StatusForbidden:
+		return nil, tara.ErrMaybeExpired
 	default:
 		return nil, tara.Errf(tara.CodeUpstream, "unexpected status %d", resp.Status)
 	}
@@ -103,7 +123,7 @@ func validPersonalCode(code string) bool {
 // personUserinfo is the helper every tool uses: it reads userinfo and refuses
 // a session that acts as a company.
 func (s *Service) personUserinfo(ctx context.Context, c tara.Client) (*userinfo, error) {
-	info, err := s.userinfo(ctx, c)
+	info, err := s.toolUserinfo(ctx, c)
 	if err != nil {
 		return nil, err
 	}

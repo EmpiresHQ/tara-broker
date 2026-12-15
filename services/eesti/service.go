@@ -80,7 +80,7 @@ func (s *Service) CompleteLogin(ctx context.Context, c tara.Client) (tara.Actor,
 }
 
 // Liveness reports the current expiry. The portal's userinfo answer is the
-// session check: 400, 401 and 403 mean the session is dead.
+// session check: 400 and 401 mean the session is dead, 403 is maybe expired.
 func (s *Service) Liveness(ctx context.Context, c tara.Client) (time.Time, error) {
 	info, err := s.userinfo(ctx, c)
 	if err != nil {
@@ -97,8 +97,10 @@ func (s *Service) Refresh(ctx context.Context, c tara.Client) (time.Time, error)
 	}
 	switch resp.Status {
 	case http.StatusOK:
-	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden:
+	case http.StatusBadRequest, http.StatusUnauthorized:
 		return time.Time{}, tara.ErrExpired
+	case http.StatusForbidden:
+		return time.Time{}, tara.ErrMaybeExpired
 	default:
 		return time.Time{}, tara.Errf(tara.CodeUpstream, "unexpected status %d", resp.Status)
 	}
