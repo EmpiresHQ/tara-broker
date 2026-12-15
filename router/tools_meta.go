@@ -195,18 +195,19 @@ type describeTool struct {
 // it. A service that does not exist and one the agent has no grant for are both
 // "not usable", and the caller answers them with the same words: the answer
 // never discloses which names exist.
-func (r *Router) usable(a agent, name string) (service.Provider, bool, error) {
+func (r *Router) usable(a agent, name string) (service.Provider, string, bool, error) {
 	for _, p := range r.opt.Services {
 		if p.Name() != name {
 			continue
 		}
 		st, err := r.opt.Broker.Status(name)
 		if err != nil {
-			return nil, false, err
+			return nil, "", false, err
 		}
-		return p, a.mayUse(name, principalIDOf(st)), nil
+		principalID := principalIDOf(st)
+		return p, principalID, a.mayUse(name, principalID), nil
 	}
-	return nil, false, nil
+	return nil, "", false, nil
 }
 
 // principalIDOf is the id of the principal a status names, and "" when it names
@@ -239,7 +240,7 @@ func (r *Router) handleDescribe(ctx context.Context, req *mcp.CallToolRequest) (
 			tara.Errf(tara.CodeBadRequest, "service is required"))
 	}
 
-	p, ok, err := r.usable(a, in.Service)
+	p, principalID, ok, err := r.usable(a, in.Service)
 	if err != nil {
 		r.logError("router: cannot read the status of a service", err)
 		return r.failAudited(a, "call", in.Service, toolDescribeService, "", err)
@@ -251,6 +252,9 @@ func (r *Router) handleDescribe(ctx context.Context, req *mcp.CallToolRequest) (
 
 	tools := make([]describeTool, 0, len(p.Tools()))
 	for _, tool := range p.Tools() {
+		if !anyGrantMayCall(a, in.Service, principalID, tool) {
+			continue
+		}
 		access := "read"
 		if tool.Write {
 			access = "write"

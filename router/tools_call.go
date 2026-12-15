@@ -70,9 +70,9 @@ func (r *Router) handleCall(ctx context.Context, req *mcp.CallToolRequest) (*mcp
 		return r.failAudited(a, "denied", in.Service, in.Tool, in.As,
 			tara.Errf(tara.CodeDenied, "not allowed to act as this identity"))
 	}
-	if tool.Write && !a.mayWriteAs(in.Service, principalID, in.As) {
+	if !a.mayCall(in.Service, principalID, in.As, tool) {
 		return r.failAudited(a, "denied", in.Service, in.Tool, in.As,
-			tara.Errf(tara.CodeDenied, "this token may only read here"))
+			tara.Errf(tara.CodeDenied, "%s", toolDenial(a, in.Service, principalID, in.As, tool)))
 	}
 
 	// auditID is written by Authorize and read by Finish. Both run on the
@@ -117,8 +117,8 @@ func (r *Router) handleCall(ctx context.Context, req *mcp.CallToolRequest) (*mcp
 			if !ok || !fresh.mayActAs(in.Service, principal.ID, in.As) {
 				return deny("not allowed to act as this identity")
 			}
-			if tool.Write && !fresh.mayWriteAs(in.Service, principal.ID, in.As) {
-				return deny("this token may only read here")
+			if !fresh.mayCall(in.Service, principal.ID, in.As, tool) {
+				return deny(toolDenial(fresh, in.Service, principal.ID, in.As, tool))
 			}
 			// The row is opened before the tool runs, so that an operation the
 			// daemon never finishes is visible as one that was started.

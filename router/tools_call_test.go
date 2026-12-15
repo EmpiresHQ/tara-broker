@@ -1084,3 +1084,312 @@ func TestReadToolIgnoresWriteFlag(t *testing.T) {
 		})
 	}
 }
+
+// TestToolNotInListDenied: a tool missing from a limited grant is refused with
+// the exact message, the handler never runs and the refusal is audited as one
+// denied row.
+func TestToolNotInListDenied(t *testing.T) {
+	p := &recordProvider{}
+	grants := []store.Grant{{
+		Service:     testProviderName,
+		PrincipalID: metaPrincipal,
+		ActorID:     metaPrincipal,
+		Tools:       []store.ToolAccess{{Name: "big"}},
+	}}
+	f := newCallFixtureWith(t, newMetaBroker(), []service.Provider{p}, grants)
+
+	res := f.call(toolCall, callPayload(testProviderName, "echo", map[string]any{"text": "hi"}, ""))
+	if !res.IsError {
+		t.Fatalf("a tool missing from the list was called: %s", resultText(t, res))
+	}
+	if got, want := resultText(t, res), "denied: this token may not use this tool"; got != want {
+		t.Errorf("the answer = %q, want %q", got, want)
+	}
+	if n := p.ran.Load(); n != 0 {
+		t.Errorf("the tool handler ran %d times, want 0: the tool is not in the list", n)
+	}
+	if n := runCalls(f.broker); n != 0 {
+		t.Errorf("the broker ran %d operations, want none: the tool is not in the list", n)
+	}
+	row := requireOneAuditRow(t, f.auditRows())
+	if row.Kind != "denied" || row.Outcome != "denied" {
+		t.Errorf("audit row = kind %q outcome %q, want kind %q outcome %q",
+			row.Kind, row.Outcome, "denied", "denied")
+	}
+	if row.Service != testProviderName || row.Tool != "echo" {
+		t.Errorf("service and tool = {%q, %q}, want {%q, %q}",
+			row.Service, row.Tool, testProviderName, "echo")
+	}
+	if row.RequestedActor != "" {
+		t.Errorf("requested_actor = %q, want the empty principal request", row.RequestedActor)
+	}
+}
+
+// TestToolInListRuns: a read tool named in the list runs with a read-only
+// entry, and a write tool runs only with an entry that carries Write.
+func TestToolInListRuns(t *testing.T) {
+	t.Run("read tool", func(t *testing.T) {
+		p := &writeProvider{}
+		grants := []store.Grant{{
+			Service:     testProviderName,
+			PrincipalID: metaPrincipal,
+			ActorID:     metaPrincipal,
+			Tools:       []store.ToolAccess{{Name: "read"}},
+		}}
+		a := agentWithGrants(grants...)
+		if !a.mayCall(testProviderName, metaPrincipal, "", service.Tool{Name: "read"}) {
+			t.Fatal("mayCall refused a read tool named in the list")
+		}
+		if a.mayCall(testProviderName, metaPrincipal, "", service.Tool{Name: "write", Write: true}) {
+			t.Fatal("mayCall allowed a write tool missing from the list")
+		}
+		f := newCallFixtureWith(t, newMetaBroker(), []service.Provider{p}, grants)
+
+		res := f.call(toolCall, callPayload(testProviderName, "read", nil, ""))
+		if res.IsError {
+			t.Fatalf("a read tool named in the list was refused: %s", resultText(t, res))
+		}
+		var out struct {
+			Subject struct {
+				ID string `json:"id"`
+			} `json:"subject"`
+			Data struct {
+				Kind string `json:"kind"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(resultText(t, res)), &out); err != nil {
+			t.Fatalf("the answer is not the call shape: %v", err)
+		}
+		if out.Subject.ID != metaPrincipal || out.Data.Kind != "read" {
+			t.Errorf("answer = subject %q data.kind %q, want %q and %q",
+				out.Subject.ID, out.Data.Kind, metaPrincipal, "read")
+		}
+		if n := p.reads.Load(); n != 1 {
+			t.Errorf("the read handler ran %d times, want 1", n)
+		}
+		if n := p.writes.Load(); n != 0 {
+			t.Errorf("the write handler ran %d times, want 0", n)
+		}
+		row := requireOneAuditRow(t, f.auditRows())
+		if row.Kind != "call" || row.Outcome != "ok" || row.Tool != "read" {
+			t.Errorf("audit row = kind %q outcome %q tool %q, want %q %q %q",
+				row.Kind, row.Outcome, row.Tool, "call", "ok", "read")
+		}
+	})
+
+	t.Run("write tool with a write entry", func(t *testing.T) {
+		p := &writeProvider{}
+		grants := []store.Grant{{
+			Service:     testProviderName,
+			PrincipalID: metaPrincipal,
+			ActorID:     metaPrincipal,
+			Tools:       []store.ToolAccess{{Name: "write", Write: true}},
+		}}
+		a := agentWithGrants(grants...)
+		if !a.mayCall(testProviderName, metaPrincipal, "", service.Tool{Name: "write", Write: true}) {
+			t.Fatal("mayCall refused a write tool whose entry has Write")
+		}
+		f := newCallFixtureWith(t, newMetaBroker(), []service.Provider{p}, grants)
+
+		res := f.call(toolCall, callPayload(testProviderName, "write", nil, ""))
+		if res.IsError {
+			t.Fatalf("a write tool with a write entry was refused: %s", resultText(t, res))
+		}
+		var out struct {
+			Data struct {
+				Kind string `json:"kind"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(resultText(t, res)), &out); err != nil {
+			t.Fatalf("the answer is not the call shape: %v", err)
+		}
+		if out.Data.Kind != "write" {
+			t.Errorf("data.kind = %q, want %q", out.Data.Kind, "write")
+		}
+		if n := p.writes.Load(); n != 1 {
+			t.Errorf("the write handler ran %d times, want 1", n)
+		}
+		if n := p.reads.Load(); n != 0 {
+			t.Errorf("the read handler ran %d times, want 0", n)
+		}
+		row := requireOneAuditRow(t, f.auditRows())
+		if row.Kind != "call" || row.Outcome != "ok" || row.Tool != "write" {
+			t.Errorf("audit row = kind %q outcome %q tool %q, want %q %q %q",
+				row.Kind, row.Outcome, row.Tool, "call", "ok", "write")
+		}
+	})
+}
+
+// TestWriteToolNeedsWriteEntry: a write tool whose list entry lacks Write is
+// refused with the read-only message, even when another entry makes the
+// grant's own Write flag true.
+func TestWriteToolNeedsWriteEntry(t *testing.T) {
+	p := &writeProvider{}
+	grants := []store.Grant{{
+		Service:     testProviderName,
+		PrincipalID: metaPrincipal,
+		ActorID:     metaPrincipal,
+		Tools: []store.ToolAccess{
+			{Name: "read", Write: true},
+			{Name: "write", Write: false},
+		},
+	}}
+	a := agentWithGrants(grants...)
+	if !a.mayCall(testProviderName, metaPrincipal, "", service.Tool{Name: "read"}) {
+		t.Fatal("mayCall refused a read tool whose entry exists")
+	}
+	if a.mayCall(testProviderName, metaPrincipal, "", service.Tool{Name: "write", Write: true}) {
+		t.Fatal("mayCall allowed a write tool whose entry has no Write")
+	}
+	f := newCallFixtureWith(t, newMetaBroker(), []service.Provider{p}, grants)
+
+	res := f.call(toolCall, callPayload(testProviderName, "write", nil, ""))
+	if !res.IsError {
+		t.Fatalf("a write tool whose entry lacks Write ran: %s", resultText(t, res))
+	}
+	if got, want := resultText(t, res), "denied: this token may only read here"; got != want {
+		t.Errorf("the answer = %q, want %q", got, want)
+	}
+	if n := p.writes.Load(); n != 0 {
+		t.Errorf("the write handler ran %d times, want 0", n)
+	}
+	if n := p.reads.Load(); n != 0 {
+		t.Errorf("the read handler ran %d times, want 0", n)
+	}
+	if n := runCalls(f.broker); n != 0 {
+		t.Errorf("the broker ran %d operations, want none", n)
+	}
+	row := requireOneAuditRow(t, f.auditRows())
+	if row.Kind != "denied" || row.Outcome != "denied" || row.Tool != "write" {
+		t.Errorf("audit row = kind %q outcome %q tool %q, want %q %q %q",
+			row.Kind, row.Outcome, row.Tool, "denied", "denied", "write")
+	}
+}
+
+// TestToolListIsPerActor: the tool list belongs to one grant. The principal may
+// call the tool named in its list, the child may not call it from its own list.
+func TestToolListIsPerActor(t *testing.T) {
+	p := &recordProvider{}
+	grants := []store.Grant{
+		{
+			Service: testProviderName, PrincipalID: metaPrincipal, ActorID: metaPrincipal,
+			Tools: []store.ToolAccess{{Name: "echo"}},
+		},
+		{
+			Service: testProviderName, PrincipalID: metaPrincipal, ActorID: metaChildA,
+			Tools: []store.ToolAccess{{Name: "big"}},
+		},
+	}
+	a := agentWithGrants(grants...)
+	if !a.mayCall(testProviderName, metaPrincipal, "", service.Tool{Name: "echo"}) {
+		t.Fatal("mayCall refused echo for the principal whose list names it")
+	}
+	if a.mayCall(testProviderName, metaPrincipal, metaChildA, service.Tool{Name: "echo"}) {
+		t.Fatal("mayCall allowed echo for the child whose list does not name it")
+	}
+	if !a.mayCall(testProviderName, metaPrincipal, metaChildA, service.Tool{Name: "big"}) {
+		t.Fatal("mayCall refused big for the child whose list names it")
+	}
+	if a.mayCall(testProviderName, metaPrincipal, "", service.Tool{Name: "big"}) {
+		t.Fatal("mayCall allowed big for the principal whose list does not name it")
+	}
+	f := newCallFixtureWith(t, newMetaBroker(), []service.Provider{p}, grants)
+
+	res := f.call(toolCall, callPayload(testProviderName, "echo", map[string]any{"text": "hello"}, ""))
+	if res.IsError {
+		t.Fatalf("the principal was refused echo: %s", resultText(t, res))
+	}
+	if out := decodeCallAnswer(t, res); out.Data.Text != "hello" || out.Subject.ID != metaPrincipal {
+		t.Errorf("answer = text %q subject %q, want %q and %q",
+			out.Data.Text, out.Subject.ID, "hello", metaPrincipal)
+	}
+	if n := p.ran.Load(); n != 1 {
+		t.Errorf("the echo handler ran %d times, want 1", n)
+	}
+
+	child := f.call(toolCall, callPayload(testProviderName, "echo", map[string]any{"text": "hi"}, metaChildA))
+	if !child.IsError {
+		t.Fatalf("the child called echo from the principal's list: %s", resultText(t, child))
+	}
+	if got, want := resultText(t, child), "denied: this token may not use this tool"; got != want {
+		t.Errorf("the answer for the child = %q, want %q", got, want)
+	}
+	if n := p.ran.Load(); n != 1 {
+		t.Errorf("the echo handler ran %d times after the child's refusal, want 1", n)
+	}
+	if n := runCalls(f.broker); n != 1 {
+		t.Errorf("the broker ran %d operations, want 1: the child's call was refused before it", n)
+	}
+
+	bigRes := f.call(toolCall, callPayload(testProviderName, "big", map[string]any{"n": 3}, metaChildA))
+	if bigRes.IsError {
+		t.Fatalf("the child was refused big from its own list: %s", resultText(t, bigRes))
+	}
+	var bigOut struct {
+		Data string `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(resultText(t, bigRes)), &bigOut); err != nil {
+		t.Fatalf("the big answer is not JSON: %v", err)
+	}
+	if bigOut.Data != "xxx" {
+		t.Errorf("big data = %q, want %q", bigOut.Data, "xxx")
+	}
+
+	rows := f.auditRows()
+	if len(rows) != 3 {
+		t.Fatalf("the audit table has %d rows, want 3", len(rows))
+	}
+	denied := rows[1]
+	if denied.Kind != "denied" || denied.Outcome != "denied" ||
+		denied.Tool != "echo" || denied.RequestedActor != metaChildA {
+		t.Errorf("denied row = kind %q outcome %q tool %q requested_actor %q, want denied/denied/echo/%q",
+			denied.Kind, denied.Outcome, denied.Tool, denied.RequestedActor, metaChildA)
+	}
+}
+
+// TestToolListCheckedAgainAtExecution: the tool list is checked again when the
+// operation is about to start, so a tool removed from the list while its call
+// was queued is refused and the handler never runs.
+func TestToolListCheckedAgainAtExecution(t *testing.T) {
+	p := &recordProvider{}
+	grants := []store.Grant{{
+		Service:     testProviderName,
+		PrincipalID: metaPrincipal,
+		ActorID:     metaPrincipal,
+		Tools:       []store.ToolAccess{{Name: "echo"}, {Name: "big"}},
+	}}
+	f := newCallFixtureWith(t, newMetaBroker(), []service.Provider{p}, grants)
+
+	release := f.broker.BlockRun()
+	done := f.callInBackground(context.Background(),
+		callPayload(testProviderName, "echo", map[string]any{"text": "hi"}, ""))
+	waitFor(t, "the queued operation", func() bool { return runCalls(f.broker) == 1 })
+
+	if err := deleteGrantTool(f.s, testProviderName, metaPrincipal, metaPrincipal, "echo"); err != nil {
+		t.Fatalf("deleting the tool row: %v", err)
+	}
+	release()
+
+	got := <-done
+	if got.err != nil {
+		t.Fatalf("the call failed in the protocol: %v", got.err)
+	}
+	if got.res == nil || !got.res.IsError {
+		t.Fatalf("the call succeeded after the tool left the list")
+	}
+	if text, want := resultText(t, got.res), "denied: this token may not use this tool"; text != want {
+		t.Errorf("the answer = %q, want %q", text, want)
+	}
+	if n := p.ran.Load(); n != 0 {
+		t.Errorf("the tool handler ran %d times, want 0: the tool left the list", n)
+	}
+
+	row := requireOneAuditRow(t, f.auditRows())
+	if row.Kind != "denied" || row.Outcome != "denied" {
+		t.Errorf("audit row = kind %q outcome %q, want kind %q outcome %q",
+			row.Kind, row.Outcome, "denied", "denied")
+	}
+	if row.Tool != "echo" {
+		t.Errorf("tool = %q, want %q", row.Tool, "echo")
+	}
+}

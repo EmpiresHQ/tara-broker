@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 )
@@ -453,6 +454,95 @@ func actorIDs(actors []tara.KnownActor) []string {
 		ids[i] = a.ID
 	}
 	return ids
+}
+
+// TestNilListBehavesAsBefore: a grant with a nil tool list allows every read
+// tool, and a write tool exactly when the grant carries write access.
+func TestNilListBehavesAsBefore(t *testing.T) {
+	readTool := service.Tool{Name: "read"}
+	writeTool := service.Tool{Name: "write", Write: true}
+	cases := []struct {
+		name        string
+		grants      []store.Grant
+		service     string
+		principalID string
+		actorID     string
+		tool        service.Tool
+		want        bool
+	}{
+		{
+			name:        "read tool with a read grant",
+			grants:      grantedPrincipal(),
+			service:     authzService,
+			principalID: authzPrincipal,
+			actorID:     "",
+			tool:        readTool,
+			want:        true,
+		},
+		{
+			name:        "write tool with a read grant",
+			grants:      grantedPrincipal(),
+			service:     authzService,
+			principalID: authzPrincipal,
+			actorID:     "",
+			tool:        writeTool,
+			want:        false,
+		},
+		{
+			name:        "write tool with a write grant",
+			grants:      []store.Grant{writeGrant(authzService, authzPrincipal, authzPrincipal)},
+			service:     authzService,
+			principalID: authzPrincipal,
+			actorID:     "",
+			tool:        writeTool,
+			want:        true,
+		},
+		{
+			name:        "read tool with a write grant",
+			grants:      []store.Grant{writeGrant(authzService, authzPrincipal, authzPrincipal)},
+			service:     authzService,
+			principalID: authzPrincipal,
+			actorID:     "",
+			tool:        readTool,
+			want:        true,
+		},
+		{
+			name:        "write tool as a granted child",
+			grants:      []store.Grant{writeGrant(authzService, authzPrincipal, authzChildA)},
+			service:     authzService,
+			principalID: authzPrincipal,
+			actorID:     authzChildA,
+			tool:        writeTool,
+			want:        true,
+		},
+		{
+			name:        "another service",
+			grants:      []store.Grant{writeGrant(authzOtherService, authzPrincipal, authzPrincipal)},
+			service:     authzService,
+			principalID: authzPrincipal,
+			actorID:     "",
+			tool:        readTool,
+			want:        false,
+		},
+		{
+			name:        "empty principal",
+			grants:      []store.Grant{writeGrant(authzService, authzPrincipal, authzPrincipal)},
+			service:     authzService,
+			principalID: "",
+			actorID:     "",
+			tool:        readTool,
+			want:        false,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := agentWithGrants(c.grants...).mayCall(c.service, c.principalID, c.actorID, c.tool)
+			if got != c.want {
+				t.Errorf("mayCall(%q, %q, %q, tool %q write=%v) = %v, want %v",
+					c.service, c.principalID, c.actorID, c.tool.Name, c.tool.Write, got, c.want)
+			}
+		})
+	}
 }
 
 // TestVisibleActors: visibleActors keeps exactly the identities the agent holds
