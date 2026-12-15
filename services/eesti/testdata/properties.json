@@ -1,0 +1,12 @@
+[
+  {
+    "propertyNumber": 1234567,
+    "cadastres": [
+      {
+        "number": "12345:678:9012",
+        "address": "Synthetic 3, Pärnu"
+      }
+    ],
+    "link": "https://www.eesti.ee/synthetic/property/1234567"
+  }
+]

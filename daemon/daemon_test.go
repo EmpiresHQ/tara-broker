@@ -798,14 +798,17 @@ func TestDaemonRegistersEesti(t *testing.T) {
 	if got := eesti.Origin(); got != "https://www.eesti.ee" {
 		t.Errorf("eesti Origin() = %q, want %q", got, "https://www.eesti.ee")
 	}
-	if got := len(eesti.Endpoints()); got != 4 {
-		t.Errorf("eesti declares %d endpoint(s), want 4", got)
+	if got := len(eesti.Endpoints()); got != 19 {
+		t.Errorf("eesti declares %d endpoint(s), want 19", got)
 	}
 	tools := eesti.Tools()
-	if len(tools) != 3 {
-		t.Fatalf("eesti offers %d tool(s), want 3", len(tools))
+	if len(tools) != 11 {
+		t.Fatalf("eesti offers %d tool(s), want 11", len(tools))
 	}
-	wantTools := []string{"whoami", "registers", "data_use"}
+	wantTools := []string{
+		"whoami", "registers", "data_use", "person", "documents", "vehicles",
+		"real_estate", "health_insurance", "notary", "sick_leave", "tax_debt",
+	}
 	for i, name := range wantTools {
 		if got := tools[i].Name; got != name {
 			t.Errorf("eesti tool %d is %q, want %q", i, got, name)

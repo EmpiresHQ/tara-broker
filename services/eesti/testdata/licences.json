@@ -1,0 +1,16 @@
+[
+  {
+    "forename": "MARI",
+    "surname": "MAASIKAS",
+    "typeCode": "JUHILUBA",
+    "licenseNumber": "EE0000001",
+    "category": "B",
+    "specialConditions": null,
+    "validFrom": "2022-05-10",
+    "handedOverAt": "2022-05-10",
+    "validTo": "2027-05-10",
+    "statusCode": "ACTIVE",
+    "statusText": "Kehtiv",
+    "typeText": "Juhiluba"
+  }
+]

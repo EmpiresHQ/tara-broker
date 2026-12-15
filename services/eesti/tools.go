@@ -55,7 +55,7 @@ var (
 
 // Tools returns the tools this plugin offers an agent, in a fixed order.
 func (s *Service) Tools() []service.Tool {
-	return []service.Tool{
+	return append([]service.Tool{
 		{
 			Name:         "whoami",
 			Description:  whoamiDescription,
@@ -77,7 +77,7 @@ func (s *Service) Tools() []service.Tool {
 			OutputSchema: json.RawMessage(dataUseOutputSchema),
 			Handler:      s.handleDataUse,
 		},
-	}
+	}, s.personTools()...)
 }
 
 // checkOp rejects an operation that cannot be carried out.
