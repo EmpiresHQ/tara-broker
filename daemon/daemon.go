@@ -11,6 +11,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/dashboard"
 	"github.com/EmpiresHQ/tara-broker/router"
 	"github.com/EmpiresHQ/tara-broker/service"
+	"github.com/EmpiresHQ/tara-broker/services/fines"
 	"github.com/EmpiresHQ/tara-broker/services/health"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
@@ -77,7 +78,10 @@ type deps struct {
 func productionDeps() deps {
 	return deps{
 		services: func() []service.Provider {
-			return []service.Provider{health.New(health.Options{})}
+			return []service.Provider{
+				health.New(health.Options{}),
+				fines.New(fines.Options{}),
+			}
 		},
 		core:  func(*tara.Options) {},
 		clock: tara.RealClock{},
