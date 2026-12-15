@@ -16,8 +16,40 @@ type Token struct {
 	RevokedAt int64 // 0 while valid
 }
 
-// Grant is one (service, principal, actor) triple a token may use.
-type Grant struct{ Service, PrincipalID, ActorID string }
+// Grant is one (service, principal, actor) triple a token may use, with the
+// write permission of that triple.
+type Grant struct {
+	Service     string
+	PrincipalID string
+	ActorID     string
+	Write       bool
+}
+
+// ReplaceGrants replaces every grant of a token with grants and writes the
+// audit row, all in one transaction. A token that does not exist or is revoked
+// is ErrNotFound and changes nothing.
+func (s *Store) ReplaceGrants(tokenID int64, grants []Grant, at int64, audit *AuditRow) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.writeLocked(func(tx *sql.Tx) error {
+		var n int64
+		if err := tx.QueryRow(
+			`SELECT count(*) FROM tokens WHERE id = ? AND revoked_at IS NULL`, tokenID).Scan(&n); err != nil {
+			return err
+		}
+		if n == 0 {
+			return userError(ErrNotFound)
+		}
+		if _, err := tx.Exec(`DELETE FROM grants WHERE token_id = ?`, tokenID); err != nil {
+			return err
+		}
+		if err := insertGrants(tx, tokenID, grants); err != nil {
+			return err
+		}
+		return insertAudit(tx, audit)
+	})
+}
 
 // CreateToken inserts the token, its grants and the audit row in one
 // transaction and returns the token with its id. A malformed or already used
@@ -96,17 +128,23 @@ func insertToken(tx *sql.Tx, label string, hash []byte, at int64) (int64, error)
 // on the primary key and read as a storage failure, so it is rejected as the
 // caller's fault before anything is written.
 func insertGrants(tx *sql.Tx, tokenID int64, grants []Grant) error {
-	seen := make(map[Grant]bool, len(grants))
+	type triple struct{ service, principalID, actorID string }
+	seen := make(map[triple]bool, len(grants))
 	for _, g := range grants {
-		if seen[g] {
+		key := triple{g.Service, g.PrincipalID, g.ActorID}
+		if seen[key] {
 			return userError(errors.New("the grant list contains the same service, principal and actor twice"))
 		}
-		seen[g] = true
+		seen[key] = true
 	}
 	for _, g := range grants {
+		write := 0
+		if g.Write {
+			write = 1
+		}
 		if _, err := tx.Exec(
-			`INSERT INTO grants(token_id, service, principal_id, actor_id) VALUES(?, ?, ?, ?)`,
-			tokenID, g.Service, g.PrincipalID, g.ActorID); err != nil {
+			`INSERT INTO grants(token_id, service, principal_id, actor_id, write) VALUES(?, ?, ?, ?, ?)`,
+			tokenID, g.Service, g.PrincipalID, g.ActorID, write); err != nil {
 			return err
 		}
 	}
@@ -149,7 +187,7 @@ func (s *Store) GrantsOf(tokenID int64) ([]Grant, error) {
 	var grants []Grant
 	err := s.readLocked(func(tx *sql.Tx) error {
 		rows, err := tx.Query(
-			`SELECT service, principal_id, actor_id FROM grants WHERE token_id = ?
+			`SELECT service, principal_id, actor_id, write FROM grants WHERE token_id = ?
 			 ORDER BY service, principal_id, actor_id`, tokenID)
 		if err != nil {
 			return err
@@ -157,9 +195,11 @@ func (s *Store) GrantsOf(tokenID int64) ([]Grant, error) {
 		defer rows.Close()
 		for rows.Next() {
 			var g Grant
-			if err := rows.Scan(&g.Service, &g.PrincipalID, &g.ActorID); err != nil {
+			var write int64
+			if err := rows.Scan(&g.Service, &g.PrincipalID, &g.ActorID, &write); err != nil {
 				return err
 			}
+			g.Write = write != 0
 			grants = append(grants, g)
 		}
 		return rows.Err()

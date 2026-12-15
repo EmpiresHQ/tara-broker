@@ -78,3 +78,9 @@ CREATE TABLE audit (
 );
 CREATE INDEX audit_at ON audit(at);
 `
+
+// schemaV2 adds the write flag to a grant, as the whole step from version 1
+// to version 2.
+const schemaV2 = `
+ALTER TABLE grants ADD COLUMN write INTEGER NOT NULL DEFAULT 0 CHECK (write IN (0, 1));
+`
