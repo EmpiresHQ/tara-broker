@@ -126,6 +126,7 @@ The owner adds work here; it is done in this order, one task at a time.
 3. [E12-eesti.md](E12-eesti.md) — the plugin for `www.eesti.ee`, measured 2026-12-15: Andmejälgija and the personal page (registers, documents, vehicles, real estate, health insurance, tax debt), read through the portal's own proxies. Only the person: no company operations for now (owner, 2026-12-15). The mailbox did not answer and is left out.
 4. [E13-tool-permissions.md](E13-tool-permissions.md) — a token limited to chosen tools of a service, each with read or write access (owner, 2026-12-15; replaces the E10 rule "no finer level").
 5. [E14-install.md](E14-install.md) — a one-link install: an agent installs and sets up everything from one page (macOS through Homebrew, Linux through a download, no Windows yet), `agents install` asks about people (issue #1, owner 2026-12-15).
-6. [E8-emta.md](E8-emta.md), the tax office, comes after these: a private person opens it once a year, so it is a plugin for people who run a company.
+6. [E15-updates.md](E15-updates.md) — updates of the daemon: Linux installs signed releases itself at 04:00, macOS reports the brew command (owner, 2026-12-15).
+7. [E8-emta.md](E8-emta.md), the tax office, comes after these: a private person opens it once a year, so it is a plugin for people who run a company.
 
 A measurement needs the owner's own login and is done with the owner.

@@ -17,10 +17,11 @@ Module path: `github.com/EmpiresHQ/tara-broker`. The `go` line in `go.mod` is `1
 | `services/health/` | `health` | `tara`, `service` |
 | `services/fines/` | `fines` | `tara`, `service` |
 | `services/eesti/` | `eesti` | `tara`, `service` |
+| `update/` | `update` | `tara` (E15: finding, verifying and installing a release) |
 | `router/` | `router` | `tara`, `service`, `store` |
 | `dashboard/` | `dashboard` | `tara`, `store`, `service` (E13: the tools of a service for the grant form) |
 | `daemon/` | `daemon` | all of the above except `taratest` |
-| `cmd/tara-brokerd/` | `main` | `daemon`, `store`, `dashboard` (only for `HashPassword`), `tara` (only for `RealClock`), `agents` |
+| `cmd/tara-brokerd/` | `main` | `daemon`, `store`, `dashboard` (only for `HashPassword`), `tara` (only for `RealClock`), `agents`, `update` (E15: the update command) |
 | `testutil/fakeportal/` | `fakeportal` | none |
 | `skills/` | `skills` | none |
 | `agents/` | `agents` | `skills` |
