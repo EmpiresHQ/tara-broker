@@ -37,9 +37,6 @@ func ValidateService(def Service, allowInsecureHTTP bool) error {
 		if ep.AgentReadable && ep.StateChanging {
 			return Errf(CodeBadRequest, "endpoint %q: endpoint is both agent-readable and state-changing", ep.Name)
 		}
-		if ep.AgentReadable && ep.Method == "PUT" {
-			return Errf(CodeBadRequest, "endpoint %q: a PUT endpoint is not agent-readable", ep.Name)
-		}
 	}
 	return nil
 }

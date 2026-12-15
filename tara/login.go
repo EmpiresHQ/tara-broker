@@ -255,6 +255,14 @@ func (l *loginRun) do(req *http.Request) (*http.Response, error) {
 		l.fail(loginMsgUnreachable)
 		return nil, errLoginStopped
 	}
+	// A portal may hand the login chain back on plain http (measured on
+	// hoiatustrahv.politsei.ee): the hop is sent as https instead, and the
+	// host check below applies to the changed URL as before. In the tests'
+	// insecure mode nothing changes.
+	if !l.c.opts.AllowInsecureHTTP && req.URL.Scheme == "http" {
+		upgradeHopToHTTPS(req.URL)
+		req.Host = req.URL.Host
+	}
 	if !l.allowedHop(req.URL) {
 		l.fail(loginMsgLeftHosts)
 		return nil, errLoginStopped
@@ -265,6 +273,23 @@ func (l *loginRun) do(req *http.Request) (*http.Response, error) {
 	}
 	req.Header.Set("User-Agent", DefaultUserAgent)
 	return l.httpc.Do(req)
+}
+
+// upgradeHopToHTTPS turns an http URL into https, dropping an explicit port
+// :80. Any other scheme, and an https URL at all, is left as it is.
+func upgradeHopToHTTPS(u *url.URL) {
+	if u == nil || u.Scheme != "http" {
+		return
+	}
+	u.Scheme = "https"
+	if u.Port() != "80" {
+		return
+	}
+	host := u.Hostname()
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	u.Host = host
 }
 
 // send performs one request of the login and reads its answer. A request do
