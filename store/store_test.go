@@ -83,6 +83,102 @@ func TestOpenCreatesSchema(t *testing.T) {
 	}
 }
 
+func TestMigrateV1ToV2(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("creating %s: %v", dir, err)
+	}
+	raw, err := sql.Open("sqlite", filepath.Join(dir, "broker.db"))
+	if err != nil {
+		t.Fatalf("opening a raw database: %v", err)
+	}
+	hash := testTokenHash(40)
+	mustExec := func(query string, args ...any) sql.Result {
+		t.Helper()
+		res, err := raw.Exec(query, args...)
+		if err != nil {
+			t.Fatalf("running a statement on the version-1 database: %v", err)
+		}
+		return res
+	}
+	mustExec(schemaV1)
+	mustExec(`INSERT INTO meta(key, value) VALUES('schema_version', '1')`)
+	res := mustExec(`INSERT INTO tokens(label, hash, created_at) VALUES(?, ?, ?)`, tokenTestLabel, hash, tokenTestAt)
+	tokenID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatalf("reading the token id: %v", err)
+	}
+	want := testGrants()
+	for _, g := range want {
+		mustExec(`INSERT INTO grants(token_id, service, principal_id, actor_id) VALUES(?, ?, ?, ?)`,
+			tokenID, g.Service, g.PrincipalID, g.ActorID)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("closing the raw database: %v", err)
+	}
+
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open of a version-1 database: %v", err)
+	}
+	defer s.Close()
+
+	if v := metaValue(t, s, "schema_version"); v != "2" {
+		t.Errorf("schema_version is %q after the migration, want \"2\"", v)
+	}
+	got, err := s.GrantsOf(tokenID)
+	if err != nil {
+		t.Fatalf("GrantsOf after the migration: %v", err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("GrantsOf returned %d grants after the migration, want %d", len(got), len(want))
+	}
+	for _, g := range got {
+		if g.Write {
+			t.Errorf("a grant of the version-1 database has Write true after the migration, want false")
+		}
+	}
+	if diff := grantDiff(got, want); len(diff) > 0 {
+		t.Errorf("GrantsOf after the migration returned grants that differ in %s", strings.Join(diff, ", "))
+	}
+}
+
+func TestOpenNewDatabaseIsV2(t *testing.T) {
+	s := openTest(t)
+	if v := metaValue(t, s, "schema_version"); v != "2" {
+		t.Errorf("schema_version of a new database is %q, want \"2\"", v)
+	}
+}
+
+func TestOpenRefusesNewerSchema(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("creating %s: %v", dir, err)
+	}
+	raw, err := sql.Open("sqlite", filepath.Join(dir, "broker.db"))
+	if err != nil {
+		t.Fatalf("opening a raw database: %v", err)
+	}
+	if _, err := raw.Exec(`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
+		t.Fatalf("creating meta: %v", err)
+	}
+	if _, err := raw.Exec(`INSERT INTO meta(key, value) VALUES('schema_version', '3')`); err != nil {
+		t.Fatalf("writing schema_version: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("closing the raw database: %v", err)
+	}
+
+	_, err = Open(dir)
+	if err == nil {
+		t.Fatal("Open accepted a database at schema version 3")
+	}
+	const want = "database is newer than this binary (schema version 3)"
+	if err.Error() != want {
+		t.Errorf("Open returned %q, want %q", err, want)
+	}
+}
+
 func TestOpenTwiceFails(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "state")
 	s, err := Open(dir)
@@ -112,8 +208,8 @@ func TestReopenAfterClose(t *testing.T) {
 	}
 	defer s2.Close()
 
-	if v := metaValue(t, s2, "schema_version"); v != "1" {
-		t.Errorf("schema_version is %q after a reopen, want \"1\"", v)
+	if v := metaValue(t, s2, "schema_version"); v != "2" {
+		t.Errorf("schema_version is %q after a reopen, want \"2\"", v)
 	}
 }
 

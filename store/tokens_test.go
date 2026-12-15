@@ -423,6 +423,209 @@ func TestRevokeWritesAudit(t *testing.T) {
 	}
 }
 
+func TestGrantWriteRoundTrip(t *testing.T) {
+	s := openTest(t)
+	grants := []Grant{
+		{Service: "health", PrincipalID: "60001019906", ActorID: "60001019906", Write: true},
+		{Service: "health", PrincipalID: "60001019906", ActorID: "51203011234", Write: false},
+	}
+	tok, err := s.CreateToken(tokenTestLabel, testTokenHash(50), grants, tokenTestAt, nil)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+
+	got, err := s.GrantsOf(tok.ID)
+	if err != nil {
+		t.Fatalf("GrantsOf: %v", err)
+	}
+	if diff := grantDiff(got, grants); len(diff) > 0 {
+		t.Errorf("GrantsOf returned grants that differ in %s", strings.Join(diff, ", "))
+	}
+	writes := 0
+	for _, g := range got {
+		if g.Write {
+			writes++
+		}
+	}
+	if writes != 1 {
+		t.Errorf("GrantsOf returned %d grants with Write true, want 1", writes)
+	}
+}
+
+func TestReplaceGrants(t *testing.T) {
+	s := openTest(t)
+	hash := testTokenHash(51)
+	tok, err := s.CreateToken(tokenTestLabel, hash, testGrants(), tokenTestAt, nil)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+
+	newGrants := []Grant{
+		{Service: "health", PrincipalID: "60001019906", ActorID: "60001019906", Write: true},
+	}
+	at := tokenTestAt + 120
+	row := &AuditRow{
+		At:      at,
+		Kind:    "admin",
+		Agent:   "admin",
+		Service: "health",
+		Tool:    "edit-token",
+		Outcome: "ok",
+	}
+	if err := s.ReplaceGrants(tok.ID, newGrants, at, row); err != nil {
+		t.Fatalf("ReplaceGrants: %v", err)
+	}
+
+	got, err := s.GrantsOf(tok.ID)
+	if err != nil {
+		t.Fatalf("GrantsOf: %v", err)
+	}
+	if diff := grantDiff(got, newGrants); len(diff) > 0 {
+		t.Errorf("GrantsOf after ReplaceGrants differs in %s", strings.Join(diff, ", "))
+	}
+	if n := auditRows(t, s); n != 1 {
+		t.Fatalf("audit holds %d rows after ReplaceGrants with an audit row, want 1", n)
+	}
+	gotRow := lastAudit(t, s)
+	wantRow := auditRow{
+		ID: gotRow.ID, At: at, Kind: "admin", Agent: "admin",
+		Service: "health", Tool: "edit-token", Outcome: "ok", FinishedAt: at,
+	}
+	if gotRow != wantRow {
+		t.Errorf("the audit row after ReplaceGrants is %+v, want %+v", gotRow, wantRow)
+	}
+
+	tokens, err := s.ListTokens()
+	if err != nil {
+		t.Fatalf("ListTokens: %v", err)
+	}
+	if len(tokens) != 1 {
+		t.Fatalf("ListTokens returned %d tokens after ReplaceGrants, want 1", len(tokens))
+	}
+	wantTok := Token{ID: tok.ID, Label: tokenTestLabel, CreatedAt: tokenTestAt}
+	if diff := tokenDiff(tokens[0], wantTok); len(diff) > 0 {
+		t.Errorf("the token changed in %s after ReplaceGrants", strings.Join(diff, ", "))
+	}
+	found, err := s.FindToken(hash)
+	if err != nil {
+		t.Fatalf("FindToken after ReplaceGrants: %v", err)
+	}
+	if diff := tokenDiff(found, wantTok); len(diff) > 0 {
+		t.Errorf("FindToken after ReplaceGrants returned a token that differs in %s", strings.Join(diff, ", "))
+	}
+}
+
+func TestReplaceGrantsEmpty(t *testing.T) {
+	s := openTest(t)
+	tok, err := s.CreateToken(tokenTestLabel, testTokenHash(52), testGrants(), tokenTestAt, nil)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+	if err := s.ReplaceGrants(tok.ID, nil, tokenTestAt+120, nil); err != nil {
+		t.Fatalf("ReplaceGrants with no grants: %v", err)
+	}
+	got, err := s.GrantsOf(tok.ID)
+	if err != nil {
+		t.Fatalf("GrantsOf: %v", err)
+	}
+	if len(got) != 0 {
+		t.Errorf("GrantsOf returned %d grants after ReplaceGrants with no grants, want 0", len(got))
+	}
+	if _, err := s.FindToken(testTokenHash(52)); err != nil {
+		t.Errorf("the token is no longer findable after ReplaceGrants with no grants: %v", err)
+	}
+}
+
+func TestReplaceGrantsRevoked(t *testing.T) {
+	s := openTest(t)
+	tok, err := s.CreateToken(tokenTestLabel, testTokenHash(53), testGrants(), tokenTestAt, nil)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+	if err := s.RevokeToken(tok.ID, tokenTestAt+60, nil); err != nil {
+		t.Fatalf("RevokeToken: %v", err)
+	}
+
+	newGrants := []Grant{{Service: "health", PrincipalID: "60001019906", ActorID: "60001019906", Write: true}}
+	err = s.ReplaceGrants(tok.ID, newGrants, tokenTestAt+120,
+		&AuditRow{At: tokenTestAt + 120, Kind: "admin", Agent: "admin", Tool: "edit-token", Outcome: "ok"})
+	if !errors.Is(err, ErrNotFound) {
+		t.Errorf("ReplaceGrants of a revoked token returned %v, want ErrNotFound", err)
+	}
+	if !s.Healthy() {
+		t.Error("Healthy() is false after ReplaceGrants of a revoked token: that is the caller's fault")
+	}
+	got, err := s.GrantsOf(tok.ID)
+	if err != nil {
+		t.Fatalf("GrantsOf: %v", err)
+	}
+	if diff := grantDiff(got, testGrants()); len(diff) > 0 {
+		t.Errorf("the grants of a revoked token changed in %s", strings.Join(diff, ", "))
+	}
+	if n := auditRows(t, s); n != 0 {
+		t.Errorf("audit holds %d rows after a rejected ReplaceGrants, want 0", n)
+	}
+}
+
+func TestReplaceGrantsUnknown(t *testing.T) {
+	s := openTest(t)
+	tok, err := s.CreateToken(tokenTestLabel, testTokenHash(54), testGrants(), tokenTestAt, nil)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+
+	newGrants := []Grant{{Service: "health", PrincipalID: "60001019906", ActorID: "60001019906", Write: true}}
+	err = s.ReplaceGrants(tok.ID+1000, newGrants, tokenTestAt+120,
+		&AuditRow{At: tokenTestAt + 120, Kind: "admin", Agent: "admin", Tool: "edit-token", Outcome: "ok"})
+	if !errors.Is(err, ErrNotFound) {
+		t.Errorf("ReplaceGrants for an unknown token returned %v, want ErrNotFound", err)
+	}
+	if !s.Healthy() {
+		t.Error("Healthy() is false after ReplaceGrants for an unknown token: that is the caller's fault")
+	}
+	if n := auditRows(t, s); n != 0 {
+		t.Errorf("audit holds %d rows after a rejected ReplaceGrants, want 0", n)
+	}
+	got, err := s.GrantsOf(tok.ID)
+	if err != nil {
+		t.Fatalf("GrantsOf: %v", err)
+	}
+	if diff := grantDiff(got, testGrants()); len(diff) > 0 {
+		t.Errorf("ReplaceGrants for an unknown token changed the existing token's grants in %s", strings.Join(diff, ", "))
+	}
+}
+
+func TestReplaceGrantsAtomic(t *testing.T) {
+	s := openTest(t)
+	tok, err := s.CreateToken(tokenTestLabel, testTokenHash(55), testGrants(), tokenTestAt, nil)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+
+	invalid := []Grant{
+		{Service: "health", PrincipalID: "60001019906", ActorID: "39001010000", Write: true},
+		{Service: "health", PrincipalID: "60001019906", ActorID: "39001010000", Write: false},
+	}
+	err = s.ReplaceGrants(tok.ID, invalid, tokenTestAt+120,
+		&AuditRow{At: tokenTestAt + 120, Kind: "admin", Agent: "admin", Tool: "edit-token", Outcome: "ok"})
+	if err == nil {
+		t.Fatal("ReplaceGrants accepted a list with the same service, principal and actor twice")
+	}
+	if !s.Healthy() {
+		t.Error("Healthy() is false after a rejected grant list: that is the caller's fault")
+	}
+	got, err := s.GrantsOf(tok.ID)
+	if err != nil {
+		t.Fatalf("GrantsOf: %v", err)
+	}
+	if diff := grantDiff(got, testGrants()); len(diff) > 0 {
+		t.Errorf("a rejected ReplaceGrants changed the grants in %s", strings.Join(diff, ", "))
+	}
+	if n := auditRows(t, s); n != 0 {
+		t.Errorf("audit holds %d rows after a rejected ReplaceGrants, want 0", n)
+	}
+}
+
 // tokenDiff names the Token fields where got differs from want. It never prints
 // the values: a label identifies an agent and an id finds it.
 func tokenDiff(got, want Token) []string {
@@ -459,6 +662,7 @@ func grantDiff(got, want []Grant) []string {
 		add("Service", got[i].Service != want[i].Service)
 		add("PrincipalID", got[i].PrincipalID != want[i].PrincipalID)
 		add("ActorID", got[i].ActorID != want[i].ActorID)
+		add("Write", got[i].Write != want[i].Write)
 	}
 	return diff
 }
