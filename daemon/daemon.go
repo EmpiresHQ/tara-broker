@@ -5,7 +5,9 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/dashboard"
@@ -73,6 +75,11 @@ type deps struct {
 	services func() []service.Provider // production: the health plugin
 	core     func(o *tara.Options)     // production: nothing to change
 	clock    tara.Clock
+	// mcpDefault and dashDefault are the addresses a first start tries when
+	// the caller gave none. Empty means the built-in defaults; tests set them
+	// to free ports so they never collide with the test machine.
+	mcpDefault  string
+	dashDefault string
 }
 
 // productionDeps is what the real daemon is built of.
@@ -120,9 +127,18 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 		hook = func(*tara.Options) {}
 	}
 
+	mcpGiven, dashGiven := cfg.MCPAddr != "", cfg.DashboardAddr != ""
 	cfg, err := cfg.withDefaults()
 	if err != nil {
 		return err
+	}
+
+	mcpDefault, dashDefault := defaultMCPAddr, defaultDashboardAddr
+	if d.mcpDefault != "" {
+		mcpDefault = d.mcpDefault
+	}
+	if d.dashDefault != "" {
+		dashDefault = d.dashDefault
 	}
 
 	var cleanup []func()
@@ -140,17 +156,46 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	}
 	cleanup = append(cleanup, func() { _ = st.Close() })
 
+	// The saved addresses are read only once this run holds the store lock, so
+	// a starter that paused before opening the store cannot overwrite what a
+	// later run saved.
+	saved, savedOK, err := readAddresses(cfg.StateDir)
+	if err != nil {
+		if !mcpGiven || !dashGiven {
+			return err
+		}
+		// Both addresses are on the command line, so the file is not needed
+		// for this start; a successful start writes a fresh one.
+		saved, savedOK = Addresses{}, false
+	}
+	mcpAddr, mcpMayMove := chooseAddr(mcpGiven, cfg.MCPAddr, saved.MCPAddr, mcpDefault, savedOK)
+	dashAddr, dashMayMove := chooseAddr(dashGiven, cfg.DashboardAddr, saved.DashboardAddr, dashDefault, savedOK)
+
 	// Rows an earlier run left open were never finished: they are closed before
 	// anything new can be written, so that the audit has no false pending rows.
 	if _, err := st.AuditInterruptPending(d.clock.Now().Unix()); err != nil {
 		return err
 	}
 
-	mcpLn, dashLn, err := listen(cfg)
+	mcpLn, dashLn, err := listenResolved(mcpAddr, dashAddr, mcpMayMove, dashMayMove)
 	if err != nil {
 		return err
 	}
 	cleanup = append(cleanup, func() { _ = mcpLn.Close() }, func() { _ = dashLn.Close() })
+
+	// The addresses the listeners actually bound are saved once both are
+	// open, and only when the file would change. A permitted explicit bind
+	// that is not one of the two saved forms (a Tailscale address, or another
+	// loopback address than 127.0.0.1 or [::1]) is not saved: the saved pair
+	// stays as it is, and that bind must be given with the flags on every
+	// start.
+	chosen := Addresses{MCPAddr: mcpLn.Addr().String(), DashboardAddr: dashLn.Addr().String()}
+	saveable := savedListenAddr(chosen.MCPAddr) && savedListenAddr(chosen.DashboardAddr)
+	if saveable && (!savedOK || saved != chosen) {
+		if err := saveAddresses(cfg.StateDir, chosen); err != nil {
+			return err
+		}
+	}
 
 	providers := d.services()
 	defs := make([]tara.Service, len(providers))
@@ -286,4 +331,97 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	// a cancelled context's nil with a close error would hide why it stopped.
 	_ = st.Close()
 	return runErr
+}
+
+// chooseAddr picks one listen address: the flagged one, else the saved one,
+// else the default, which on a first start may move to another free port.
+func chooseAddr(given bool, flagAddr, savedAddr, defaultAddr string, savedOK bool) (addr string, mayMove bool) {
+	switch {
+	case given:
+		return flagAddr, false
+	case savedOK:
+		return savedAddr, false
+	default:
+		return defaultAddr, true
+	}
+}
+
+// listenResolved opens the two listeners. An address chosen for the first
+// time (mcpMayMove, dashMayMove) may move to the next free port by twos when
+// its default is in use; a saved or flagged address that is in use is an
+// error, as it is.
+func listenResolved(mcpAddr, dashAddr string, mcpMayMove, dashMayMove bool) (net.Listener, net.Listener, error) {
+	if mcpMayMove && !dashMayMove {
+		// A flagged dashboard address may take the MCP default port on a first
+		// start; bind the fixed address first so the movable one moves away.
+		dashLn, err := listenOne(dashAddr, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		mcpLn, err := listenOne(mcpAddr, true)
+		if err != nil {
+			_ = dashLn.Close()
+			return nil, nil, err
+		}
+		return mcpLn, dashLn, nil
+	}
+	mcpLn, err := listenOne(mcpAddr, mcpMayMove)
+	if err != nil {
+		return nil, nil, err
+	}
+	dashLn, err := listenOne(dashAddr, dashMayMove)
+	if err != nil {
+		_ = mcpLn.Close()
+		return nil, nil, err
+	}
+	return mcpLn, dashLn, nil
+}
+
+// listenOne opens one listener. When mayMove is true, a port already in use
+// moves to default+2, default+4, and so on on the same host, up to 20 tries
+// after the default.
+func listenOne(addr string, mayMove bool) (net.Listener, error) {
+	candidates := []string{addr}
+	if mayMove {
+		candidates = firstStartCandidates(addr)
+	}
+	var lastErr error
+	for _, candidate := range candidates {
+		if err := checkListenAddr(candidate); err != nil {
+			return nil, err
+		}
+		ln, err := net.Listen("tcp", candidate)
+		if err == nil {
+			return ln, nil
+		}
+		lastErr = err
+		if !mayMove || !errors.Is(err, syscall.EADDRINUSE) {
+			return nil, err
+		}
+	}
+	return nil, lastErr
+}
+
+// firstStartCandidates returns the ports a first start may try for
+// defaultAddr: the default itself, then default+2, default+4, ... up to 20
+// more tries on the same host.
+func firstStartCandidates(defaultAddr string) []string {
+	host, portStr, err := net.SplitHostPort(defaultAddr)
+	if err != nil {
+		return []string{defaultAddr}
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return []string{defaultAddr}
+	}
+	candidates := make([]string, 0, 21)
+	candidates = append(candidates, defaultAddr)
+	for i := 1; i <= 20; i++ {
+		next := port + 2*i
+		if next > 65535 {
+			break
+		}
+		candidates = append(candidates, net.JoinHostPort(host, strconv.Itoa(next)))
+	}
+	return candidates
 }
