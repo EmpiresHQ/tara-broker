@@ -136,8 +136,14 @@ func TestServiceInstallLinux(t *testing.T) {
 			t.Errorf("the embedded unit does not contain %q", want)
 		}
 	}
-	if strings.Contains(string(serviceUnit), "ReadWritePaths=") {
-		t.Error("the embedded unit still requires ReadWritePaths before the daemon starts")
+	const wantReadWrite = "ReadWritePaths=%h/.local/bin"
+	if !strings.Contains(string(serviceUnit), wantReadWrite+"\n") {
+		t.Errorf("the embedded unit does not contain %q, so the binary directory stays read-only under ProtectSystem=strict", wantReadWrite)
+	}
+	for _, line := range strings.Split(string(serviceUnit), "\n") {
+		if strings.HasPrefix(line, "ReadWritePaths=") && line != wantReadWrite {
+			t.Errorf("the embedded unit has an unexpected %q, want only %q and no state-directory exception", line, wantReadWrite)
+		}
 	}
 	assertSystemctlCalls(t, runner, [][]string{
 		{"--user", "daemon-reload"},

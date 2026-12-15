@@ -7,9 +7,12 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -18,6 +21,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/update"
 )
 
 // The people and the labels this test uses. The codes are fake and short, and
@@ -526,5 +530,193 @@ func TestEndToEnd(t *testing.T) {
 
 	if err := h.stop(t); err != nil {
 		t.Errorf("run returned %v after its context ended, want nil", err)
+	}
+}
+
+// TestRestartKeepsSession: after the daemon stops through the update path and a
+// new daemon starts on the same state directory, the portal session comes back
+// without a new login, and the requests carry the cookie the refresh rotated in,
+// not the one the login handed out.
+func TestRestartKeepsSession(t *testing.T) {
+	p := fakeportal.New(t)
+	// Close to 04:00 local, so the refresh rotation and the quiet-hour install
+	// both happen within a few minutes of clock time.
+	p.Clock = fakeportal.NewFakeClock(time.Date(2026, 1, 1, 3, 50, 0, 0, time.Local))
+	p.SetTTL(8 * time.Minute)
+	p.AddPerson(e2ePrincipalID, e2ePrincipal)
+
+	var token string
+	dir := seedDir(t, func(st *store.Store) {
+		hash, err := dashboard.HashPassword(e2eAdminPassword)
+		if err != nil {
+			t.Fatalf("dashboard.HashPassword: %v", err)
+		}
+		if err := st.SetAdminHash(hash, p.Clock.Now().Unix(), nil); err != nil {
+			t.Fatalf("store.SetAdminHash: %v", err)
+		}
+		token = seedToken(t, p, st)
+	})
+
+	exe := filepath.Join(t.TempDir(), "tara-brokerd")
+	if err := os.WriteFile(exe, []byte("old binary"), 0o755); err != nil {
+		t.Fatalf("writing the old binary: %v", err)
+	}
+	checker := &fakeChecker{now: p.Clock.Now, latestTag: "v1.2.4", fetchBinary: []byte("new binary")}
+	var rec replaceRecord
+	var up *updater
+	var stSeen *store.Store
+
+	d := testDepsWith(p, func(st *store.Store) { stSeen = st })
+	d.updates = updateDeps{
+		checker:    checker,
+		logger:     discardLogger(),
+		goos:       "linux",
+		executable: func() (string, error) { return exe, nil },
+		writable:   func(string) bool { return true },
+		replace: func(path string, binary []byte) error {
+			rec.record(p.Clock.Now(), path, binary)
+			return update.Replace(path, binary)
+		},
+	}
+	d.onUpdate = func(u *updater) { up = u }
+	cfg := testConfig(dir)
+	cfg.AutoUpdate = true
+	cfg.Version = "v1.2.3"
+
+	h := startRun(t, cfg, d)
+	info := h.waitReady(t)
+	if up == nil {
+		t.Fatalf("the daemon did not start the update loop")
+	}
+	waitUpdateParked(t, up)
+
+	// Log in through the dashboard the way the owner does.
+	dh := newE2EDashboard(t, info.DashboardURL)
+	dh.login()
+	if status, _ := dh.postForm("/services/"+e2eService+"/enable", nil); status != http.StatusSeeOther {
+		t.Fatalf("POST the enable form = %d, want %d", status, http.StatusSeeOther)
+	}
+	if status, _ := dh.postForm("/services/"+e2eService+"/login", url.Values{
+		"method": {string(tara.LoginSmartIDQR)},
+	}); status != http.StatusSeeOther {
+		t.Fatalf("POST the login form = %d, want %d", status, http.StatusSeeOther)
+	}
+	p.Clock.AdvanceUntil(t, tara.LoginPoll, func() bool { return dh.loginStatus().QR != "" })
+	p.LoginAs(e2ePrincipalID)
+	p.Confirm()
+	p.Clock.AdvanceUntil(t, tara.LoginPoll, func() bool { return dh.loginStatus().State == e2eStateDone })
+
+	if stSeen == nil {
+		t.Fatalf("the test did not receive the daemon's store")
+	}
+	sess, err := stSeen.LoadSession(e2eService)
+	if err != nil {
+		t.Fatalf("LoadSession: %v", err)
+	}
+	firstCookie := ""
+	for _, c := range sess.Cookies {
+		if c.Name == "__Host-SESSION" {
+			firstCookie = c.Value
+		}
+	}
+	if firstCookie == "" {
+		t.Fatalf("the stored session carries no session cookie")
+	}
+
+	// Move the clock to just before the session's refresh, so the daily update
+	// check happens first and the refresh rotates the cookie right after it.
+	refreshAt := time.Unix(sess.ExpiresAt, 0).Add(-tara.RefreshMargin)
+	if !refreshAt.After(p.Clock.Now()) {
+		t.Fatalf("the test's refresh is not in the future")
+	}
+	if wait := refreshAt.Add(-2 * time.Second).Sub(p.Clock.Now()); wait > 0 {
+		p.Clock.Advance(wait)
+	}
+	fakeportal.Eventually(t, func() bool { return len(checker.fetchTags()) == 1 })
+	waitUpdateParked(t, up)
+
+	rotated := p.NewSession(e2ePrincipalID)
+	p.SetCookieNext("GET", "/sso/refresh", &http.Cookie{
+		Name:     "__Host-SESSION",
+		Value:    rotated,
+		Path:     "/",
+		Secure:   true,
+		HttpOnly: true,
+	})
+	p.Clock.Advance(3 * time.Second)
+	p.WaitRequest(t, "GET", "/sso/refresh")
+	fakeportal.Eventually(t, func() bool {
+		got, err := stSeen.LoadSession(e2eService)
+		if err != nil {
+			return false
+		}
+		for _, c := range got.Cookies {
+			if c.Name == "__Host-SESSION" && c.Value == rotated {
+				return true
+			}
+		}
+		return false
+	})
+
+	// The quiet hour installs the release and stops the daemon.
+	target := time.Date(2026, 1, 1, 4, 0, 0, 0, time.Local)
+	if !target.After(p.Clock.Now()) {
+		t.Fatalf("the test's quiet hour has passed")
+	}
+	p.Clock.Advance(target.Sub(p.Clock.Now()))
+	if err := h.wait(t); err != nil {
+		t.Errorf("run returned %v after the update stopped the daemon, want nil", err)
+	}
+	called, _, replacedAt, _ := rec.snapshot()
+	if !called {
+		t.Fatalf("the update never replaced the binary")
+	}
+	if !replacedAt.Equal(target) {
+		t.Errorf("the update was installed at %v, want %v (04:00 local)", replacedAt, target)
+	}
+	got, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatalf("reading the replaced binary: %v", err)
+	}
+	if string(got) != "new binary" {
+		t.Errorf("the binary on disk is not the fetched release")
+	}
+
+	// A new daemon on the same state directory recovers the session without a
+	// new login.
+	p.ResetRequests()
+	h2 := startRun(t, testConfig(dir), testDeps(p))
+	info2 := h2.waitReady(t)
+	sessMCP := connectMCP(t, info2.MCPURL, token)
+	eventuallyConnected(t, sessMCP)
+	for _, rec := range p.Requests() {
+		if rec.Path == "/sso/login" {
+			t.Errorf("the restart started a new login, want the stored session recovered")
+			break
+		}
+	}
+
+	// The call's request carries the rotated cookie, not the first one.
+	p.ResetRequests()
+	e2eAnswer(t, e2eCallAs(t, sessMCP, "whoami", ""))
+	reqs := p.Requests()
+	if len(reqs) == 0 {
+		t.Fatalf("the call after the restart sent no request to the portal")
+	}
+	rotatedSeen := false
+	for _, rec := range reqs {
+		header := rec.Header.Get("Cookie")
+		if strings.Contains(header, firstCookie) {
+			t.Errorf("a request after the restart carried the session cookie from before the update")
+		}
+		if strings.Contains(header, rotated) {
+			rotatedSeen = true
+		}
+	}
+	if !rotatedSeen {
+		t.Errorf("no request after the restart carried the rotated session cookie")
+	}
+	if err := h2.stop(t); err != nil {
+		t.Errorf("the second run returned %v after its context ended, want nil", err)
 	}
 }

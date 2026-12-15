@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/dashboard"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
+	"github.com/EmpiresHQ/tara-broker/update"
 )
 
 // version is the command's version. A release build sets it with
@@ -45,6 +47,7 @@ commands:
   agents install       connect the AI agents installed on this machine
   service install      install and start the background service (Linux)
   service uninstall    stop and remove the background service (Linux)
+  update               check for and install a release
   version              print the version
 
 "tara-brokerd <command> -h" prints the flags of a command.
@@ -70,6 +73,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runAgents(args[1:], os.Stdin, stdout, stderr)
 	case "service":
 		return runService(args[1:], stdout, stderr)
+	case "update":
+		return runUpdate(args[1:], stdout, stderr)
 	case "version":
 		if len(args) != 1 {
 			usage(stderr)
@@ -107,6 +112,12 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 	var extraHosts stringList
 	fs.Var(&extraHosts, "extra-host", "an extra Host header the daemon answers to; repeatable")
 	logLevel := fs.String("log-level", "info", "log level: debug, info, warn or error")
+	autoUpdateDefault, err := autoUpdateFromEnv(os.Getenv("TARA_BROKERD_AUTO_UPDATE"))
+	if err != nil {
+		fmt.Fprintf(stderr, "tara-brokerd: %v\n", err)
+		return 2
+	}
+	autoUpdate := fs.Bool("auto-update", autoUpdateDefault, "install new releases on Linux (default true)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -127,6 +138,8 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 		MCPAddr:       flagOrEnv(*mcpAddr, "TARA_BROKERD_MCP_ADDR"),
 		DashboardAddr: flagOrEnv(*dashAddr, "TARA_BROKERD_DASHBOARD_ADDR"),
 		ExtraHosts:    extraHosts.hosts("TARA_BROKERD_EXTRA_HOSTS"),
+		AutoUpdate:    *autoUpdate,
+		Version:       version,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -151,6 +164,68 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 	}
 	logger.Info("stopped")
 	return 0
+}
+
+// updateDeps are the parts of "tara-brokerd update" a test replaces.
+type updateDeps struct {
+	Version    string
+	GOOS       string
+	Checker    daemon.UpdateChecker
+	Executable func() (string, error)
+	Writable   func(string) bool
+	Replace    func(string, []byte) error
+}
+
+// productionUpdateDeps is what the real update command is built of.
+func productionUpdateDeps() updateDeps {
+	return updateDeps{
+		Version:    version,
+		GOOS:       runtime.GOOS,
+		Checker:    &update.Checker{},
+		Executable: os.Executable,
+		Writable:   update.Writable,
+		Replace:    update.Replace,
+	}
+}
+
+// runUpdate implements "tara-brokerd update".
+func runUpdate(args []string, stdout, stderr io.Writer) int {
+	return updateCommand(args, stdout, stderr, productionUpdateDeps())
+}
+
+// updateCommand checks for a release once and prints the line an operator can
+// act on.
+func updateCommand(args []string, stdout, stderr io.Writer, d updateDeps) int {
+	if len(args) != 0 {
+		usage(stderr)
+		return 2
+	}
+	line, err := daemon.UpdateCommandLine(context.Background(), daemon.UpdateCommandOptions{
+		Version:    d.Version,
+		GOOS:       d.GOOS,
+		Checker:    d.Checker,
+		Executable: d.Executable,
+		Writable:   d.Writable,
+		Replace:    d.Replace,
+	})
+	if err != nil {
+		return fail(stderr, err)
+	}
+	fmt.Fprintln(stdout, line)
+	return 0
+}
+
+// autoUpdateFromEnv turns TARA_BROKERD_AUTO_UPDATE into the default of the
+// -auto-update flag: empty or "1" is on, "0" is off.
+func autoUpdateFromEnv(value string) (bool, error) {
+	switch value {
+	case "", "1":
+		return true, nil
+	case "0":
+		return false, nil
+	default:
+		return false, errors.New("TARA_BROKERD_AUTO_UPDATE must be 0 or 1")
+	}
 }
 
 // runAdmin implements "tara-brokerd admin set-password".

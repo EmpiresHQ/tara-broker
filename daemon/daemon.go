@@ -80,6 +80,10 @@ type deps struct {
 	// to free ports so they never collide with the test machine.
 	mcpDefault  string
 	dashDefault string
+	// updates is the update loop's feed and platform hooks; a nil checker
+	// leaves the loop off. onUpdate hands the updater to a test.
+	updates  updateDeps
+	onUpdate func(*updater)
 }
 
 // productionDeps is what the real daemon is built of.
@@ -92,8 +96,9 @@ func productionDeps() deps {
 				eesti.New(eesti.Options{}),
 			}
 		},
-		core:  func(*tara.Options) {},
-		clock: tara.RealClock{},
+		core:    func(*tara.Options) {},
+		clock:   tara.RealClock{},
+		updates: productionUpdateDeps(),
 	}
 }
 
@@ -237,6 +242,29 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 		return err
 	}
 
+	// The update loop checks a release two minutes after start and every day
+	// after that. It is built here and started once the daemon serves; a test
+	// that gives no checker leaves it off.
+	var up *updater
+	if d.updates.checker != nil {
+		up = newUpdater(updateSettings{
+			clock:      d.clock,
+			checker:    d.updates.checker,
+			logger:     d.updates.logger,
+			version:    cfg.Version,
+			autoUpdate: cfg.AutoUpdate,
+			goos:       d.updates.goos,
+			executable: d.updates.executable,
+			writable:   d.updates.writable,
+			replace:    d.updates.replace,
+			services:   providerNames(providers),
+			logins:     core,
+		})
+		if d.onUpdate != nil {
+			d.onUpdate(up)
+		}
+	}
+
 	// httpCtx is the context of every handler. It is not derived from ctx: a
 	// cancelled context asks for a shutdown, it does not abort the operations
 	// that are already running. It is cancelled below, once nothing is left but
@@ -284,12 +312,20 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	// daemon is documented in, and it reports a store that is gone for good,
 	// which stops the daemon with that error.
 	hk := startHousekeeping(st, d.clock)
+	if up != nil {
+		up.start()
+	}
 
+	var installed <-chan struct{}
+	if up != nil {
+		installed = up.installed()
+	}
 	var runErr error
 	select {
 	case <-ctx.Done():
 	case runErr = <-fatal:
 	case runErr = <-hk.fatal():
+	case <-installed:
 	}
 
 	// The core stops admitting operations first and waits for the ones that run,
@@ -324,6 +360,9 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	_ = dashSrv.Close()
 	gate.close()
 
+	if up != nil {
+		up.stop()
+	}
 	hk.stop()
 
 	// The store is closed last, and its own error does not change the answer: the
@@ -331,6 +370,15 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	// a cancelled context's nil with a close error would hide why it stopped.
 	_ = st.Close()
 	return runErr
+}
+
+// providerNames returns the service names of the providers, in order.
+func providerNames(providers []service.Provider) []string {
+	names := make([]string, len(providers))
+	for i, p := range providers {
+		names[i] = p.Name()
+	}
+	return names
 }
 
 // chooseAddr picks one listen address: the flagged one, else the saved one,

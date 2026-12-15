@@ -79,6 +79,16 @@ It asks for each person found in the connected portals whether the assistants ma
 
 For an assistant on another machine, see [skills/tara-broker/INSTALL.md](skills/tara-broker/INSTALL.md).
 
+## Updates
+
+Releases are signed and the daemon verifies the signature and the archive's SHA-256 before it installs anything. On Linux, when the binary is writable (`~/.local/bin/tara-brokerd` from `service install`), the daemon checks once a day and installs a newer version by itself at 04:00 local time, once no portal login is in progress; the systemd unit restarts it and the stored sessions survive. `tara-brokerd update` checks and installs at once. `-auto-update=false` (or `TARA_BROKERD_AUTO_UPDATE=0` for the service) turns installing off, and the daemon only reports the newest release. A development build (`dev`) never updates.
+
+On macOS the binary belongs to Homebrew: the daemon only reports a newer release, and you update it yourself with:
+
+```
+brew upgrade tara-broker && brew services restart tara-broker
+```
+
 ## Security
 
 A stored session is full access to someone's records. The service keeps its state in one database in a directory only its owner can open, never in the repository. It listens on this machine only. Making it reachable from your other machines, over Tailscale for example, is your own choice and your own setup ([deploy/README.md](deploy/README.md)); never put it on the public internet. Treat the machine as holding a live bank-grade identity: no shared shells, no backups to public storage.
