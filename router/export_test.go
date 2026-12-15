@@ -30,6 +30,19 @@ func deleteGrant(s *store.Store, service, principalID, actorID string) error {
 	return err
 }
 
+// clearGrantWrite removes write access from one grant row, as if the owner had
+// edited the token while a call was queued.
+func clearGrantWrite(s *store.Store, service, principalID, actorID string) error {
+	conn, err := pinnedConn(s)
+	if err != nil {
+		return err
+	}
+	_, err = conn.ExecContext(context.Background(),
+		`UPDATE grants SET write = 0 WHERE service = ? AND principal_id = ? AND actor_id = ?`,
+		service, principalID, actorID)
+	return err
+}
+
 // pinnedConn is the store's one connection to broker.db. A store that no longer
 // keeps it in a field named conn fails the test that uses this hook instead of
 // panicking somewhere else: the name is the store's, and this file cannot ask

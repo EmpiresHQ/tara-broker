@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/service"
@@ -82,6 +83,39 @@ func (testProvider) Tools() []service.Tool {
 					return nil, tara.Errf(tara.CodeBadRequest, "n must not be negative")
 				}
 				return strings.Repeat("x", in.N), nil
+			},
+		},
+	}
+}
+
+// writeProvider is a fake provider with one read tool and one write tool. It
+// counts how many times each handler ran, so a refusal can be shown to have
+// reached no handler at all.
+type writeProvider struct {
+	testProvider
+	reads  atomic.Int64
+	writes atomic.Int64
+}
+
+func (p *writeProvider) Tools() []service.Tool {
+	return []service.Tool{
+		{
+			Name:        "read",
+			Description: "reads nothing",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`),
+			Handler: func(context.Context, *tara.Op, json.RawMessage) (any, error) {
+				p.reads.Add(1)
+				return map[string]any{"kind": "read"}, nil
+			},
+		},
+		{
+			Name:        "write",
+			Description: "writes nothing",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`),
+			Write:       true,
+			Handler: func(context.Context, *tara.Op, json.RawMessage) (any, error) {
+				p.writes.Add(1)
+				return map[string]any{"kind": "write"}, nil
 			},
 		},
 	}

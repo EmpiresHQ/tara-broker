@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -113,6 +114,16 @@ func metaGrants(actors ...string) []store.Grant {
 	return grants
 }
 
+// metaWriteGrants are grants with write access for the given identities, all
+// under the principal P.
+func metaWriteGrants(actors ...string) []store.Grant {
+	grants := metaGrants(actors...)
+	for i := range grants {
+		grants[i].Write = true
+	}
+	return grants
+}
+
 // call calls one tool through the MCP client. A call the protocol itself
 // refuses fails the test: these tests are about the answers of this package.
 func (f *metaFixture) call(name string, args any) *mcp.CallToolResult {
@@ -185,7 +196,7 @@ func TestListServicesFiltersByGrant(t *testing.T) {
 		t.Fatalf("list_services answered an error: %s", resultText(t, res))
 	}
 	want := `{"services":[{"name":"health","title":"Terviseportaal","state":"connected",` +
-		`"actors":[{"id":"A","name":"Jaan","relation":"CHILD1"}]}]}`
+		`"actors":[{"id":"A","name":"Jaan","relation":"CHILD1","write":false}]}]}`
 	if got := resultText(t, res); got != want {
 		t.Errorf("list_services = %s, want %s", got, want)
 	}
@@ -268,6 +279,7 @@ func TestDescribeService(t *testing.T) {
 			Description  string          `json:"description"`
 			InputSchema  map[string]any  `json:"input_schema"`
 			OutputSchema json.RawMessage `json:"output_schema"`
+			Access       string          `json:"access"`
 		} `json:"tools"`
 	}
 	if err := json.Unmarshal([]byte(text), &out); err != nil {
@@ -306,10 +318,125 @@ func TestDescribeService(t *testing.T) {
 	if strings.Contains(text, "output_schema") {
 		t.Errorf("the answer mentions output_schema although no tool has one: %s", text)
 	}
+	if echo.Access != "read" {
+		t.Errorf("echo access = %q, want %q", echo.Access, "read")
+	}
 
 	if big := out.Tools[1]; big.Name != "big" {
 		t.Errorf("second tool = %q, want %q", big.Name, "big")
 	}
+	if big := out.Tools[1]; big.Access != "read" {
+		t.Errorf("big access = %q, want %q", big.Access, "read")
+	}
+}
+
+// TestDescribeServiceShowsAccess: every tool in the answer says whether it
+// reads or writes, and the describe_service output schema names that field.
+func TestDescribeServiceShowsAccess(t *testing.T) {
+	f := newMetaFixtureWith(t, newMetaBroker(), []service.Provider{&writeProvider{}}, metaGrants(metaPrincipal))
+
+	res := f.call(toolDescribeService, map[string]any{"service": testProviderName})
+	if res.IsError {
+		t.Fatalf("describe_service answered an error: %s", resultText(t, res))
+	}
+	var out struct {
+		Tools []struct {
+			Name   string `json:"name"`
+			Access string `json:"access"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal([]byte(resultText(t, res)), &out); err != nil {
+		t.Fatalf("describe_service answered something that is not JSON: %v", err)
+	}
+	if len(out.Tools) != 2 {
+		t.Fatalf("describe_service answered %d tools, want 2", len(out.Tools))
+	}
+	if out.Tools[0].Name != "read" || out.Tools[0].Access != "read" {
+		t.Errorf("first tool = {%q, %q}, want {%q, %q}",
+			out.Tools[0].Name, out.Tools[0].Access, "read", "read")
+	}
+	if out.Tools[1].Name != "write" || out.Tools[1].Access != "write" {
+		t.Errorf("second tool = {%q, %q}, want {%q, %q}",
+			out.Tools[1].Name, out.Tools[1].Access, "write", "write")
+	}
+	requireMetaOutputSchemaHas(t, f, toolDescribeService, "access")
+	requireStructuredMatchesText(t, res)
+}
+
+// TestListServicesShowsWrite: every actor in the answer carries the write
+// permission of this token for that identity, and the list_services output
+// schema names that field.
+func TestListServicesShowsWrite(t *testing.T) {
+	f := newMetaFixture(t, []store.Grant{
+		{Service: testProviderName, PrincipalID: metaPrincipal, ActorID: metaPrincipal, Write: true},
+		{Service: testProviderName, PrincipalID: metaPrincipal, ActorID: metaChildA, Write: false},
+		{Service: testProviderName, PrincipalID: metaPrincipal, ActorID: metaChildB, Write: true},
+	})
+
+	res := f.call(toolListServices, nil)
+	if res.IsError {
+		t.Fatalf("list_services answered an error: %s", resultText(t, res))
+	}
+	want := `{"services":[{"name":"health","title":"Terviseportaal","state":"connected",` +
+		`"actors":[` +
+		`{"id":"P","name":"Mari","relation":"SELF","write":true},` +
+		`{"id":"A","name":"Jaan","relation":"CHILD1","write":false},` +
+		`{"id":"B","name":"Kadi","relation":"CHILD2","write":true}]}]}`
+	if got := resultText(t, res); got != want {
+		t.Errorf("list_services = %s, want %s", got, want)
+	}
+	requireMetaOutputSchemaHas(t, f, toolListServices, "write")
+	requireStructuredMatchesText(t, res)
+}
+
+// requireStructuredMatchesText checks that a result carries both its text
+// content and the same answer as structured content.
+func requireStructuredMatchesText(t *testing.T, res *mcp.CallToolResult) {
+	t.Helper()
+	if res.StructuredContent == nil {
+		t.Fatal("the result has no structured content, want it to match the text result")
+	}
+	structured, err := json.Marshal(res.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal structured content: %v", err)
+	}
+	var fromText, fromStructured any
+	if err := json.Unmarshal([]byte(resultText(t, res)), &fromText); err != nil {
+		t.Fatalf("the text result is not JSON: %v", err)
+	}
+	if err := json.Unmarshal(structured, &fromStructured); err != nil {
+		t.Fatalf("structured content is not JSON: %v", err)
+	}
+	if !reflect.DeepEqual(fromText, fromStructured) {
+		t.Errorf("structured content = %s, want the same answer as the text result", structured)
+	}
+}
+
+// requireMetaOutputSchemaHas checks that the MCP tool carries an output schema
+// that mentions the given field.
+func requireMetaOutputSchemaHas(t *testing.T, f *metaFixture, tool, field string) {
+	t.Helper()
+	res, err := f.sess.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	for _, mt := range res.Tools {
+		if mt.Name != tool {
+			continue
+		}
+		if mt.OutputSchema == nil {
+			t.Fatalf("%s has no output schema, want one naming %q", tool, field)
+		}
+		raw, err := json.Marshal(mt.OutputSchema)
+		if err != nil {
+			t.Fatalf("marshal the output schema of %s: %v", tool, err)
+		}
+		if !strings.Contains(string(raw), `"`+field+`"`) {
+			t.Errorf("the output schema of %s does not name %q", tool, field)
+		}
+		return
+	}
+	t.Fatalf("ListTools did not include %s", tool)
 }
 
 // TestDescribeUnknownEqualsDenied: a service that does not exist and one the
