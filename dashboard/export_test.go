@@ -24,3 +24,9 @@ func (d *Dashboard) FlashCount() int {
 	defer d.auth.mu.Unlock()
 	return len(d.flash)
 }
+
+// SetAfterHashRead installs a hook the login paths call after reading the
+// stored admin hash and before starting the attempt. Passing nil removes it.
+func (d *Dashboard) SetAfterHashRead(fn func()) {
+	d.auth.setAfterHashRead(fn)
+}

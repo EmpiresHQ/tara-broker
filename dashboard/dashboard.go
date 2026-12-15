@@ -183,6 +183,11 @@ func (d *Dashboard) routes() {
 	d.mux.HandleFunc("POST /login", d.postLogin)
 	d.mux.HandleFunc("POST /logout", d.postLogout)
 
+	d.mux.HandleFunc("GET /setup", d.getSetup)
+	d.mux.HandleFunc("POST /setup", d.postSetup)
+	d.mux.HandleFunc("GET /password", d.getPassword)
+	d.mux.HandleFunc("POST /password", d.postPassword)
+
 	// The root page: the pattern is "/{$}" and not "/", which would match
 	// every unknown path and leave no 404.
 	d.mux.HandleFunc("GET /{$}", d.getServices)
@@ -262,6 +267,9 @@ type pageData struct {
 	// Flash is the code of a failed state change, shown by the next page this
 	// session renders and by no page after it. It is empty when nothing failed.
 	Flash tara.Code
+	// NoChrome omits the navigation and the logout form from the layout. The
+	// setup page has no session and must offer no way into the dashboard.
+	NoChrome bool
 }
 
 // render writes one page through its template. The page is executed into a
@@ -275,7 +283,7 @@ func (d *Dashboard) render(w http.ResponseWriter, r *http.Request, status int, p
 		return
 	}
 
-	pd := pageData{Data: data}
+	pd := pageData{Data: data, NoChrome: page == "setup"}
 	if sess, ok := sessionFrom(r.Context()); ok {
 		pd.CSRF = sess.csrf
 		pd.Flash = d.takeFlash(sess.id)

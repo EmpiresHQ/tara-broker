@@ -478,14 +478,16 @@ func TestRunStartsAndStops(t *testing.T) {
 		t.Errorf("DashboardURL = %q, want http://127.0.0.1:<port>/", info.DashboardURL)
 	}
 
-	// A dashboard with no admin password answers 503 and says what to run.
+	// A dashboard with no admin password sends the browser to the setup page,
+	// which the client reaches after following the redirect.
 	status, body := getURL(t, info.DashboardURL)
-	const noPassword = "No admin password is set. Run: tara-brokerd admin set-password\n"
-	if status != http.StatusServiceUnavailable {
-		t.Errorf("GET %s = %d, want %d", info.DashboardURL, status, http.StatusServiceUnavailable)
+	if status != http.StatusOK {
+		t.Errorf("GET %s = %d, want %d", info.DashboardURL, status, http.StatusOK)
 	}
-	if body != noPassword {
-		t.Errorf("the dashboard's body is %q, want %q", body, noPassword)
+	for _, want := range []string{"Set the admin password", `action="/setup"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("the dashboard's body does not contain %q", want)
+		}
 	}
 
 	// The MCP endpoint refuses a request without a token before MCP sees it.

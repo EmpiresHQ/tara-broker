@@ -478,3 +478,84 @@ func sortedGrants(grants []Grant) []Grant {
 	})
 	return sorted
 }
+
+func TestInitAdminHashOnce(t *testing.T) {
+	s := openTest(t)
+	const (
+		firstHash  = "first-stored-hash"
+		secondHash = "second-stored-hash"
+	)
+	audit := &AuditRow{
+		At:      tokenTestAt,
+		Kind:    "admin",
+		Agent:   "admin",
+		Tool:    "set-password",
+		Outcome: "ok",
+	}
+
+	inserted, err := s.InitAdminHash(firstHash, tokenTestAt, audit)
+	if err != nil {
+		t.Fatalf("InitAdminHash on an empty admin table returned an error: %v", err)
+	}
+	if !inserted {
+		t.Error("the first InitAdminHash reported false, want true: the row was inserted")
+	}
+	gotHash, err := s.AdminHash()
+	if err != nil {
+		t.Fatalf("AdminHash after InitAdminHash returned an error: %v", err)
+	}
+	if gotHash != firstHash {
+		t.Error("AdminHash does not return the hash that InitAdminHash stored")
+	}
+	if n := auditRows(t, s); n != 1 {
+		t.Fatalf("the audit holds %d rows after the first InitAdminHash, want 1", n)
+	}
+	rows, err := s.AuditList(0, 10)
+	if err != nil {
+		t.Fatalf("AuditList returned an error: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("AuditList returned %d rows, want 1", len(rows))
+	}
+	row := rows[0]
+	if row.Kind != "admin" {
+		t.Errorf("the audit row's kind is not %q", "admin")
+	}
+	if row.Agent != "admin" {
+		t.Errorf("the audit row's agent is not %q", "admin")
+	}
+	if row.Tool != "set-password" {
+		t.Errorf("the audit row's tool is not %q", "set-password")
+	}
+	if row.Outcome != "ok" {
+		t.Errorf("the audit row's outcome is not %q", "ok")
+	}
+	if row.At != tokenTestAt {
+		t.Errorf("the audit row's at is %d, want %d", row.At, tokenTestAt)
+	}
+
+	// The second call changes nothing and writes no second audit row.
+	inserted, err = s.InitAdminHash(secondHash, tokenTestAt+60, &AuditRow{
+		At:      tokenTestAt + 60,
+		Kind:    "admin",
+		Agent:   "admin",
+		Tool:    "set-password",
+		Outcome: "ok",
+	})
+	if err != nil {
+		t.Fatalf("the second InitAdminHash returned an error: %v", err)
+	}
+	if inserted {
+		t.Error("the second InitAdminHash reported true, want false: a hash was already stored")
+	}
+	gotHash, err = s.AdminHash()
+	if err != nil {
+		t.Fatalf("AdminHash after the second InitAdminHash returned an error: %v", err)
+	}
+	if gotHash != firstHash {
+		t.Error("the second InitAdminHash changed the stored hash")
+	}
+	if n := auditRows(t, s); n != 1 {
+		t.Errorf("the audit holds %d rows after the second InitAdminHash, want still 1", n)
+	}
+}

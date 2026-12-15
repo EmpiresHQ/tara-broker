@@ -83,11 +83,21 @@ const (
 // under that mutex, never by the handler: a failure is stamped when it was
 // decided, not when the request arrived.
 type adminAuth struct {
-	mu       sync.Mutex
-	clock    tara.Clock
-	check    func(hash, password string) bool
-	sessions map[string]*adminSession
-	failures []time.Time // the times of the recent wrong passwords
+	mu    sync.Mutex
+	clock tara.Clock
+	check func(hash, password string) bool
+	// cred serializes every path that reads the stored password hash or
+	// changes it: login from the hash read through the attempt, setup from the
+	// insert through the new session, and the change-password page from its
+	// session revalidation through the store update and the removal of the
+	// other sessions. It is separate from mu, which guards the sessions and
+	// the throttle.
+	cred sync.Mutex
+	// afterHashRead is a test-only pause point between reading the stored hash
+	// and starting the login attempt. Production leaves it nil.
+	afterHashRead func()
+	sessions      map[string]*adminSession
+	failures      []time.Time // the times of the recent wrong passwords
 }
 
 // newAdminAuth returns an auth store with no sessions and the real password
@@ -106,6 +116,23 @@ func (a *adminAuth) setPasswordCheck(fn func(hash, password string) bool) {
 		return
 	}
 	a.check = fn
+}
+
+// setAfterHashRead installs the test hook of the login paths; nil removes it.
+func (a *adminAuth) setAfterHashRead(fn func()) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.afterHashRead = fn
+}
+
+// pauseAfterHashRead runs the test hook of the login paths, if one is set.
+func (a *adminAuth) pauseAfterHashRead() {
+	a.mu.Lock()
+	fn := a.afterHashRead
+	a.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // touch returns the session named id and renews it. A session that has not been
@@ -137,40 +164,95 @@ func (a *adminAuth) remove(id string) {
 	delete(a.sessions, id)
 }
 
-// attempt runs one login: the throttle, then the password, then the failure.
-// The whole sequence is under the lock, so parallel attempts are counted one
-// after another. A throttled attempt does not call the password check at all.
-// It returns the time the decision was taken, for the audit row and the
-// session: the clock is read again after the check, so that a slow check is not
-// backdated.
+// attempt runs one login: the throttle, then the password, then the failure,
+// and only on success a new session. The whole sequence is under the lock, so
+// parallel attempts are counted one after another. A throttled attempt does not
+// call the password check at all. It returns the time the decision was taken,
+// for the audit row and the session: the clock is read again after the check,
+// so that a slow check is not backdated.
 func (a *adminAuth) attempt(hash, password string) (sessionInfo, loginResult, time.Time, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
+	res, at := a.verifyLocked(hash, password)
+	if res != loginAccepted {
+		return sessionInfo{}, res, at, nil
+	}
+	sess, err := a.startSessionLocked(at)
+	if err != nil {
+		return sessionInfo{}, loginFailed, at, err
+	}
+	return sess, loginAccepted, at, nil
+}
+
+// verify runs the throttle and the password check exactly like a login, but
+// starts no session. The change-password page uses it to check the current
+// password; loginAccepted then means the password matched.
+func (a *adminAuth) verify(hash, password string) (loginResult, time.Time) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.verifyLocked(hash, password)
+}
+
+// verifyLocked is verify with the lock already held. A throttled attempt does
+// not call the password check; a wrong password is added to the failures.
+func (a *adminAuth) verifyLocked(hash, password string) (loginResult, time.Time) {
 	now := a.clock.Now()
 	a.pruneLocked(now)
 	if len(a.failures) >= throttleLimit {
-		return sessionInfo{}, loginThrottled, now, nil
+		return loginThrottled, now
 	}
 	if !a.check(hash, password) {
 		at := a.clock.Now()
 		a.failures = append(a.failures, at)
-		return sessionInfo{}, loginFailed, at, nil
+		return loginFailed, at
 	}
+	return loginAccepted, a.clock.Now()
+}
+
+// open starts a session without checking a password: the first-run setup has
+// just stored the password it was given, and the owner should not be asked for
+// it twice.
+func (a *adminAuth) open() (sessionInfo, time.Time, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 
 	at := a.clock.Now()
+	sess, err := a.startSessionLocked(at)
+	if err != nil {
+		return sessionInfo{}, at, err
+	}
+	return sess, at, nil
+}
+
+// startSessionLocked creates one session stamped at at and drops the expired
+// ones. The caller holds a.mu.
+func (a *adminAuth) startSessionLocked(at time.Time) (sessionInfo, error) {
 	id, err := randomToken()
 	if err != nil {
-		return sessionInfo{}, loginFailed, at, err
+		return sessionInfo{}, err
 	}
 	csrf, err := randomToken()
 	if err != nil {
-		return sessionInfo{}, loginFailed, at, err
+		return sessionInfo{}, err
 	}
 	s := &adminSession{id: id, csrf: csrf, lastSeen: at}
 	a.dropExpiredLocked(at)
 	a.sessions[id] = s
-	return sessionInfo{id: id, csrf: csrf}, loginAccepted, at, nil
+	return sessionInfo{id: id, csrf: csrf}, nil
+}
+
+// removeOthers forgets every session except the one named keep: after the
+// password changed, sessions that were opened with the old password must not
+// outlive it. The owner's own session stays.
+func (a *adminAuth) removeOthers(keep string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for id := range a.sessions {
+		if id != keep {
+			delete(a.sessions, id)
+		}
+	}
 }
 
 // pruneLocked drops the failures that are older than the throttle window.
@@ -232,9 +314,9 @@ func (d *Dashboard) withSession(next http.Handler) http.Handler {
 func sessionExempt(r *http.Request) bool {
 	switch r.Method {
 	case http.MethodGet:
-		return r.URL.Path == "/login" || strings.HasPrefix(r.URL.Path, "/static/")
+		return r.URL.Path == "/login" || r.URL.Path == "/setup" || strings.HasPrefix(r.URL.Path, "/static/")
 	case http.MethodPost:
-		return r.URL.Path == "/login"
+		return r.URL.Path == "/login" || r.URL.Path == "/setup"
 	default:
 		return false
 	}
@@ -251,11 +333,11 @@ func sessionCookie(r *http.Request) string {
 }
 
 // withCSRF refuses a POST that does not carry the CSRF token of its session.
-// The login POST is exempt: it has no session to take a token from, and the
-// origin guard of E6-T2 already refuses a form from another site.
+// The login and setup POSTs are exempt: they have no session to take a token
+// from, and the origin guard of E6-T2 already refuses a form from another site.
 func (d *Dashboard) withCSRF(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost && r.URL.Path != "/login" {
+		if r.Method == http.MethodPost && r.URL.Path != "/login" && r.URL.Path != "/setup" {
 			sess, ok := sessionFrom(r.Context())
 			if !ok {
 				// The session guard runs before this one, so this is a route
@@ -294,6 +376,8 @@ func (d *Dashboard) postLogin(w http.ResponseWriter, r *http.Request) {
 	// The password is read first: everything after it is slow, and the throttle
 	// must measure when the owner tried, not how long the store took to answer.
 	password := r.PostFormValue("password")
+	d.auth.cred.Lock()
+	defer d.auth.cred.Unlock()
 	hash, err := d.store.AdminHash()
 	if err != nil {
 		d.logger.Error("dashboard: cannot read the admin password", "error", err)
@@ -301,6 +385,7 @@ func (d *Dashboard) postLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	d.auth.pauseAfterHashRead()
 	sess, result, at, err := d.auth.attempt(hash, password)
 	if err != nil {
 		// The only failure here is the random source; the password is not in
