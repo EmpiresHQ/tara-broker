@@ -159,3 +159,66 @@ Rules for every page and every task in this epic:
 **Tests:** `TestAuditPageLists`, `TestAuditPaging`, `TestAuditEscapes`, `TestAuditShowsActorNames`.
 
 **Accept:** `go test -race -count=1 ./dashboard/`
+
+## E6-T8. First-run setup page and the change-password page
+
+**Why:** the owner must be able to set the admin password in the browser on the first start and change it later, without a terminal. `tara-brokerd admin set-password` stays as it is: it is the way back in when the password is forgotten.
+
+**Files:** `store/tokens.go`, `store/tokens_test.go`, `dashboard/setup.go` (new), `dashboard/setup_test.go` (new), `dashboard/templates/setup.html` (new), `dashboard/templates/password.html` (new), `dashboard/templates/layout.html` (one nav link), `dashboard/auth.go`, `dashboard/middleware.go`, `dashboard/dashboard.go` (routes), and the existing tests of `withSetup` that this task changes.
+
+**Do**
+
+1. Store: `func (s *Store) InitAdminHash(hash string, at int64, audit *AuditRow) (bool, error)`. In one write transaction: `INSERT INTO admin(id, password_hash, updated_at) VALUES(1, ?, ?) ON CONFLICT(id) DO NOTHING`; if no row was inserted, return `false, nil` and write no audit row; otherwise insert the audit row and return `true, nil`. `SetAdminHash` is not changed.
+
+2. `adminAuth` gets three methods, all under `a.mu`:
+   - `open() (sessionInfo, time.Time, error)`: starts a session without checking a password (the same session creation `attempt` does; move that part into one unexported helper both use).
+   - `verify(hash, password string) (loginResult, time.Time)`: the throttle and the password check exactly as in `attempt` (a throttled call does not check; a wrong password is added to `failures`), but it creates no session. It returns `loginAccepted`, `loginFailed` or `loginThrottled`.
+   - `removeOthers(keep string)`: forgets every session except the one named `keep`.
+
+3. `withSetup` when no admin password is stored (`store.ErrNotFound`):
+   - `GET /static/...`, `GET /setup` and `POST /setup` go on to the next handler;
+   - a path that starts with `/api/` gets 503 and the text `No admin password is set. Open the dashboard in a browser to set one.` (change `noPasswordText` to this);
+   - every other request is redirected to `/setup` with the existing `redirect` helper.
+   A store that cannot be read stays as it is now (503, `storageFailureText`).
+
+4. `GET /setup` and `POST /setup` need no session and no CSRF token: add them to `sessionExempt` and to the exemption in `withCSRF`, next to `/login`. The origin and host checks still apply to them. When a password is already stored, both answer with a redirect to `/login` and change nothing.
+
+5. `GET /setup` renders `setup.html`: heading `Set the admin password`, one sentence `This password opens this dashboard. It must be at least 12 characters.`, a form `method="post" action="/setup"` with two fields, `password` and `repeat` (both `type="password"`, `autocomplete="new-password"`, `required`, `minlength="12"`), and a button `Set password`. The page uses `{{define "section"}}login{{end}}` like `login.html`, so it gets the same look and no navigation.
+
+6. `POST /setup`:
+   - `password` and `repeat` differ → 400, the setup page with `The passwords do not match`;
+   - `HashPassword` refuses it → 400, the setup page with `The password must be at least 12 characters`;
+   - `InitAdminHash(hash, now, &store.AuditRow{At: now, Kind: "admin", Agent: "admin", Tool: "set-password", Outcome: "ok"})`; an error → log it without the password, 503 `storageFailureText`; `false` (somebody set it in between) → redirect to `/login`;
+   - `true` → `auth.open()`, set the session cookie with `setSessionCookie`, redirect to `/`.
+
+7. `GET /password` (needs a session, like `/tokens`) renders `password.html`: heading `Change the admin password`, a form `method="post" action="/password"` with the hidden `csrf` field as the other forms have it and three fields: `current` (`autocomplete="current-password"`), `password` and `repeat` (`autocomplete="new-password"`, `minlength="12"`), all `type="password"` and `required`; a button `Change password`. `layout.html` gets a fourth nav link after Audit: `<a href="/password">Password</a>`.
+
+8. `POST /password` (session and CSRF as every other POST), in this order:
+   - `password` and `repeat` differ → 400, the page with `The passwords do not match`;
+   - the new password is shorter than 12 characters → 400, the page with `The password must be at least 12 characters`;
+   - `auth.verify(storedHash, current)`: `loginThrottled` → 429, the page with `tooManyText`, no audit row; `loginFailed` → 401, the page with `Wrong current password`, and an audit row `{Kind: "admin", Agent: "admin", Tool: "set-password", Outcome: "denied"}`;
+   - `HashPassword(new)`, then `SetAdminHash(hash, now, &store.AuditRow{... Tool: "set-password", Outcome: "ok"})`; an error → log it, 503 `storageFailureText`;
+   - `auth.removeOthers(<this session's id>)`, then 200 and the page with the notice `Password changed.` (a `<p class="notice" role="status">`; the owner stays logged in).
+
+9. No password, old or new, appears in a log line, an error text, a rendered page or a test failure message. The form fields are never filled in again after an error.
+
+**Tests** (`dashboard/setup_test.go` unless said otherwise; use the helpers the other dashboard tests use)
+- `store`: `TestInitAdminHashOnce` (first call true and one audit row; second call false, the hash unchanged, still one audit row).
+- `TestSetupRedirectsWhenNoPassword` (`GET /`, `GET /tokens`, `GET /login` → redirect to `/setup`; `GET /static/style.css` → 200; `GET /api/grants` → 503 with the new text).
+- `TestSetupPageShown` (200, has both fields, has no navigation links).
+- `TestSetupSetsPasswordAndLogsIn` (redirect to `/`, a session cookie that opens `GET /`, `CheckPassword(storedHash, password)` is true, one audit row admin/admin/set-password/ok).
+- `TestSetupMismatch`, `TestSetupShortPassword` (400, the exact sentence, nothing stored).
+- `TestSetupClosedOncePasswordSet` (`GET /setup` and `POST /setup` → redirect to `/login`; the stored hash is unchanged).
+- `TestSetupRefusesForeignOrigin` (POST with another `Origin` → 403, nothing stored).
+- `TestPasswordPageNeedsSession` (redirect to `/login`), `TestPasswordPostNeedsCSRF` (403).
+- `TestChangePassword` (200 with `Password changed.`; the old password no longer logs in and the new one does; the audit row; the same session cookie still opens `GET /`).
+- `TestChangePasswordEndsOtherSessions` (a second session's cookie is redirected to `/login` afterwards).
+- `TestChangePasswordWrongCurrent` (401, the sentence, the hash unchanged, an audit row with `denied`).
+- `TestChangePasswordThrottled` (after `throttleLimit` wrong tries → 429, and the password check is not called: use `setPasswordCheck` to count).
+- `TestChangePasswordMismatch`, `TestChangePasswordShort` (400, the hash unchanged).
+- `TestPagesNeverEchoPasswords` (after each failing POST the response body contains none of the submitted values).
+- Update the existing tests that expect 503 and the old text from `withSetup`.
+
+The real password check is slow (600000 rounds). Tests that do not need it replace it with `setPasswordCheck`, as the login tests do; keep the number of real `HashPassword` calls small.
+
+**Accept:** `go test -race -count=1 ./store/ ./dashboard/` and `sh scripts/check-imports.sh`
