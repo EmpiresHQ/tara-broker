@@ -33,7 +33,7 @@
 
 ## E15-T2. The daemon checks and installs; `tara-brokerd update`; the release signs
 
-**Files:** `daemon/config.go`, `daemon/daemon.go`, `daemon/updates.go` (new), `daemon/updates_test.go` (new), `daemon/e2e_test.go`, `cmd/tara-brokerd/main.go`, `cmd/tara-brokerd/main_test.go`, `cmd/tara-brokerd/tara-brokerd.service` (or wherever E14-T3 keeps the embedded unit; `Restart=always`), `.github/workflows/release.yml`, `README.md`.
+**Files:** `daemon/config.go`, `daemon/daemon.go`, `daemon/updates.go` (new), `daemon/updates_test.go` (new), `daemon/e2e_test.go`, `cmd/tara-brokerd/main.go`, `cmd/tara-brokerd/main_test.go`, `cmd/tara-brokerd/service_test.go`, `cmd/tara-brokerd/tara-brokerd.service` (or wherever E14-T3 keeps the embedded unit; `Restart=always`), `.github/workflows/release.yml`, `README.md`.
 
 **Do**
 

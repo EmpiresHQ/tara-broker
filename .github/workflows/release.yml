@@ -43,6 +43,31 @@ jobs:
             fi
           done
           (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS)
+      - name: sign
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          key=$(mktemp "$RUNNER_TEMP/release-signing-key.XXXXXX")
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key"
+          chmod 600 "$key"
+          openssl pkeyutl -sign -rawin -inkey "$key" -in dist/SHA256SUMS -out dist/SHA256SUMS.sig
+          rm -f "$key"
+          trap - EXIT
+          size=$(wc -c < dist/SHA256SUMS.sig)
+          if [ "$size" -ne 64 ]; then
+            echo "SHA256SUMS.sig is $size bytes, want 64"
+            exit 1
+          fi
+          pub=$(sed -n 's/^const PublicKey = "\([^"]*\)"$/\1/p' update/update.go)
+          if [ -z "$pub" ]; then
+            echo "update.PublicKey was not found in update/update.go"
+            exit 1
+          fi
+          pub_pem="$RUNNER_TEMP/release-public-key.pem"
+          printf -- '-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA%s\n-----END PUBLIC KEY-----\n' "$pub" > "$pub_pem"
+          openssl pkeyutl -verify -pubin -inkey "$pub_pem" -rawin -in dist/SHA256SUMS -sigfile dist/SHA256SUMS.sig
       - name: publish
         env:
           GH_TOKEN: ${{ github.token }}

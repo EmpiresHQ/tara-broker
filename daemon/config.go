@@ -20,6 +20,8 @@ type Config struct {
 	MCPAddr       string
 	DashboardAddr string
 	ExtraHosts    []string
+	AutoUpdate    bool
+	Version       string
 }
 
 // Info reports the URLs the daemon is reachable on.

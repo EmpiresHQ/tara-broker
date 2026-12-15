@@ -19,6 +19,7 @@ import (
 
 	"github.com/EmpiresHQ/tara-broker/dashboard"
 	"github.com/EmpiresHQ/tara-broker/store"
+	"github.com/EmpiresHQ/tara-broker/update"
 )
 
 // binaryPath is the tara-brokerd binary under test, built once by TestMain.
@@ -242,4 +243,287 @@ func TestRunBusyPortHint(t *testing.T) {
 	if strings.Contains(res.stdout, "mcp:") {
 		t.Errorf("stdout = %q: ready was called although a port is in use", res.stdout)
 	}
+}
+
+// fakeUpdateChecker is the release feed of the update command tests.
+type fakeUpdateChecker struct {
+	latestTag   string
+	latestErr   error
+	fetchBinary []byte
+	fetchErr    error
+	latestCalls int
+	fetchTags   []string
+}
+
+func (f *fakeUpdateChecker) Latest(context.Context) (string, error) {
+	f.latestCalls++
+	if f.latestErr != nil {
+		return "", f.latestErr
+	}
+	return f.latestTag, nil
+}
+
+func (f *fakeUpdateChecker) Fetch(_ context.Context, tag string) ([]byte, error) {
+	f.fetchTags = append(f.fetchTags, tag)
+	if f.fetchErr != nil {
+		return nil, f.fetchErr
+	}
+	return append([]byte(nil), f.fetchBinary...), nil
+}
+
+// runUpdateTest runs updateCommand in-process with the injected deps.
+func runUpdateTest(d updateDeps, args ...string) (int, string, string) {
+	var stdout, stderr bytes.Buffer
+	code := updateCommand(args, &stdout, &stderr, d)
+	return code, stdout.String(), stderr.String()
+}
+
+// TestUpdateCommand checks each outcome of "tara-brokerd update" and the exact
+// line it prints.
+func TestUpdateCommand(t *testing.T) {
+	t.Run("development build", func(t *testing.T) {
+		checker := &fakeUpdateChecker{latestTag: "v1.2.4", fetchBinary: []byte("new binary")}
+		code, stdout, stderr := runUpdateTest(updateDeps{
+			Version: "dev",
+			GOOS:    "linux",
+			Checker: checker,
+		})
+		if code != 0 {
+			t.Errorf("exit code = %d, want 0", code)
+		}
+		if want := "a development build does not update\n"; stdout != want {
+			t.Errorf("stdout = %q, want %q", stdout, want)
+		}
+		if stderr != "" {
+			t.Errorf("stderr = %q, want empty", stderr)
+		}
+		if checker.latestCalls != 0 {
+			t.Errorf("a development build asked for the latest release %d times, want 0", checker.latestCalls)
+		}
+	})
+
+	t.Run("already up to date on Linux", func(t *testing.T) {
+		checker := &fakeUpdateChecker{latestTag: "v1.2.3"}
+		code, stdout, stderr := runUpdateTest(updateDeps{
+			Version: "v1.2.3",
+			GOOS:    "linux",
+			Checker: checker,
+			Executable: func() (string, error) {
+				t.Errorf("an up-to-date binary looked up its executable, want no lookup")
+				return "", nil
+			},
+		})
+		if code != 0 {
+			t.Errorf("exit code = %d, want 0", code)
+		}
+		if want := "already up to date (v1.2.3)\n"; stdout != want {
+			t.Errorf("stdout = %q, want %q", stdout, want)
+		}
+		if stderr != "" {
+			t.Errorf("stderr = %q, want empty", stderr)
+		}
+		if len(checker.fetchTags) != 0 {
+			t.Errorf("an up-to-date binary fetched %v, want nothing", checker.fetchTags)
+		}
+	})
+
+	t.Run("updated on Linux", func(t *testing.T) {
+		exe := filepath.Join(t.TempDir(), "tara-brokerd")
+		if err := os.WriteFile(exe, []byte("old binary"), 0o644); err != nil {
+			t.Fatalf("writing the old binary: %v", err)
+		}
+		checker := &fakeUpdateChecker{latestTag: "v1.2.4", fetchBinary: []byte("new binary")}
+		var replacedPath string
+		code, stdout, stderr := runUpdateTest(updateDeps{
+			Version:    "v1.2.3",
+			GOOS:       "linux",
+			Checker:    checker,
+			Executable: func() (string, error) { return exe, nil },
+			Writable:   func(string) bool { return true },
+			Replace: func(path string, binary []byte) error {
+				replacedPath = path
+				return update.Replace(path, binary)
+			},
+		})
+		if code != 0 {
+			t.Errorf("exit code = %d, want 0; stderr=%q", code, stderr)
+		}
+		if want := "updated to v1.2.4; restart the service: systemctl --user restart tara-brokerd\n"; stdout != want {
+			t.Errorf("stdout = %q, want %q", stdout, want)
+		}
+		if stderr != "" {
+			t.Errorf("stderr = %q, want empty", stderr)
+		}
+		if len(checker.fetchTags) != 1 || checker.fetchTags[0] != "v1.2.4" {
+			t.Errorf("fetched tags = %v, want only %q", checker.fetchTags, "v1.2.4")
+		}
+		if replacedPath != exe {
+			t.Errorf("replaced path = %q, want %q", replacedPath, exe)
+		}
+		got, err := os.ReadFile(exe)
+		if err != nil {
+			t.Fatalf("reading the replaced binary: %v", err)
+		}
+		if string(got) != "new binary" {
+			t.Errorf("the binary on disk is not the fetched release")
+		}
+		info, err := os.Stat(exe)
+		if err != nil {
+			t.Fatalf("stat of the replaced binary: %v", err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o755 {
+			t.Errorf("the replaced binary's mode = %o, want %o", perm, 0o755)
+		}
+	})
+
+	t.Run("macOS newer", func(t *testing.T) {
+		checker := &fakeUpdateChecker{latestTag: "v1.2.4", fetchBinary: []byte("new binary")}
+		executableCalled := false
+		writableCalled := false
+		replaceCalled := false
+		code, stdout, stderr := runUpdateTest(updateDeps{
+			Version: "v1.2.3",
+			GOOS:    "darwin",
+			Checker: checker,
+			Executable: func() (string, error) {
+				executableCalled = true
+				return "", nil
+			},
+			Writable: func(string) bool {
+				writableCalled = true
+				return true
+			},
+			Replace: func(string, []byte) error {
+				replaceCalled = true
+				return nil
+			},
+		})
+		if code != 0 {
+			t.Errorf("exit code = %d, want 0", code)
+		}
+		if want := "brew upgrade tara-broker && brew services restart tara-broker\n"; stdout != want {
+			t.Errorf("stdout = %q, want %q", stdout, want)
+		}
+		if stderr != "" {
+			t.Errorf("stderr = %q, want empty", stderr)
+		}
+		if len(checker.fetchTags) != 0 {
+			t.Errorf("macOS fetched %v, want nothing", checker.fetchTags)
+		}
+		if executableCalled || writableCalled || replaceCalled {
+			t.Errorf("macOS touched the binary (executable %v, writable %v, replace %v), want nothing touched",
+				executableCalled, writableCalled, replaceCalled)
+		}
+	})
+
+	t.Run("macOS up to date", func(t *testing.T) {
+		checker := &fakeUpdateChecker{latestTag: "v1.2.3"}
+		code, stdout, stderr := runUpdateTest(updateDeps{
+			Version: "v1.2.3",
+			GOOS:    "darwin",
+			Checker: checker,
+		})
+		if code != 0 {
+			t.Errorf("exit code = %d, want 0", code)
+		}
+		if want := "already up to date (v1.2.3)\n"; stdout != want {
+			t.Errorf("stdout = %q, want %q", stdout, want)
+		}
+		if stderr != "" {
+			t.Errorf("stderr = %q, want empty", stderr)
+		}
+	})
+
+	t.Run("Linux not writable", func(t *testing.T) {
+		exe := filepath.Join(t.TempDir(), "tara-brokerd")
+		if err := os.WriteFile(exe, []byte("old binary"), 0o755); err != nil {
+			t.Fatalf("writing the old binary: %v", err)
+		}
+		checker := &fakeUpdateChecker{latestTag: "v1.2.4", fetchBinary: []byte("new binary")}
+		code, stdout, stderr := runUpdateTest(updateDeps{
+			Version:    "v1.2.3",
+			GOOS:       "linux",
+			Checker:    checker,
+			Executable: func() (string, error) { return exe, nil },
+			Writable:   func(string) bool { return false },
+		})
+		if code != 1 {
+			t.Errorf("exit code = %d, want 1", code)
+		}
+		if stdout != "" {
+			t.Errorf("stdout = %q, want empty", stdout)
+		}
+		if want := "tara-brokerd: the running binary is not writable\n"; stderr != want {
+			t.Errorf("stderr = %q, want %q", stderr, want)
+		}
+		if len(checker.fetchTags) != 0 {
+			t.Errorf("a non-writable binary fetched %v, want nothing", checker.fetchTags)
+		}
+	})
+
+	t.Run("check fails", func(t *testing.T) {
+		checker := &fakeUpdateChecker{latestErr: errors.New("the release check failed")}
+		code, stdout, stderr := runUpdateTest(updateDeps{
+			Version: "v1.2.3",
+			GOOS:    "linux",
+			Checker: checker,
+		})
+		if code != 1 {
+			t.Errorf("exit code = %d, want 1", code)
+		}
+		if stdout != "" {
+			t.Errorf("stdout = %q, want empty", stdout)
+		}
+		if want := "tara-brokerd: the release check failed\n"; stderr != want {
+			t.Errorf("stderr = %q, want %q", stderr, want)
+		}
+	})
+
+	t.Run("fetch fails", func(t *testing.T) {
+		exe := filepath.Join(t.TempDir(), "tara-brokerd")
+		if err := os.WriteFile(exe, []byte("old binary"), 0o755); err != nil {
+			t.Fatalf("writing the old binary: %v", err)
+		}
+		checker := &fakeUpdateChecker{
+			latestTag: "v1.2.4",
+			fetchErr:  errors.New("the release signature does not verify"),
+		}
+		replaceCalled := false
+		code, stdout, stderr := runUpdateTest(updateDeps{
+			Version:    "v1.2.3",
+			GOOS:       "linux",
+			Checker:    checker,
+			Executable: func() (string, error) { return exe, nil },
+			Writable:   func(string) bool { return true },
+			Replace: func(string, []byte) error {
+				replaceCalled = true
+				return nil
+			},
+		})
+		if code != 1 {
+			t.Errorf("exit code = %d, want 1", code)
+		}
+		if stdout != "" {
+			t.Errorf("stdout = %q, want empty", stdout)
+		}
+		if want := "tara-brokerd: the release signature does not verify\n"; stderr != want {
+			t.Errorf("stderr = %q, want %q", stderr, want)
+		}
+		if replaceCalled {
+			t.Errorf("a failed fetch replaced the binary, want nothing replaced")
+		}
+	})
+
+	t.Run("extra argument", func(t *testing.T) {
+		code, stdout, stderr := runUpdateTest(updateDeps{Version: "v1.2.3", GOOS: "linux", Checker: &fakeUpdateChecker{latestTag: "v1.2.3"}}, "now")
+		if code != 2 {
+			t.Errorf("exit code = %d, want 2", code)
+		}
+		if stdout != "" {
+			t.Errorf("stdout = %q, want empty", stdout)
+		}
+		if !strings.HasPrefix(stderr, "usage: tara-brokerd") {
+			t.Errorf("stderr = %q, want it to start with %q", stderr, "usage: tara-brokerd")
+		}
+	})
 }
