@@ -32,6 +32,10 @@ const (
 
 // servicesPage is what services.html renders.
 type servicesPage struct {
+	// NextStep is true when at least one service is connected and the store
+	// holds no token that is not revoked: the owner's next step is then to
+	// connect an agent.
+	NextStep bool
 	Services []serviceView
 }
 
@@ -187,12 +191,36 @@ func (d *Dashboard) pruneFlashesLocked(now time.Time) {
 func (d *Dashboard) servicesPage() servicesPage {
 	statuses := d.broker.Statuses()
 	page := servicesPage{Services: make([]serviceView, 0, len(statuses))}
+	connected := false
 	for _, st := range statuses {
+		if st.State == tara.StateConnected {
+			connected = true
+		}
 		view := newServiceView(st)
 		view.Actors, view.ActorsError = d.serviceActors(st)
 		page.Services = append(page.Services, view)
 	}
+	if connected {
+		page.NextStep = d.noLiveToken()
+	}
 	return page
+}
+
+// noLiveToken reports whether the store holds no token that is not revoked. A
+// failed read is logged and the next step is left out: without the answer the
+// page cannot claim the owner has no token.
+func (d *Dashboard) noLiveToken() bool {
+	tokens, err := d.store.ListTokens()
+	if err != nil {
+		d.logger.Error("dashboard: cannot read the tokens", "error", err)
+		return false
+	}
+	for _, tok := range tokens {
+		if tok.RevokedAt == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // serviceActors reads the identities of one service. The status list and this
