@@ -261,7 +261,11 @@ input:not([type=checkbox]) {
 .token { padding: 14px; background: #04081788; border-radius: 10px; text-align: left; user-select: all; }
 #copy-status { color: var(--green); }
 .warning, .unsettled, .stale { color: #ffca7c; }
+.warning { background: #ffca7c14; padding: 12px; border-radius: 10px; }
 .failure, .last-error, .actors-error { color: var(--danger); background: #ff537415; padding: 12px; border-radius: 10px; }
+.update { margin-bottom: 18px; }
+.update p { margin: 6px 0; }
+.footer { color: var(--muted); font-size: 13px; text-align: center; padding: 28px 0 0; }
 
 @media (max-width: 960px) {
 	.token-layout { grid-template-columns: 100%; }

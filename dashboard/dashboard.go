@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/store"
@@ -41,6 +42,14 @@ const (
 	// layoutAnchor is the line of layout.html the flash markup goes in front
 	// of: the first line of the page body.
 	layoutAnchor = `<header class="bar">`
+
+	// footerMarkup is the running version every page shows at the bottom. It is
+	// injected into the layout like the flash line so that no page template has
+	// to repeat it.
+	footerMarkup = `{{if .Version}}<footer class="footer">tara-brokerd {{.Version}}</footer>
+{{end}}`
+	// footerAnchor is where the footer goes in layout.html.
+	footerAnchor = `</body>`
 )
 
 // Options is what the daemon hands the dashboard: the broker for everything
@@ -54,6 +63,19 @@ type Options struct {
 	Hosts    []string // Host header values the dashboard answers to
 	MCPURL   string   // the address agents connect to, as daemon.Info reports it; "" is allowed
 	Logger   *slog.Logger
+	Update   func() UpdateStatus // nil: no update status to show
+}
+
+// UpdateStatus is the update state the dashboard shows: the running version,
+// the latest release the daemon last saw, and what it did or will do about it.
+type UpdateStatus struct {
+	Current string
+	Latest  string
+	Checked time.Time
+	Mode    string
+	Pending string
+	Error   string
+	GOOS    string
 }
 
 // Dashboard is the owner's web interface. Every value it shows comes from the
@@ -65,6 +87,7 @@ type Dashboard struct {
 	hosts  []string // lower case, for the host check
 	mcpURL string   // the address agents connect to, as the daemon reports it
 	logger *slog.Logger
+	update func() UpdateStatus // nil: no update status to show
 
 	// services holds the providers by Name(), so a grant form can offer the
 	// tools of the service of each identity. A service without a provider
@@ -151,6 +174,7 @@ func New(opt Options) (*Dashboard, error) {
 		hosts:         hosts,
 		mcpURL:        opt.MCPURL,
 		logger:        logger,
+		update:        opt.Update,
 		services:      services,
 		pages:         pages,
 		static:        static,
@@ -295,6 +319,9 @@ type pageData struct {
 	// NoChrome omits the navigation and the logout form from the layout. The
 	// setup page has no session and must offer no way into the dashboard.
 	NoChrome bool
+	// Version is the running version shown in the footer of every page. It is
+	// empty when no update accessor was given.
+	Version string
 }
 
 // render writes one page through its template. The page is executed into a
@@ -309,6 +336,9 @@ func (d *Dashboard) render(w http.ResponseWriter, r *http.Request, status int, p
 	}
 
 	pd := pageData{Data: data, NoChrome: page == "setup"}
+	if d.update != nil {
+		pd.Version = formatVersion(d.update().Current)
+	}
 	if sess, ok := sessionFrom(r.Context()); ok {
 		pd.CSRF = sess.csrf
 		pd.Flash = d.takeFlash(sess.id)
@@ -345,6 +375,10 @@ func parsePages(fsys fs.FS) (map[string]*template.Template, error) {
 	if err != nil {
 		return nil, err
 	}
+	text, err = withFooterMarkup(text)
+	if err != nil {
+		return nil, err
+	}
 	base, err := template.New("layout").Funcs(pageFuncs).Parse(text)
 	if err != nil {
 		return nil, fmt.Errorf("dashboard: parsing %s: %w", layoutFile, err)
@@ -377,6 +411,15 @@ func withFlashMarkup(layout string) (string, error) {
 		return "", fmt.Errorf("dashboard: %s has no %q to put the flash line in front of", layoutFile, layoutAnchor)
 	}
 	return strings.Replace(layout, layoutAnchor, flashMarkup+layoutAnchor, 1), nil
+}
+
+// withFooterMarkup puts the version footer into the layout source in front of
+// the closing body tag.
+func withFooterMarkup(layout string) (string, error) {
+	if !strings.Contains(layout, footerAnchor) {
+		return "", fmt.Errorf("dashboard: %s has no %q to put the footer in front of", layoutFile, footerAnchor)
+	}
+	return strings.Replace(layout, footerAnchor, footerMarkup+footerAnchor, 1), nil
 }
 
 // pageSources reads the text of every page template, keyed by page name.

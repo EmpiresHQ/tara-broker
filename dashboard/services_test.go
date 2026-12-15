@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -834,5 +835,270 @@ func TestServicesHidesNextStepNotConnected(t *testing.T) {
 	}
 	if !strings.Contains(page, "Terviseportaal") {
 		t.Error("the services page does not show the service")
+	}
+}
+
+// newUpdateFixture builds a logged-in dashboard whose update accessor returns
+// the status the test controls.
+func newUpdateFixture(t *testing.T, status *UpdateStatus, services ...taratest.FakeService) *servicesFixture {
+	t.Helper()
+	fake := taratest.NewFakeBroker(services...)
+	s := openStore(t)
+	if err := s.SetAdminHash(testAdminHash, testStart.Unix(), nil); err != nil {
+		t.Fatalf("SetAdminHash returned an error: %v", err)
+	}
+	clock := fakeportal.NewFakeClock(testStart)
+	d, err := New(Options{
+		Broker: fake,
+		Store:  s,
+		Clock:  clock,
+		Hosts:  []string{testHost},
+		Update: func() UpdateStatus { return *status },
+	})
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	d.SetPasswordCheck(func(hash, password string) bool { return password == testPassword })
+	fx := &servicesFixture{d: d, store: s, clock: clock, broker: fake}
+	fx.cookie = fx.login(t)
+	return fx
+}
+
+// TestUpdateBoxAuto: a newer release in auto mode with a pending tag is shown
+// at the top of the services page with the quiet-hour sentence.
+func TestUpdateBoxAuto(t *testing.T) {
+	status := &UpdateStatus{
+		Current: "v1.2.3",
+		Latest:  "v1.2.4",
+		Mode:    "auto",
+		Pending: "v1.2.4",
+		GOOS:    "linux",
+	}
+	fx := newUpdateFixture(t, status, healthService(tara.StateDisabled))
+
+	page := fx.getServicesPage(t)
+	for _, want := range []string{
+		"Version v1.2.4 is available (you run v1.2.3).",
+		"It installs itself tonight at 04:00.",
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the services page with an auto update does not contain %q", want)
+		}
+	}
+	box := strings.Index(page, "Version v1.2.4 is available")
+	list := strings.Index(page, `class="service"`)
+	if box < 0 || list < 0 || box > list {
+		t.Errorf("the update box is not above the service list (box at %d, list at %d)", box, list)
+	}
+	for _, notWant := range []string{
+		"brew upgrade tara-broker",
+		"tara-brokerd update",
+		"The last update check failed",
+	} {
+		if strings.Contains(page, notWant) {
+			t.Errorf("the services page with an auto update contains %q", notWant)
+		}
+	}
+}
+
+// TestUpdateBoxMacOS: in report mode on macOS the box shows the brew command
+// in code with the existing copy button.
+func TestUpdateBoxMacOS(t *testing.T) {
+	status := &UpdateStatus{
+		Current: "v1.2.3",
+		Latest:  "v1.2.4",
+		Mode:    "report",
+		GOOS:    "darwin",
+	}
+	fx := newUpdateFixture(t, status, healthService(tara.StateDisabled))
+
+	page := fx.getServicesPage(t)
+	for _, want := range []string{
+		"Version v1.2.4 is available (you run v1.2.3).",
+		"<code>brew upgrade tara-broker &amp;&amp; brew services restart tara-broker</code>",
+		`id="copy-update"`,
+		"/static/copy.js",
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the services page with a macOS update does not contain %q", want)
+		}
+	}
+	for _, notWant := range []string{
+		"It installs itself tonight at 04:00.",
+		"tara-brokerd update",
+		"The last update check failed",
+	} {
+		if strings.Contains(page, notWant) {
+			t.Errorf("the services page with a macOS update contains %q", notWant)
+		}
+	}
+}
+
+// TestUpdateBoxHiddenWhenCurrent: no update box is shown when the latest
+// release is not newer than the running version, including a dev build.
+func TestUpdateBoxHiddenWhenCurrent(t *testing.T) {
+	cases := []struct {
+		name    string
+		status  UpdateStatus
+		wantBox bool
+	}{
+		{
+			// The control row makes this test fail if the box never shows at
+			// all, so the hidden rows below prove the condition, not absence.
+			name:    "newer release control",
+			status:  UpdateStatus{Current: "v1.2.3", Latest: "v1.2.4", Mode: "auto", Pending: "v1.2.4", GOOS: "linux"},
+			wantBox: true,
+		},
+		{
+			name:   "same version",
+			status: UpdateStatus{Current: "v1.2.3", Latest: "v1.2.3", Mode: "auto", GOOS: "linux"},
+		},
+		{
+			name:   "older latest",
+			status: UpdateStatus{Current: "v1.2.3", Latest: "v1.2.2", Mode: "auto", GOOS: "linux"},
+		},
+		{
+			name:   "dev build",
+			status: UpdateStatus{Current: "dev", Latest: "v1.2.3", Mode: "off-dev", GOOS: "linux"},
+		},
+		{
+			name:   "no latest yet",
+			status: UpdateStatus{Current: "v1.2.3", Mode: "report", GOOS: "linux"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status := tc.status
+			fx := newUpdateFixture(t, &status, healthService(tara.StateDisabled))
+			page := fx.getServicesPage(t)
+			if tc.wantBox {
+				if !strings.Contains(page, "Version v1.2.4 is available (you run v1.2.3).") {
+					t.Fatal("the control row with a newer release has no update box")
+				}
+				return
+			}
+			for _, notWant := range []string{
+				"is available",
+				"It installs itself tonight at 04:00.",
+				"tara-brokerd update",
+				"The last update check failed",
+			} {
+				if strings.Contains(page, notWant) {
+					t.Errorf("the services page for %s contains %q", tc.name, notWant)
+				}
+			}
+		})
+	}
+}
+
+// TestUpdateBoxError: a failed last update check is shown in the warning style;
+// a newer release in report mode on Linux is shown with the update command.
+func TestUpdateBoxError(t *testing.T) {
+	const checkErr = "the release check got an unexpected status code"
+	status := &UpdateStatus{
+		Current: "v1.2.3",
+		Latest:  "v1.2.4",
+		Mode:    "report",
+		GOOS:    "linux",
+		Error:   checkErr,
+	}
+	fx := newUpdateFixture(t, status, healthService(tara.StateDisabled))
+	page := fx.getServicesPage(t)
+	for _, want := range []string{
+		"Version v1.2.4 is available (you run v1.2.3).",
+		"tara-brokerd update",
+		`class="warning"`,
+		"The last update check failed: " + checkErr,
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the services page with a failed update check does not contain %q", want)
+		}
+	}
+
+	// A failure is shown even when no newer release is known yet.
+	status.Latest = ""
+	page = fx.getServicesPage(t)
+	for _, want := range []string{
+		`class="warning"`,
+		"The last update check failed: " + checkErr,
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the services page with only a failed update check does not contain %q", want)
+		}
+	}
+	if strings.Contains(page, "is available") {
+		t.Error("the services page with only a failed update check claims a release is available")
+	}
+}
+
+// TestFooterShowsVersion: every page shows the running version in its footer.
+func TestFooterShowsVersion(t *testing.T) {
+	status := &UpdateStatus{Current: "v1.2.3", Latest: "v1.2.3", Mode: "report", GOOS: "linux"}
+	fx := newUpdateFixture(t, status, healthService(tara.StateDisabled))
+
+	for _, path := range []string{"/", "/tokens", "/audit", "/password"} {
+		rec := fx.send(t, http.MethodGet, path, nil)
+		if rec.Code != http.StatusOK {
+			t.Errorf("GET %s: status %d, want 200", path, rec.Code)
+			continue
+		}
+		page := body(t, rec)
+		if !strings.Contains(page, "tara-brokerd v1.2.3") {
+			t.Errorf("GET %s: the page does not show the running version in its footer", path)
+		}
+		if !strings.Contains(page, "<footer") {
+			t.Errorf("GET %s: the page has no footer", path)
+		}
+	}
+}
+
+// TestServicesBothCopyPrompts: when both the next-step prompt and the macOS
+// update prompt appear, copy.js is loaded once, every control has a unique id,
+// and each button is bound to its own command and feedback.
+func TestServicesBothCopyPrompts(t *testing.T) {
+	status := &UpdateStatus{
+		Current: "v1.2.3",
+		Latest:  "v1.2.4",
+		Mode:    "report",
+		GOOS:    "darwin",
+	}
+	fx := newUpdateFixture(t, status, healthService(tara.StateConnected))
+
+	page := fx.getServicesPage(t)
+	for _, want := range []string{
+		"Next: connect an agent",
+		"Version v1.2.4 is available (you run v1.2.3).",
+		"<code>brew upgrade tara-broker &amp;&amp; brew services restart tara-broker</code>",
+		"<code>tara-brokerd agents install</code>",
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the services page with both prompts does not contain %q", want)
+		}
+	}
+	if got := strings.Count(page, "/static/copy.js"); got != 1 {
+		t.Errorf("the services page loads copy.js %d times, want 1", got)
+	}
+
+	seen := make(map[string]int)
+	for _, m := range regexp.MustCompile(`\bid="([^"]+)"`).FindAllStringSubmatch(page, -1) {
+		seen[m[1]]++
+	}
+	for id, n := range seen {
+		if n != 1 {
+			t.Errorf("the services page repeats id %q %d times, want once", id, n)
+		}
+	}
+	for _, id := range []string{"copy-token", "copy-update", "copy-status", "copy-update-status"} {
+		if seen[id] != 1 {
+			t.Errorf("the services page has id %q %d times, want once", id, seen[id])
+		}
+	}
+	for _, want := range []string{
+		`id="copy-token" data-copy-source="next-step-command" data-copy-status="copy-status"`,
+		`id="copy-update" data-copy-source="update-command" data-copy-status="copy-update-status"`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the services page does not bind the copy button as %q", want)
+		}
 	}
 }
