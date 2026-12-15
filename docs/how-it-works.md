@@ -87,7 +87,7 @@ sequenceDiagram
     C-->>A: result
 ```
 
-The owner's side is just as small: a web page to connect portals and hand out keys, and four commands in the terminal — `run`, `admin set-password`, `agents install`, `version`.
+The owner's side is just as small: a web page to set a password, connect portals and hand out keys, and four commands in the terminal — `run`, `admin set-password`, `agents install`, `version`.
 
 ## How logging in works
 

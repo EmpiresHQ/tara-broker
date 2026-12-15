@@ -25,6 +25,10 @@ tara-brokerd version
 
 ## Set the admin password
 
+On the first start the dashboard asks for a password in the browser, and the
+Password page changes it later. The command below is the way back in when the
+password is lost, and a way to set it without a browser.
+
 ```
 tara-brokerd admin set-password
 ```
