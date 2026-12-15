@@ -8,9 +8,7 @@
 <span role="status" id="copy-status"></span>
 <script src="/static/copy.js" defer></script>
 <p class="warning">Copy it now. It is not stored and cannot be shown again.</p>
-{{if .Data.Grants}}<ul class="grants">
-{{range .Data.Grants}}<li>{{.Service}}: {{.Actor}}{{if .Relation}} ({{.Relation}}){{end}}, {{.Access}}</li>
-{{end}}</ul>
+{{if .Data.Grants}}{{template "access" .Data.Grants}}
 {{end}}<p><a href="/tokens">Back to tokens</a></p>
 </section>
 {{end}}

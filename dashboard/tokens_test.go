@@ -302,7 +302,7 @@ func TestCreateTokenShowsItOnce(t *testing.T) {
 	// The grant of the row, and only the row: the creation form below the
 	// table names the same actors and must not be able to satisfy this.
 	row := tokenRow(t, list, tokenLabel)
-	if !strings.Contains(row, "health: Jaan Tamm (CHILD1)") {
+	if !hasGrant(row, "Jaan Tamm", "child", "health", "any") {
 		t.Error("the token's row does not show its grant as service, actor name and relation")
 	}
 	if !strings.Contains(row, testStart.Local().Format(timeLayout)) {
@@ -622,7 +622,7 @@ func TestGrantDisplayUsesTheGrantPrincipal(t *testing.T) {
 	})
 
 	row := tokenRow(t, fx.getTokens(t), "old")
-	if !strings.Contains(row, "health: Jaan Tamm (CHILD1)") {
+	if !hasGrant(row, "Jaan Tamm", "child", "health", "any") {
 		t.Error("the grant is not shown with the identity of the principal it was made for")
 	}
 	if strings.Contains(row, "PARENT") {
@@ -655,7 +655,7 @@ func TestGrantDisplayFallsBackToTheBrokerOnACacheMiss(t *testing.T) {
 	}
 
 	row := tokenRow(t, fx.getTokens(t), "fresh")
-	if !strings.Contains(row, "health: Jaan Tamm (CHILD1)") {
+	if !hasGrant(row, "Jaan Tamm", "child", "health", "any") {
 		t.Error("the grant of a service with an empty identity cache is not shown with the identity the broker knows")
 	}
 }
@@ -687,7 +687,7 @@ func TestGrantDisplayKeepsTheIdentityOfTheGrantPrincipal(t *testing.T) {
 	if strings.Contains(row, "Jaan Tamm") {
 		t.Error("the grant of another principal is shown with the identities of the principal connected now")
 	}
-	if !strings.Contains(row, "health: "+tokenChild) {
+	if !hasGrant(row, tokenChild, "", "health", "any") {
 		t.Error("the grant of another principal is not shown as the actor id it was made for")
 	}
 }
@@ -858,8 +858,8 @@ func TestTokensPageForm(t *testing.T) {
 		`name="label"`,
 		`name="grant" value="` + grantValue("health", tokenPrincipal, tokenPrincipal) + `"`,
 		`name="grant" value="` + grantValue("health", tokenPrincipal, tokenChild) + `"`,
-		"Mari Tamm (SELF)",
-		"Jaan Tamm (CHILD1)",
+		`<span class="who">Mari Tamm</span><span class="rel">you</span>`,
+		`<span class="who">Jaan Tamm</span><span class="rel">child</span>`,
 		"e-MTA",
 		"Connect this service first",
 	} {
@@ -1038,10 +1038,10 @@ func TestCreateTokenWithWrite(t *testing.T) {
 		t.Fatalf("POST /tokens with a write grant: status %d, want 200", rec.Code)
 	}
 	created := body(t, rec)
-	if !strings.Contains(created, "health: Mari Tamm (SELF), read") {
+	if !hasGrant(created, "Mari Tamm", "you", "health", "read") {
 		t.Error("the created page does not end the read grant with read")
 	}
-	if !strings.Contains(created, "health: Jaan Tamm (CHILD1), read and write") {
+	if !hasGrant(created, "Jaan Tamm", "child", "health", "write") {
 		t.Error("the created page does not end the write grant with read and write")
 	}
 
@@ -1118,14 +1118,14 @@ func TestTokensPageShowsAccess(t *testing.T) {
 
 	page := fx.getTokens(t)
 	readRow := tokenRow(t, page, "reader")
-	if !strings.Contains(readRow, "health: Mari Tamm (SELF), read") {
+	if !hasGrant(readRow, "Mari Tamm", "you", "health", "read") {
 		t.Error("the row of a read-only grant does not end it with read")
 	}
-	if strings.Contains(readRow, "read and write") {
+	if strings.Contains(readRow, `class="svc write"`) {
 		t.Error("the row of a read-only grant shows read and write")
 	}
 	writeRow := tokenRow(t, page, "writer")
-	if !strings.Contains(writeRow, "health: Jaan Tamm (CHILD1), read and write") {
+	if !hasGrant(writeRow, "Jaan Tamm", "child", "health", "write") {
 		t.Error("the row of a write grant does not end it with read and write")
 	}
 
@@ -1351,9 +1351,9 @@ func TestEditTokenKeepsHiddenGrants(t *testing.T) {
 	if !strings.Contains(page, "Kept as they are:") {
 		t.Error("the edit page does not list the grants it cannot show")
 	}
-	for _, want := range []string{"emta: actor-mari, read", "health: actor-jaan, read"} {
-		if !strings.Contains(page, want) {
-			t.Errorf("the kept grants do not show %q", want)
+	for _, want := range []struct{ actor, service string }{{"actor-mari", "emta"}, {"actor-jaan", "health"}} {
+		if !hasGrant(page, want.actor, "", want.service, "read") {
+			t.Errorf("the kept grants do not show %s in %s, read", want.actor, want.service)
 		}
 	}
 
@@ -1538,7 +1538,7 @@ func TestEditTokenKeepsGrantOfDisconnectedService(t *testing.T) {
 	if !strings.Contains(page, "Kept as they are:") {
 		t.Error("the edit page does not list the grant of the disconnected service as kept")
 	}
-	if !strings.Contains(page, "health: Jaan Tamm (CHILD1), read and write") {
+	if !hasGrant(page, "Jaan Tamm", "child", "health", "write") {
 		t.Error("the kept grant of the disconnected service is not shown with its write access")
 	}
 
@@ -1680,4 +1680,31 @@ func TestEditTokenStaleFormUncheckedWrite(t *testing.T) {
 		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild, Write: true},
 	})
 	assertNoEditAudit(t, fx.store, rowsBefore)
+}
+
+// hasGrant reports whether the page lists the person (shown name and relation
+// word, "" for none) with a chip of the service: access "read", "write" or
+// "any".
+func hasGrant(page, name, relation, service, access string) bool {
+	head := `<span class="who">` + name + `</span>`
+	if relation != "" {
+		head += `<span class="rel">` + relation + `</span>`
+	}
+	read := `<span class="svc">` + service + `</span>`
+	write := `<span class="svc write">` + service + ` · write</span>`
+	for _, item := range strings.Split(page, `<li class="person">`)[1:] {
+		item, _, _ = strings.Cut(item, "</li>")
+		if !strings.HasPrefix(item, head+`<span class="svcs">`) {
+			continue
+		}
+		switch access {
+		case "read":
+			return strings.Contains(item, read)
+		case "write":
+			return strings.Contains(item, write)
+		default:
+			return strings.Contains(item, read) || strings.Contains(item, write)
+		}
+	}
+	return false
 }

@@ -7,15 +7,12 @@
 {{range .Data.Errors}}<li class="failure" role="alert">{{.}}</li>
 {{end}}</ul>
 {{end}}{{if .Data.Tokens}}<table class="tokens">
-<thead><tr><th>Label</th><th>Created</th><th>Status</th><th>Grants</th></tr></thead>
+<thead><tr><th>Token</th><th>Access</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
 <tbody>
 {{range .Data.Tokens}}<tr>
-<td>{{.Label}}</td>
-<td>{{.CreatedAt}}</td>
-<td>{{if .RevokedAt}}Revoked at {{.RevokedAt}}{{else}}<form method="post" action="/tokens/{{.ID}}/revoke"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Revoke</button></form> <a href="/tokens/{{.ID}}/edit">Edit</a>{{end}}</td>
-<td>{{if .Grants}}<ul class="grants">
-{{range .Grants}}<li>{{.Service}}: {{.Actor}}{{if .Relation}} ({{.Relation}}){{end}}, {{.Access}}</li>
-{{end}}</ul>{{end}}</td>
+<td><span class="token-label">{{.Label}}</span><span class="meta">Created {{.CreatedAt}}</span>{{if .RevokedAt}}<span class="meta revoked">Revoked at {{.RevokedAt}}</span>{{end}}</td>
+<td>{{if .Grants}}{{template "access" .Grants}}{{else}}<span class="meta">No access</span>{{end}}</td>
+<td class="row-actions">{{if not .RevokedAt}}<a class="small-button" href="/tokens/{{.ID}}/edit">Edit</a><form method="post" action="/tokens/{{.ID}}/revoke"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Revoke</button></form>{{end}}</td>
 </tr>
 {{end}}</tbody>
 </table>
@@ -27,15 +24,7 @@
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <p><label for="token-label">Label</label>
 <input id="token-label" type="text" name="label" maxlength="64" autocomplete="off" value="{{.Data.Label}}"></p>
-{{range .Data.Services}}<fieldset class="grant-service">
-<legend>{{.Title}} <code>{{.Name}}</code></legend>
-{{if .NoPrincipal}}<p>Connect this service first</p>
-{{else if .PrincipalChanged}}<p class="stale">The service was connected as someone else meanwhile. Reload the page.</p>
-{{else if .ActorsError}}<p class="actors-error">Identities unavailable: {{.ActorsError}}</p>
-{{else}}{{range .Actors}}<label class="grant"><input type="checkbox" name="grant" value="{{.Value}}"> {{.Label}}</label>
-<label class="write"><input type="checkbox" name="write" value="{{.Value}}"> May write</label>
-{{end}}{{end}}</fieldset>
-{{end}}<button type="submit">Create token</button>
+{{template "grant-form" .Data.Services}}<button type="submit">Create token</button>
 </form>
 </section>
 </div>

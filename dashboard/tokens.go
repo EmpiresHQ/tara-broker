@@ -128,8 +128,10 @@ type grantServiceView struct {
 
 // grantActorView is one checkbox of the creation form or the edit form.
 type grantActorView struct {
-	Value string // service|principal|actor
-	Label string // "Mari Tamm (SELF)"
+	Value    string // service|principal|actor
+	Label    string // "Mari Tamm (SELF)"
+	Name     string // as the portal gives it
+	Relation string // the portal's code, "" for none
 	// Checked and Write are the state of the boxes on the edit form: whether
 	// the token already holds the grant and whether it may write. The creation
 	// form leaves both false.
@@ -439,8 +441,10 @@ func (d *Dashboard) grantServices() []grantServiceView {
 		}
 		for _, a := range actors {
 			v.Actors = append(v.Actors, grantActorView{
-				Value: strings.Join([]string{st.Service, st.Principal.ID, a.ID}, grantSeparator),
-				Label: actorLabel(a),
+				Value:    strings.Join([]string{st.Service, st.Principal.ID, a.ID}, grantSeparator),
+				Label:    actorLabel(a),
+				Name:     a.Name,
+				Relation: a.Relation,
 			})
 		}
 		views = append(views, v)

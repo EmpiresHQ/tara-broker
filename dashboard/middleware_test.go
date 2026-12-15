@@ -343,7 +343,7 @@ func TestLayoutRenders(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reading %s: %v", layoutFile, err)
 	}
-	tmpl, err := template.New("layout").Parse(string(layout))
+	tmpl, err := template.New("layout").Funcs(pageFuncs).Parse(string(layout))
 	if err != nil {
 		t.Fatalf("parsing %s: %v", layoutFile, err)
 	}
