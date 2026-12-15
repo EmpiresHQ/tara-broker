@@ -19,7 +19,7 @@ MODULE='github.com/EmpiresHQ/tara-broker'
 IMPORT_RE='github\.com/EmpiresHQ/tara-broker[^"`[:space:]]*'
 
 # What contracts section 1 lets *test* files import on top of their own row.
-TEST_EXCEPTIONS='tara/taratest testutil/fakeportal store service services/health'
+TEST_EXCEPTIONS='tara/taratest testutil/fakeportal store service services/health services/fines'
 
 status=0
 
@@ -87,9 +87,10 @@ row tara                   store
 row tara/taratest          tara service
 row service                tara
 row services/health        tara service
+row services/fines         tara service
 row router                 tara service store
 row dashboard              tara store
-row daemon                 tara service store services/health router dashboard
+row daemon                 tara service store services/health services/fines router dashboard
 row cmd/tara-brokerd       daemon store dashboard tara agents
 row testutil/fakeportal    # may import no package of this module
 row skills                 # may import no package of this module

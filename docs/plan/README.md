@@ -122,7 +122,7 @@ Every task has the same parts:
 The owner adds work here; it is done in this order, one task at a time.
 
 1. [E10-permissions.md](E10-permissions.md) — read and write access of a token, editing a token.
-2. Measure `hoiatustrahv.politsei.ee` (warning fines from traffic cameras; it logs in through TARA), then a plugin for it. Opening a fine counts as reading (owner, 2026-12-15); paying is not declared.
+2. [E11-fines.md](E11-fines.md) — the plugin for `hoiatustrahv.politsei.ee` (warning fines from traffic cameras), measured 2026-12-15. An agent that opens a fine confirms it as received (owner, 2026-12-15); paying is not declared.
 3. Measure `eesti.ee`: Andmejälgija (who asked for the owner's data in the state registers), the official mailbox, validity of documents. Then a plugin.
 4. [E8-emta.md](E8-emta.md), the tax office, comes after these: a private person opens it once a year, so it is a plugin for people who run a company.
 

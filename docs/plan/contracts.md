@@ -15,6 +15,7 @@ Module path: `github.com/EmpiresHQ/tara-broker`. The `go` line in `go.mod` is `1
 | `tara/taratest/` | `taratest` | `tara`, `service` |
 | `service/` | `service` | `tara` |
 | `services/health/` | `health` | `tara`, `service` |
+| `services/fines/` | `fines` | `tara`, `service` |
 | `router/` | `router` | `tara`, `service`, `store` |
 | `dashboard/` | `dashboard` | `tara`, `store` |
 | `daemon/` | `daemon` | all of the above except `taratest` |
@@ -23,7 +24,7 @@ Module path: `github.com/EmpiresHQ/tara-broker`. The `go` line in `go.mod` is `1
 | `skills/` | `skills` | none |
 | `agents/` | `agents` | `skills` |
 
-Test files (`*_test.go`) may additionally import `tara/taratest`, `testutil/fakeportal`, `store`, `service`, `services/health` and the MCP SDK. No file ever imports `mvp/`.
+Test files (`*_test.go`) may additionally import `tara/taratest`, `testutil/fakeportal`, `store`, `service`, `services/health`, `services/fines` and the MCP SDK. No file ever imports `mvp/`.
 
 `scripts/check-imports.sh` enforces this table.
 
@@ -180,7 +181,7 @@ func ValidateService(def Service, allowInsecureHTTP bool) error
 func CheckRequest(endpoints []Endpoint, agentMode bool, req Request) (ep Endpoint, path string, err error)
 ```
 
-**Declaration rules** (`ValidateService`): the origin parses and has no path, query or fragment; its scheme is `https` (or `http` when `allowInsecureHTTP`, tests only); endpoint names are unique and non-empty; methods are `GET`, `PUT` or `POST`; every path starts with `/`; every `{name}` is a whole segment and names are unique within a path; an endpoint is never both `AgentReadable` and `StateChanging`; a `PUT` endpoint is never `AgentReadable`.
+**Declaration rules** (`ValidateService`): the origin parses and has no path, query or fragment; its scheme is `https` (or `http` when `allowInsecureHTTP`, tests only); endpoint names are unique and non-empty; methods are `GET`, `PUT` or `POST`; every path starts with `/`; every `{name}` is a whole segment and names are unique within a path; an endpoint is never both `AgentReadable` and `StateChanging`.
 
 **Request rules** (`CheckRequest`), checked in this order; each violation is `Errf(CodeBadRequest, <message>)` and nothing is sent:
 
