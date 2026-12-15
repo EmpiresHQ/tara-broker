@@ -527,6 +527,7 @@ func TestBudgetTooSmall(t *testing.T) {
 	// than the reserve plus the smallest budget, without moving the clock: a
 	// moved clock would let refresh and recovery act first.
 	f.p.FailAlways("GET", "/sso/refresh", http.StatusBadGateway, "")
+	f.p.FailAlways("GET", "/sso/token-info", http.StatusBadGateway, "")
 	f.s.mu.Lock()
 	f.s.sess.setExpiry(f.now.Add(RefreshReserve+MinOpBudget-time.Second), f.now)
 	f.s.mu.Unlock()
@@ -921,6 +922,7 @@ func TestPersistDelayUsesFreshBudget(t *testing.T) {
 	// The refresh failure keeps this test's expectation when E3-T14 adds a
 	// refresh attempt before the budget check.
 	f.p.FailAlways("GET", "/sso/refresh", http.StatusBadGateway, "")
+	f.p.FailAlways("GET", "/sso/token-info", http.StatusBadGateway, "")
 	g.closeGate(t)
 
 	trace := &hookTrace{}

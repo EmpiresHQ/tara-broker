@@ -2,7 +2,6 @@ package tara
 
 import (
 	"context"
-	"errors"
 	"time"
 )
 
@@ -29,6 +28,7 @@ func (c *Core) refresh(s *svc, sess *session, gen uint64) {
 	if s == nil || s.def == nil || sess == nil {
 		return
 	}
+	name := s.def.Name()
 	// One request of the plugin, which is one or two requests of the portal: it
 	// gets its own deadline, so that a portal that does not answer cannot hold
 	// the worker.
@@ -41,7 +41,9 @@ func (c *Core) refresh(s *svc, sess *session, gen uint64) {
 
 	switch {
 	case err == nil && exp.After(now.Add(RefreshReserve)):
-		_, _ = s.publish(gen, func() error {
+		recovered := false
+		ran, _ := s.publish(gen, func() error {
+			recovered = s.refreshBackoff > 0
 			sess.setExpiry(exp, now)
 			sess.refreshedAt = now
 			s.lastErr = ""
@@ -50,21 +52,54 @@ func (c *Core) refresh(s *svc, sess *session, gen uint64) {
 			s.expiryDirty = true
 			return nil
 		})
-	case errors.Is(err, ErrExpired) || errors.Is(err, ErrMaybeExpired):
-		// The portal refused to extend the session. Only its own session check
-		// says whether that is the end: a dead session is ended, a live one is
-		// tried again later, because the extension is still unconfirmed. The
-		// check may take time of its own, so the delay starts after it.
-		if expired, _ := c.confirmExpiry(ctx, s, sess, gen); !expired {
-			c.scheduleRefreshRetry(s, gen, c.clock.Now())
+		if ran && recovered {
+			c.opts.Logger.Info("refresh succeeded", "service", name)
 		}
 	default:
-		// Every other answer, including a success that did not really extend the
-		// session and a plugin that panicked, is a failure: the session is kept
-		// and the attempt is retried.
-		c.scheduleRefreshRetry(s, gen, now)
+		// Every other answer is a failure. The portal's own session check is the
+		// authority on whether the session is really dead; a check that cannot
+		// tell leaves the session to the retry and to the clock expiry. The check
+		// may take time of its own, so the retry delay starts after it.
+		failErr := refreshLogError(err)
+		// The refresh has its own timeout and it may be the very thing that
+		// expired: the session check gets a fresh one from the work context.
+		expired, _ := c.confirmExpiry(c.workCtx, s, sess, gen)
+		if expired {
+			c.logRefreshFailure(name, failErr, 0)
+		} else if delay, ran := c.scheduleRefreshRetry(s, gen, c.clock.Now()); ran {
+			c.logRefreshFailure(name, failErr, delay)
+		}
 	}
 	c.persist(s, sess, gen)
+}
+
+// refreshLogError turns a failed refresh into the error the log line carries:
+// its code and our own fixed text, never a wrapper with foreign text.
+func refreshLogError(err error) error {
+	if err == nil {
+		return Errf(CodeUpstream, "the refresh did not extend the session")
+	}
+	return shapeError(err)
+}
+
+// logRefreshFailure logs one failed refresh attempt with its code, the delay
+// until the next attempt and the error's own safe text.
+func (c *Core) logRefreshFailure(service string, err error, retryIn time.Duration) {
+	if c == nil || c.opts.Logger == nil {
+		return
+	}
+	if err == nil {
+		err = Errf(CodeUpstream, "the refresh did not extend the session")
+	}
+	code := CodeOf(err)
+	if code == "" {
+		code = CodeUpstream
+	}
+	c.opts.Logger.Warn("refresh failed",
+		"service", service,
+		"code", string(code),
+		"retry_in", retryIn,
+		"error", err.Error())
 }
 
 // refreshCheck calls the plugin's own refresh with a panic of the plugin
@@ -80,14 +115,23 @@ func refreshCheck(ctx context.Context, def Service, cl Client) (exp time.Time, e
 	return def.Refresh(ctx, cl)
 }
 
-// scheduleRefreshRetry puts a failed refresh off until its next attempt. It runs
-// through publish, so work started for a session that has since been replaced
-// schedules nothing.
-func (c *Core) scheduleRefreshRetry(s *svc, gen uint64, now time.Time) {
-	_, _ = s.publish(gen, func() error {
+// scheduleRefreshRetry puts a failed refresh off until its next attempt and
+// returns the delay it used and whether the session was still the live one. It
+// runs through publish, so work started for a session that has since been
+// replaced schedules nothing.
+func (c *Core) scheduleRefreshRetry(s *svc, gen uint64, now time.Time) (time.Duration, bool) {
+	var delay time.Duration
+	ran, _ := s.publish(gen, func() error {
 		s.refreshBackoff = backoff(s.refreshBackoff)
-		s.refreshRetryAt = now.Add(s.refreshBackoff)
+		delay = s.refreshBackoff
+		s.refreshRetryAt = now.Add(delay)
+		if s.sess != nil {
+			// A retry after a failure is due at refreshRetryAt, not at the
+			// next refresh moment an alive session check may have set.
+			s.sess.nextRefreshAt = time.Time{}
+		}
 		s.lastErr = CodeUpstream
 		return nil
 	})
+	return delay, ran
 }

@@ -2,6 +2,11 @@ package tara
 
 import "time"
 
+// actExpire ends a connected session whose lifetime has run out. It has no
+// action number of its own in svc.go; its priority is the order of checks in
+// next, before actRefresh.
+const actExpire action = actJob + 1
+
 // setExpiry records a verified expiry and decides when to refresh next: at
 // exp - RefreshMargin, but never earlier than now + RetryMin, so that a portal
 // with a very short lifetime cannot make the worker refresh in a loop.
@@ -28,6 +33,9 @@ func (c *Core) next(s *svc, now time.Time) (a action, j *job, wait time.Duration
 	}
 	if s.sess != nil && s.dirtyLocked() && !now.Before(s.persistRetryAt) {
 		return actPersist, nil, 0
+	}
+	if s.state == StateConnected && s.sess != nil && !now.Before(s.sess.expiresAt) {
+		return actExpire, nil, 0
 	}
 	if s.state == StateConnected && s.sess != nil &&
 		!now.Before(s.sess.nextRefreshAt) && !now.Before(s.refreshRetryAt) {
@@ -70,6 +78,9 @@ func (c *Core) waitUntil(s *svc, now time.Time) time.Duration {
 		}
 	}
 	if s.state == StateConnected && s.sess != nil {
+		// The clock must wake the worker at the expiry even when the next
+		// refresh is far away behind a long retry backoff.
+		consider(s.sess.expiresAt)
 		// A refresh needs both the session's own moment and the retry gate, so
 		// the later of the two is when it can happen.
 		gate := s.sess.nextRefreshAt
@@ -148,6 +159,10 @@ func (c *Core) worker(s *svc) {
 			c.recover(s, snap.sess, snap.gen)
 		case actPersist:
 			c.persist(s, snap.sess, snap.gen)
+		case actExpire:
+			if c.expire(s, snap.gen, "expired") {
+				c.opts.Logger.Warn("session expired by the clock", "service", s.def.Name())
+			}
 		case actRefresh:
 			c.refresh(s, snap.sess, snap.gen)
 		case actDiscover:
