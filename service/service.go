@@ -21,6 +21,7 @@ type Tool struct {
 	InputSchema  json.RawMessage // JSON Schema, type "object", "additionalProperties": false
 	OutputSchema json.RawMessage // JSON Schema of the result; may be nil
 	Handler      Handler
+	Write        bool // the tool changes something on the portal; needs a grant with write access
 }
 
 // Handler runs one tool call. op.Subject is the identity the session was

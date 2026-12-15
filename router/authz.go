@@ -22,6 +22,19 @@ func (a agent) mayUse(service, principalID string) bool {
 // mayActAs reports whether the agent may act as actorID. actorID "" means the
 // principal, so it needs a grant whose actor is the principal itself.
 func (a agent) mayActAs(service, principalID, actorID string) bool {
+	return a.hasGrant(service, principalID, actorID, false)
+}
+
+// mayWriteAs reports whether the agent may act as actorID with write access.
+// actorID "" means the principal, so it needs a grant whose actor is the
+// principal itself.
+func (a agent) mayWriteAs(service, principalID, actorID string) bool {
+	return a.hasGrant(service, principalID, actorID, true)
+}
+
+// hasGrant reports whether the agent has a matching grant, optionally one that
+// carries write access.
+func (a agent) hasGrant(service, principalID, actorID string, needWrite bool) bool {
 	if principalID == "" {
 		return false
 	}
@@ -29,7 +42,7 @@ func (a agent) mayActAs(service, principalID, actorID string) bool {
 		actorID = principalID
 	}
 	for _, g := range a.grants {
-		if g.Service == service && g.PrincipalID == principalID && g.ActorID == actorID {
+		if g.Service == service && g.PrincipalID == principalID && g.ActorID == actorID && (!needWrite || g.Write) {
 			return true
 		}
 	}

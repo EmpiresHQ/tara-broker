@@ -26,6 +26,13 @@ func grant(service, principalID, actorID string) store.Grant {
 	return store.Grant{Service: service, PrincipalID: principalID, ActorID: actorID}
 }
 
+// writeGrant is one stored grant with write access, for the tables below.
+func writeGrant(service, principalID, actorID string) store.Grant {
+	g := grant(service, principalID, actorID)
+	g.Write = true
+	return g
+}
+
 // agentWithGrants is an agent carrying exactly the grants given. Nothing but
 // the grants matters to the authorisation rules.
 func agentWithGrants(grants ...store.Grant) agent {
@@ -284,6 +291,126 @@ func TestMayActAs(t *testing.T) {
 			got := agentWithGrants(c.grants...).mayActAs(c.service, c.principalID, c.actorID)
 			if got != c.want {
 				t.Errorf("mayActAs(%q, %q, %q) = %v, want %v",
+					c.service, c.principalID, c.actorID, got, c.want)
+			}
+		})
+	}
+}
+
+// TestMayWriteAs: mayWriteAs is true only for an actor the agent has a grant
+// with write access for, under the service's current principal. The empty
+// actor id means the principal itself.
+func TestMayWriteAs(t *testing.T) {
+	cases := []struct {
+		name        string
+		grants      []store.Grant
+		service     string
+		principalID string
+		actorID     string
+		want        bool
+	}{
+		{
+			name:        "no grants, the principal",
+			grants:      nil,
+			service:     authzService,
+			principalID: authzPrincipal,
+			actorID:     "",
+			want:        false,
+		},
+		{
+			name:        "read grant for the principal, empty actor id means the principal",
+			grants:      grantedPrincipal(),
+			service:     authzService,
+			principalID: authzPrincipal,
+			actorID:     "",
+			want:        false,
+		},
+		{
+			name:        "write grant for the principal, empty actor id means the principal",
+			grants:      []store.Grant{writeGrant(authzService, authzPrincipal, authzPrincipal)},
+			service:     authzService,
+			principalID: authzPrincipal,
+			actorID:     "",
+			want:        true,
+		},
+		{
+			name:        "write grant for the principal, the principal named explicitly",
+			grants:      []store.Grant{writeGrant(authzService, authzPrincipal, authzPrincipal)},
+			service:     authzService,
+			principalID: authzPrincipal,
+			actorID:     authzPrincipal,
+			want:        true,
+		},
+		{
+			name:        "write grant for the principal, a child asked for",
+			grants:      []store.Grant{writeGrant(authzService, authzPrincipal, authzPrincipal)},
+			service:     authzService,
+			principalID: authzPrincipal,
+			actorID:     authzChildA,
+			want:        false,
+		},
+		{
+			name:        "write grant for one child, that child",
+			grants:      []store.Grant{writeGrant(authzService, authzPrincipal, authzChildA)},
+			service:     authzService,
+			principalID: authzPrincipal,
+			actorID:     authzChildA,
+			want:        true,
+		},
+		{
+			name:        "write grant for one child, the other child",
+			grants:      []store.Grant{writeGrant(authzService, authzPrincipal, authzChildA)},
+			service:     authzService,
+			principalID: authzPrincipal,
+			actorID:     authzChildB,
+			want:        false,
+		},
+		{
+			name:        "write grant for one child, the principal",
+			grants:      []store.Grant{writeGrant(authzService, authzPrincipal, authzChildA)},
+			service:     authzService,
+			principalID: authzPrincipal,
+			actorID:     "",
+			want:        false,
+		},
+		{
+			name:        "write grant for another service",
+			grants:      []store.Grant{writeGrant(authzOtherService, authzPrincipal, authzPrincipal)},
+			service:     authzService,
+			principalID: authzPrincipal,
+			actorID:     authzPrincipal,
+			want:        false,
+		},
+		{
+			name:        "write grant under an old principal",
+			grants:      []store.Grant{writeGrant(authzService, authzOldPrincipal, authzChildA)},
+			service:     authzService,
+			principalID: authzPrincipal,
+			actorID:     authzChildA,
+			want:        false,
+		},
+		{
+			name:        "empty principal matches nothing",
+			grants:      []store.Grant{writeGrant(authzService, authzPrincipal, authzPrincipal)},
+			service:     authzService,
+			principalID: "",
+			actorID:     "",
+			want:        false,
+		},
+		{
+			name:        "a write grant with an empty principal matches an empty principal",
+			grants:      []store.Grant{writeGrant(authzService, "", "")},
+			service:     authzService,
+			principalID: "",
+			actorID:     "",
+			want:        false,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := agentWithGrants(c.grants...).mayWriteAs(c.service, c.principalID, c.actorID)
+			if got != c.want {
+				t.Errorf("mayWriteAs(%q, %q, %q) = %v, want %v",
 					c.service, c.principalID, c.actorID, got, c.want)
 			}
 		})

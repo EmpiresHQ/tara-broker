@@ -70,6 +70,10 @@ func (r *Router) handleCall(ctx context.Context, req *mcp.CallToolRequest) (*mcp
 		return r.failAudited(a, "denied", in.Service, in.Tool, in.As,
 			tara.Errf(tara.CodeDenied, "not allowed to act as this identity"))
 	}
+	if tool.Write && !a.mayWriteAs(in.Service, principalID, in.As) {
+		return r.failAudited(a, "denied", in.Service, in.Tool, in.As,
+			tara.Errf(tara.CodeDenied, "this token may only read here"))
+	}
 
 	// auditID is written by Authorize and read by Finish. Both run on the
 	// broker's worker, one after the other, and this is the only pair of places
@@ -98,15 +102,23 @@ func (r *Router) handleCall(ctx context.Context, req *mcp.CallToolRequest) (*mcp
 				r.logError("router: cannot check the token", err)
 				return tara.Errf(tara.CodeStorage, "could not check the token")
 			}
-			// A token revoked, or a grant taken away, while the operation waited
-			// ends it here: the agent was judged against a session and a token
-			// that were true a moment ago.
-			if !ok || !fresh.mayActAs(in.Service, principal.ID, in.As) {
+			// A denial at execution time is audited before it is answered; a
+			// row that cannot be written is a storage failure.
+			deny := func(msg string) error {
 				if aerr := r.auditEvent(a, "denied", in.Service, in.Tool, in.As, "denied"); aerr != nil {
 					r.logError("router: cannot write the audit row of a refused call", aerr)
 					return tara.Errf(tara.CodeStorage, "audit unavailable")
 				}
-				return tara.Errf(tara.CodeDenied, "not allowed to act as this identity")
+				return tara.Errf(tara.CodeDenied, "%s", msg)
+			}
+			// A token revoked, or a grant taken away, while the operation waited
+			// ends it here: the agent was judged against a session and a token
+			// that were true a moment ago.
+			if !ok || !fresh.mayActAs(in.Service, principal.ID, in.As) {
+				return deny("not allowed to act as this identity")
+			}
+			if tool.Write && !fresh.mayWriteAs(in.Service, principal.ID, in.As) {
+				return deny("this token may only read here")
 			}
 			// The row is opened before the tool runs, so that an operation the
 			// daemon never finishes is visible as one that was started.

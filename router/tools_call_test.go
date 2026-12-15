@@ -888,3 +888,199 @@ func TestConcurrentCallsNoRace(t *testing.T) {
 		t.Fatalf("the audit table has %d rows, want %d: one per call", len(rows), calls)
 	}
 }
+
+// TestWriteToolDeniedWithoutWriteGrant: a write tool is refused for a read-only
+// grant with the exact message, before the broker runs anything, and the
+// refusal is audited as a denial.
+func TestWriteToolDeniedWithoutWriteGrant(t *testing.T) {
+	p := &writeProvider{}
+	f := newCallFixtureWith(t, newMetaBroker(), []service.Provider{p}, metaGrants(metaPrincipal))
+
+	res := f.call(toolCall, callPayload(testProviderName, "write", nil, ""))
+	if !res.IsError {
+		t.Fatalf("a write tool ran with a read-only grant: %s", resultText(t, res))
+	}
+	if got, want := resultText(t, res), "denied: this token may only read here"; got != want {
+		t.Errorf("the answer = %q, want %q", got, want)
+	}
+	if n := p.writes.Load(); n != 0 {
+		t.Errorf("the write handler ran %d times, want 0", n)
+	}
+	if n := p.reads.Load(); n != 0 {
+		t.Errorf("the read handler ran %d times, want 0", n)
+	}
+	if n := runCalls(f.broker); n != 0 {
+		t.Errorf("the broker ran %d operations, want none: the token may only read", n)
+	}
+
+	row := requireOneAuditRow(t, f.auditRows())
+	if row.Kind != "denied" || row.Outcome != "denied" {
+		t.Errorf("audit row = kind %q outcome %q, want kind %q outcome %q",
+			row.Kind, row.Outcome, "denied", "denied")
+	}
+	if row.Service != testProviderName || row.Tool != "write" {
+		t.Errorf("service and tool = {%q, %q}, want {%q, %q}",
+			row.Service, row.Tool, testProviderName, "write")
+	}
+}
+
+// TestWriteToolAllowedWithWriteGrant: the same tool runs when the grant has
+// write access, and the call is audited as a normal call.
+func TestWriteToolAllowedWithWriteGrant(t *testing.T) {
+	p := &writeProvider{}
+	f := newCallFixtureWith(t, newMetaBroker(), []service.Provider{p}, metaWriteGrants(metaPrincipal))
+
+	res := f.call(toolCall, callPayload(testProviderName, "write", nil, ""))
+	if res.IsError {
+		t.Fatalf("a write tool was refused with a write grant: %s", resultText(t, res))
+	}
+	var out struct {
+		Subject struct {
+			ID string `json:"id"`
+		} `json:"subject"`
+		Data struct {
+			Kind string `json:"kind"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(resultText(t, res)), &out); err != nil {
+		t.Fatalf("the answer is not the call shape: %v", err)
+	}
+	if out.Subject.ID != metaPrincipal {
+		t.Errorf("subject id = %q, want the principal %q", out.Subject.ID, metaPrincipal)
+	}
+	if out.Data.Kind != "write" {
+		t.Errorf("data.kind = %q, want %q", out.Data.Kind, "write")
+	}
+	if n := p.writes.Load(); n != 1 {
+		t.Errorf("the write handler ran %d times, want 1", n)
+	}
+
+	row := requireOneAuditRow(t, f.auditRows())
+	if row.Kind != "call" || row.Outcome != "ok" {
+		t.Errorf("audit row = kind %q outcome %q, want kind %q outcome %q",
+			row.Kind, row.Outcome, "call", "ok")
+	}
+}
+
+// TestWriteGrantIsPerActor: write access belongs to one grant. A token may
+// write as the principal and only read as the child.
+func TestWriteGrantIsPerActor(t *testing.T) {
+	p := &writeProvider{}
+	grants := []store.Grant{
+		{Service: testProviderName, PrincipalID: metaPrincipal, ActorID: metaPrincipal, Write: true},
+		{Service: testProviderName, PrincipalID: metaPrincipal, ActorID: metaChildA, Write: false},
+	}
+	f := newCallFixtureWith(t, newMetaBroker(), []service.Provider{p}, grants)
+
+	child := f.call(toolCall, callPayload(testProviderName, "write", nil, metaChildA))
+	if !child.IsError {
+		t.Fatalf("the write tool ran as the child with a read-only grant: %s", resultText(t, child))
+	}
+	if got, want := resultText(t, child), "denied: this token may only read here"; got != want {
+		t.Errorf("the answer for the child = %q, want %q", got, want)
+	}
+	if n := p.writes.Load(); n != 0 {
+		t.Errorf("the write handler ran %d times for the child, want 0", n)
+	}
+	first := requireOneAuditRow(t, f.auditRows())
+	if first.Kind != "denied" || first.Outcome != "denied" || first.RequestedActor != metaChildA {
+		t.Errorf("audit row = kind %q outcome %q requested_actor %q, want denied/denied/%q",
+			first.Kind, first.Outcome, first.RequestedActor, metaChildA)
+	}
+
+	principal := f.call(toolCall, callPayload(testProviderName, "write", nil, ""))
+	if principal.IsError {
+		t.Fatalf("the write tool was refused for the principal with a write grant: %s", resultText(t, principal))
+	}
+	if n := p.writes.Load(); n != 1 {
+		t.Errorf("the write handler ran %d times after the principal's call, want 1", n)
+	}
+	rows := f.auditRows()
+	if len(rows) != 2 {
+		t.Fatalf("the audit table has %d rows, want 2", len(rows))
+	}
+}
+
+// TestWriteCheckedAgainAtExecution: the write grant is checked again when the
+// operation is about to start, so a token that lost write access while its
+// call was queued is refused and the tool never runs.
+func TestWriteCheckedAgainAtExecution(t *testing.T) {
+	p := &writeProvider{}
+	f := newCallFixtureWith(t, newMetaBroker(), []service.Provider{p}, metaWriteGrants(metaPrincipal))
+
+	release := f.broker.BlockRun()
+	done := f.callInBackground(context.Background(),
+		callPayload(testProviderName, "write", nil, ""))
+	waitFor(t, "the queued operation", func() bool { return runCalls(f.broker) == 1 })
+
+	if err := clearGrantWrite(f.s, testProviderName, metaPrincipal, metaPrincipal); err != nil {
+		t.Fatalf("clearing the write flag: %v", err)
+	}
+	release()
+
+	got := <-done
+	if got.err != nil {
+		t.Fatalf("the call failed in the protocol: %v", got.err)
+	}
+	if got.res == nil || !got.res.IsError {
+		t.Fatalf("the call succeeded after the grant lost write access")
+	}
+	if text, want := resultText(t, got.res), "denied: this token may only read here"; text != want {
+		t.Errorf("the answer = %q, want %q", text, want)
+	}
+	if n := p.writes.Load(); n != 0 {
+		t.Errorf("the write handler ran %d times, want 0: the grant lost write access", n)
+	}
+
+	row := requireOneAuditRow(t, f.auditRows())
+	if row.Kind != "denied" || row.Outcome != "denied" {
+		t.Errorf("audit row = kind %q outcome %q, want kind %q outcome %q",
+			row.Kind, row.Outcome, "denied", "denied")
+	}
+	if row.Tool != "write" {
+		t.Errorf("tool = %q, want %q", row.Tool, "write")
+	}
+}
+
+// TestReadToolIgnoresWriteFlag: a read tool runs for a grant whether or not
+// the grant carries write access.
+func TestReadToolIgnoresWriteFlag(t *testing.T) {
+	for _, write := range []bool{false, true} {
+		name := "read-only grant"
+		if write {
+			name = "write grant"
+		}
+		t.Run(name, func(t *testing.T) {
+			p := &writeProvider{}
+			grant := store.Grant{Service: testProviderName, PrincipalID: metaPrincipal, ActorID: metaPrincipal, Write: write}
+			f := newCallFixtureWith(t, newMetaBroker(), []service.Provider{p}, []store.Grant{grant})
+
+			res := f.call(toolCall, callPayload(testProviderName, "read", nil, ""))
+			if res.IsError {
+				t.Fatalf("a read tool was refused with a grant of write=%v: %s", write, resultText(t, res))
+			}
+			if n := p.reads.Load(); n != 1 {
+				t.Errorf("the read handler ran %d times, want 1", n)
+			}
+			if n := p.writes.Load(); n != 0 {
+				t.Errorf("the write handler ran %d times, want 0", n)
+			}
+			var out struct {
+				Data struct {
+					Kind string `json:"kind"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal([]byte(resultText(t, res)), &out); err != nil {
+				t.Fatalf("the answer is not the call shape: %v", err)
+			}
+			if out.Data.Kind != "read" {
+				t.Errorf("data.kind = %q, want %q", out.Data.Kind, "read")
+			}
+			row := requireOneAuditRow(t, f.auditRows())
+			if row.Kind != "call" || row.Outcome != "ok" {
+				t.Errorf("audit row = kind %q outcome %q, want kind %q outcome %q",
+					row.Kind, row.Outcome, "call", "ok")
+			}
+		})
+	}
+}
