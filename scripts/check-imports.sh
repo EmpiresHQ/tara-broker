@@ -14,9 +14,9 @@ cd "$(dirname "$0")/.." || exit 1
 
 MODULE='github.com/EmpiresHQ/tara-broker'
 
-# A module import path as it appears in a file, with either kind of string
-# quoting and without the closing quote or backtick.
-IMPORT_RE='github\.com/EmpiresHQ/tara-broker[^"`[:space:]]*'
+# A module import path as it appears in a file, with its opening quote or
+# backtick and without the closing one.
+IMPORT_RE='["`]'"$MODULE"'/[^"`[:space:]]*'
 
 # What contracts section 1 lets *test* files import on top of their own row.
 TEST_EXCEPTIONS='tara/taratest testutil/fakeportal store service services/health services/fines services/eesti'
@@ -48,8 +48,12 @@ go_files() {
 
 # module_imports FILE: every import of this module that FILE mentions, one per
 # line, as a path relative to the module root (store, tara/taratest, ...).
+# The opening quote or backtick before the module path is required, so a URL
+# inside a longer string is not an import.
 module_imports() {
-	grep -oE -- "$IMPORT_RE" "$1" 2>/dev/null | sed "s|^$MODULE/||"
+	grep -oE -- "$IMPORT_RE" "$1" 2>/dev/null |
+		sed 's|^["`]||' |
+		sed "s|^$MODULE/||"
 }
 
 # may_import DIR KIND ALLOWED...: fail on every import of this module, in the
@@ -89,10 +93,11 @@ row service                tara
 row services/health        tara service
 row services/fines         tara service
 row services/eesti         tara service
+row update                 tara
 row router                 tara service store
 row dashboard              tara store service
-row daemon                 tara service store services/health services/fines services/eesti router dashboard
-row cmd/tara-brokerd       daemon store dashboard tara agents
+row daemon                 tara service store services/health services/fines services/eesti router dashboard update
+row cmd/tara-brokerd       daemon store dashboard tara agents update
 row testutil/fakeportal    # may import no package of this module
 row skills                 # may import no package of this module
 row agents                 skills
