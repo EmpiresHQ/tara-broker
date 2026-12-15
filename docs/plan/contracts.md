@@ -22,6 +22,7 @@ Module path: `github.com/EmpiresHQ/tara-broker`. The `go` line in `go.mod` is `1
 | `dashboard/` | `dashboard` | `tara`, `store`, `service` (E13: the tools of a service for the grant form) |
 | `daemon/` | `daemon` | all of the above except `taratest` |
 | `cmd/tara-brokerd/` | `main` | `daemon`, `store`, `dashboard` (only for `HashPassword`), `tara` (only for `RealClock`), `agents`, `update` (E15: the update command) |
+| `cmd/tara-cardsign/` | `main` | none (E17: the ID card helper, Linux and cgo only) |
 | `testutil/fakeportal/` | `fakeportal` | none |
 | `skills/` | `skills` | none |
 | `agents/` | `agents` | `skills` |
@@ -36,7 +37,8 @@ Third-party modules, exact versions:
 | --- | --- | --- |
 | `modernc.org/sqlite` | v1.64.0 | `store` |
 | `github.com/modelcontextprotocol/go-sdk` | v1.9.1 | `router` |
-| `github.com/skip2/go-qrcode` | already in `go.mod` | `dashboard` |
+| `github.com/skip2/go-qrcode` | already in `go.mod` | `dashboard`, `cmd/tara-brokerd` (E16: the QR in the terminal) |
+| `github.com/ebfe/scard` | v0.0.0-20241214075232-7af069cabc25 | `cmd/tara-cardsign` (E17) |
 | `golang.org/x/term` | v0.49.0 | `cmd/tara-brokerd` (reading a password without echo) |
 
 ## 2. Time
