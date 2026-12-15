@@ -43,6 +43,7 @@ const usageText = `usage: tara-brokerd <command> [flags]
 
 commands:
   run                  run the daemon
+  login                log in to a portal from the terminal
   admin set-password   set the dashboard's administrator password
   agents install       connect the AI agents installed on this machine
   service install      install and start the background service (Linux)
@@ -67,6 +68,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "run":
 		return runDaemon(args[1:], stdout, stderr)
+	case "login":
+		return runLogin(args[1:], os.Stdin, stdout, stderr)
 	case "admin":
 		return runAdmin(args[1:], stdout, stderr)
 	case "agents":
