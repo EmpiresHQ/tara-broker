@@ -333,7 +333,7 @@ func TestDescribeService(t *testing.T) {
 // TestDescribeServiceShowsAccess: every tool in the answer says whether it
 // reads or writes, and the describe_service output schema names that field.
 func TestDescribeServiceShowsAccess(t *testing.T) {
-	f := newMetaFixtureWith(t, newMetaBroker(), []service.Provider{&writeProvider{}}, metaGrants(metaPrincipal))
+	f := newMetaFixtureWith(t, newMetaBroker(), []service.Provider{&writeProvider{}}, metaWriteGrants(metaPrincipal))
 
 	res := f.call(toolDescribeService, map[string]any{"service": testProviderName})
 	if res.IsError {
@@ -857,4 +857,122 @@ func TestOkResultNeverReturnsGoError(t *testing.T) {
 			t.Errorf("the answer = %q, want %q", got, want)
 		}
 	})
+}
+
+// describeToolNames returns the "name:access" strings of a describe_service
+// answer, so that a failure names the tools without printing whole structs.
+func describeToolNames(t *testing.T, res *mcp.CallToolResult) []string {
+	t.Helper()
+	var out struct {
+		Tools []struct {
+			Name   string `json:"name"`
+			Access string `json:"access"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal([]byte(resultText(t, res)), &out); err != nil {
+		t.Fatalf("describe_service answered something that is not JSON: %v", err)
+	}
+	names := make([]string, len(out.Tools))
+	for i, tool := range out.Tools {
+		names[i] = tool.Name + ":" + tool.Access
+	}
+	return names
+}
+
+// TestDescribeHidesForbiddenTools: describe_service leaves out every tool that
+// the token's grants refuse for all identities under the current principal,
+// and keeps a tool when at least one granted identity may call it.
+func TestDescribeHidesForbiddenTools(t *testing.T) {
+	cases := []struct {
+		name   string
+		grants []store.Grant
+		want   []string
+	}{
+		{
+			name: "limited to one tool",
+			grants: []store.Grant{{
+				Service: testProviderName, PrincipalID: metaPrincipal, ActorID: metaPrincipal,
+				Tools: []store.ToolAccess{{Name: "read"}},
+			}},
+			want: []string{"read:read"},
+		},
+		{
+			name: "write entry without Write hides the write tool",
+			grants: []store.Grant{{
+				Service: testProviderName, PrincipalID: metaPrincipal, ActorID: metaPrincipal,
+				Tools: []store.ToolAccess{{Name: "read"}, {Name: "write", Write: false}},
+			}},
+			want: []string{"read:read"},
+		},
+		{
+			name: "a tool shown when another granted identity may call it",
+			grants: []store.Grant{
+				{
+					Service: testProviderName, PrincipalID: metaPrincipal, ActorID: metaPrincipal,
+					Tools: []store.ToolAccess{{Name: "read"}},
+				},
+				{
+					Service: testProviderName, PrincipalID: metaPrincipal, ActorID: metaChildA,
+					Tools: []store.ToolAccess{{Name: "write", Write: true}},
+				},
+			},
+			want: []string{"read:read", "write:write"},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newMetaFixtureWith(t, newMetaBroker(), []service.Provider{&writeProvider{}}, c.grants)
+			res := f.call(toolDescribeService, map[string]any{"service": testProviderName})
+			if res.IsError {
+				t.Fatalf("describe_service answered an error: %s", resultText(t, res))
+			}
+			got := describeToolNames(t, res)
+			if !reflect.DeepEqual(got, c.want) {
+				t.Errorf("describe_service tools = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// TestMetaToolsNotLimited: a limited grant still lists and describes its
+// service; only the service's own tools are limited by the list.
+func TestMetaToolsNotLimited(t *testing.T) {
+	grants := []store.Grant{{
+		Service: testProviderName, PrincipalID: metaPrincipal, ActorID: metaPrincipal,
+		Tools: []store.ToolAccess{{Name: "echo"}},
+	}}
+	f := newMetaFixture(t, grants)
+
+	listRes := f.call(toolListServices, nil)
+	if listRes.IsError {
+		t.Fatalf("list_services was refused for a limited token: %s", resultText(t, listRes))
+	}
+	wantList := `{"services":[{"name":"health","title":"Terviseportaal","state":"connected",` +
+		`"actors":[{"id":"P","name":"Mari","relation":"SELF","write":false}]}]}`
+	if got := resultText(t, listRes); got != wantList {
+		t.Errorf("list_services = %s, want %s", got, wantList)
+	}
+
+	describeRes := f.call(toolDescribeService, map[string]any{"service": testProviderName})
+	if describeRes.IsError {
+		t.Fatalf("describe_service was refused for a limited token: %s", resultText(t, describeRes))
+	}
+	if got, want := describeToolNames(t, describeRes), []string{"echo:read"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("describe_service tools = %v, want %v", got, want)
+	}
+
+	bigRes := f.call(toolCall, callPayload(testProviderName, "big", map[string]any{"n": 1}, ""))
+	if !bigRes.IsError {
+		t.Fatalf("big ran although the list names only echo: %s", resultText(t, bigRes))
+	}
+	if got, want := resultText(t, bigRes), "denied: this token may not use this tool"; got != want {
+		t.Errorf("the answer for big = %q, want %q", got, want)
+	}
+
+	if res := f.call(toolListServices, nil); res.IsError {
+		t.Errorf("list_services was refused after a limited call: %s", resultText(t, res))
+	}
+	if res := f.call(toolDescribeService, map[string]any{"service": testProviderName}); res.IsError {
+		t.Errorf("describe_service was refused after a limited call: %s", resultText(t, res))
+	}
 }
