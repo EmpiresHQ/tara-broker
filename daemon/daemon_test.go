@@ -758,3 +758,28 @@ func TestStoreIsClosedLast(t *testing.T) {
 		t.Errorf("the call's audit agent is %q, want %q", call.Agent, testTokenLabel)
 	}
 }
+
+// TestDaemonRegistersFines checks that the production daemon registers the
+// fines provider after health, and only those two.
+func TestDaemonRegistersFines(t *testing.T) {
+	providers := productionDeps().services()
+	if len(providers) != 2 {
+		t.Fatalf("the daemon registers %d service provider(s), want 2", len(providers))
+	}
+	want := []string{"health", "fines"}
+	for i, name := range want {
+		if got := providers[i].Name(); got != name {
+			t.Errorf("service provider %d is %q, want %q", i, got, name)
+		}
+	}
+	fines := providers[1]
+	if got := fines.Origin(); got != "https://hoiatustrahv.politsei.ee" {
+		t.Errorf("fines Origin() = %q, want %q", got, "https://hoiatustrahv.politsei.ee")
+	}
+	if got := len(fines.Endpoints()); got != 5 {
+		t.Errorf("fines declares %d endpoint(s), want 5", got)
+	}
+	if got := len(fines.Tools()); got != 3 {
+		t.Errorf("fines offers %d tool(s), want 3", got)
+	}
+}
