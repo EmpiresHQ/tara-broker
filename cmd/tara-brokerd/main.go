@@ -32,6 +32,11 @@ var version = "dev"
 // opens the store, so that the answer does not depend on what was asked.
 const lockedMessage = "tara-brokerd is already running on this state directory"
 
+// busyPortHint is the line after a listen error when another program holds the
+// port. Agents keep the MCP address, so the operator chooses another port
+// instead of the daemon silently moving.
+const busyPortHint = `another program uses that port; start with -mcp-addr and -dashboard-addr, and give the dashboard address to "agents install -dashboard"`
+
 const usageText = `usage: tara-brokerd <command> [flags]
 
 commands:
@@ -131,6 +136,11 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		if errors.Is(err, store.ErrLocked) {
 			fmt.Fprintln(stderr, lockedMessage)
+			return 1
+		}
+		if errors.Is(err, syscall.EADDRINUSE) {
+			fmt.Fprintf(stderr, "tara-brokerd: %v\n", err)
+			fmt.Fprintln(stderr, busyPortHint)
 			return 1
 		}
 		return fail(stderr, err)

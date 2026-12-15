@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -210,5 +211,35 @@ func TestRunRejectsWildcardAddress(t *testing.T) {
 	}
 	if strings.Contains(res.stdout, "mcp:") {
 		t.Errorf("stdout = %q: ready was called for an address the daemon refuses", res.stdout)
+	}
+}
+
+// TestRunBusyPortHint: when a port is already in use, "run" prints the one
+// line that names the flags which choose other ports.
+func TestRunBusyPortHint(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	dir := filepath.Join(t.TempDir(), "state")
+	res := runBin(t, "", "run",
+		"--state-dir", dir,
+		"--mcp-addr", ln.Addr().String(),
+		"--dashboard-addr", "127.0.0.1:0",
+	)
+	if res.code != 1 {
+		t.Fatalf("exit code = %d, want 1", res.code)
+	}
+	const hint = `another program uses that port; start with -mcp-addr and -dashboard-addr, and give the dashboard address to "agents install -dashboard"`
+	if !strings.HasSuffix(res.stderr, hint+"\n") {
+		t.Errorf("stderr = %q, want it to end with the busy-port hint %q", res.stderr, hint)
+	}
+	if got := strings.Count(res.stderr, hint); got != 1 {
+		t.Errorf("busy-port hint printed %d times, want 1", got)
+	}
+	if strings.Contains(res.stdout, "mcp:") {
+		t.Errorf("stdout = %q: ready was called although a port is in use", res.stdout)
 	}
 }
