@@ -11,6 +11,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/dashboard"
 	"github.com/EmpiresHQ/tara-broker/router"
 	"github.com/EmpiresHQ/tara-broker/service"
+	"github.com/EmpiresHQ/tara-broker/services/eesti"
 	"github.com/EmpiresHQ/tara-broker/services/fines"
 	"github.com/EmpiresHQ/tara-broker/services/health"
 	"github.com/EmpiresHQ/tara-broker/store"
@@ -81,6 +82,7 @@ func productionDeps() deps {
 			return []service.Provider{
 				health.New(health.Options{}),
 				fines.New(fines.Options{}),
+				eesti.New(eesti.Options{}),
 			}
 		},
 		core:  func(*tara.Options) {},

@@ -760,11 +760,11 @@ func TestStoreIsClosedLast(t *testing.T) {
 }
 
 // TestDaemonRegistersFines checks that the production daemon registers the
-// fines provider after health, and only those two.
+// fines provider after health.
 func TestDaemonRegistersFines(t *testing.T) {
 	providers := productionDeps().services()
-	if len(providers) != 2 {
-		t.Fatalf("the daemon registers %d service provider(s), want 2", len(providers))
+	if len(providers) != 3 {
+		t.Fatalf("the daemon registers %d service provider(s), want 3", len(providers))
 	}
 	want := []string{"health", "fines"}
 	for i, name := range want {
@@ -781,5 +781,34 @@ func TestDaemonRegistersFines(t *testing.T) {
 	}
 	if got := len(fines.Tools()); got != 3 {
 		t.Errorf("fines offers %d tool(s), want 3", got)
+	}
+}
+
+// TestDaemonRegistersEesti checks that the production daemon registers the
+// eesti provider after fines, with its tools.
+func TestDaemonRegistersEesti(t *testing.T) {
+	providers := productionDeps().services()
+	if len(providers) != 3 {
+		t.Fatalf("the daemon registers %d service provider(s), want 3", len(providers))
+	}
+	eesti := providers[2]
+	if got := eesti.Name(); got != "eesti" {
+		t.Errorf("service provider 2 is %q, want %q", got, "eesti")
+	}
+	if got := eesti.Origin(); got != "https://www.eesti.ee" {
+		t.Errorf("eesti Origin() = %q, want %q", got, "https://www.eesti.ee")
+	}
+	if got := len(eesti.Endpoints()); got != 4 {
+		t.Errorf("eesti declares %d endpoint(s), want 4", got)
+	}
+	tools := eesti.Tools()
+	if len(tools) != 3 {
+		t.Fatalf("eesti offers %d tool(s), want 3", len(tools))
+	}
+	wantTools := []string{"whoami", "registers", "data_use"}
+	for i, name := range wantTools {
+		if got := tools[i].Name; got != name {
+			t.Errorf("eesti tool %d is %q, want %q", i, got, name)
+		}
 	}
 }

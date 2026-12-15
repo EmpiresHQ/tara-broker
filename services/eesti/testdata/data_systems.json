@@ -1,0 +1,46 @@
+[
+  {
+    "key": "rr",
+    "etValue": "Rahvastikuregister",
+    "enValue": "Population Register",
+    "ruValue": "Регистр народонаселения",
+    "available": true,
+    "subsystems": [
+      {
+        "key": "rr_child",
+        "etValue": "Lapsed",
+        "enValue": "Children",
+        "ruValue": "Дети",
+        "available": true
+      }
+    ]
+  },
+  {
+    "key": "liiklusregister",
+    "etValue": "Liiklusregister",
+    "enValue": "Traffic Register",
+    "ruValue": "Транспортный регистр",
+    "available": true
+  },
+  {
+    "key": "kinnistusraamat",
+    "etValue": "Kinnistusraamat",
+    "enValue": "Land Register",
+    "ruValue": "Крепостная книга",
+    "available": true
+  },
+  {
+    "key": "haigekassa",
+    "etValue": "Haigekassa",
+    "enValue": "Health Insurance Fund",
+    "ruValue": "Больничная касса",
+    "available": false
+  },
+  {
+    "key": "emta",
+    "etValue": "Maksu- ja Tolliamet",
+    "enValue": "Tax and Customs Board",
+    "ruValue": "Налогово-таможенный департамент",
+    "available": true
+  }
+]

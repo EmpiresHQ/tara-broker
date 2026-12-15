@@ -1,0 +1,42 @@
+{
+  "findUsageResponses": [
+    {
+      "logTime": "2026-01-31T12:00:00",
+      "receiver": "Politsei- ja Piirivalveamet",
+      "infoSystemCode": "rr",
+      "action": "View"
+    },
+    {
+      "logTime": "2025-11-15T10:30:00",
+      "receiver": "Politsei- ja Piirivalveamet",
+      "infoSystemCode": "rr",
+      "action": "View"
+    },
+    {
+      "logTime": "2025-12-20T11:00:00",
+      "receiver": "Kinnistusraamat",
+      "infoSystemCode": "kinnistusraamat",
+      "action": "Query"
+    },
+    {
+      "logTime": "2026-01-01T00:05:00",
+      "receiver": "Maksu- ja Tolliamet",
+      "infoSystemCode": "emta",
+      "action": "Inspect"
+    },
+    {
+      "logTime": "2025-10-03T09:00:00",
+      "receiver": "Border Day",
+      "infoSystemCode": "emta",
+      "action": "Check"
+    },
+    {
+      "logTime": "2025-10-02T23:59:59",
+      "receiver": "Old Agency",
+      "infoSystemCode": "rr",
+      "action": "Old"
+    }
+  ],
+  "failedResponseDataSystems": ["kinnistusraamat"],
+  "partiallyLoadedSystems": ["liiklusregister"]
+}

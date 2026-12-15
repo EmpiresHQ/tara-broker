@@ -27,7 +27,7 @@ const (
 func newTestService() *Service { return New(Options{}) }
 
 // declaredEndpoints are the endpoints these tests configure answers for.
-var declaredEndpoints = []string{"userinfo", "extend"}
+var declaredEndpoints = []string{"userinfo", "extend", "data_systems", "usages"}
 
 // requireDeclared fails before a fake client can panic on an unknown endpoint.
 func requireDeclared(t *testing.T, svc *Service) {
@@ -128,8 +128,10 @@ func TestEndpointsValid(t *testing.T) {
 		t.Fatalf("ValidateService() error (%T), want nil", err)
 	}
 	want := []tara.Endpoint{
-		{Name: "userinfo", Method: "GET", Path: "/timur/jwt/userinfo"},
+		{Name: "userinfo", Method: "GET", Path: "/timur/jwt/userinfo", AgentReadable: true},
 		{Name: "extend", Method: "GET", Path: "/timur/jwt/extend-jwt-session", StateChanging: true},
+		{Name: "data_systems", Method: "GET", Path: "/andmejalgija/api/v1/data-systems", AgentReadable: true},
+		{Name: "usages", Method: "GET", Path: "/andmejalgija/api/v1/usages", Query: []string{"dataSystemCodes"}, AgentReadable: true},
 	}
 	got := svc.Endpoints()
 	if len(got) != len(want) {
@@ -179,17 +181,27 @@ func TestCompleteLogin(t *testing.T) {
 }
 
 func TestCompleteLoginRefused(t *testing.T) {
-	for _, status := range []int{400, 401, 403} {
-		t.Run(httpStatusName(status), func(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		want   error
+	}{
+		{name: "400", status: 400, want: tara.ErrExpired},
+		{name: "401", status: 401, want: tara.ErrExpired},
+		{name: "403", status: 403, want: tara.ErrMaybeExpired},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			fc := newTestClient(t)
-			fc.On("userinfo", status, "")
+			fc.On("userinfo", tc.status, "")
 
 			actor, expiresAt, err := newTestService().CompleteLogin(context.Background(), fc)
 			if err == nil {
-				t.Fatalf("CompleteLogin() with status %d returned no error", status)
+				t.Fatalf("CompleteLogin() with status %d returned no error", tc.status)
 			}
-			if !errors.Is(err, tara.ErrExpired) {
-				t.Errorf("CompleteLogin() with status %d is not tara.ErrExpired", status)
+			if !errors.Is(err, tc.want) {
+				t.Errorf("CompleteLogin() with status %d is not %v (code %q)",
+					tc.status, tc.want, tara.CodeOf(err))
 			}
 			if actor != (tara.Actor{}) {
 				t.Errorf("CompleteLogin() returned an identity together with an error")
@@ -202,14 +214,24 @@ func TestCompleteLoginRefused(t *testing.T) {
 }
 
 func TestLivenessExpired(t *testing.T) {
-	for _, status := range []int{400, 401, 403} {
-		t.Run(httpStatusName(status), func(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		want   error
+	}{
+		{name: "400", status: 400, want: tara.ErrExpired},
+		{name: "401", status: 401, want: tara.ErrExpired},
+		{name: "403", status: 403, want: tara.ErrMaybeExpired},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			fc := newTestClient(t)
-			fc.On("userinfo", status, "")
+			fc.On("userinfo", tc.status, "")
 
 			expiresAt, err := newTestService().Liveness(context.Background(), fc)
-			if !errors.Is(err, tara.ErrExpired) {
-				t.Fatalf("Liveness() with status %d is not tara.ErrExpired", status)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("Liveness() with status %d is not %v (code %q)",
+					tc.status, tc.want, tara.CodeOf(err))
 			}
 			if !expiresAt.IsZero() {
 				t.Errorf("Liveness() returned an expiry together with an error")
@@ -249,11 +271,15 @@ func TestRefreshExpired(t *testing.T) {
 		extend      int
 		userinfo    int
 		wantRequest int
+		want        error
 	}{
-		{name: "extend 400", extend: 400, wantRequest: 1},
-		{name: "extend 401", extend: 401, wantRequest: 1},
-		{name: "extend 403", extend: 403, wantRequest: 1},
-		{name: "userinfo 400 after extend", extend: 200, userinfo: 400, wantRequest: 2},
+		{name: "extend 400", extend: 400, wantRequest: 1, want: tara.ErrExpired},
+		{name: "extend 401", extend: 401, wantRequest: 1, want: tara.ErrExpired},
+		{name: "extend 403", extend: 403, wantRequest: 1, want: tara.ErrMaybeExpired},
+		{name: "userinfo 400 after extend", extend: 200, userinfo: 400, wantRequest: 2,
+			want: tara.ErrExpired},
+		{name: "userinfo 403 after extend", extend: 200, userinfo: 403, wantRequest: 2,
+			want: tara.ErrMaybeExpired},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -264,14 +290,38 @@ func TestRefreshExpired(t *testing.T) {
 			}
 
 			expiresAt, err := newTestService().Refresh(context.Background(), fc)
-			if !errors.Is(err, tara.ErrExpired) {
-				t.Fatalf("Refresh() error with status %d is not tara.ErrExpired", tc.extend)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("Refresh() with status %d is not %v (code %q)",
+					tc.extend, tc.want, tara.CodeOf(err))
 			}
 			if !expiresAt.IsZero() {
 				t.Errorf("Refresh() returned an expiry together with an error")
 			}
 			if reqs := fc.Requests(); len(reqs) != tc.wantRequest {
 				t.Errorf("Refresh() made %d request(s), want %d", len(reqs), tc.wantRequest)
+			}
+		})
+	}
+}
+
+// TestPersonUserinfoStatusMapping checks the status mapping of the userinfo
+// read a tool starts with: 400, 401 and 403 all mean tara.ErrMaybeExpired.
+func TestPersonUserinfoStatusMapping(t *testing.T) {
+	for _, status := range []int{400, 401, 403} {
+		t.Run(httpStatusName(status), func(t *testing.T) {
+			fc := newTestClient(t)
+			fc.On("userinfo", status, "")
+
+			info, err := newTestService().personUserinfo(context.Background(), fc)
+			if !errors.Is(err, tara.ErrMaybeExpired) {
+				t.Fatalf("personUserinfo() with status %d is not tara.ErrMaybeExpired (code %q)",
+					status, tara.CodeOf(err))
+			}
+			if errors.Is(err, tara.ErrExpired) {
+				t.Errorf("personUserinfo() with status %d reported tara.ErrExpired", status)
+			}
+			if info != nil {
+				t.Errorf("personUserinfo() returned data together with an error")
 			}
 		})
 	}
