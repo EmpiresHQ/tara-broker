@@ -3,6 +3,8 @@ package dashboard
 import (
 	"context"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/store"
@@ -32,11 +34,22 @@ const (
 
 // servicesPage is what services.html renders.
 type servicesPage struct {
+	// Update is the update box at the top of the page.
+	Update updateBoxView
 	// NextStep is true when at least one service is connected and the store
 	// holds no token that is not revoked: the owner's next step is then to
 	// connect an agent.
 	NextStep bool
 	Services []serviceView
+}
+
+// updateBoxView is the update box at the top of the services page.
+type updateBoxView struct {
+	Show        bool
+	Summary     string
+	Instruction string
+	Command     string
+	Error       string
 }
 
 // serviceView is one service block of the services page: its state in words,
@@ -190,7 +203,10 @@ func (d *Dashboard) pruneFlashesLocked(now time.Time) {
 // others.
 func (d *Dashboard) servicesPage() servicesPage {
 	statuses := d.broker.Statuses()
-	page := servicesPage{Services: make([]serviceView, 0, len(statuses))}
+	page := servicesPage{
+		Update:   d.updateBox(),
+		Services: make([]serviceView, 0, len(statuses)),
+	}
 	connected := false
 	for _, st := range statuses {
 		if st.State == tara.StateConnected {
@@ -341,4 +357,97 @@ func reasonText(reason string) string {
 // minute, which is as precisely as an expiry is worth reading.
 func localTimeText(at time.Time) string {
 	return at.Local().Format(timeLayout)
+}
+
+// updateBox turns the daemon's update status into the box the services page
+// shows. A release newer than the running version is offered according to the
+// update mode; a failed last check is shown even when no release is known.
+func (d *Dashboard) updateBox() updateBoxView {
+	if d.update == nil {
+		return updateBoxView{}
+	}
+	return newUpdateBox(d.update())
+}
+
+func newUpdateBox(st UpdateStatus) updateBoxView {
+	var box updateBoxView
+	if newerRelease(st.Current, st.Latest) {
+		box.Show = true
+		box.Summary = "Version " + formatVersion(st.Latest) + " is available (you run " + formatVersion(st.Current) + ")."
+		switch {
+		case st.Mode == "auto" && st.Pending != "":
+			box.Instruction = "It installs itself tonight at 04:00."
+		case st.Mode == "report" && st.GOOS == "darwin":
+			box.Command = "brew upgrade tara-broker && brew services restart tara-broker"
+		case st.Mode == "auto":
+			// An automatic update with no tag downloaded yet has nothing for
+			// the owner to run.
+		default:
+			box.Instruction = "tara-brokerd update"
+		}
+	}
+	if st.Error != "" {
+		box.Show = true
+		box.Error = st.Error
+	}
+	return box
+}
+
+// formatVersion shows a version with its leading v when it is a release
+// number that lacked one; a development build keeps its own name.
+func formatVersion(v string) string {
+	if v == "" || strings.HasPrefix(v, "v") {
+		return v
+	}
+	if _, ok := parseReleaseVersion(v); ok {
+		return "v" + v
+	}
+	return v
+}
+
+// newerRelease reports whether latest is a release newer than current. Both
+// must be vMAJOR.MINOR.PATCH; current may lack the leading v.
+func newerRelease(current, latest string) bool {
+	cur, ok := parseReleaseVersion(strings.TrimPrefix(current, "v"))
+	if !ok {
+		return false
+	}
+	if !strings.HasPrefix(latest, "v") {
+		return false
+	}
+	next, ok := parseReleaseVersion(latest[1:])
+	if !ok {
+		return false
+	}
+	for i := 0; i < 3; i++ {
+		if next[i] != cur[i] {
+			return next[i] > cur[i]
+		}
+	}
+	return false
+}
+
+// parseReleaseVersion parses MAJOR.MINOR.PATCH as three numbers.
+func parseReleaseVersion(s string) ([3]uint64, bool) {
+	var out [3]uint64
+	parts := strings.Split(s, ".")
+	if len(parts) != 3 {
+		return out, false
+	}
+	for i, part := range parts {
+		if part == "" {
+			return out, false
+		}
+		for j := 0; j < len(part); j++ {
+			if part[j] < '0' || part[j] > '9' {
+				return out, false
+			}
+		}
+		n, err := strconv.ParseUint(part, 10, 64)
+		if err != nil {
+			return out, false
+		}
+		out[i] = n
+	}
+	return out, true
 }

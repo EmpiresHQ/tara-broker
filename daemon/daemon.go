@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"runtime"
 	"strconv"
 	"sync"
 	"syscall"
@@ -230,6 +231,9 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 		return err
 	}
 	mcpURL := "http://" + mcpLn.Addr().String() + "/mcp"
+	// The updater is built below; the dashboard reads its status through this
+	// closure so that it always sees the latest check.
+	var up *updater
 	box, err := dashboard.New(dashboard.Options{
 		Broker:   core,
 		Store:    st,
@@ -237,6 +241,25 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 		Clock:    d.clock,
 		Hosts:    allowedHosts(dashLn, cfg.ExtraHosts),
 		MCPURL:   mcpURL,
+		Update: func() dashboard.UpdateStatus {
+			st := UpdateStatus{Current: cfg.Version}
+			if up != nil {
+				st = up.Status()
+			}
+			goos := d.updates.goos
+			if goos == "" {
+				goos = runtime.GOOS
+			}
+			return dashboard.UpdateStatus{
+				Current: st.Current,
+				Latest:  st.Latest,
+				Checked: st.Checked,
+				Mode:    st.Mode,
+				Pending: st.Pending,
+				Error:   st.Error,
+				GOOS:    goos,
+			}
+		},
 	})
 	if err != nil {
 		return err
@@ -245,7 +268,6 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	// The update loop checks a release two minutes after start and every day
 	// after that. It is built here and started once the daemon serves; a test
 	// that gives no checker leaves it off.
-	var up *updater
 	if d.updates.checker != nil {
 		up = newUpdater(updateSettings{
 			clock:      d.clock,

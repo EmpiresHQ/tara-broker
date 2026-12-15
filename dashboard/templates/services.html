@@ -1,13 +1,21 @@
 {{define "section"}}services{{end}}
 {{define "content"}}
 <h1>Services</h1>
-{{if .Data.NextStep}}<section class="next-step">
+<script src="/static/copy.js" defer></script>
+{{if .Data.Update.Show}}<section class="update">
+{{if .Data.Update.Summary}}<p>{{.Data.Update.Summary}}</p>
+{{end}}{{if .Data.Update.Instruction}}<p>{{.Data.Update.Instruction}}</p>
+{{end}}{{if .Data.Update.Command}}<p class="token" id="update-command"><code>{{.Data.Update.Command}}</code></p>
+<button type="button" id="copy-update" data-copy-source="update-command" data-copy-status="copy-update-status" hidden>Copy command</button>
+<span role="status" id="copy-update-status"></span>
+{{end}}{{if .Data.Update.Error}}<p class="warning">The last update check failed: {{.Data.Update.Error}}</p>
+{{end}}</section>
+{{end}}{{if .Data.NextStep}}<section class="next-step">
 <h2>Next: connect an agent</h2>
 <p>Run this in a terminal on this computer:</p>
-<p class="token"><code>tara-brokerd agents install</code></p>
-<button type="button" id="copy-token" hidden>Copy command</button>
+<p class="token" id="next-step-command"><code>tara-brokerd agents install</code></p>
+<button type="button" id="copy-token" data-copy-source="next-step-command" data-copy-status="copy-status" hidden>Copy command</button>
 <span role="status" id="copy-status"></span>
-<script src="/static/copy.js" defer></script>
 </section>
 {{end}}{{range .Data.Services}}
 <section class="service" data-state="{{if .Connected}}connected{{else if .Disabled}}disabled{{else if .NotConnected}}offline{{else}}pending{{end}}">
