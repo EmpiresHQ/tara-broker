@@ -79,6 +79,10 @@ It asks for each person found in the connected portals whether the assistants ma
 
 For an assistant on another machine, see [skills/tara-broker/INSTALL.md](skills/tara-broker/INSTALL.md).
 
+## Log in from the terminal
+
+With the daemon running, `tara-brokerd login health` draws the Smart-ID QR code in the terminal and redraws it whenever the link changes. Scan it with the Smart-ID app and confirm with PIN1; Ctrl-C cancels the attempt. `-mobile-id` asks for the phone number and personal code on standard input instead of using a QR code (never as flags or environment variables), and `-json` copies the login events to standard output as JSON lines for a tray app, drawing nothing. The command reaches the daemon over `control.sock` in its state directory (use `-state-dir` if the daemon uses another one), so it works the same over `ssh` on a headless server. A login started here is the same attempt as one started from the dashboard. See [docs/control-socket.md](docs/control-socket.md) for the stream's fields.
+
 ## Updates
 
 Releases are signed and the daemon verifies the signature and the archive's SHA-256 before it installs anything. On Linux, when the binary is writable (`~/.local/bin/tara-brokerd` from `service install`), the daemon checks once a day and installs a newer version by itself at 04:00 local time, once no portal login is in progress; the systemd unit restarts it and the stored sessions survive. `tara-brokerd update` checks and installs at once. `-auto-update=false` (or `TARA_BROKERD_AUTO_UPDATE=0` for the service) turns installing off, and the daemon only reports the newest release. A development build (`dev`) never updates.
