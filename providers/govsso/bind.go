@@ -1,0 +1,188 @@
+// Package govsso implements the GovSSO identity provider: the binding that
+// walks a portal's login chain to TARA and runs TARA's Smart-ID QR exchange
+// behind the authn.Provider contract. Production login still runs on the
+// core's own driver; this package reproduces that behavior for the new
+// protocol (docs/plan/contracts.md section 6, E18-T3 and E18-T4).
+package govsso
+
+import (
+	"context"
+	"errors"
+	"net/url"
+	"strings"
+
+	"github.com/EmpiresHQ/tara-broker/authn"
+)
+
+// Config is what a portal hands the provider: the URL whose redirect chain
+// lands on TARA's login page (the service's concrete LoginStart), the extra
+// hosts the chain may pass through besides TARA, and whether the chain runs
+// through GovSSO (the TARA route of the portals) or reaches TARA directly
+// (the SMIT route).
+type Config struct {
+	Start      func() string
+	ExtraHosts []string
+	ViaGovSSO  bool
+}
+
+// Bind compiles one portal's GovSSO binding: the provider for the portal's
+// own binding key, the methods TARA's login page really offers here (E18-T3:
+// Smart-ID QR only), the provider origins an attempt may request besides the
+// portal itself, and the preparation that hands the provider its start URL.
+// The completion is staged: Finalize checks the proof but performs nothing
+// until E18-T4 ports the accept boundary, and the GovSSO lifetime cap comes
+// with it.
+func Bind(c Config) authn.Binding {
+	key := bindingSMIT
+	if c.ViaGovSSO {
+		key = bindingGovSSO
+	}
+
+	rules := []authn.OriginRule{{
+		Origin:           taraOrigin,
+		Routes:           qrRoutes(),
+		AllowRedirectGET: true,
+	}}
+	if c.ViaGovSSO {
+		rules = append(rules, authn.OriginRule{
+			Origin:           govSSOOrigin,
+			AllowRedirectGET: true,
+		})
+	}
+	for _, h := range c.ExtraHosts {
+		if h == "" {
+			continue
+		}
+		rules = append(rules, authn.OriginRule{
+			Origin:           "https://" + h,
+			AllowRedirectGET: true,
+		})
+	}
+
+	return authn.Binding{
+		Key:            key,
+		Provider:       provider{key: key},
+		Allowed:        []authn.Method{authn.MethodSmartIDQR},
+		ProviderRoutes: rules,
+		Prepare:        prepareStart(c.Start),
+		Finalize:       finalizeProof,
+	}
+}
+
+// provider runs one GovSSO authentication protocol for one binding key. It
+// holds that key and nothing else: no state survives a Run.
+type provider struct{ key string }
+
+func (p provider) ID() string { return providerID }
+
+// Offers lists what this provider can do for its binding: the QR exchange
+// only, for now. TARA production answers the notification-based Smart-ID
+// route with 404 (docs/tara-login.md), so classic is never advertised, and
+// Mobile-ID joins this list with E18-T4. The offer is pure data, fresh
+// slices, identical between calls.
+func (p provider) Offers() []authn.Offer {
+	return []authn.Offer{{
+		Binding:  p.key,
+		Provider: providerID,
+		Method:   authn.MethodSmartIDQR,
+		Input:    authn.InputNone,
+		Surface:  authn.SurfaceQRLink,
+	}}
+}
+
+// Run drives one attempt of the selected offer. An offer of another binding
+// or provider, and a method TARA does not run here, are refused before the
+// first operation of the runtime.
+func (p provider) Run(ctx context.Context, rt authn.Runtime, offer authn.Offer, start authn.Start) (authn.Proof, error) {
+	if offer.Provider != providerID || offer.Binding != p.key {
+		return authn.Proof{}, errForeignOffer
+	}
+	if rt == nil {
+		return authn.Proof{}, errors.New("govsso: the attempt has no runtime")
+	}
+	if ctx == nil {
+		return authn.Proof{}, errors.New("govsso: the attempt has no context")
+	}
+	if err := ctx.Err(); err != nil {
+		return authn.Proof{}, err
+	}
+	switch offer.Method {
+	case authn.MethodSmartIDQR:
+		return runQR(ctx, rt, start)
+	default:
+		// smartid-code is disabled on TARA (docs/tara-login.md); mobile-id
+		// arrives with E18-T4; the card is never this provider's route.
+		return authn.Proof{}, errBadMethod
+	}
+}
+
+// prepareStart builds the binding's Prepare: the GovSSO chain needs no
+// portal operation before the provider runs — the start URL is the service's
+// own — so Prepare checks its arguments, hands out the configured start and
+// touches nothing else.
+func prepareStart(start func() string) func(context.Context, authn.PortalIO, authn.Offer) (authn.Start, error) {
+	return func(ctx context.Context, pio authn.PortalIO, offer authn.Offer) (authn.Start, error) {
+		if ctx == nil {
+			return authn.Start{}, errors.New("govsso: the attempt has no context")
+		}
+		if err := ctx.Err(); err != nil {
+			return authn.Start{}, err
+		}
+		if pio == nil {
+			return authn.Start{}, errors.New("govsso: prepare without portal IO")
+		}
+		if start == nil {
+			return authn.Start{}, errNoStart
+		}
+		upgraded, ok := httpsStart(start())
+		if !ok {
+			return authn.Start{}, errBadStart
+		}
+		return authn.Start{Redirect: upgraded}, nil
+	}
+}
+
+// httpsStart checks the start URL and lifts a plain http one to https,
+// dropping an explicit port 80: production requires HTTPS, and the current
+// login chain upgrades an http landing hop the same way (tara/login.go).
+func httpsStart(raw string) (string, bool) {
+	if raw == "" {
+		return "", false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil {
+		return "", false
+	}
+	switch u.Scheme {
+	case "https":
+		return raw, true
+	case "http":
+		u.Scheme = "https"
+		if u.Port() == "80" {
+			host := u.Hostname()
+			if strings.Contains(host, ":") {
+				host = "[" + host + "]"
+			}
+			u.Host = host
+		}
+		return u.String(), true
+	default:
+		return "", false
+	}
+}
+
+// finalizeProof is the staged accept boundary (E18-T3): until E18-T4 ports
+// the accept chain and its CSRF rotation, Finalize runs no portal operation
+// and checks only that the provider returned a well-shaped proof.
+func finalizeProof(ctx context.Context, pio authn.PortalIO, proof authn.Proof) error {
+	if ctx == nil {
+		return errors.New("govsso: the attempt has no context")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if pio == nil {
+		return errors.New("govsso: finalize without portal IO")
+	}
+	return authn.ValidateProof(proof)
+}
