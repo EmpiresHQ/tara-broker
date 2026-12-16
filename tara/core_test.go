@@ -3,6 +3,7 @@ package tara
 import (
 	"errors"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -701,5 +702,51 @@ func TestStatusUnknownService(t *testing.T) {
 	}
 	if status != (Status{}) {
 		t.Fatalf("Status of an unknown service returned a filled status, want the zero value")
+	}
+}
+
+// TestClearWorkResetsEveryField checks that clearWorkLocked zeroes every retry
+// and "not saved yet" field that outlives the session it belonged to.
+func TestClearWorkResetsEveryField(t *testing.T) {
+	base := time.Date(2026, time.March, 1, 12, 0, 0, 0, time.UTC)
+	s := &svc{
+		refreshRetryAt: base.Add(time.Minute),
+		refreshBackoff: 7 * time.Second,
+		recoverRetryAt: base.Add(2 * time.Minute),
+		recoverBackoff: 11 * time.Second,
+		expiryDirty:    true,
+		cookiesDirty:   true,
+		unsettledDirty: true,
+		persistRetryAt: base.Add(3 * time.Minute),
+	}
+
+	names := []string{
+		"refreshRetryAt",
+		"refreshBackoff",
+		"recoverRetryAt",
+		"recoverBackoff",
+		"expiryDirty",
+		"cookiesDirty",
+		"unsettledDirty",
+		"persistRetryAt",
+	}
+	v := reflect.ValueOf(s).Elem()
+	for _, name := range names {
+		f := v.FieldByName(name)
+		if !f.IsValid() {
+			t.Fatalf("svc has no field %s", name)
+		}
+		if f.IsZero() {
+			t.Fatalf("field %s is zero before clearWorkLocked", name)
+		}
+	}
+
+	s.clearWorkLocked()
+
+	for _, name := range names {
+		f := reflect.ValueOf(s).Elem().FieldByName(name)
+		if !f.IsZero() {
+			t.Fatalf("field %s is not zero after clearWorkLocked", name)
+		}
 	}
 }
