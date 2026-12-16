@@ -256,7 +256,7 @@ func TestOverviewMatchesExpected(t *testing.T) {
     "practitioner": {
       "type": "object",
       "properties": {
-        "insured": {"type": "boolean"},
+        "insured": {"type": ["boolean", "null"]},
         "insuredUntil": {"type": ["string", "null"]},
         "practitionerName": {"type": ["string", "null"]},
         "practitionerCode": {"type": ["string", "null"]},
@@ -271,7 +271,7 @@ func TestOverviewMatchesExpected(t *testing.T) {
             "url": {"type": ["string", "null"]}
           }
         },
-        "error": {"type": ["string", "null"]}
+        "error": {"type": "string"}
       }
     },
     "dental-benefit": {},

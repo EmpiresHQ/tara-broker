@@ -17,7 +17,7 @@ const (
 			"practitioner": {
 				"type": "object",
 				"properties": {
-					"insured": {"type": "boolean"},
+					"insured": {"type": ["boolean", "null"]},
 					"insuredUntil": {"type": ["string", "null"]},
 					"practitionerName": {"type": ["string", "null"]},
 					"practitionerCode": {"type": ["string", "null"]},
@@ -32,8 +32,8 @@ const (
 							"url": {"type": ["string", "null"]}
 						}
 					},
-					"contacts": {"type": "array", "items": {"type": "object"}},
-					"error": {"type": ["string", "null"]}
+					"contacts": {"type": ["array", "null"], "items": {"type": "object"}},
+					"error": {"type": "string"}
 				}
 			},
 			"contact-details": {},
