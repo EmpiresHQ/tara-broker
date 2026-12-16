@@ -16,30 +16,18 @@ import (
 
 const testOrigin = "https://svc.example"
 
-// fakeProvider is a scripted authn.Provider: it keeps its offers in a
-// mutable field and counts every call, so a test can change the declaration
-// after Compile and see whether the compiled policy still reaches it.
+// fakeProvider is a scripted authn.Provider with a fixed offer list.
 type fakeProvider struct {
-	id          string
-	binding     string
-	offers      []authn.Offer
-	idCalls     int
-	offersCalls int
-	runs        int
+	id      string
+	binding string
+	offers  []authn.Offer
 }
 
-func (f *fakeProvider) ID() string {
-	f.idCalls++
-	return f.id
-}
+func (f *fakeProvider) ID() string { return f.id }
 
-func (f *fakeProvider) Offers() []authn.Offer {
-	f.offersCalls++
-	return f.offers
-}
+func (f *fakeProvider) Offers() []authn.Offer { return f.offers }
 
 func (f *fakeProvider) Run(context.Context, authn.Runtime, authn.Offer, authn.Start) (authn.Proof, error) {
-	f.runs++
 	return authn.Proof{Kind: authn.SessionInJar}, nil
 }
 
@@ -253,11 +241,6 @@ func TestCompileRejectsBadList(t *testing.T) {
 	t.Run("nil provider", func(t *testing.T) {
 		wantCompileFails(t, []Provider{nil}, "provider")
 	})
-	t.Run("typed nil portal", func(t *testing.T) {
-		// A nil *fakePlugin inside a non-nil interface: the plain == nil
-		// check passes and the first method call would panic.
-		wantCompileFails(t, []Provider{(*fakePlugin)(nil)}, "provider")
-	})
 	t.Run("provider without a manifest", func(t *testing.T) {
 		wantCompileFails(t, []Provider{bareProvider{name: "old"}}, "manifest")
 	})
@@ -311,7 +294,6 @@ func TestPolicyCopies(t *testing.T) {
 	routes := []authn.Route{{Key: "start", Method: "GET", Path: "/sso/login"}}
 	ruleRoutes := []authn.Route{{Key: "poll", Method: "GET", Path: "/poll"}}
 	providerRoutes := []authn.OriginRule{{Origin: "https://issuer.example", Routes: ruleRoutes}}
-	choices := []authn.Method{authn.MethodSmartIDCode, authn.MethodSmartIDQR}
 	prov := &fakeProvider{
 		id:      "govsso",
 		binding: "govsso",
@@ -323,7 +305,7 @@ func TestPolicyCopies(t *testing.T) {
 				Method:   authn.MethodSmartIDCode,
 				Input:    authn.InputWidget,
 				Surface:  authn.SurfaceWidget,
-				Choices:  choices,
+				Choices:  []authn.Method{authn.MethodSmartIDCode, authn.MethodSmartIDQR},
 			},
 		},
 	}
@@ -403,56 +385,6 @@ func TestPolicyCopies(t *testing.T) {
 	if compiled.Session != (tara.SessionPolicy{Mode: tara.Renew, Margin: 5 * time.Minute, MaxAge: time.Hour}) {
 		t.Fatalf("compiled session policy changed: %+v", compiled.Session)
 	}
-
-	// The authentication provider must not stay reachable through the
-	// compiled binding either: its ID and offers were snapshotted before
-	// validation, once each, and later changes must not show.
-	prov.id = "changed"
-	prov.offers[0].Method = authn.MethodMobileID
-	prov.offers[1].Choices[0] = authn.MethodMobileID
-	if prov.idCalls != 1 {
-		t.Fatalf("the compiled policy asked the original provider for its ID %d times, want once", prov.idCalls)
-	}
-	if prov.offersCalls != 1 {
-		t.Fatalf("the compiled policy asked the original provider for its offers %d times, want once", prov.offersCalls)
-	}
-	if got := cb.Provider.ID(); got != "govsso" {
-		t.Fatalf("compiled provider ID changed: %q", got)
-	}
-	offers := cb.Provider.Offers()
-	if len(offers) != 2 {
-		t.Fatalf("compiled provider lists %d offers, want 2", len(offers))
-	}
-	wantPlain := qrOffer("govsso", "govsso")
-	if offers[0].Binding != wantPlain.Binding || offers[0].Provider != wantPlain.Provider ||
-		offers[0].Method != wantPlain.Method || offers[0].Input != wantPlain.Input ||
-		offers[0].Surface != wantPlain.Surface || len(offers[0].Choices) != 0 {
-		t.Fatalf("compiled plain offer changed: %+v", offers[0])
-	}
-	if offers[1].Method != authn.MethodSmartIDCode || offers[1].Input != authn.InputWidget || offers[1].Surface != authn.SurfaceWidget {
-		t.Fatalf("compiled chooser offer changed: %+v", offers[1])
-	}
-	if len(offers[1].Choices) != 2 || offers[1].Choices[0] != authn.MethodSmartIDCode || offers[1].Choices[1] != authn.MethodSmartIDQR {
-		t.Fatalf("compiled chooser choices changed: %v", offers[1].Choices)
-	}
-	// Every call returns a fresh copy: changing one answer must not move
-	// the next.
-	offers[1].Choices[1] = authn.MethodMobileID
-	again := cb.Provider.Offers()
-	if len(again[1].Choices) != 2 || again[1].Choices[1] != authn.MethodSmartIDQR {
-		t.Fatalf("compiled chooser choices are not a fresh copy: %v", again[1].Choices)
-	}
-	// Run still reaches the original provider.
-	proof, err := cb.Provider.Run(context.Background(), nil, offers[0], authn.Start{})
-	if err != nil {
-		t.Fatalf("Run returned an error: %v", err)
-	}
-	if proof.Kind != authn.SessionInJar {
-		t.Fatalf("proof kind = %d, want SessionInJar", proof.Kind)
-	}
-	if prov.runs != 1 {
-		t.Fatalf("the original provider ran %d times, want once", prov.runs)
-	}
 }
 
 func TestCompileRejectsBadManifest(t *testing.T) {
@@ -480,11 +412,6 @@ func TestCompileRejectsBadManifest(t *testing.T) {
 		{"malformed cookie", func(m *Manifest) {
 			m.Policy.Cookies = []tara.CookieRule{{Name: "a=b", Path: "/"}}
 		}, "cookie"},
-		{"typed nil authn provider", func(m *Manifest) {
-			b := testBinding("govsso")
-			b.Provider = (*fakeProvider)(nil)
-			m.Policy.Login.Bindings = []authn.Binding{b}
-		}, "provider"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

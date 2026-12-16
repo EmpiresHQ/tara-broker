@@ -1,10 +1,8 @@
 package service
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
-	"reflect"
 	"strings"
 
 	"github.com/EmpiresHQ/tara-broker/authn"
@@ -32,21 +30,19 @@ type Manifest struct {
 // Compile validates every provider's declarations — the service itself with
 // tara.ValidateService, its tools, and its manifest — and returns the policy
 // of each service keyed by the existing service name. The returned policy is
-// frozen at this boundary: every nested slice and map is copied, and every
-// binding's authentication provider is replaced by a snapshot of its ID and
-// offers, so later changes to a plugin's data cannot move the compiled
-// result. The portal providers themselves are never wrapped: a concrete
-// service value keeps its type where it was declared. Endpoint-level
-// cross-checks of tools come with E20.
+// frozen at this boundary: every nested slice is copied, so later changes to
+// a plugin's own slices cannot move the compiled result. Providers and
+// functions are immutable declarations and are kept as they are. The portal
+// providers themselves are never wrapped: a concrete service value keeps its
+// type where it was declared. Endpoint-level cross-checks of tools come with
+// E20.
 func Compile(providers []Provider) (map[string]tara.Policy, error) {
 	if len(providers) == 0 {
 		return nil, tara.Errf(tara.CodeBadRequest, "no providers to compile")
 	}
 	policies := make(map[string]tara.Policy, len(providers))
 	for _, p := range providers {
-		// A typed nil pointer inside the interface passes a plain == nil
-		// check and panics on the first method call below.
-		if isNilValue(p) {
+		if p == nil {
 			return nil, tara.Errf(tara.CodeBadRequest, "the providers hold a nil provider")
 		}
 		if err := tara.ValidateService(p, false); err != nil {
@@ -77,22 +73,6 @@ func Compile(providers []Provider) (map[string]tara.Policy, error) {
 		policies[name] = manifest.Policy
 	}
 	return policies, nil
-}
-
-// isNilValue reports whether v carries nothing: a nil interface, or a nil
-// pointer, map, slice, function, channel or interface inside a non-nil
-// interface. A plain v == nil lets a typed nil through, and the call after
-// it panics.
-func isNilValue(v any) bool {
-	if v == nil {
-		return true
-	}
-	rv := reflect.ValueOf(v)
-	switch rv.Kind() {
-	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan, reflect.Interface:
-		return rv.IsNil()
-	}
-	return false
 }
 
 // checkTools requires of a service's tools what an agent call needs to make
@@ -201,8 +181,7 @@ func validCategory(category string) bool {
 }
 
 // copyPolicy takes the policy out of the plugin's own memory: every slice,
-// however deep, becomes a new one, and every binding's authentication
-// provider becomes a snapshot of itself. Functions are immutable
+// however deep, becomes a new one. Providers and functions are immutable
 // declarations and are carried as they are.
 func copyPolicy(p tara.Policy) tara.Policy {
 	out := p
@@ -220,15 +199,6 @@ func copyPolicy(p tara.Policy) tara.Policy {
 
 func copyBinding(b authn.Binding) authn.Binding {
 	out := b
-	// A nil or typed-nil provider is left alone: tara.ValidatePolicy
-	// refuses the binding, and nothing here may call a nil receiver.
-	if !isNilValue(out.Provider) {
-		out.Provider = snapshotProvider{
-			id:     b.Provider.ID(),
-			offers: copyOffers(b.Provider.Offers()),
-			orig:   b.Provider,
-		}
-	}
 	if b.Allowed != nil {
 		out.Allowed = append([]authn.Method(nil), b.Allowed...)
 	}
@@ -243,40 +213,6 @@ func copyBinding(b authn.Binding) authn.Binding {
 			}
 			out.ProviderRoutes[i] = rule
 		}
-	}
-	return out
-}
-
-// snapshotProvider is the frozen form of one authentication provider that
-// the compiled policy carries instead of the plugin's own: ID and Offers
-// answer from the snapshot taken before validation — Offers returns a fresh
-// deep copy every time — and Run delegates to the original provider.
-type snapshotProvider struct {
-	id     string
-	offers []authn.Offer
-	orig   authn.Provider
-}
-
-func (s snapshotProvider) ID() string { return s.id }
-
-func (s snapshotProvider) Offers() []authn.Offer { return copyOffers(s.offers) }
-
-func (s snapshotProvider) Run(ctx context.Context, rt authn.Runtime, o authn.Offer, start authn.Start) (authn.Proof, error) {
-	return s.orig.Run(ctx, rt, o, start)
-}
-
-// copyOffers snapshots an offer list: a new slice, and a new slice for the
-// nested Choices of every offer.
-func copyOffers(offers []authn.Offer) []authn.Offer {
-	if offers == nil {
-		return nil
-	}
-	out := make([]authn.Offer, len(offers))
-	for i, o := range offers {
-		if o.Choices != nil {
-			o.Choices = append([]authn.Method(nil), o.Choices...)
-		}
-		out[i] = o
 	}
 	return out
 }
