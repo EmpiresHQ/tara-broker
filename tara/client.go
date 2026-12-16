@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 	"sync/atomic"
 )
 
@@ -24,6 +25,10 @@ type client struct {
 	agent  bool            // agent mode
 	closed *atomic.Bool    // set when the operation is over; nil for service-mode clients
 	opCtx  context.Context // the operation's context; nil for service-mode clients
+
+	refusedMu       sync.Mutex // guards the two fields below
+	refusedEndpoint string     // endpoint of the last refusal, "" when none
+	refusedStatus   int        // HTTP status of the last refusal, 0 when none
 }
 
 var _ Client = (*client)(nil)
@@ -83,7 +88,33 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	if len(body) > maxResponseBody {
 		return nil, Errf(CodeUpstream, "response too large")
 	}
+	c.recordOutcome(ep.Name, resp.StatusCode)
 	return &Response{Status: resp.StatusCode, Header: resp.Header, Body: body}, nil
+}
+
+// recordOutcome remembers the endpoint and status of a request the portal
+// refused (401 or 403). Any other answer leaves the pair as it was, so a later
+// successful request does not erase the last refusal. Only the endpoint name
+// and the status are kept: never the query or the body.
+func (c *client) recordOutcome(endpoint string, status int) {
+	if status != http.StatusUnauthorized && status != http.StatusForbidden {
+		return
+	}
+	c.refusedMu.Lock()
+	defer c.refusedMu.Unlock()
+	c.refusedEndpoint = endpoint
+	c.refusedStatus = status
+}
+
+// lastRefusal returns the endpoint name and HTTP status of the last request
+// the portal refused, or "" and 0 when there was none.
+func (c *client) lastRefusal() (string, int) {
+	if c == nil {
+		return "", 0
+	}
+	c.refusedMu.Lock()
+	defer c.refusedMu.Unlock()
+	return c.refusedEndpoint, c.refusedStatus
 }
 
 // buildRequest turns a checked Request into the HTTP request that goes to the

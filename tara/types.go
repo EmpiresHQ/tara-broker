@@ -119,4 +119,5 @@ type Op struct {
 	Subject   Actor  // verified: the portal resolves the session to this identity
 	Principal Actor
 	Now       time.Time
+	refusal   *refusalState // core, service and generation of this operation
 }

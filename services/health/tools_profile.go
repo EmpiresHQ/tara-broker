@@ -14,7 +14,28 @@ const (
 	profileOutputSchema = `{
 		"type": "object",
 		"properties": {
-			"practitioner": {},
+			"practitioner": {
+				"type": "object",
+				"properties": {
+					"insured": {"type": "boolean"},
+					"insuredUntil": {"type": "string"},
+					"practitionerName": {"type": "string"},
+					"practitionerCode": {"type": "string"},
+					"practitionerListName": {"type": "string"},
+					"organizationName": {"type": "string"},
+					"organizationRegCode": {"type": "string"},
+					"platform": {
+						"type": "object",
+						"properties": {
+							"name": {"type": "string"},
+							"code": {"type": "string"},
+							"url": {"type": "string"}
+						}
+					},
+					"contacts": {"type": "array", "items": {"type": "object"}},
+					"error": {"type": "string"}
+				}
+			},
 			"contact-details": {},
 			"ehic": {}
 		},
@@ -30,8 +51,12 @@ var (
 		"insured",
 		"insuredUntil",
 		"practitionerName",
+		"practitionerCode",
+		"practitionerListName",
 		"organizationName",
+		"organizationRegCode",
 		"platform.name",
+		"platform.code",
 		"platform.url",
 		"contacts",
 	}

@@ -93,6 +93,8 @@ func (c *Core) execute(s *svc, j *job) {
 	opCtx, cancel := context.WithTimeout(c.workCtx, remaining)
 	defer cancel()
 
+	st := &refusalState{c: c, s: s, sess: sess, gen: gen}
+
 	if j.hooks.Authorize != nil {
 		if err := j.hooks.Authorize(principal); err != nil {
 			j.done <- jobResult{err: err}
@@ -100,7 +102,7 @@ func (c *Core) execute(s *svc, j *job) {
 		}
 	}
 
-	subject, result, err := c.handle(s, sess, gen, j, opCtx, principal, now)
+	subject, result, err := c.handle(s, sess, gen, j, opCtx, principal, now, st)
 	if wasUnsettled && s.ident != nil {
 		if err == nil {
 			// The switch we could not read may have landed while the handler ran.
@@ -114,12 +116,15 @@ func (c *Core) execute(s *svc, j *job) {
 	if err != nil {
 		// A plugin's two expiry sentinels are decided before the generic
 		// shaping: the session check says whether the session is dead or the
-		// portal refused this one resource.
-		err = c.shapeExpiry(opCtx, s, sess, gen, err)
+		// portal refused this one resource. A refusal decision logs itself;
+		// any other failure is logged here with its code only.
+		err = st.decide(opCtx, err)
 		err = shapeError(err)
-		// A portal's own text never leaves the core: a log line carries our
-		// words, the service name and the code.
-		c.opts.Logger.Error("operation failed", "service", name, "code", string(CodeOf(err)))
+		if !st.alreadyLogged(err) {
+			// A portal's own text never leaves the core: a log line carries our
+			// words, the service name and the code.
+			c.opts.Logger.Error("operation failed", "service", name, "code", string(CodeOf(err)))
+		}
 	}
 
 	clean := c.persist(s, sess, gen)
@@ -137,7 +142,7 @@ func (c *Core) execute(s *svc, j *job) {
 // function with the agent-mode client it may use. The client stops working in
 // every case, a panic in the handler included, and such a panic becomes
 // CodeUpstream.
-func (c *Core) handle(s *svc, sess *session, gen uint64, j *job, opCtx context.Context, principal Actor, now time.Time) (subject Actor, result any, err error) {
+func (c *Core) handle(s *svc, sess *session, gen uint64, j *job, opCtx context.Context, principal Actor, now time.Time, st *refusalState) (subject Actor, result any, err error) {
 	cl := &client{
 		sess:   sess,
 		def:    s.def,
@@ -145,6 +150,7 @@ func (c *Core) handle(s *svc, sess *session, gen uint64, j *job, opCtx context.C
 		closed: new(atomic.Bool),
 		opCtx:  opCtx,
 	}
+	st.cl = cl
 	defer func() {
 		cl.closed.Store(true)
 		if r := recover(); r != nil {
@@ -159,7 +165,7 @@ func (c *Core) handle(s *svc, sess *session, gen uint64, j *job, opCtx context.C
 	if err != nil {
 		return Actor{}, nil, err
 	}
-	result, err = j.fn(opCtx, &Op{Client: cl, Subject: subject, Principal: principal, Now: now})
+	result, err = j.fn(opCtx, &Op{Client: cl, Subject: subject, Principal: principal, Now: now, refusal: st})
 	return subject, result, err
 }
 

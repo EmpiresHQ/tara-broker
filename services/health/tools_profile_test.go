@@ -1,6 +1,8 @@
 package health
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -20,19 +22,23 @@ const (
 )
 
 // practitionerBody is a portal answer with the fields the profile tool keeps
-// and fields it does not: practitionerCode, organizationRegCode, Dropped and
-// platform.code are the portal's own and never reach an agent.
+// and fields it does not: Dropped and contactQueryFailed are the portal's own
+// and never reach an agent.
 const practitionerBody = `{"result":{"insured":true,"insuredUntil":"2019-08-17",` +
 	`"practitionerCode":"P66607","practitionerName":"MARI MAASIKAS",` +
+	`"practitionerListName":"Q8244",` +
 	`"organizationName":"Lorem ipsum dolor","organizationRegCode":"92402380",` +
-	`"Dropped":"x","platform":{"code":"WA139","name":"Lorem ipsum",` +
+	`"Dropped":"x","contactQueryFailed":false,` +
+	`"platform":{"code":"WA139","name":"Lorem ipsum",` +
 	`"url":"min.qbbvnqms76.jp"},"contacts":[{"phone":"3771812",` +
 	`"address":"Lorem ipsum dolor sit amet"}]}}`
 
 // practitionerWant is exactly what the tool must make of practitionerBody.
 const practitionerWant = `{"insured":true,"insuredUntil":"2019-08-17",` +
-	`"practitionerName":"MARI MAASIKAS","organizationName":"Lorem ipsum dolor",` +
-	`"platform":{"name":"Lorem ipsum","url":"min.qbbvnqms76.jp"},` +
+	`"practitionerCode":"P66607","practitionerName":"MARI MAASIKAS",` +
+	`"practitionerListName":"Q8244","organizationName":"Lorem ipsum dolor",` +
+	`"organizationRegCode":"92402380",` +
+	`"platform":{"code":"WA139","name":"Lorem ipsum","url":"min.qbbvnqms76.jp"},` +
 	`"contacts":[{"phone":"3771812","address":"Lorem ipsum dolor sit amet"}]}`
 
 // contactDetailsBody is a portal answer of the contact-details endpoint. Its
@@ -130,10 +136,36 @@ func TestProfileMatchesExpected(t *testing.T) {
 	tool := toolNamed(t, "profile")
 	requireJSON(t, "the input schema of profile", tool.InputSchema,
 		`{"type":"object","properties":{},"additionalProperties":false}`)
-	requireJSON(t, "the output schema of profile", tool.OutputSchema,
-		`{"type":"object","properties":{"practitioner":{},`+
-			`"contact-details":{},"ehic":{}},`+
-			`"required":["practitioner","contact-details","ehic"]}`)
+	requireJSON(t, "the output schema of profile", tool.OutputSchema, `{
+  "type": "object",
+  "properties": {
+    "practitioner": {
+      "type": "object",
+      "properties": {
+        "insured": {"type": "boolean"},
+        "insuredUntil": {"type": "string"},
+        "practitionerName": {"type": "string"},
+        "practitionerCode": {"type": "string"},
+        "practitionerListName": {"type": "string"},
+        "organizationName": {"type": "string"},
+        "organizationRegCode": {"type": "string"},
+        "platform": {
+          "type": "object",
+          "properties": {
+            "name": {"type": "string"},
+            "code": {"type": "string"},
+            "url": {"type": "string"}
+          }
+        },
+        "contacts": {"type": "array", "items": {"type": "object"}},
+        "error": {"type": "string"}
+      }
+    },
+    "contact-details": {},
+    "ehic": {}
+  },
+  "required": ["practitioner", "contact-details", "ehic"]
+}`)
 	if tool.Description == "" {
 		t.Errorf("profile has no description")
 	}
@@ -167,17 +199,22 @@ func TestProfileNotTheAnswer(t *testing.T) {
 	if !ok {
 		t.Fatalf("profile practitioner is not an object")
 	}
-	for _, dropped := range []string{"practitionerCode", "organizationRegCode", "Dropped"} {
+	for _, dropped := range []string{"Dropped", "contactQueryFailed"} {
 		if _, present := practitioner[dropped]; present {
 			t.Errorf("profile practitioner keeps %q, which E4-S1 leaves out", dropped)
+		}
+	}
+	for _, kept := range []string{"organizationRegCode", "practitionerCode", "practitionerListName"} {
+		if _, present := practitioner[kept]; !present {
+			t.Errorf("profile practitioner does not keep %q", kept)
 		}
 	}
 	platform, ok := practitioner["platform"].(map[string]any)
 	if !ok {
 		t.Fatalf("profile practitioner platform is not an object")
 	}
-	if _, present := platform["code"]; present {
-		t.Errorf("profile practitioner platform keeps %q, which E4-S1 leaves out", "code")
+	if _, present := platform["code"]; !present {
+		t.Errorf("profile practitioner platform does not keep %q", "code")
 	}
 
 	contacts, ok := result["contact-details"].([]any)
@@ -479,5 +516,56 @@ func TestProfileUnknownArgument(t *testing.T) {
 				t.Errorf("profile attempted %d refused request(s), want 0", n)
 			}
 		})
+	}
+}
+
+// TestProfileHasPracticeCodes checks the practice identifiers and the platform
+// code of the practitioner projection through the real core and fake portal.
+func TestProfileHasPracticeCodes(t *testing.T) {
+	c, p, svc := newIntegrationCore(t)
+	completeIntegrationLogin(t, c, p)
+	p.SetData("/api/settings/practitioner", integrationPrincipalID, testdata(t, "practitioner.json"))
+	p.SetData("/api/settings/contact-details", integrationPrincipalID, testdata(t, "contact-details.json"))
+	p.SetData("/api/settings/european-health-insurance-card", integrationPrincipalID, testdata(t, "ehic.json"))
+
+	profile := integrationTool(t, svc, "profile")
+	result, _, err := c.Run(context.Background(), integrationService, "", tara.RunHooks{},
+		func(ctx context.Context, op *tara.Op) (any, error) {
+			return profile.Handler(ctx, op, json.RawMessage(`{}`))
+		})
+	if err != nil {
+		t.Fatalf("profile returned an error (code %q)", tara.CodeOf(err))
+	}
+	if result == nil {
+		t.Fatalf("profile returned no result")
+	}
+	if !reflect.DeepEqual(decodeJSON(t, jsonText(t, result)),
+		decodeJSON(t, testdata(t, "expected/profile.json"))) {
+		t.Errorf("profile does not match testdata/expected/profile.json")
+	}
+
+	output, ok := result.(map[string]any)
+	if !ok {
+		t.Fatalf("profile did not return an object")
+	}
+	practitioner, ok := output["practitioner"].(map[string]any)
+	if !ok {
+		t.Fatalf("profile practitioner is not an object")
+	}
+	for key, want := range map[string]string{
+		"organizationRegCode":  "92402380",
+		"practitionerCode":     "P66607",
+		"practitionerListName": "Q8244",
+	} {
+		if got := practitioner[key]; got != want {
+			t.Errorf("profile practitioner %s = %v, want %v", key, got, want)
+		}
+	}
+	platform, ok := practitioner["platform"].(map[string]any)
+	if !ok {
+		t.Fatalf("profile practitioner platform is not an object")
+	}
+	if got, want := platform["code"], "WA139"; got != want {
+		t.Errorf("profile practitioner platform code = %v, want %v", got, want)
 	}
 }

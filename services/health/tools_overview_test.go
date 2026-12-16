@@ -1,6 +1,8 @@
 package health
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
+	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
 
 // The media types the overview endpoints are read with, written out here so
@@ -48,14 +51,19 @@ const overviewCurrentUserWant = `{"name":"MARI MAASIKAS",` +
 // keeps and fields it leaves out.
 const overviewPractitionerBody = `{"result":{"insured":true,` +
 	`"insuredUntil":"2027-01-01","practitionerCode":"P66607",` +
-	`"practitionerName":"MARI MAASIKAS","organizationName":"Clinic",` +
-	`"organizationRegCode":"Dropped","platform":{"code":"Dropped",` +
-	`"name":"Platform","url":"clinic.example"},"contacts":[{"phone":"123"}]}}`
+	`"practitionerName":"MARI MAASIKAS","practitionerListName":"Q8244",` +
+	`"organizationName":"Clinic","organizationRegCode":"92402380",` +
+	`"Dropped":"x","contactQueryFailed":false,` +
+	`"platform":{"code":"WA139","name":"Platform",` +
+	`"url":"clinic.example"},"contacts":[{"phone":"123"}]}}`
 
 // overviewPractitionerWant is exactly what overview must make of
 // overviewPractitionerBody.
 const overviewPractitionerWant = `{"insured":true,"insuredUntil":"2027-01-01",` +
-	`"practitionerName":"MARI MAASIKAS","organizationName":"Clinic"}`
+	`"practitionerCode":"P66607","practitionerName":"MARI MAASIKAS",` +
+	`"practitionerListName":"Q8244","organizationName":"Clinic",` +
+	`"organizationRegCode":"92402380",` +
+	`"platform":{"code":"WA139","name":"Platform","url":"clinic.example"}}`
 
 // overviewDentalBenefitBody is a dental-benefit answer with a field overview
 // leaves out.
@@ -243,11 +251,38 @@ func TestOverviewMatchesExpected(t *testing.T) {
 	tool := toolNamed(t, "overview")
 	requireJSON(t, "the input schema of overview", tool.InputSchema,
 		`{"type":"object","properties":{},"additionalProperties":false}`)
-	requireJSON(t, "the output schema of overview", tool.OutputSchema,
-		`{"type":"object","properties":{"current-user":{},"practitioner":{},`+
-			`"dental-benefit":{},"appointments":{},"referrals":{},`+
-			`"prescriptions":{}},"required":["current-user","practitioner",`+
-			`"dental-benefit","appointments","referrals","prescriptions"]}`)
+	requireJSON(t, "the output schema of overview", tool.OutputSchema, `{
+  "type": "object",
+  "properties": {
+    "current-user": {},
+    "practitioner": {
+      "type": "object",
+      "properties": {
+        "insured": {"type": "boolean"},
+        "insuredUntil": {"type": "string"},
+        "practitionerName": {"type": "string"},
+        "practitionerCode": {"type": "string"},
+        "practitionerListName": {"type": "string"},
+        "organizationName": {"type": "string"},
+        "organizationRegCode": {"type": "string"},
+        "platform": {
+          "type": "object",
+          "properties": {
+            "name": {"type": "string"},
+            "code": {"type": "string"},
+            "url": {"type": "string"}
+          }
+        },
+        "error": {"type": "string"}
+      }
+    },
+    "dental-benefit": {},
+    "appointments": {},
+    "referrals": {},
+    "prescriptions": {}
+  },
+  "required": ["current-user", "practitioner", "dental-benefit", "appointments", "referrals", "prescriptions"]
+}`)
 	if tool.Description == "" {
 		t.Errorf("overview has no description")
 	}
@@ -292,9 +327,14 @@ func TestOverviewNotTheAnswer(t *testing.T) {
 	if !ok {
 		t.Fatalf("overview practitioner is not an object")
 	}
-	for _, dropped := range []string{"practitionerCode", "organizationRegCode", "platform", "contacts"} {
+	for _, dropped := range []string{"contacts", "Dropped", "contactQueryFailed"} {
 		if _, present := practitioner[dropped]; present {
 			t.Errorf("overview practitioner keeps %q, which E4-S1 leaves out", dropped)
+		}
+	}
+	for _, kept := range []string{"organizationRegCode", "practitionerCode", "practitionerListName", "platform"} {
+		if _, present := practitioner[kept]; !present {
+			t.Errorf("overview practitioner does not keep %q", kept)
 		}
 	}
 
@@ -565,5 +605,54 @@ func TestOverviewUnknownArgument(t *testing.T) {
 				t.Errorf("overview attempted %d refused request(s), want 0", n)
 			}
 		})
+	}
+}
+
+// TestOverviewHasPlatform checks that overview as a represented child keeps the
+// practitioner platform and the practice codes through the real core.
+func TestOverviewHasPlatform(t *testing.T) {
+	c, p, svc := newIntegrationCore(t)
+	completeIntegrationLogin(t, c, p)
+	fakeportal.Eventually(t, func() bool {
+		actors, err := c.Actors(integrationService)
+		return err == nil && len(actors) == 2
+	})
+	p.SetData("/api/settings/practitioner", integrationChildID, testdata(t, "practitioner.json"))
+	p.SetData("/api/benefits/dental-benefit", integrationChildID, testdata(t, "dental-benefit.json"))
+	p.SetData("/api/appointments", integrationChildID, testdata(t, "appointments.json"))
+	p.SetData("/api/referrals", integrationChildID, testdata(t, "referrals.json"))
+	p.SetData("/api/prescriptions", integrationChildID, testdata(t, "prescriptions.json"))
+
+	overview := integrationTool(t, svc, "overview")
+	result, subject, err := c.Run(context.Background(), integrationService, integrationChildID,
+		tara.RunHooks{},
+		func(ctx context.Context, op *tara.Op) (any, error) {
+			return overview.Handler(ctx, op, json.RawMessage(`{}`))
+		})
+	if err != nil {
+		t.Fatalf("overview returned an error (code %q)", tara.CodeOf(err))
+	}
+	if subject.ID != integrationChildID {
+		t.Fatalf("overview reported a subject that is not the child")
+	}
+	if result == nil {
+		t.Fatalf("overview returned no result")
+	}
+	output, ok := result.(map[string]any)
+	if !ok {
+		t.Fatalf("overview did not return an object")
+	}
+	practitioner, ok := output["practitioner"].(map[string]any)
+	if !ok {
+		t.Fatalf("overview practitioner is not an object")
+	}
+	wantPractice := `{"insured":true,"insuredUntil":"2019-08-17",` +
+		`"practitionerCode":"P66607","practitionerName":"MARI MAASIKAS",` +
+		`"practitionerListName":"Q8244","organizationName":"Lorem ipsum dolor",` +
+		`"organizationRegCode":"92402380",` +
+		`"platform":{"code":"WA139","name":"Lorem ipsum",` +
+		`"url":"min.qbbvnqms76.jp"}}`
+	if !reflect.DeepEqual(practitioner, decodeJSON(t, wantPractice)) {
+		t.Errorf("overview practitioner does not match the practice projection")
 	}
 }
