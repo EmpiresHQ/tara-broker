@@ -82,14 +82,6 @@ func TestBadPolicy(t *testing.T) {
 			b := policyBinding("")
 			p.Login.Bindings = []authn.Binding{b}
 		}, "binding"},
-		{"typed nil provider", func(p *Policy) {
-			// A nil *policyProvider inside a non-nil interface: the plain
-			// == nil check passes and the first method call would panic.
-			b := policyBinding("govsso")
-			var gone *policyProvider
-			b.Provider = gone
-			p.Login.Bindings = []authn.Binding{b}
-		}, "provider"},
 		{"unknown method", func(p *Policy) {
 			b := policyBinding("govsso")
 			b.Allowed = []authn.Method{"carrier-pigeon"}

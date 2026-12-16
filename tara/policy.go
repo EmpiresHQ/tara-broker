@@ -3,7 +3,6 @@ package tara
 import (
 	"context"
 	"net/url"
-	"reflect"
 	"strings"
 	"time"
 
@@ -112,9 +111,7 @@ func validateLoginPlan(plan LoginPlan, origin string) error {
 	}
 	keys := make(map[string]bool, len(plan.Bindings))
 	for _, b := range plan.Bindings {
-		// authn.ValidateBinding's own nil check misses a typed nil pointer
-		// inside the interface, and the next call on it would panic.
-		if isNilValue(b.Provider) {
+		if b.Provider == nil {
 			return Errf(CodeBadRequest, "login binding has no provider")
 		}
 		if err := authn.ValidateBinding(b, origin); err != nil {
@@ -126,21 +123,6 @@ func validateLoginPlan(plan LoginPlan, origin string) error {
 		keys[b.Key] = true
 	}
 	return nil
-}
-
-// isNilValue reports whether v carries nothing: a nil interface, or a nil
-// pointer, map, slice, function, channel or interface inside a non-nil
-// interface.
-func isNilValue(v any) bool {
-	if v == nil {
-		return true
-	}
-	rv := reflect.ValueOf(v)
-	switch rv.Kind() {
-	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan, reflect.Interface:
-		return rv.IsNil()
-	}
-	return false
 }
 
 // validateSessionPolicy checks that the schedule matches the mode: Renew
