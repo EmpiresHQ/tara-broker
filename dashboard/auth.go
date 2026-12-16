@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
@@ -368,21 +369,33 @@ func (d *Dashboard) getLogin(w http.ResponseWriter, r *http.Request) {
 	d.render(w, r, http.StatusOK, "login", loginPage{})
 }
 
-// postLogin checks the admin password and starts a session, or explains why not.
-// The audit gets one "admin" row for the attempt: an outcome of "ok" for the
-// login and "denied" for a wrong password. A throttled request never checked a
-// password, so it is audited as neither: nothing was authenticated.
-func (d *Dashboard) postLogin(w http.ResponseWriter, r *http.Request) {
-	// The password is read first: everything after it is slow, and the throttle
-	// must measure when the owner tried, not how long the store took to answer.
-	password := r.PostFormValue("password")
+// errAdminHashUnavailable marks a login that could not read the stored admin
+// password hash. No password was checked and no session or audit row exists.
+var errAdminHashUnavailable = errors.New("admin password hash unavailable")
+
+// loginTry is what one d.tryLogin led to. On loginFailed and loginAccepted the
+// audit row is already written and at is the moment the decision was taken.
+type loginTry struct {
+	sess   sessionInfo
+	result loginResult
+	at     time.Time
+	err    error
+}
+
+// tryLogin runs one admin login attempt for both the form and the JSON route:
+// it holds auth.cred from the hash read until the attempt ends, runs the
+// throttle and password check and writes the audit row of a checked password.
+// The caller only writes its own answer.
+func (d *Dashboard) tryLogin(password string) loginTry {
+	// The password is read by the caller before it reaches here: everything
+	// after that is slow, and the throttle must measure when the owner tried,
+	// not how long the store took to answer.
 	d.auth.cred.Lock()
 	defer d.auth.cred.Unlock()
 	hash, err := d.store.AdminHash()
 	if err != nil {
 		d.logger.Error("dashboard: cannot read the admin password", "error", err)
-		writeText(w, http.StatusServiceUnavailable, storageFailureText)
-		return
+		return loginTry{err: errAdminHashUnavailable}
 	}
 
 	d.auth.pauseAfterHashRead()
@@ -391,19 +404,39 @@ func (d *Dashboard) postLogin(w http.ResponseWriter, r *http.Request) {
 		// The only failure here is the random source; the password is not in
 		// the log, and neither is the error's own text, which cannot say more.
 		d.logger.Error("dashboard: cannot start an admin session", "error", err)
+		return loginTry{at: at, err: err}
+	}
+	switch result {
+	case loginFailed:
+		d.auditLogin(at, "denied")
+	case loginAccepted:
+		d.auditLogin(at, "ok")
+	}
+	return loginTry{sess: sess, result: result, at: at}
+}
+
+// postLogin checks the admin password and starts a session, or explains why not.
+// The audit gets one "admin" row for the attempt: an outcome of "ok" for the
+// login and "denied" for a wrong password. A throttled request never checked a
+// password, so it is audited as neither: nothing was authenticated.
+func (d *Dashboard) postLogin(w http.ResponseWriter, r *http.Request) {
+	res := d.tryLogin(r.PostFormValue("password"))
+	if res.err != nil {
+		if errors.Is(res.err, errAdminHashUnavailable) {
+			writeText(w, http.StatusServiceUnavailable, storageFailureText)
+			return
+		}
 		writeText(w, http.StatusInternalServerError, "Internal Server Error")
 		return
 	}
 
-	switch result {
+	switch res.result {
 	case loginThrottled:
 		d.render(w, r, http.StatusTooManyRequests, "login", loginPage{Error: tooManyText})
 	case loginFailed:
-		d.auditLogin(at, "denied")
 		d.render(w, r, http.StatusUnauthorized, "login", loginPage{Error: wrongPasswordText})
 	default:
-		d.auditLogin(at, "ok")
-		setSessionCookie(w, sess.id)
+		setSessionCookie(w, res.sess.id)
 		redirect(w, "/")
 	}
 }

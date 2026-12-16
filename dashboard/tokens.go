@@ -243,26 +243,12 @@ func (d *Dashboard) postTokens(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token, hash, err := tara.NewAgentToken()
+	created, token, err := d.createToken(label, grants)
 	if err != nil {
-		d.logger.Error("dashboard: cannot make an agent token")
-		writeText(w, http.StatusInternalServerError, "Internal Server Error")
-		return
-	}
-
-	now := d.clock.Now()
-	created, err := d.store.CreateToken(label, hash, grants, now.Unix(), &store.AuditRow{
-		At:             now.Unix(),
-		Kind:           "admin",
-		Agent:          adminAgent,
-		Tool:           "token-create",
-		RequestedActor: label,
-		Outcome:        "ok",
-	})
-	if err != nil {
-		// The store's message quotes the label and may quote the database, so
-		// neither the owner nor the log gets it.
-		d.logger.Error("dashboard: cannot store an agent token")
+		if errors.Is(err, errTokenRandom) {
+			writeText(w, http.StatusInternalServerError, "Internal Server Error")
+			return
+		}
 		d.renderTokenProblems(w, r, label, []string{tokenNotCreatedText}, http.StatusInternalServerError)
 		return
 	}
@@ -289,8 +275,9 @@ func (d *Dashboard) postRevokeToken(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The label is what the audit row names: a row that says only "a token was
-	// revoked" cannot be read later.
-	label, found, err := d.tokenLabel(id)
+	// revoked" cannot be read later. A revoked token is still found, so
+	// revoking it again is not an error.
+	tok, found, err := d.tokenByID(id)
 	if err != nil {
 		d.logger.Error("dashboard: cannot read the tokens")
 		writeText(w, http.StatusServiceUnavailable, storageFailureText)
@@ -300,6 +287,7 @@ func (d *Dashboard) postRevokeToken(w http.ResponseWriter, r *http.Request) {
 		writeText(w, http.StatusNotFound, notFoundText)
 		return
 	}
+	label := tok.Label
 
 	now := d.clock.Now().Unix()
 	err = d.store.RevokeToken(id, now, &store.AuditRow{
@@ -832,19 +820,17 @@ func (d *Dashboard) validToken(w http.ResponseWriter, r *http.Request) (store.To
 		writeText(w, http.StatusNotFound, notFoundText)
 		return store.Token{}, false
 	}
-	tokens, err := d.store.ListTokens()
+	tok, found, err := d.tokenByID(id)
 	if err != nil {
 		d.logger.Error("dashboard: cannot read the tokens")
 		writeText(w, http.StatusServiceUnavailable, storageFailureText)
 		return store.Token{}, false
 	}
-	for _, tok := range tokens {
-		if tok.ID == id && tok.RevokedAt == 0 {
-			return tok, true
-		}
+	if !found || tok.RevokedAt != 0 {
+		writeText(w, http.StatusNotFound, notFoundText)
+		return store.Token{}, false
 	}
-	writeText(w, http.StatusNotFound, notFoundText)
-	return store.Token{}, false
+	return tok, true
 }
 
 // tokenEditPage reads everything token_edit.html shows for one token. A grant
@@ -1079,18 +1065,53 @@ func validTokenLabel(label string) bool {
 	return n > 0
 }
 
-// tokenLabel finds the label of the token with this id.
-func (d *Dashboard) tokenLabel(id int64) (string, bool, error) {
+// errTokenRandom marks a token creation that could not generate the token
+// string, before the store was touched.
+var errTokenRandom = errors.New("cannot make an agent token")
+
+// createToken makes one agent token, stores it with its grants and writes the
+// creation audit row in the same transaction. It returns the stored token and
+// the token string the route shows once. Any other error means the store
+// refused the token.
+func (d *Dashboard) createToken(label string, grants []store.Grant) (store.Token, string, error) {
+	token, hash, err := tara.NewAgentToken()
+	if err != nil {
+		d.logger.Error("dashboard: cannot make an agent token")
+		return store.Token{}, "", errTokenRandom
+	}
+
+	now := d.clock.Now()
+	created, err := d.store.CreateToken(label, hash, grants, now.Unix(), &store.AuditRow{
+		At:             now.Unix(),
+		Kind:           "admin",
+		Agent:          adminAgent,
+		Tool:           "token-create",
+		RequestedActor: label,
+		Outcome:        "ok",
+	})
+	if err != nil {
+		// The store's message quotes the label and may quote the database, so
+		// neither the owner nor the log gets it.
+		d.logger.Error("dashboard: cannot store an agent token")
+		return store.Token{}, "", err
+	}
+	return created, token, nil
+}
+
+// tokenByID finds the token with this id, revoked or not. The caller decides
+// whether a revoked token is allowed: revoking it again is not an error, but
+// editing it is refused.
+func (d *Dashboard) tokenByID(id int64) (store.Token, bool, error) {
 	tokens, err := d.store.ListTokens()
 	if err != nil {
-		return "", false, err
+		return store.Token{}, false, err
 	}
 	for _, tok := range tokens {
 		if tok.ID == id {
-			return tok.Label, true, nil
+			return tok, true, nil
 		}
 	}
-	return "", false, nil
+	return store.Token{}, false, nil
 }
 
 // renderTokenProblems shows the creation form again with what was wrong with
