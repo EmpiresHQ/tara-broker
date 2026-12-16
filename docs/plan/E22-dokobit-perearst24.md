@@ -309,3 +309,48 @@ Each write is a separate `Write:true` tool and each mutation endpoint declares t
 **Accept:** Record supported and blocked methods and writes independently before release. Leave blocked capabilities hidden.
 
 **Do not** send any test message or enable other brands.
+
+## Additions (owner, 2026-12-16): headless classic Smart-ID through Dokobit is verified
+
+Answers the first open question above. Measured live with the owner (three pushes; the third completed end to end). This supersedes the "browser widget only / never call id.dokobit.com" parts of the design for this tenant: the daemon drives the same plain HTTP the widget uses, with the stored personal code (decision 5), no browser, no owner re-entry.
+
+1. Mint: `POST https://www.perearst24.ee/api/dokobit-session` (empty JSON) → `{sessionToken}`; pre-auth `CERTIFIC_SESSION_ID` in the attempt's jar.
+2. Form config: `GET https://id.dokobit.com/auth/{sessionToken}?locale=et&version=2` with `X-Requested-With: XMLHttpRequest` → HTML whose `<div id="dokobit-identity-config">` carries `data-*` attributes (HTML-escaped JSON): `data-supported-methods` (here mobile, smartid, smartcard), `data-smart-id-form` `{fields{codeSmartid, countrySmartid(value "ee")}, method:"POST", action:"/api/authentication/{token}/smartid"}`, `data-smart-id-status-url` `/api/authentication/{token}/smartid/status`, `data-mobile-form` `{fields{phoneMobileid, codeMobileid, phonePrefixMobileid(choice "ee")}, action:"/api/authentication/{token}/mobile"}`, `data-mobile-status-url`, `data-smart-id-qr` empty (Smart-ID QR is OFF for this tenant: classic only), web-eid and smartcard URLs, `data-status-complete-url`. Take action/status URLs from this config; do not hardcode them.
+3. Start: `POST https://id.dokobit.com{action}` form-urlencoded `codeSmartid=<isikukood>&countrySmartid=ee`, `X-Requested-With: XMLHttpRequest` → `{status:"ok", control_code:"NNNN"}` (four digits, leading zero possible, e.g. "0439"). Publish the control code to the owner's surfaces for comparison.
+4. Status: `GET https://id.dokobit.com{status-url}` every 3 s (widget default 3000 ms; Smart-ID timeout ~90 s) → `{status:"waiting"}` … then `{status:"ok", secretToken}` on approval; `{status:"error", message}` on refusal/timeout. POST to the status URL is 405.
+5. Finalize: `POST https://www.perearst24.ee/api/login/dokobit` `{"dokobitReturnToken": <secretToken>, "locale":"et"}` on the same jar → 200; then `GET /api/config` → `loggedInUser` non-null and `loggedInUser.personalCode` equals the code used (self proof). Sending the sessionToken instead of the secretToken gives 500.
+6. Mobile-ID is the same pattern with the mobile form (not exercised).
+
+Consequences: `providers/dokobit` gets a headless classic/MID binding (no widget page) as the primary path; the browser widget/live page remains only for the owner's interactive use if ever needed. Tests use a fake Dokobit host with these shapes; no live pushes in CODER commits. Secret token, session token and personal code never in logs/audit/URLs.
+
+---
+
+## Additions (owner, 2026-12-16) — family-practice platform
+
+These changes override the matching rows. Use E19 Additions and contracts §§4, 6, 9 and 11. The plugin stays self-only.
+
+- **T1, SENIOR evidence (2026-12-16).** The owner observed Certific OÜ and `www.perearst24.ee` in Health, with no projected platform code. The public `GET /api/prm/public/clinic` lists “Oma Tervis Perearstikeskus” as a possible alias of Oma tervis OÜ. A similar name proves neither registration nor membership. Use only as advisory evidence. Record independently verified, unambiguous organizationRegCode mappings in the plugin README before claiming them. Leave PracticeRegCodes and Codes empty until independently measured. No patient links, invented identifiers, live directory fetches or copied production responses in CODER fixtures.
+- **Source boundary.** HF1 overview and profile practitioner data, plus Health connect and daily reads, are primary for SELF and children. A denied sibling part cannot enable fallback. E19 supports an owner statement after a verified practitioner refusal. A future represented-person path must prove the relationship via `GET /api/persons` and verify the child before using `GET /api/prm/patient/clinics?personId=<child>`. Never reuse loggedInUser.personId for a child or infer a GP from membership. No new child calls in this epic.
+- **T7c** adds `Manifest.Policy.Platforms.Hosts` for `www.perearst24.ee` and `perearst24.ee` in the existing `portal.go`. Use the existing `conformance_test.go` for `TestPlatformClaims`. Check exact normalized matches, no sibling brand or suffix matches, empty unmeasured Codes and PracticeRegCodes, and catalog collision rejection. Check that the host wins over another practice claim, and only a verified exact practice number can provide a secondary match when no host matches. Claims do not add HTTP origins. The bare alias is for matching only. All portal requests still use www.perearst24.ee.
+- Insert the next row after T7e. Only a later authorized Health check can resolve a hint. The tool never requests that check.
+
+---
+
+## E22-T7f. Report a possible practice change
+
+**Goal** — Flag a verified mismatch on the matched patient’s current route.
+
+**Files:** `services/health/providers/perearst24/clinics.go`, `services/health/providers/perearst24/clinics_test.go`, `services/health/providers/perearst24/integration_test.go`, `services/health/providers/perearst24/fake_test.go`, `services/health/providers/perearst24/README.md`.
+
+**Do**
+
+1. Use the already fetched self-scoped patient clinics response before filtering the member list. Through tara.ReportPractice identify the linked practice by verified crosswalk or prior proven local clinic association. An explicit member:false for that clinic is a hint.
+2. Ignore other nonmembers, missing rows, open:false, unrelated brands and uncertain evidence. Never compare clinicId directly to a national registry code. Keep unmeasured crosswalks disabled. Exercise the positive mapping using synthetic evidence.
+
+**Tests:** `TestLostMembershipHint` marks only the verified linked clinic. `TestOtherNonmemberIgnored` covers unrelated, missing and closed clinics. `TestClinicHintNoReroute` leaves the old GP, route, dates and rights intact. `TestPublicAliasAdvisoryOnly` uses synthetic clinic and practice aliases in the local fake. Without a verified host or practice number the result stays unmatched. A public name alone cannot produce a hint, identify a patient or grant access.
+
+**Accept:** `GOPROXY=off go test -race -count=1 ./services/health/providers/perearst24 && sh scripts/check-imports.sh`
+
+**Do not** add a request, switch platform, mark a GP change, disable a grant, start login or send a message.
+
+- Session lifetime (measured 2026-12-16): about 10 h from login even with a read every minute (12:25 → 401 at 22:24). Set the perearst24 policy Renew MaxAge to 10h with a margin, so the daemon re-logs in before the cap.

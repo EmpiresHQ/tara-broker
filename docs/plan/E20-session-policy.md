@@ -319,3 +319,21 @@
 **Accept:** `GOPROXY=off go test -race -count=1 ./... && GOPROXY=off go run ./internal/portalgen generate -check -release && sh scripts/check-imports.sh`
 
 **Do not** claim lint isolates hostile Go or weaken existing clock, MVP or dependency checks.
+
+## Additions (owner, 2026-12-16): validation gaps found by the ponytail review
+
+Do these in E20-T1's commit, before anything reads the schedule values. Source: review findings 4 and 9.
+- `ValidatePolicy` (`tara/policy.go`) refuses:
+  - a Probe with `Estimate > 0 && Every >= Estimate`;
+  - a Renew with `MaxAge > 0 && Margin >= MaxAge`;
+  - a `__Host-` cookie unless `Path == "/" && Domain == ""`.
+
+  Add one `TestBadPolicy` row per case.
+- The route path check in `authn/authn.go` runs `url.PathUnescape` on each segment once. It refuses an unescape error, `.`, `..`, or a result containing `/`. Drop the manual hex stepping it replaces. Add rows for `%2e%2e` and `%2f`.
+
+## Additions (owner, 2026-12-16): refactors from the ponytail audit, timed to this epic
+
+Source: `/root/.cache/tara-broker-plan/reviews/audit-2026-12-16-568e176.md`.
+
+- **E20-T3:** the common budget guard replaces both copies (`tara/execute.go:39-90` and `tara/actors.go:303-351`, audit finding 10). `execute` calls the same function `discover` uses.
+- **Before E20-T12a (the portal scaffold):** move the test helpers copied into all three portals into `tara/taratest` (finding 2). Move the portal helpers into `service/` (finding 11): `CopyEndpoints`, `CheckOp`, `CheckSize`, `DecodeOne`, `NoArguments`. Add the new names to contracts section 7. The scaffold then generates code that uses them, not copies.

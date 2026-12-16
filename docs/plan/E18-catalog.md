@@ -145,3 +145,7 @@
 **Accept:** `GOPROXY=off go test -race -count=1 ./... && GOPROXY=off go run ./internal/portalgen generate -check -release && sh scripts/check-imports.sh`
 
 **Do not** add special cases in daemon for individual portal IDs or switch login drivers here.
+
+## Additions (senior, 2026-12-16)
+
+E18-T4: the accept chain runs for Mobile-ID only. The QR path joins it in E19-T4 (see E19 Additions). This is the approved answer to the CODER's question, not a gap.

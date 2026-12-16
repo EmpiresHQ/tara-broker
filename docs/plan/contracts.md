@@ -152,6 +152,26 @@ type KnownActor struct {
 
 The **principal** is the `Actor` who logged in. The **subject** is the `Actor` the portal session currently resolves to.
 
+### Shared person registry (owner, 2026-12-16)
+
+One registry per single-owner store. Every reviewed portal contributes verified identities through the common core. Match an Estonian person by the exact personal code, eleven ASCII digits including leading zeroes, after documented portal decoding. For eesti validate the EE prefix and strip it once as today. For health use the person code or its verified person-identifier OID extension. Never strip arbitrary prefixes, equate local patient IDs, infer identity from a name, or merge companies. A new portal using local IDs must supply an explicit authenticated mapping before cross-portal matching. Opaque keys remain local.
+
+Keep every existing Actor.ID, principal, actor-cache and grant key unchanged. No value-wide redaction or actor-ID migration. One known_identities row per personal code, one identity_sources row per person, service and role. A person may be a principal on one portal and represented on another. First and last seen are minimum and maximum observation times in Unix seconds from the injected clock. Source names preserve the latest nonblank spelling, with a name_at timestamp independent of last_seen. For equal times pick the lexicographically smaller nonempty UTF-8 name. The display name is the newest nonblank source name, breaking ties by service then role ascending. Preserve a previously known name on an empty observation. Never print these values in diagnostics.
+
+A typed person observation requires an authenticated principal or verified patient/actor path. Exclude arbitrary tool arguments, contact edits, token labels, error bodies, doctors and incidental people in clinical records. Capture only facts from successful portal responses. During login the portal’s CompleteLogin identifies the principal. Merge inside the guarded login transaction after all checks, including the pin. During discovery merge person rows inside ReplaceActors before copying prior switch metadata. Derive role from the pinned principal and subject, never a translated relation label. After a successful current-person or switch read-back record only the verified subject of the still-current generation. Reading a cached principal or redisplaying a page does not advance last_seen. A canceled, stale, rejected or ambiguous response cannot teach the registry anything.
+
+```go
+// tara, E19-T2c. Optional on a scoped Client. Do remains the only required method.
+type SelfReporter interface {
+    ReportSelf(actor Actor, phoneHint string) error
+}
+func ReportSelf(c Client, actor Actor, phoneHint string) error
+```
+
+Use ReportSelf when a parser already has verified self data that a time-only return would lose, or a phone suggestion at enrollment. The helper delegates to SelfReporter when supported. With older test clients lacking the optional interface it does nothing. Real and fake clients stage at most one consistent person per callback. Reject conflicting reports or use after close. The core supplies the trusted service and time, validates the report against the independently established principal, and consumes it only on successful callbacks under the generation guard. Treat a conflicting self report as identity failure before returning data or accepting recovery. No provider or portal gets the registry, another service’s jar, a general identity lookup or a writable store.
+
+The owner dashboard may display names, codes and source portals. Group resolved grants by registry reference after local principal/actor lookup. Group dormant person selections by their saved registry reference and symbolic selections by owner and selector. Preserve per-service relation, switchability, patient scope and access. Use the full local triple when no trusted match exists. Matching a child never creates a grant, grants access to the owner, establishes an active patient or enables a ward workflow. Existing MCP tools continue to return authorized identity data as before. No cross-portal enrichment, unrestricted lookup, new MCP contact data, or name-based authorization.
+
 ## 5. HTTP to a portal
 
 A service declares every endpoint it will ever call.
@@ -304,6 +324,7 @@ func Compile(providers []Provider) (map[string]tara.Policy, error)
 
 // tara/policy.go
 type Policy struct {
+    Platforms PlatformClaims // E19-T10b, zero when this portal has no claims
     Login   LoginPlan
     Session SessionPolicy
     Cookies []CookieRule
@@ -333,6 +354,49 @@ func Providers() []service.Provider
 Compile validates each Plugin, unique service and tool names, closed schemas, category path, local icon key, nonnegative order, real origin, policy, offers and referenced endpoints. Preserve concrete values. Freeze slices and maps. Generated constructors sort by import path. Display positive order then name, zero last. The production factory always supplies manifests. Preserve injected test providers without manifests only as explicit test fixtures. A non-nil Options.Policies exactly covers Services. Only bare test fixtures may omit policies, with login disabled and legacy maintenance defaults. Keep existing concrete LoginStart and LoginHosts for GovSSO bindings. Remove them from required Service in E19-T4. Move Refresh into Refresher in E20-T2a. A self-only portal with SelfVerifier must prove a nonempty matching principal before publication, on recovery and before every operation. Never combine with IdentityService.
 
 Renew requires Refresher and positive Margin. Schedule at max(now+RetryMin, expiry−Margin), bounded by the effective limit. Probe uses positive Every with Liveness only. Passive has no maintenance. Never advance success time on no progress. Clamp to earliest reported time (or positive Estimate for zero), binding and portal caps measured from the original auth anchor. Preserve deadlines and back off on failure. Expiry has priority. No estimate exhaustion or transient error authorizes automatic card use. Health and eesti use Renew with 5 min margin and GovSSO 12 h cap. SMIT fines probes every 9 min with a 14 min estimate. Native portals need separate evidence. Require exact issuer and cookie scope throughout receipt, promotion, rotation and restart. Limit jars to 64 cookies of 4096 bytes each. Preserve mandatory paths, Secure and prefix rules.
+
+### Patient platforms and care evidence (E19-T10)
+
+```go
+// tara
+type PlatformClaims struct { Hosts, Codes, PracticeRegCodes []string }
+type PlatformIndex struct { /* immutable host and practice maps */ }
+func NewPlatformIndex(claims map[string]PlatformClaims) (*PlatformIndex, error)
+func (x *PlatformIndex) Match(host, practiceReg string) (service, matchedBy string)
+func PlatformHost(raw string) (host string, ok bool)
+
+type CareData struct {
+    GPCode, GPName, GPList string
+    PracticeReg, PracticeName string
+    PlatformCode, PlatformName, PlatformHost string
+}
+type CareSource interface {
+    ReadCare(ctx context.Context, op *Op) (CareData, error)
+}
+type PracticeEvidence struct {
+    PracticeReg, GPCode string
+    LocalPractice, LocalGP string
+    Membership string // "", "member" or "former"
+}
+type CareReporter interface {
+    ReportCare(CareData) error
+    ReportPractitionerRefusal() error // T10l
+}
+type PracticeReporter interface { ReportPractice(PracticeEvidence) error }
+func ReportCare(c Client, data CareData) error
+func ReportPractitionerRefusal(c Client) error // T10l
+func ReportPractice(c Client, evidence PracticeEvidence) error
+```
+
+E19-T10b adds Platforms to tara.Policy, nested under service.Manifest.Policy. The shared index takes copied claims keyed by plugin ID. service.Compile validates it over the whole built-in set including disabled entries. The router and core each derive the same immutable index from their validated inputs. Exactly one trusted CareSource is allowed if present. Neither layer imports concrete plugins. Reject duplicate host aliases, practice registrations or optional measured platform codes within and across plugins. Validate each namespace separately. PracticeRegCodes must be verified, unambiguous eight-ASCII-digit organizationRegCode strings with leading zeroes preserved. Empty slices mean no claims. Reject empty entries. Claims are routing metadata only. They never authorize transport or change cookie scope.
+
+Extract a lower-case ASCII DNS hostname from a bare DNS host or an absolute HTTPS URL with host, no credentials and no non-default port. Validate DNS labels and lengths, reject IP literals, controls, backslashes, escaped authority, wildcards, trailing dots, empty labels and relative URLs. Discard paths, queries and fragments. Never store, fetch or log the full URL. Declarations contain bare normalized hosts only. Preserve an unrecognized valid host. For a malformed URL retain no host. Match returns the plugin ID and "host" for an exact declared host, including when a practice claim would disagree. Only when no host matches try the exact organizationRegCode in PracticeRegCodes and return the plugin ID and "organization_reg_code". Otherwise return "" and "none". Platform codes are optional metadata only. Never route by suffix, inferred www alias, names, branch, clinicId, register.id or public clinic directory. A name match is advisory for SENIOR review only. No runtime directory lookup. Synthetic data cannot establish production claims.
+
+CareData and PracticeEvidence contain no actor or source selector. The reporting helpers delegate to optional scoped reporters, with no side effect on older stand-alone test clients. Real and fake clients enforce scope. Only the authenticated source’s verified subject can report care. Only the matched target’s verified same person may report practice evidence. HF1-T1 precedes E19. The reference is the practitioner part of Health overview for both self and represented actors. Take the same practitioner result during profile and overview without another request. On connection and daily use only the existing practitioner GET with the verified subject header. Decode result with one parser for all four paths. Use HF1 fields organizationName, organizationRegCode, practitionerName, practitionerCode, practitionerListName, platform.name, optional platform.code and platform.url. Normalize the URL to a host before storage. Require a nonempty stable GP code and an eight-digit practice registry string. Keep GP name and list, practice name and platform code/name/host when present. Never ingest contacts, insurance, bearer data or a URL. An incomplete or malformed observation cannot end a relation or advance its check time. Preserve the HF1 projections. Record a valid practitioner observation even if a sibling part is refused. A failed whole tool or sibling part cannot establish practitioner refusal.
+
+The service worker performs a change-detection pass on each successful transition to connected, including recovery, after actor discovery. Use one practitioner read per eligible distinct person in that pass. Include the principal and current actor rows under that principal, exclude refused or unsupported roles and verify any unknown switchability via the ordinary guarded switch and read-back. If discovery fails, try only the proven principal. Repeat one background pass every 24 h of connection, one practitioner request per actor per daily pass. Profile/overview evidence and a new connection are independent of this allowance. Never replay skipped days. Use the existing Clock, next and waitUntil. Track due time and remaining actors per session generation, yield between actors and honor expiry, recovery, switch budgets, persistence, shutdown and foreground work. After a clock jump coalesce recovery and due work. No pass on a routine extension or explicit rediscovery alone.
+
+Use the current published session in the worker directly, never recursive Run or a second HTTP worker. A stale generation, unsettled session, failed subject proof, insufficient budget or disconnect prevents the read. Keep authoritative expiry handling and cookie persistence. Never request extension to fit this job, advance renewal success from care, trigger login, extend any cap, retry a failed actor continuously or let a missed day affect the validity of the GP. Issue one fixed admin audit per background lookup with source, opaque subject and outcome. No patient or care detail in diagnostic or activity fields.
 
 ### Authentication (E18–E22)
 
@@ -466,7 +530,7 @@ Use provider IDs govsso, direct and dokobit. Stable binding keys govsso, smit, n
 
 Prepare, Run, Finalize and completePortal run once in order on one attempt jar. PortalIO.JSON accepts declared same-origin keys, nil input for no body and typed output. Provider Request is restricted by key, method, path and exact HTTPS origin including port. URL is for an approved start, query or redirect only. Limit redirects to 20 GET hops. Reject userinfo, reposts and wrong landing. Upgrade the existing measured fines HTTP landing before transport. Only the test override permits loopback HTTP. Keep the 30 s per-request and five-minute attempt deadlines. Limit decoded HTML to 1 MiB, small authentication JSON to 64 KiB, frame JSON to 256 KiB and PNG to 128 KiB and 1024×1024 pixels. Reject other image types. Retire prompts on stage change or FrameUntil.
 
-Landed requires verified actual portal landing. SessionInJar carries no payload. ReturnToken requires a single opaque token. RedirectResult also requires verified state. No proof is a published session. Confirm portal identity and time before guarded save. Keep challenge, token, QR and input material exclusively in the selected attempt except the protected owner record. No contact fields in status, grants, audit, logs, socket, MCP or URLs. A plugin only receives inputs required by the selected protocol. Browser launches use a separately approved integration site. The daemon never executes the SDK or calls a guessed endpoint.
+Landed requires verified actual portal landing. SessionInJar carries no payload. ReturnToken requires a single opaque token. RedirectResult also requires verified state. No proof is a published session. Confirm portal identity and time before guarded save. Keep challenge, token, QR and input material exclusively in the selected attempt except the protected owner record. No authentication inputs in status, grants, audit, logs, socket, MCP or URLs. A code independently returned as portal identity retains its authorized use under §4. A plugin only receives inputs required by the selected protocol. Browser launches use a separately approved integration site. The daemon never executes the SDK or calls a guessed endpoint.
 
 ```go
 // internal/loginqr
@@ -514,6 +578,7 @@ type Tool struct {
 	InputSchema  json.RawMessage // JSON Schema, type "object", "additionalProperties": false
 	OutputSchema json.RawMessage // JSON Schema of the result; may be nil
 	Handler      Handler
+	StoredRead string // empty, or "care_team" only for the registered CareSource
 	Write bool
 	Effect string // empty except "acknowledges receipt" on fines.fine
 }
@@ -581,6 +646,18 @@ func Check(t *testing.T, c Case)
 ```
 
 Run against a connected temporary self-only instance. Args holds a JSON object with synthetic markers. Count remote mutation attempts only. Denied cases must leave this count unchanged. The authorized case checks the returned receipt or fixed error, delta in mutation count and audit outcome. Do not print Args, real identifiers or marker contents. The portal fake itself verifies exact request shapes.
+
+E19-T10i defines one stored read descriptor and T10j registers it. For the sole CareSource only, name and StoredRead must both equal `care_team`, Write must be false, Effect empty and Handler a pure query decoder. Use this query type.
+
+```go
+// service
+type CareQuery struct {
+    Before int64 `json:"before"`
+    Limit int `json:"limit"`
+}
+```
+
+The handler uses DecodeArgs, validates §11 bounds, returns a CareQuery value and never uses an operation or client. A nil operation must work. The router supplies the final projection per §11. CheckProvider requires a successful stored query case and rejects malformed/unknown arguments and attempted client use. Keep ordinary endpoint status, scope and transport cases for all HTTP handlers. Registration rejects any other stored operation or a competing source.
 
 ## 8. The broker: what the router and the dashboard use
 
@@ -719,6 +796,7 @@ type LoginView struct {
     Deadline, FrameUntil time.Time
     Source LoginSource              // internal consumers only
     StarterID int64                 // never serialize the internal view
+    PinnedPersonID int64            // trusted internal reference only, E16-T3c
 }
 
 const (
@@ -735,6 +813,8 @@ type CardSigner interface {
 E19-T1 introduces selection, status, view and CancelAttempt. T3c adds the browser methods. Keep CancelLogin for trusted legacy callers. E16-T3c enables Agent. E17 enables AutomaticCard. E20 adds expiry basis and hook metadata. E17 adds card options and status. Update FakeBroker with each Broker change. Snapshot values are comparable, copy Status.Offers deeply. Never serialize LoginView wholesale. Preserve pending, verifying, done, failed and empty. A new stage advances Revision. A stale ID cannot cancel, claim or finish a replacement.
 
 BeginLogin defaults to Owner. Only a trusted router supplies Agent, TokenID and ExpectedPrincipal. Before admitting, joining and publishing recheck the last enrolled principal, enabled service, offer and live authorization. An agent joins only a matching agent attempt, never replaces one. Compare starter and expected identity under the publication guard before saving. Wrong person fails with “the login was confirmed by a different person”. A child grant grants no self data. Owner may enroll a new principal. Old grants then stop matching.
+
+Before starting an agent or automatic attempt resolve LoginPerson(service, expectedPrincipal) from prior enrollment. Capture the stable person reference as well as that service’s exact principal. Joining, viewer authorization, transmission and publication require the same current reference and principal. A stored push must also match its resolved contact code and revision. Owner-directed initial enrollment may use a manually entered code, which needs independent portal proof before storing the identity. Compare fresh portal evidence before inserting anything. Never create an identity and use the new row to justify its own authenticated match. Inside guarded saves recheck person, principal, contact when applicable, token/card authority and enabled state together. Reject a mismatch without changing prior sessions, registry, contacts, rights or actors.
 
 POST /v1/login/{service} accepts only method and optional binding from E19-T7. Reject phone and id_code. Keep existing service metadata, add offers. Events carry attempt_id, binding, provider, method, state, surface, revision, deadline, frame_until, device_link or qr_png or control_code, code and safe error. Omit empty fields. Browser-required owner events may carry browser_required and browser_url once. NDJSON lines at most 256 KiB. Use attempt_id for DELETE and scoped events. Never stream raw browser launches or credentials. CLI flags -binding and -method are optional, -mobile-id remains an alias. Push input comes from the store. A selector-only request resolves only an unambiguous supported method.
 
@@ -834,14 +914,121 @@ CREATE TABLE grant_tools (
 	FOREIGN KEY (token_id, service, principal_id, actor_id) REFERENCES grants(token_id, service, principal_id, actor_id) ON DELETE CASCADE
 );
 ALTER TABLE grants ADD COLUMN limited INTEGER NOT NULL DEFAULT 0 CHECK (limited IN (0, 1));
--- v4, E19-T3a
+-- v4, E19-T2a. References are internal. Existing actor and grant keys stay unchanged.
+CREATE TABLE known_identities (
+    person_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    personal_code TEXT NOT NULL UNIQUE
+        CHECK(length(personal_code)=11 AND personal_code NOT GLOB '*[^0-9]*'),
+    name TEXT NOT NULL DEFAULT '',
+    first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL CHECK(last_seen >= first_seen)
+);
+CREATE TABLE identity_sources (
+    person_id INTEGER NOT NULL REFERENCES known_identities(person_id),
+    service TEXT NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('principal','represented')),
+    name TEXT NOT NULL DEFAULT '',
+    name_at INTEGER NOT NULL DEFAULT 0,
+    first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL CHECK(last_seen >= first_seen),
+    PRIMARY KEY (person_id,service,role)
+);
 CREATE TABLE owner_contact (
     id INTEGER PRIMARY KEY CHECK(id=1),
-    personal_code TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL DEFAULT 'auto' CHECK(mode IN ('auto','selected','cleared')),
+    person_id INTEGER REFERENCES known_identities(person_id),
+    manual_code TEXT NOT NULL DEFAULT '',
     phone TEXT NOT NULL DEFAULT '',
-    revision INTEGER NOT NULL DEFAULT 0
+    hint_person_id INTEGER REFERENCES known_identities(person_id),
+    phone_hint TEXT NOT NULL DEFAULT '',
+    revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0),
+    CHECK((mode='selected' AND ((person_id IS NOT NULL AND manual_code='') OR
+          (person_id IS NULL AND length(manual_code)=11 AND manual_code NOT GLOB '*[^0-9]*')))
+          OR (mode<>'selected' AND person_id IS NULL AND manual_code='' AND phone='')),
+    CHECK((hint_person_id IS NULL AND phone_hint='') OR
+          (hint_person_id IS NOT NULL AND phone_hint<>'' AND mode<>'cleared'))
 );
 INSERT INTO owner_contact(id) VALUES(1);
+CREATE TABLE care_assignments (
+    assignment_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    person_id INTEGER NOT NULL REFERENCES known_identities(person_id),
+    source TEXT NOT NULL,
+    gp_code TEXT NOT NULL CHECK(gp_code <> ''),
+    gp_name TEXT NOT NULL,
+    gp_list TEXT NOT NULL,
+    valid_from INTEGER NOT NULL,
+    valid_to INTEGER,
+    last_checked_at INTEGER NOT NULL,
+    changed_at INTEGER,
+    check_seq INTEGER NOT NULL DEFAULT 1,
+    CHECK(last_checked_at >= valid_from),
+    CHECK(valid_to IS NULL OR valid_to = last_checked_at)
+);
+CREATE UNIQUE INDEX one_current_gp ON care_assignments(person_id,source) WHERE valid_to IS NULL;
+CREATE INDEX care_by_person ON care_assignments(person_id,source,assignment_id);
+CREATE TABLE care_routes (
+    route_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    assignment_id INTEGER NOT NULL REFERENCES care_assignments(assignment_id),
+    practice_reg TEXT NOT NULL CHECK(length(practice_reg)=8 AND practice_reg NOT GLOB '*[^0-9]*'),
+    practice_name TEXT NOT NULL,
+    platform_code TEXT NOT NULL DEFAULT '',
+    platform_name TEXT NOT NULL DEFAULT '',
+    platform_host TEXT NOT NULL DEFAULT '',
+    first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL CHECK(last_seen >= first_seen),
+    stale_hint INTEGER NOT NULL DEFAULT 0 CHECK(stale_hint IN (0,1))
+);
+CREATE INDEX routes_by_assignment ON care_routes(assignment_id,route_id);
+CREATE TABLE care_targets (
+    route_id INTEGER NOT NULL REFERENCES care_routes(route_id),
+    service TEXT NOT NULL,
+    local_practice TEXT NOT NULL,
+    local_gp TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (route_id,service)
+);
+CREATE TABLE grant_rules (
+    rule_id INTEGER PRIMARY KEY,
+    token_id INTEGER NOT NULL REFERENCES tokens(id) ON DELETE CASCADE,
+    service TEXT NOT NULL,
+    selector TEXT NOT NULL CHECK(selector IN ('self','person','all_represented')),
+    person_id INTEGER REFERENCES known_identities(person_id),
+    owner_id INTEGER REFERENCES known_identities(person_id),
+    write INTEGER NOT NULL DEFAULT 0 CHECK(write IN (0,1)),
+    limited INTEGER NOT NULL DEFAULT 0 CHECK(limited IN (0,1)),
+    CHECK((selector='person') = (person_id IS NOT NULL))
+);
+CREATE UNIQUE INDEX one_grant_rule ON grant_rules(token_id,service,selector,coalesce(person_id,0));
+CREATE TABLE grant_rule_tools (
+    rule_id INTEGER NOT NULL REFERENCES grant_rules(rule_id) ON DELETE CASCADE,
+    tool TEXT NOT NULL,
+    write INTEGER NOT NULL DEFAULT 0 CHECK(write IN (0,1)),
+    PRIMARY KEY (rule_id,tool)
+);
+CREATE TABLE grant_scope (
+    service TEXT PRIMARY KEY,
+    owner_id INTEGER NOT NULL REFERENCES known_identities(person_id),
+    roster_ready INTEGER NOT NULL DEFAULT 0 CHECK(roster_ready IN (0,1))
+);
+CREATE TABLE owner_care (
+    revision INTEGER PRIMARY KEY AUTOINCREMENT,
+    person_id INTEGER NOT NULL REFERENCES known_identities(person_id),
+    owner_id INTEGER NOT NULL REFERENCES known_identities(person_id),
+    recorded_at INTEGER NOT NULL,
+    gp_name TEXT NOT NULL DEFAULT '',
+    practice_name TEXT NOT NULL DEFAULT '',
+    platform_host TEXT NOT NULL DEFAULT '',
+    cleared INTEGER NOT NULL DEFAULT 0 CHECK(cleared IN (0,1)),
+    CHECK((cleared=1 AND gp_name='' AND practice_name='' AND platform_host='')
+       OR (cleared=0 AND gp_name<>''))
+);
+CREATE INDEX owner_care_history ON owner_care(owner_id,person_id,revision);
+CREATE TABLE practitioner_refusals (
+    owner_id INTEGER NOT NULL REFERENCES known_identities(person_id),
+    person_id INTEGER NOT NULL REFERENCES known_identities(person_id),
+    refused_at INTEGER NOT NULL,
+    PRIMARY KEY (owner_id,person_id)
+);
+
 -- v5, E16-T3a
 ALTER TABLE tokens ADD COLUMN may_login INTEGER NOT NULL DEFAULT 0 CHECK(may_login IN (0,1));
 -- v6, E20-T1
@@ -857,7 +1044,37 @@ ALTER TABLE services ADD COLUMN card_stop TEXT NOT NULL DEFAULT '';
 ```go
 // store, add MayLogin bool to Token, Binding string and AuthAt int64 to Session.
 // Existing E10/E13 Grant.Write and Grant.Tools []ToolAccess stay in force.
-type OwnerContact struct { IDCode, Phone string; Revision int64 }
+// store, E19-T2a onward. These structs are private to the application, never wire DTOs.
+type IdentitySource struct {
+    Service, Role, Name string
+    FirstSeen, LastSeen int64
+}
+type KnownIdentity struct {
+    PersonID int64
+    IDCode, Name string
+    FirstSeen, LastSeen int64
+    Sources []IdentitySource
+}
+func (s *Store) KnownIdentities() ([]KnownIdentity, error)
+func (s *Store) KnownIdentity(idCode string) (KnownIdentity, error)
+func (s *Store) LoginPerson(service, principalID string) (int64, error)
+func (s *Store) ObservePerson(service, principalID string, row ActorRow, phoneHint string) error
+
+// Add to store.Session for login writes only. Never serialize these as session columns.
+// LoginPerson bool   // CompleteLogin proved a person with a canonical Estonian code
+// ExpectedPersonID int64 // nonpersisted, required by agent and automatic guarded saves
+// PhoneHint string   // optional unconfirmed self suggestion
+type OwnerContact struct {
+    IDCode, Phone string
+    PersonID, Revision int64
+    Mode string
+}
+type ContactForm struct {
+    Contact OwnerContact
+    Candidates []KnownIdentity
+    PhoneHint string
+}
+func (s *Store) ContactForm() (ContactForm, error)
 func (s *Store) OwnerContact() (OwnerContact, error)
 func (s *Store) SaveOwnerContact(c OwnerContact, at int64) error
 func (s *Store) ClearOwnerContact(revision, at int64) error
@@ -873,9 +1090,21 @@ func (s *Store) SetCardState(service string, state CardState) error
 func (s *Store) SaveCardLogin(p Principal, sess Session, automatic bool) error
 ```
 
-One owner per private state dir (0700), database and sidecars owner-only (0600). Admin GET /login-details shows a constant mask or unset, POST requires admin session, Origin and CSRF. Accept save or clear, revision and on save id_code (11 ASCII digits) and optional phone (E.164, plus then 8–15 digits, nonzero first digit). Save replaces both fields. Clear erases both and keeps an advancing revision. Require configured admin, expected revision and fixed admin event login-details-save or login-details-clear in one transaction. No GET values, redisplay, installer field or new credential export. Never log the struct. Use inputs only for their declared private authentication request. Recheck revision before push and publication. Existing identity and grant keys come from portal proof, never from these fields.
+### Registry and owner contact (E19)
 
-MayLogin defaults false. Preserve CreateToken default and ReplaceGrants flag in the same transaction. Access changes include all grants, tool limits and audit. Tools nil means every tool, non-nil empty is invalid. Limited Write is aggregate only. CanLogin requires an unrevoked token with flag and matching principal grant on an enabled service. Guarded SaveAgentLogin repeats it inside the write transaction plus proposed owner and contact revision (zero only for a non-push). The new session and principal commit together. Never substitute the joiner for the starter.
+One owner per private state dir (0700), database and sidecars owner-only (0600). E19-T2a applies all v4 DDL and seeds already known identities within the same migration. Use the existing authenticated health, fines and eesti principals with valid Estonian person codes and the health person actors with valid codes. Ignore organizations and ambiguous keys. Use existing updated_at and checked_at for historical bounds. Incoming fresh actor observations use their new time before prior switch metadata is restored. No external lookup, synthetic login, rewriting of existing IDs, grant/history migration or care inference during upgrade.
+
+KnownIdentities returns copies sorted by PersonID with sources sorted by service and role. KnownIdentity and LoginPerson return ErrNotFound for missing evidence. LoginPerson requires the current principal row for this service plus its authenticated principal source, never a represented-only row. ObservePerson takes the existing ActorRow and its CheckedAt inside the generation guard. Require the current principal and verified subject scope. Private transaction helpers are shared by all session saves, actor replacement and guarded observations. Never re-enter the store mutex from a transaction. Session.LoginPerson and Session.PhoneHint are write-only metadata from the verified login, never persisted in session columns.
+
+Resolve auto mode from distinct known persons matching current stored principal rows with their own principal source. A single candidate supplies the personal code immediately, even when discovered elsewhere. Zero means setup and multiple means explicit owner selection. Represented-only observations cannot become default owners. In selected mode resolve person_id or use an explicit manual code until independently learned. Convert an exact manual match to a reference on successful portal proof. Contact entry alone cannot create a known person. Preserve explicit choices across conflicting evidence. Cleared mode supplies no inputs across login, rediscovery or restart until explicit owner action. Do not delete the registry on clear.
+
+SaveOwnerContact and ClearOwnerContact are admin-only compare-and-swap writes with the submitted revision. A positive PersonID selects a current proven owner candidate and the code comes only from the store. A manual code is allowed for missing details. Reject conflicting selectors, ambiguous selection and stale form submissions. Save in selected mode. Blank phone removes the phone. A phone must be E.164, plus then 8–15 digits, nonzero first digit. Store a valid verified self suggestion separately for only the matching owner. Never send it until explicitly confirmed. Do not carry a previously confirmed phone to a different person. Clear removes the code selection, manual value, confirmed phone and hint, switches mode to cleared and suppresses future hints until restore. Start revision at 1. Increment in the same transaction on save, clear, change of effective automatic owner or candidate set, or change of displayed hint. Do not increment on an unchanged sighting. Zero remains reserved for attempts without stored inputs.
+
+GET /login-details on the authenticated admin page may display learned names, codes and owner contact values. ContactForm is an internal view model, never a general GET API. POST requires admin session, Origin, CSRF, a bounded form, action and expected revision. Save accepts person_id or manual id_code, optional phone and affirmative confirmation of any suggested number. Resolve a known ID server-side. On an owner change require fresh phone confirmation for that person. Clear and restore never echo credentials into URLs. Use no-store, escaped HTML, clean redirects and fixed validation errors. The same transaction records only login-details-save or login-details-clear as a fixed admin event. No contact or registry values in diagnostics, installer, control socket, public viewer or authentication MCP responses. Existing authorized portal identity results retain their values.
+
+For new call and denied rows and identity-bearing admin events, translate actor columns before binding SQL. Store an empty implicit field unchanged, `person:<internal decimal person_id>` for a proven person, otherwise `unresolved`. Resolve raw actor codes inside the same transaction. Do not accept client-supplied reference strings. Preserve unrelated token-management label columns. AuditBegin, AuditEvent, AuditFinish and insertAudit share the rule. Resolve references on the authenticated dashboard only. Keep historical rows readable without rewriting them. No raw identity, doctor, practice, platform, phone, clinical content or credentials in new audit or log fields, broker URLs or control traffic.
+
+MayLogin defaults false. Preserve CreateToken default and ReplaceGrants flag in the same transaction. Access changes include all grants, tool limits and audit. Tools nil means every tool, non-nil empty is invalid. Limited Write is aggregate only. Saving MayLogin does not require connection. CanLogin requires an unrevoked token with flag and at least one effective grant bound to the current verified principal on an enabled service. An unresolved selector cannot start login. Guarded SaveAgentLogin repeats it inside the write transaction plus proposed owner and contact revision (zero only for a non-push). The new session and principal commit together. Never substitute the joiner for the starter. CanLogin requires the matching principal source in the registry. SaveAgentLogin and automatic SaveCardLogin require the same nonzero Session.ExpectedPersonID captured before starting. Compare the authenticated code to that identity and the service principal in the write transaction before recording any new observation.
 
 UpdateSessionState updates exactly one existing session including cookies, expiry, refreshed_at and unsettled_since, preserving original creation, binding and authentication time. Legacy null binding requires a single known historic route. For capped legacy sessions use created_at less LoginTimeout. No clock reset during recovery. Keep dirty state until commit.
 
@@ -899,6 +1128,85 @@ type Cookie struct {
 E19-T3c captures the owner contact revision on admission of a stored push. Clear or edit invalidates pending use. Recheck before initial submission and before every subsequent transmission of personal data. Stop polling if it changes. Already delivered prompts cannot be withdrawn. For an owner stored push use SaveOwnerLogin(p Principal, sess Session, contactRevision int64) error on *store.Store with a revision check in the save transaction. For owner QR retain SaveLogin. From E17-T3b pass enrollment intent in a new nonpersisted Session.EnrollCard bool on both owner paths. Card enrollment is bound to the successfully verified principal, never inferred from the presence of a session. A change to a different owner requires fresh explicit enrollment.
 
 Use the E2 API with the additions above. Keep existing audit kinds. Add fixed outcomes partial and delivery_unknown for clinical deliveries. No schema change for outcome strings.
+
+### Grant selection and activation (E19-T8a–T9b)
+
+Grant configuration is local. The catalog determines selectable services and tools. Use the shared identities for named people, even when the target has never seen them. Always offer SELF and All represented persons, even with no registry rows or target principal. Neither target enablement nor a live session, target actor list or preexisting principal is a prerequisite for saving. Never contact a portal to render or validate this form.
+
+```go
+// store, append to Grant after the existing fields
+// Selector string    // "" for a legacy exact triple, otherwise one of the values below
+// PersonID int64     // registry reference for person only
+// OwnerID int64      // immutable after binding, zero only until first owner enrollment
+const (
+    GrantSelf = "self"
+    GrantPerson = "person"
+    GrantAllRepresented = "all_represented"
+)
+func (s *Store) EffectiveGrants(tokenID int64) ([]Grant, error)
+func (s *Store) ConfirmGrantScope(service, principalID string) error
+```
+
+Existing triples remain in grants and grant_tools. New selectors have empty PrincipalID and ActorID on the configuration DTO and live in grant_rules and grant_rule_tools. References are registry keys, never pattern strings in actor fields. GrantsOf returns editable configuration including dormant rows. CreateToken, ReplaceGrants and subsequently CreateTokenWithAccess and ReplaceAccess persist both kinds, limits, pins and audit atomically. Reject duplicate keys, missing registry references, bad selectors, writes without a grant and empty limited sets. Preserve the existing nil-tools versus limited-tools convention. Keep the installer’s existing exact-grant API. A selector is not a new installer or MCP input.
+
+On creation pin to the selected verified owner or sole verified owner known across the broker, independent of the target. Where multiple owners are plausible show an explicit owner choice, never guess. With no verified owner, accept an unbound rule and atomically pin it to the first successful human owner enrollment in this single-owner registry. A typed contact alone, agent, card retry, actor discovery or child cannot establish that first owner. Server-validate the reference and preserve the original pin on edits. Require explicit removal and new issuance to change a bound owner. Never transfer existing permissions on account change. Explain that all_represented covers future represented people too.
+
+On verified login or recovery confirm the exact current service principal and registry person in grant_scope. Reuse the login transaction. Start with roster_ready false until successful principal-scoped ReplaceActors in this generation. Reset on a new login, disable, principal change or invalidated roster. Ignore duplicate or stale callbacks. Mark ready only inside the successful actor-cache transaction. No stale actors during recovery. A newly connected self-only portal can match SELF without discovery. Initial v4 upgrade must not activate new rules from cached actors alone.
+
+EffectiveGrants reads a consistent snapshot. Return legacy exact grants under their existing rules and expand each selector separately into ordinary exact local triples, with a matching enabled service, current verified owner scope and same owner pin. Never return an unresolved selector as a wildcard triple. SELF is the pinned authenticated principal. Person requires the exact same registry code as the principal or a currently discovered eligible represented person on that service. All represented persons dynamically covers every such non-self person, never companies, refused, unsupported, removed or merely globally known people. Unknown switchability still requires the ordinary switch and live read-back before data access. Only successful current discovery establishes represented membership. Removed actors stop matching immediately. Reconnection to the same owner re-evaluates the rules automatically.
+
+Use EffectiveGrants at token resolution and execution-time reload. A live data call still needs a connected session. Never-connected or disabled selectors have no authorization effect. After a successful binding ordinary disconnection keeps the last confirmed scope for the existing stored care read and separately authorized same-person re-login only. Never let MayLogin perform first enrollment, enable a service or authenticate a missing principal. CanLogin and SaveAgentLogin use the identical effective predicate inside their own transactions, including an unrevoked token, flag, enabled service, known matching principal and at least one matched actor grant. A service with no represented matches cannot authorize through an empty all_represented set.
+
+Union overlapping grants per exact actor and actual tool. A tool is allowed only if at least one matching rule independently permits that tool and, for mutations, its write bit. Never merge broad read and a narrow write into broad write. Keep display, list, describe, care projection and call consistent. Recheck at execution after edits, revocation, disable or identity change. Keep grant form CSRF, catalog/tool validation, stale-edit detection and explicit removable dormant rows. A connection change alone cannot invalidate a form. No rendering, submission, activation or rebinding fires a login, doctor message or portal request.
+
+### Care history and hints (E19-T10)
+
+```go
+// store. No import of tara, HTTP or plugin packages.
+type CareRecord struct {
+    AssignmentID, RouteID, PersonID, CheckSeq int64
+    Source, GPCode, GPName, GPList string
+    PracticeReg, PracticeName string
+    PlatformCode, PlatformName, PlatformHost string
+    ValidFrom, LastCheckedAt, FirstSeen, LastSeen int64
+    ValidTo, ChangedAt *int64
+    StaleHint bool
+}
+type CarePage struct {
+    Current *CareRecord
+    Previous []CareRecord
+    NextBefore int64 // 0 means no older route
+}
+func (s *Store) RecordCare(service, principalID, actorID string, data CareRecord, at int64) error
+func (s *Store) CareHistory(personID int64, source string, before int64, limit int) (CarePage, error)
+type PracticeCheck struct {
+    PersonID, AssignmentID, RouteID, CheckSeq int64
+    Service, LocalPractice, LocalGP string
+    PracticeReg, GPCode, Membership string
+}
+func (s *Store) ApplyPracticeEvidence(check PracticeCheck) error
+// T10l–n. Actor and principal come from verified Health scope.
+func (s *Store) RecordPractitionerRefusal(principalID, actorID string, at int64) error
+type CareStatement struct {
+    Revision, RecordedAt int64
+    GPName, PracticeName, PlatformHost string
+    Cleared bool
+}
+func (s *Store) OwnerCare(ownerID, personID int64) (latest CareStatement, eligible bool, err error)
+func (s *Store) SaveOwnerCare(ownerID, personID, expectedRevision int64, edit CareStatement) error
+```
+
+ReportPractitionerRefusal is scoped like ReportCare. Only a practitioner-specific CodeResourceDenied after HF1 op.Refusal has confirmed a live session qualifies. Reuse that operation’s decision. No additional probe. No inference from aggregate errors, unclassified 401/403, switch failures, a missing platform, other refused endpoints, expired sessions or incomplete data. Record only for the verified Health owner and subject in the same generation. Advance refused_at monotonically. Leave any open GP, hint, check dates and history untouched. A subsequent accepted Health practitioner observation clears the refusal for the pair atomically and takes precedence over any manual entry.
+
+OwnerCare returns eligibility only for the current authorized Health owner and patient pair with a confirmed practitioner refusal and no open Health assignment. Revision zero means no statement. SaveOwnerCare rechecks the same conditions and latest revision transactionally. Append a revision with injected time and a fixed opaque admin audit. Require a trimmed nonempty GP name and allow a practice name, at most 200 UTF-8 bytes per field without controls. Optional host must be a normalized bare DNS host per §6. Clear appends an empty tombstone. Never accept caller-supplied timestamps or a person outside the current owner’s scope. The authenticated dashboard POST `/care` requires CSRF and server-side owner resolution. No public read or agent edit. Owner input and public lists cannot create a verified assignment, change notice, grant or representation. The initial self-only plugins may only report verified hints. Independent proof of a child's relationship and active patient would be required for future provider fallback.
+
+RecordCare accepts only observation fields in data. Core supplies service, principal and actual verified actor. Resolve the matching person and current source scope under the generation guard and in one write transaction. Membership requires the source principal itself or its currently permitted represented actor. Use the injected clock. Older observations cannot supersede newer ones. Serialize equal-second updates by insertion order. Use the unique partial index for one current assignment per person and source. No deletion on disconnect, disable, cache eviction or contact reset.
+
+1. The first valid observation inserts an assignment with valid_from and last_checked_at equal to the check time, valid_to NULL, changed_at NULL, plus its first route. No change notice on initial discovery.
+2. Same GP code updates last_checked_at, GP display fields and check_seq and clears the hint. A repeated route updates its last_seen and spelling. A new practice registration, platform host or platform code adds a new route under this assignment, preserving the previous route and its last positive observation. The latest route_id for the open assignment is current. No GP change notice for a route-only change. The platform may be unknown. Never infer a different GP from changed metadata.
+3. Only a different GP code in valid Health evidence sets the old valid_to to its last positive last_checked_at. Open a new assignment with changed_at equal to the first observation of this change. Preserve old rows even when returning to a previous GP. The interval boundaries are observations, not guessed legal effective times. Clear the prior hint when superseding. The latest actual changed_at remains visible across repeated checks and restarts.
+4. An active assignment has no TTL. Timeouts, invalid or missing GP data, denial and elapsed time never close it or advance last_checked_at. History is all noncurrent routes in descending route_id order, including earlier routes of the current GP. Page by exclusive before route ID scoped to this person and source. Never store an inferred plugin as a substitute for platform evidence.
+5. On a target operation core snapshots the verified person, matched plugin and current assignment/route/check_seq before the data request. Check these again in the write transaction. Prior trusted local practice keys can be linked to that route only from reviewed same-namespace evidence, such as a matching national practice registration. Use the private care_targets row for that proof. A proven different current GP/practice or explicit former membership of that exact clinic sets only stale_hint. Do not compare unrelated local identifiers, treat open:false or missing membership as departure, or guess from a single available clinic. A later valid Health check clears or confirms. Never change selection or trigger a read from a hint. Historical matches and stale hints confer no rights.
 
 ## 10. Tokens and passwords
 
@@ -949,6 +1257,33 @@ Only exact GET /live/{ticket}, /live/view/{id}/ and /live/view/{id}/status run u
 E22 adds only exact POST /live/view/{id}/claim and /live/view/{id}/result. Require same configured Origin, viewer cookie, per-view CSRF nonce, one live controller and a separate one-use launch challenge. Limit to 16 KiB. Owner-only manual chooser requires admin authorization too. Permit only a configured approved cross-site HTTPS wrapper in viewer frame-src. Validate message origin, source, schema and phase in both directions. No credentials in browser URLs, no arbitrary postMessage target, no SDK on admin origin. Reject integration when an approved isolation site or verified return path is absent.
 
 A failed call returns an MCP tool error (`IsError: true`) whose text is exactly `<code>: <msg>` using section 3. Whether a list is complete is reported by the tool inside `data` (section 7).
+
+### Stored care_team read
+
+Use the existing `call` route with `service:"health"`, `tool:"care_team"`, optional `as` (omitted means self) and closed `args:{before?,limit?}`. This is a separate E13 read permission. All-tools read grants include it. A limited profile grant alone does not. No additional MCP meta-tool, input person field, target selector or freshness flag.
+
+The router recognizes only the compiled CareSource stored-read descriptor. After normal authentication, strict decoding, exact source principal/actor/tool checks and audit admission, run the pure query decoder with no HTTP client. Use the enrolled source principal and its current cached actor evidence, allow enabled disconnected Health, deny disabled, unknown, mismatched, removed or refused actors. Resolve the person's internal registry reference. Read CareHistory and owner fallback in a consistent snapshot, use cached Broker.Status and Broker.Actors only, and project the standard subject/data envelope. Recheck principal, actor and fresh token grants before returning, including any target capability projection. Audit completion before delivery. No Broker.Run, network, switch, login, refresh, writes to care data or notification from this read at any age. The owner's dashboard may read the same stored evidence directly. Strictly isolate all other tool calls on the normal Run path.
+
+```json
+{
+  "current": {
+    "source":"health","gp":{"code":"G1","name":"Example","list":"List A"},
+    "practice":{"reg_code":"00000001","name":"Example clinic"},
+    "platform":{"code":"","name":"Example platform","host":"patient.example"},
+    "valid_from":100,"valid_to":null,"first_seen":100,"last_seen":100,
+    "match":"matched","matched_by":"host","plugin_id":"example","enabled":true,"connected":false,
+    "granted_tools":[{"name":"conversations","write":false}]
+  },
+  "last_checked_at":100,"changed_at":null,"stale_hint":false,
+  "previous":[],"complete":true
+}
+```
+
+Times are Unix seconds. Prefer current Health evidence regardless of age. If absent and eligible under §9, use the latest uncleared owner statement with source `owner`, recorded_at, supplied names and host only, no inferred codes, null Health check/change and validity dates, no hint and empty previous. Unknown care yields current, last_checked_at and changed_at null, no guessed route and empty previous. Apply §6 to each route. Return matched_by `host`, `organization_reg_code` or `none`. For a known assignment without a matching plugin return match `unknown`, the fixed message “platform unknown to the broker”, no plugin_id or availability flags and an empty granted_tools list. stale_hint is advisory only. Include previous routes in the same shape, with the historical assignment dates and route first/last seen. Include next_before only when more history exists. Default limit 5, allowed 1–20, positive exclusive cursor, whole records and §7 budget. Keep current on every page.
+
+A source grant permits the matched plugin ID and the two availability booleans alone even without a target grant. Expose no other target identity or status. For each match, compute enabled as state other than disabled and connected as state connected. Map the exact same registry person to the target principal or independently verified represented actor under that target principal. Require a consistent cached principal and actor snapshot. Return sorted names of tools allowed by mayCall on that exact triple, including a write tool only when its own write bit permits it. The list describes effective grants, with connection readiness shown separately. Disabled or never-bound selectors yield no tools. Absent matching authority yields an empty list. A child never inherits the owner's access. Recompute each previous route against the current catalog and grants. Agents make separate, explicitly authorized calls to read a conversation or send a message. The router never forwards a care_team request to the selected portal.
+
+The authenticated dashboard shows “Family doctor changed for <person>” with the most recent changed_at for that actor after a verified GP transition. A first observation, different platform, stale hint or failed check produces no such notice.
 
 ## 12. Configuration
 

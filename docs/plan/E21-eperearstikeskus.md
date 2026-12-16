@@ -263,3 +263,58 @@ Each write is a separate `Write:true` tool and each mutation endpoint declares t
 **Accept:** Record verified and still unverified paths separately. Gate unsupported branches.
 
 **Do not** generate a test message or retain patient data.
+
+---
+
+## Additions (owner, 2026-12-16) — family-practice platform
+
+These changes override the matching rows. Use E19 Additions and contracts §§4, 6, 9 and 11. The plugin stays self-only.
+
+- **T1, SENIOR evidence (2026-12-16).** The owner found Perekliinik OÜ in the public `GET /egp_core/rest/get-padi-institutions/` results at Pelgulinna and Kiili. A name with multiple branches does not identify a patient, registration or unique route. Use only as advisory evidence. Record independently verified, unambiguous organizationRegCode mappings in the plugin README before claiming them. Leave PracticeRegCodes and Codes empty until independently measured. No patient links, invented identifiers, live directory fetches or copied production responses in CODER fixtures.
+- **Source boundary.** HF1 overview and profile practitioner data, plus Health connect and daily reads, are primary for SELF and children. A denied sibling part cannot enable fallback. E19 supports an owner statement after a verified practitioner refusal. A future represented-person path must establish the representation, switch and read back the active patient separately from the principal before any practice evidence. No new child calls in this epic.
+- **T3c** adds `Manifest.Policy.Platforms.Hosts` for `eperearstikeskus.ee` in the existing `portal.go`. Use the existing `conformance_test.go` for `TestPlatformClaims`. Check exact normalized matches, no sibling brand or suffix matches, empty unmeasured Codes and PracticeRegCodes, and catalog collision rejection. Check that the host wins over another practice claim, and only a verified exact practice number can provide a secondary match when no host matches. Claims do not add HTTP origins.
+- Insert the next row after T3c. Only a later authorized Health check can resolve a hint. The tool never requests that check.
+
+---
+
+## E21-T3d. Report a possible practice change
+
+**Goal** — Flag a verified mismatch on the matched patient’s current route.
+
+**Files:** `services/health/providers/eperearstikeskus/context.go`, `services/health/providers/eperearstikeskus/context_test.go`, `services/health/providers/eperearstikeskus/service.go`, `services/health/providers/eperearstikeskus/service_test.go`, `services/health/providers/eperearstikeskus/integration_test.go`, `services/health/providers/eperearstikeskus/fake_test.go`, `services/health/providers/eperearstikeskus/README.md`.
+
+**Do**
+
+1. Use the already verified self context and the existing doctor read. Through tara.ReportPractice supply only the measured comparable practice and GP identifiers. Verify whether register.code and gp.employeeCode correspond to Health identifiers before comparing. Local register.id and gp.id alone are not national identifiers.
+2. If an authoritative self context positively identifies a different GP or practice than the proven linked one, report a hint. Skip absent, ambiguous, representative or unsupported evidence. With no crosswalk, exercise the verified case only in a synthetic fixture and keep live matching by identifiers disabled.
+
+**Tests:** `TestPracticeHint` checks changed verified GP and practice individually. `TestNoGuessFromLocalID` ignores incomparable local IDs and a different patient. `TestHintCannotReplaceDoctor` keeps timestamps, history and permissions intact. `TestPublicBranchAdvisoryOnly` uses synthetic branch names for one practice in the local fake. Without a verified host or practice number the result stays unmatched. A public name alone cannot produce a hint, identify a patient or grant access.
+
+**Accept:** `GOPROXY=off go test -race -count=1 ./services/health/providers/eperearstikeskus && sh scripts/check-imports.sh`
+
+**Do not** add a request, switch platform, mark a GP change, disable a grant, start login or send a message.
+
+## Additions (owner, 2026-12-16): message another practice's doctor, about a child
+
+The owner's children are registered at a practice other than the owner's. e-Perearstikeskus cannot switch person. The supported path is the site's "Message to another doctor" (cross-communication). The full wire contract is in `HANDOFF-eperearstikeskus.md`, section "Children and doctors at another practice". Add after the existing write tasks, each one commit, fake portal only:
+
+- **T-x1, reads:**
+  - `institutions` (search over `GET /rest/get-padi-institutions/`, cached for the session);
+  - `doctors(institution_id)` (`GET /rest/general-request/institutions/{id}/employees`).
+
+  Strict input, typed output. No personal data beyond doctor names and professions.
+- **T-x2, write `message_other_doctor`:**
+  - Explicit institution id, employee id, title and text.
+  - SAVE message with `sentToPersonId`=employeeId, `registerId`=employee registerId, `crossCommunicationStatus:true`, type QUESTION, and the site's subject format. Text ≤3000 characters.
+  - Optional `about_person`, taken from the identity registry, appends name, personal code and relation as the site asks.
+  - Ignore the form's `isPremium`/paid fields: the owner's flow has no paid step.
+  - Audit without the body.
+- **T-x3, reply in a cross thread:** the reply rules in the handoff (no complete-previous; `sentToPersonId` omitted without `orderedServiceId`).
+- **Care registry hook:** a child whose health practice maps to an e-Perearstikeskus institution resolves to that institution and GP employee. The match is advisory; the owner confirms once, then it is stored.
+
+**Tests:**
+- `TestCrossMessageBody` (exact JSON);
+- `TestAboutPersonFromRegistry`;
+- `TestNoPremiumFields` (the body carries no premium/paid fields);
+- `TestCrossReplyNoCompletePrevious`;
+- `TestDoctorsStrictInput`.
