@@ -153,6 +153,11 @@ func (r *refusalState) decide(ctx context.Context, err error) error {
 // logLocked writes the refusal log line and remembers that this operation has
 // already logged that error. Call it with r.mu held.
 func (r *refusalState) logLocked(err error) {
+	// Discovery shares the refusal decision but has no operation client, so
+	// there is no endpoint or status to report and no tool call to point at.
+	if r.cl == nil {
+		return
+	}
 	r.lastLogged = err
 	if r.c == nil || r.c.opts.Logger == nil || r.s == nil || r.s.def == nil {
 		return
