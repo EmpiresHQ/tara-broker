@@ -38,10 +38,7 @@ type Grant struct {
 // audit row, all in one transaction. A token that does not exist or is revoked
 // is ErrNotFound and changes nothing.
 func (s *Store) ReplaceGrants(tokenID int64, grants []Grant, at int64, audit *AuditRow) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	return s.writeLocked(func(tx *sql.Tx) error {
+	return s.write(func(tx *sql.Tx) error {
 		var n int64
 		if err := tx.QueryRow(
 			`SELECT count(*) FROM tokens WHERE id = ? AND revoked_at IS NULL`, tokenID).Scan(&n); err != nil {
@@ -65,11 +62,8 @@ func (s *Store) ReplaceGrants(tokenID int64, grants []Grant, at int64, audit *Au
 // hash and a label that is already in use are the caller's fault, not the
 // database's.
 func (s *Store) CreateToken(label string, hash []byte, grants []Grant, at int64, audit *AuditRow) (Token, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	token := Token{Label: label, CreatedAt: at}
-	err := s.writeLocked(func(tx *sql.Tx) error {
+	err := s.write(func(tx *sql.Tx) error {
 		if err := validateTokenHash(tx, hash); err != nil {
 			return err
 		}
@@ -224,11 +218,8 @@ func validateGrantTools(tools []ToolAccess) error {
 
 // ListTokens returns every token, revoked ones included, newest first.
 func (s *Store) ListTokens() ([]Token, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	var tokens []Token
-	err := s.readLocked(func(tx *sql.Tx) error {
+	err := s.read(func(tx *sql.Tx) error {
 		rows, err := tx.Query(`SELECT id, label, created_at, revoked_at FROM tokens ORDER BY created_at DESC, id DESC`)
 		if err != nil {
 			return err
@@ -253,11 +244,8 @@ func (s *Store) ListTokens() ([]Token, error) {
 // actor, each with its tool list sorted by name (nil when the grant is not
 // limited). A token id with no grants has an empty list.
 func (s *Store) GrantsOf(tokenID int64) ([]Grant, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	var grants []Grant
-	err := s.readLocked(func(tx *sql.Tx) error {
+	err := s.read(func(tx *sql.Tx) error {
 		var err error
 		grants, err = scanGrants(tx, tokenID)
 		return err
@@ -268,87 +256,63 @@ func (s *Store) GrantsOf(tokenID int64) ([]Grant, error) {
 	return grants, nil
 }
 
-// scanGrants reads the grants of one token and, for the limited ones, their
-// tool rows.
+// scanGrants reads the grants of one token and their tool lists in one query.
+// A grant with no tool list has Tools nil (every tool); a limited grant has a
+// non-nil list sorted by tool name.
 func scanGrants(tx *sql.Tx, tokenID int64) ([]Grant, error) {
-	grants, limited, err := scanGrantRows(tx, tokenID)
+	rows, err := tx.Query(
+		`SELECT g.service, g.principal_id, g.actor_id, g.write, g.limited, t.tool, t.write
+		 FROM grants g
+		 LEFT JOIN grant_tools t ON g.limited = 1 AND t.token_id = g.token_id AND t.service = g.service
+		   AND t.principal_id = g.principal_id AND t.actor_id = g.actor_id
+		 WHERE g.token_id = ?
+		 ORDER BY g.service, g.principal_id, g.actor_id, t.tool`, tokenID)
 	if err != nil {
 		return nil, err
 	}
-	for _, i := range limited {
-		tools, err := scanGrantTools(tx, tokenID, grants[i])
-		if err != nil {
+	defer rows.Close()
+
+	var grants []Grant
+	for rows.Next() {
+		var service, principalID, actorID string
+		var write, limited int64
+		var tool sql.NullString
+		var toolWrite sql.NullInt64
+		if err := rows.Scan(&service, &principalID, &actorID, &write, &limited, &tool, &toolWrite); err != nil {
 			return nil, err
 		}
-		grants[i].Tools = tools
+		if len(grants) == 0 || !sameGrant(grants[len(grants)-1], service, principalID, actorID) {
+			g := Grant{
+				Service: service, PrincipalID: principalID, ActorID: actorID,
+				Write: write != 0,
+			}
+			if limited != 0 {
+				g.Tools = make([]ToolAccess, 0)
+			}
+			grants = append(grants, g)
+		}
+		if !tool.Valid {
+			continue
+		}
+		last := &grants[len(grants)-1]
+		last.Tools = append(last.Tools, ToolAccess{Name: tool.String, Write: toolWrite.Int64 != 0})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return grants, nil
 }
 
-// scanGrantRows reads the grants of one token without their tool lists and
-// returns the indexes of the limited ones.
-func scanGrantRows(tx *sql.Tx, tokenID int64) ([]Grant, []int, error) {
-	rows, err := tx.Query(
-		`SELECT service, principal_id, actor_id, write, limited FROM grants WHERE token_id = ?
-		 ORDER BY service, principal_id, actor_id`, tokenID)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer rows.Close()
-	var grants []Grant
-	var limited []int
-	for rows.Next() {
-		var g Grant
-		var write, isLimited int64
-		if err := rows.Scan(&g.Service, &g.PrincipalID, &g.ActorID, &write, &isLimited); err != nil {
-			return nil, nil, err
-		}
-		g.Write = write != 0
-		if isLimited != 0 {
-			limited = append(limited, len(grants))
-		}
-		grants = append(grants, g)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, nil, err
-	}
-	return grants, limited, nil
-}
-
-// scanGrantTools reads the tool list of one limited grant, sorted by name.
-func scanGrantTools(tx *sql.Tx, tokenID int64, g Grant) ([]ToolAccess, error) {
-	rows, err := tx.Query(
-		`SELECT tool, write FROM grant_tools
-		 WHERE token_id = ? AND service = ? AND principal_id = ? AND actor_id = ?
-		 ORDER BY tool`, tokenID, g.Service, g.PrincipalID, g.ActorID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	tools := make([]ToolAccess, 0)
-	for rows.Next() {
-		var tool ToolAccess
-		var write int64
-		if err := rows.Scan(&tool.Name, &write); err != nil {
-			return nil, err
-		}
-		tool.Write = write != 0
-		tools = append(tools, tool)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return tools, nil
+// sameGrant reports whether a grant row belongs to g.
+func sameGrant(g Grant, service, principalID, actorID string) bool {
+	return g.Service == service && g.PrincipalID == principalID && g.ActorID == actorID
 }
 
 // RevokeToken sets revoked_at on a valid token, with its audit row in the same
 // transaction. Revoking a revoked token is not an error and writes its own
 // audit row; an id that does not exist is ErrNotFound and writes nothing.
 func (s *Store) RevokeToken(id int64, at int64, audit *AuditRow) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	return s.writeLocked(func(tx *sql.Tx) error {
+	return s.write(func(tx *sql.Tx) error {
 		var n int64
 		if err := tx.QueryRow(`SELECT count(*) FROM tokens WHERE id = ?`, id).Scan(&n); err != nil {
 			return err
@@ -366,11 +330,8 @@ func (s *Store) RevokeToken(id int64, at int64, audit *AuditRow) error {
 
 // FindToken returns the token with this hash if it exists and is not revoked.
 func (s *Store) FindToken(hash []byte) (Token, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	var tok Token
-	err := s.readLocked(func(tx *sql.Tx) error {
+	err := s.read(func(tx *sql.Tx) error {
 		var scanErr error
 		tok, scanErr = scanToken(tx.QueryRow(
 			`SELECT id, label, created_at, revoked_at FROM tokens WHERE hash = ? AND revoked_at IS NULL`,
@@ -402,11 +363,8 @@ func scanToken(scan func(dest ...any) error) (Token, error) {
 
 // AdminHash returns the stored administrative password hash.
 func (s *Store) AdminHash() (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	var hash string
-	err := s.readLocked(func(tx *sql.Tx) error {
+	err := s.read(func(tx *sql.Tx) error {
 		return tx.QueryRow(`SELECT password_hash FROM admin WHERE id = 1`).Scan(&hash)
 	})
 	if errors.Is(err, sql.ErrNoRows) {
@@ -421,10 +379,7 @@ func (s *Store) AdminHash() (string, error) {
 // SetAdminHash stores the administrative password hash, with its audit row in
 // the same transaction.
 func (s *Store) SetAdminHash(hash string, at int64, audit *AuditRow) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	return s.writeLocked(func(tx *sql.Tx) error {
+	return s.write(func(tx *sql.Tx) error {
 		if _, err := tx.Exec(
 			`INSERT INTO admin(id, password_hash, updated_at) VALUES(1, ?, ?)
 			 ON CONFLICT(id) DO UPDATE SET password_hash = excluded.password_hash, updated_at = excluded.updated_at`,
@@ -440,11 +395,8 @@ func (s *Store) SetAdminHash(hash string, at int64, audit *AuditRow) error {
 // the row was inserted: a false with a nil error means somebody stored a hash
 // first and nothing was changed or audited.
 func (s *Store) InitAdminHash(hash string, at int64, audit *AuditRow) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	inserted := false
-	err := s.writeLocked(func(tx *sql.Tx) error {
+	err := s.write(func(tx *sql.Tx) error {
 		res, err := tx.Exec(
 			`INSERT INTO admin(id, password_hash, updated_at) VALUES(1, ?, ?)
 			 ON CONFLICT(id) DO NOTHING`,

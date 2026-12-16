@@ -9,11 +9,8 @@ import (
 // "pending" and finished_at is NULL, whatever the caller put in r. It returns
 // the id of the row.
 func (s *Store) AuditBegin(r AuditRow) (int64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	var id int64
-	err := s.writeLocked(func(tx *sql.Tx) error {
+	err := s.write(func(tx *sql.Tx) error {
 		res, err := tx.Exec(
 			`INSERT INTO audit(at, kind, agent, service, tool, requested_actor, verified_actor, outcome, finished_at)
 			 VALUES(?, 'call', ?, ?, ?, ?, ?, 'pending', NULL)`,
@@ -35,13 +32,10 @@ func (s *Store) AuditBegin(r AuditRow) (int64, error) {
 // that is already finished, or an id with no row, is ErrNotFound and changes
 // nothing.
 func (s *Store) AuditFinish(id int64, outcome, verifiedActor string, at int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if err := validateFinishedOutcome(outcome); err != nil {
 		return userError(err)
 	}
-	return s.writeLocked(func(tx *sql.Tx) error {
+	return s.write(func(tx *sql.Tx) error {
 		res, err := tx.Exec(
 			`UPDATE audit SET outcome = ?, verified_actor = ?, finished_at = ?
 			 WHERE id = ? AND outcome = 'pending'`,
@@ -57,13 +51,10 @@ func (s *Store) AuditFinish(id int64, outcome, verifiedActor string, at int64) e
 // still "pending" is rejected: the row would claim to be open while it has a
 // finish time.
 func (s *Store) AuditEvent(r AuditRow) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if err := validateAuditEvent(r); err != nil {
 		return userError(err)
 	}
-	return s.writeLocked(func(tx *sql.Tx) error {
+	return s.write(func(tx *sql.Tx) error {
 		_, err := tx.Exec(
 			`INSERT INTO audit(at, kind, agent, service, tool, requested_actor, verified_actor, outcome, finished_at)
 			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -97,11 +88,8 @@ func validateFinishedOutcome(outcome string) error {
 // AuditInterruptPending reports how many open rows it closed as
 // "interrupted" with this finish time.
 func (s *Store) AuditInterruptPending(at int64) (int64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	var n int64
-	err := s.writeLocked(func(tx *sql.Tx) error {
+	err := s.write(func(tx *sql.Tx) error {
 		res, err := tx.Exec(
 			`UPDATE audit SET outcome = 'interrupted', finished_at = ? WHERE outcome = 'pending'`, at)
 		if err != nil {
@@ -119,9 +107,6 @@ func (s *Store) AuditInterruptPending(at int64) (int64, error) {
 // AuditList returns up to limit rows with an id below beforeID, newest first.
 // A beforeID of 0 starts at the newest row; limit is capped to the range 1..200.
 func (s *Store) AuditList(beforeID int64, limit int) ([]AuditRow, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if limit < 1 {
 		limit = 1
 	}
@@ -130,7 +115,7 @@ func (s *Store) AuditList(beforeID int64, limit int) ([]AuditRow, error) {
 	}
 
 	var rows []AuditRow
-	err := s.readLocked(func(tx *sql.Tx) error {
+	err := s.read(func(tx *sql.Tx) error {
 		var err error
 		if beforeID != 0 {
 			rows, err = scanAuditList(tx,
@@ -183,15 +168,12 @@ func scanAuditList(tx *sql.Tx, query string, args ...any) ([]AuditRow, error) {
 // that is still pending is never deleted: it is the record of an operation the
 // daemon has not accounted for yet.
 func (s *Store) AuditTrim(olderThan int64, maxRows int) (int64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if maxRows < 0 {
 		return 0, userError(fmt.Errorf("audit trim keeps %d rows, want a count that is not negative", maxRows))
 	}
 
 	var deleted int64
-	err := s.writeLocked(func(tx *sql.Tx) error {
+	err := s.write(func(tx *sql.Tx) error {
 		res, err := tx.Exec(
 			`DELETE FROM audit WHERE id IN (
 				SELECT id FROM audit WHERE at < ? AND outcome <> 'pending' ORDER BY id LIMIT 500)`,
