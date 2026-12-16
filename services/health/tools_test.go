@@ -1,9 +1,11 @@
 package health
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"log/slog"
+	"math/rand"
 	"net/http"
 	"path/filepath"
 	"reflect"
@@ -15,6 +17,146 @@ import (
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
+
+// listResultLinear is the old linear-scan implementation of listResult, kept
+// here so that TestListResultMatchesLinearScan can compare the two byte for
+// byte.
+func listResultLinear(items []any, offset, max int) (map[string]any, error) {
+	total := len(items)
+	if offset < 0 || offset > total {
+		return nil, errOffsetOutOfRange()
+	}
+	if offset == total {
+		return listEnvelope(nil, total, offset), nil
+	}
+
+	var window map[string]any
+	fitted := 0
+	for end := offset; end < total; end++ {
+		candidate := listEnvelope(items[offset:end], total, offset)
+		size, err := jsonSize(candidate)
+		if err != nil {
+			return nil, err
+		}
+		if size > max {
+			break
+		}
+		window, fitted = candidate, end-offset
+	}
+
+	rest := listEnvelope(items[offset:], total, offset)
+	size, err := jsonSize(rest)
+	if err != nil {
+		return nil, err
+	}
+	if size <= max {
+		return rest, nil
+	}
+	if fitted == 0 {
+		return nil, tara.Errf(tara.CodeUpstream, "item too large")
+	}
+	return window, nil
+}
+
+// TestListResultMatchesLinearScan checks a deterministic pseudo-random table
+// of lists that the binary-search paging gives byte-identical answers to the
+// old linear scan.
+func TestListResultMatchesLinearScan(t *testing.T) {
+	rng := rand.New(rand.NewSource(0x48463331))
+	for c := 0; c < 600; c++ {
+		count := rng.Intn(9)
+		items := make([]any, count)
+		for i := range items {
+			switch rng.Intn(3) {
+			case 0:
+				items[i] = map[string]any{
+					"id":   i,
+					"text": strings.Repeat("x", rng.Intn(120)),
+				}
+			case 1:
+				items[i] = []any{i, strings.Repeat("y", rng.Intn(300))}
+			default:
+				items[i] = map[string]any{
+					"n":       rng.Intn(100000),
+					"payload": strings.Repeat("z", rng.Intn(40)),
+				}
+			}
+		}
+
+		total := len(items)
+		var offset int
+		switch rng.Intn(10) {
+		case 0:
+			offset = -1
+		case 1:
+			offset = total + 1 + rng.Intn(3)
+		case 2:
+			offset = total
+		default:
+			if total == 0 {
+				offset = 0
+			} else {
+				offset = rng.Intn(total + 1)
+			}
+		}
+
+		fullSize := 0
+		if full, err := listResultLinear(items, offset, 1<<30); err == nil {
+			if encoded, err := json.Marshal(full); err == nil {
+				fullSize = len(encoded)
+			}
+		}
+		var max int
+		switch rng.Intn(6) {
+		case 0:
+			max = 1 + rng.Intn(40)
+		case 1:
+			max = fullSize
+		case 2:
+			max = fullSize - 1
+		case 3:
+			max = fullSize + 1
+		case 4:
+			max = 1 + rng.Intn(600)
+		default:
+			max = 1 + rng.Intn(400)
+		}
+		if max < 0 {
+			max = 0
+		}
+
+		got, gotErr := listResult(items, offset, max)
+		want, wantErr := listResultLinear(items, offset, max)
+		if (gotErr == nil) != (wantErr == nil) {
+			t.Errorf("case %d (items=%d, offset=%d, max=%d): error presence differs: gotErr=%t, wantErr=%t",
+				c, total, offset, max, gotErr != nil, wantErr != nil)
+			continue
+		}
+		if gotErr != nil {
+			if gotErr.Error() != wantErr.Error() {
+				t.Errorf("case %d (items=%d, offset=%d, max=%d): error = %q, want %q",
+					c, total, offset, max, gotErr.Error(), wantErr.Error())
+			}
+			if got != nil || want != nil {
+				t.Errorf("case %d (items=%d, offset=%d, max=%d): returned envelope together with an error",
+					c, total, offset, max)
+			}
+			continue
+		}
+		gotJSON, err := json.Marshal(got)
+		if err != nil {
+			t.Fatalf("case %d: cannot encode listResult output", c)
+		}
+		wantJSON, err := json.Marshal(want)
+		if err != nil {
+			t.Fatalf("case %d: cannot encode linear-scan output", c)
+		}
+		if !bytes.Equal(gotJSON, wantJSON) {
+			t.Errorf("case %d (items=%d, offset=%d, max=%d): output differs from linear scan (got %d bytes, want %d bytes)",
+				c, total, offset, max, len(gotJSON), len(wantJSON))
+		}
+	}
+}
 
 // requestCount returns how many requests with this method and path the fake
 // portal received.
