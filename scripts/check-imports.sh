@@ -9,6 +9,13 @@
 #
 # Run it from anywhere: it works from the repository root it lives in.
 set -u
+# set -f, and not only for tidiness: the allowed lists below are unquoted on
+# purpose so that each entry reaches the case matcher as a word, and an entry
+# like services/* is a pattern, not a file name. Without set -f the shell
+# replaces it with the directories that happen to exist, and a catalog that
+# imports a nested portal such as services/health/providers/x is refused for no
+# reason. Word splitting stays on: this disables pathname expansion only.
+set -f
 
 cd "$(dirname "$0")/.." || exit 1
 
@@ -21,8 +28,10 @@ IMPORT_RE='["`]'"$MODULE"'/[^"`[:space:]]*'
 # What contracts section 1 lets *test* files import on top of their own row,
 # everywhere. authn and its test helper join it from E18: provider and core
 # tests run against them, and the fake-only guard below keeps authn/authntest
-# out of production files.
-TEST_EXCEPTIONS='tara/taratest testutil/fakeportal store service authn authn/authntest'
+# out of production files. writecheck is the write-checking harness of section 7:
+# a portal test needs it whether the portal sits at the top of services/ or nests
+# under another one, and the same rule cannot name every depth.
+TEST_EXCEPTIONS='tara/taratest testutil/fakeportal testutil/writecheck store service authn authn/authntest'
 
 # The extra imports of section 1 that belong only to *core and edge
 # integration tests* - the existing fixture portals and the one provider the
@@ -108,19 +117,36 @@ row() {
 	may_import "$dir" test "$@" $exc
 }
 
+# row_re DIR ALLOWED...: the recursive form of row, for the rows the table
+# writes with a trailing /** (providers/** and services/**). Every package
+# directory at or below DIR obeys the same row, because a portal may nest
+# inside another portal and an authentication provider may grow one too.
+# Only a directory named testdata is left out - that is where the go tool keeps
+# fixtures, and a production package with a similar name (testdataapi) is a
+# package like any other.
+row_re() {
+	dir=$1
+	shift
+	for d in $(find "$dir" -type d -name testdata -prune -o -type d -print 2>/dev/null | sort); do
+		row "$d" "$@"
+	done
+}
+
 # The rows of the table in contracts section 1, one line each.
 row store                    # may import no package of this module
 row authn                    # may import no package of this module
 row authn/authntest          authn
-row providers/govsso         authn
-row providers/direct         authn
-row providers/dokobit        authn
+# providers/**: one independent package per authentication provider, nested
+# packages included.
+row_re providers             authn
 row tara                     store authn internal/loginqr
 row tara/taratest            tara service authn store testutil/fakeportal
 row service                  tara authn
-row services/health          tara service authn providers/govsso providers/direct providers/dokobit
-row services/fines           tara service authn providers/govsso providers/direct providers/dokobit
-row services/eesti           tara service authn providers/govsso providers/direct providers/dokobit
+# services/**: one reviewed Go package per portal, and a portal may nest inside
+# another one (services/health/providers/x). E18-T5 discovers those leaves, so
+# the row is applied at every depth instead of naming the portals that exist
+# today.
+row_re services              tara service authn providers/govsso providers/direct providers/dokobit
 row catalog                  service
 row internal/portalgen       # may import no package of this module
 row internal/loginqr         # may import no package of this module
