@@ -4,11 +4,11 @@ As of 13 December 2026. Revised the same day after three rounds of external desi
 
 ## Summary
 
-tara-broker becomes one long-lived process that is the sole owner of the sessions with Estonian state portals, keeps them refreshed and gives agents access to the data over MCP.
+tara-brokerd owns portal sessions for one OS user. It exposes typed, permission-checked reads and selected writes over MCP. Each portal follows its own maintenance and expiry policy.
 
 In the MVP the sessions live in files, and several independent processes read and refresh them. The portal keeps part of the session state on its side (the active person, the token expiry), so parallel processes break the session for each other. A singleton daemon removes the problem: one copy of the cookies in memory, one scheduler per service, and one SQLite database for everything that has to survive a restart.
 
-This document records the decisions taken on 13 December 2026. The existing code is a throwaway MVP: the daemon is written from scratch, and what carries over from the MVP is the measured facts about TARA and the portals, not the code structure. One portal works today — Terviseportaal (`health`); e-MTA (`emta`) is in progress.
+The MVP below is historical. The 16 December 2026 target builds on health, fines, eesti and the merged control socket and login CLI. Follow the queue in docs/plan/README.md for staged implementation.
 
 ## Starting point: a throwaway MVP
 
@@ -30,50 +30,25 @@ The MVP's structure does not fit a daemon for three reasons: several independent
 
 ## Target layout
 
-Everything runs in one process, `tara-brokerd`: services are compiled into the binary as Go packages, not started separately.
+The daemon compiles reviewed Go packages. A generated catalog calls each portal’s Plugin constructor. Daemon assembly compiles one immutable policy per service and supplies the same ordered providers to core, dashboard and router. Only catalog imports concrete portal packages. New entries start disabled.
 
 ```mermaid
-flowchart TB
-    agents["Agents<br/>Claude Code, Codex, other MCP clients"]
-    browser["Owner's browser<br/>Smart-ID confirmation by QR"]
-    subgraph daemon["tara-brokerd: one process per OS user"]
-        router["router<br/>one MCP endpoint: list, describe, call<br/>agent tokens, grants, audit"]
-        dashboard["dashboard<br/>login, status, enabling services<br/>tokens, audit log"]
-        health["services/health<br/>Terviseportaal"]
-        emta["services/emta<br/>e-MTA, later"]
-        core["tara, the core<br/>live sessions in memory, per-service scheduler, login through TARA<br/>HTTP client only lets through endpoints a service declared"]
-        store["store<br/>SQLite"]
-    end
-    db[("One SQLite database<br/>sessions, principals, actors, grants, token hashes, audit")]
-    portals["TARA, GovSSO and the portals<br/>tara.ria.ee, govsso.ria.ee, minu.terviseportaal.ee"]
-    agents -- "MCP over HTTP on localhost or Tailscale, agent token" --> router
-    browser -- "localhost or Tailscale, password" --> dashboard
-    router --> health
-    router --> emta
-    health --> core
-    emta --> core
-    dashboard -- "login and status" --> core
-    router --> store
-    dashboard --> store
-    core --> store
-    store --> db
-    core -- "declared endpoints only" --> portals
+flowchart LR
+    catalog --> portals["services/**"]
+    portals --> providers["providers/govsso, direct, dokobit"]
+    providers --> authn
+    dashboard --> broker["tara.Broker"]
+    control --> broker
+    router --> broker
+    router --> liveqr
+    dashboard --> liveqr
+    liveqr --> broker
+    broker --> store
+    broker --> runtime["scoped authentication and data clients"]
+    runtime --> upstream["approved issuer and portal origins"]
 ```
 
-An agent talks to the router, the router calls a service's tool, and the service reaches the portal through a session the core owns. The dashboard works with the core directly and is not reachable by agents.
-
-| Package | Responsible for | Depends on |
-| --- | --- | --- |
-| `tara` | The TARA, Smart-ID and Mobile-ID flow; live sessions; the per-service scheduler; the HTTP client that enforces declared endpoints. Declares the interfaces it calls on a service — these interfaces are the service contract seen from below | `store` |
-| `store` | The SQLite database: schema, migrations, transactions | nothing |
-| `service` | The service contract and the registry of built-in services; implements the interfaces `tara` declares | `tara` |
-| `services/health`, `services/emta` | The portal client, its MCP tools, acting as an identity | `tara`, `service` |
-| `router` | MCP transport, meta-tools, agent tokens and grants, audit | `service`, `store` |
-| `dashboard` | The owner's web interface | `tara`, `service`, `store` |
-| `daemon` | The one public entry point (a public package, not under `internal/`): `Run(ctx, config)` starts the store, the listeners and the core, reports readiness and the listener addresses, and shuts down in order when the context ends | everything above |
-| `cmd/tara-brokerd` | The headless binary: reads configuration, calls `daemon.Run` | `daemon` |
-
-All of the above is one Go module, the daemon. A Windows application is planned as a separate module but is deferred and not designed here; see [Running it](#running-it). The interfaces the core calls are declared in `tara`, so the core never imports `service` and there is no import cycle. A new portal is added as a new package under `services/` and a rebuild; services are not loaded at runtime.
+A portal owns identity, cookies to retain, maintenance evidence, declared requests and tools. Each binding selects a reusable authentication provider and supplies preparation and finalization. A shared attempt runtime owns the temporary jar, transport, limits and clock. The optional Linux helper signs a single issuer-bound authentication proof. The provider owns its challenge protocol. The isolated browser wrapper, when approved, runs outside the daemon and dashboard. See contracts §§1 and 6 for dependencies and signatures. Compiled Go has host privileges. Require source review and isolated CI.
 
 ## The core
 
@@ -81,7 +56,7 @@ The core (`tara`) is the only owner of sessions: neither services, nor the route
 
 **Sessions.** One person, one session per service. A live session is one object in memory with its own cookie jar and HTTP client; a new login or a recovery creates a new object with a fresh jar, never reuses the old one. Each service has one mutex and an in-memory **generation** counter that moves whenever the session is replaced, disabled or discarded. Anything that finishes later than it started — a refresh, a recovery, a login — publishes by compare-and-swap under that mutex: take the mutex, compare the generation with the one the work started under, and only if it matches write to the database and swap the in-memory session, all before releasing. Disable takes the same mutex. A stale completion fails the comparison and is dropped; whatever cookies it received landed in a jar that nobody uses any more. The generation is not stored: there is one process and one database connection, so the mutex is the whole guarantee. Two things are tracked separately and never confused:
 
-- the **principal** — the person who authenticated with Smart-ID; read from the portal right after login, before any switch, and stored with the session in the same transaction;
+- the **principal** is the person proved by the portal after authentication and persisted atomically with the session,
 - the **active subject** — whoever the portal currently resolves the session to (the principal, a child, a company); mutable server-side state, never trusted from disk.
 
 **Operations.** All work on a session — an agent's call, a refresh, a liveness check, identity discovery — goes through one per-service scheduler as an **operation**. An operation holds the session exclusively from start to finish: revalidating authorization, establishing the identity, every HTTP request it makes and collecting the result. A tool that makes seven portal requests is one operation, so the subject cannot change between its requests. The handler receives an operation-scoped client that is already inside the lock; the client does not lock again and is unusable once the operation returns.
@@ -103,23 +78,15 @@ What a switch request's answer means:
 
 Establishing an identity runs on its own short timeout, detached from the caller, the operation deadline and shutdown, so that none of them can cut a switch in half and manufacture an ambiguous one. A switch is not started unless its whole budget fits before the refresh reserve. The session is never switched back afterwards. Refresh and liveness do not depend on the subject and keep running while a session is unsettled.
 
-**Storage.** Everything that must survive a restart lives in one SQLite database in the state directory; nothing is kept in loose files. See [Storage](#storage).
+**Storage and scheduling.** Preserve the service worker, bounded queue, deadline reserve, generation guard and durable unsettled state. Publish a new session only after authenticated portal identity, effective expiry and atomic SQLite save. The private card PIN and safety marker are separate. See [Storage](#storage).
 
-**Refresh.** Each service has its own worker, so a busy e-MTA session cannot delay a Terviseportaal refresh. A refresh is scheduled against the session's verified expiry with a safety margin, not on a fixed tick. Maintenance does not wait in the agent queue: it has its own slot and runs next. Because a running operation cannot be interrupted safely, every operation gets a hard deadline when it starts — the verified expiry minus the reserve kept for the refresh — and that deadline is carried into every data request it makes; an operation that would not fit is refused instead of started. The agent queue is bounded. A caller that gives up removes its call from the queue; an operation that is already running finishes and its result is dropped. Inside an operation only requests the service marked as safe to repeat are retried; a switch never is. A refresh returns the newly verified expiry; a 200 with an empty body is not proof by itself. `/sso/refresh` is measured to be idempotent, so a failed refresh is simply retried. A session is refreshed indefinitely while its service is enabled, whether or not anyone uses it.
+**Maintenance.** Renew invokes an explicit verified extension, Probe performs only approved liveness checks, Passive schedules no maintenance. Never advance expiry on transport failure. Apply the earliest verified or conservatively estimated time and binding or portal hard cap. GovSSO web bindings stop at 12 hours from authentication. SMIT fines has a separate estimate. Recovery checks the saved binding, cookie policy, original time anchor, liveness and principal. A 401/403 prompts confirmation. Neither a transient failure nor an exhausted estimate proves logout.
 
-**Outcomes.** A service classifies every portal answer as one of: session expired, actor denied, resource denied, transient failure (including transport errors with no HTTP answer), rate limited, protocol failure. Expiry has to be confirmed by the service's liveness check before it counts: for Terviseportaal that is a 401 from `/sso/token-info`. A 403 from an API endpoint alone is "resource denied" until that check says otherwise, because the portal also answers 403 for data a representative may not see. Only confirmed expiry, or a session the daemon discarded itself, moves the service to "not connected". Transient failures are retried with bounded backoff for as long as the token is still valid.
+**Login.** One attempt per service follows Prepare → provider.Run → Finalize → CompleteLogin → guarded publication. A dashboard or owner socket may enroll. A MayLogin agent with a matching existing grant may start or join only a compatible agent attempt. Pin the owner at admission and again in the storage transaction. No stale completion can replace a newer session. Discard issuer cookies. Each client renders a link, image, comparison code, approved browser interaction or local card status. TARA has no classic Smart-ID.
 
-**Recovery.** The listeners open first; recovery then runs in the background, per service, so the dashboard shows "recovering" and can disable a service while it happens. It runs on start and when the daemon notices that time has jumped — a timer that fires much later than it was set for means the machine slept or the clock moved; no platform-specific wake detection is needed. For each enabled service with a stored session: if the stored expiry has already passed, the service goes straight to "not connected (expired)". Otherwise the session is loaded into a fresh session object and checked for liveness and remaining expiry, and a refresh is scheduled. Transport errors — no network yet after a reboot — are retried until the stored expiry passes and never cause a session to be discarded. Only confirmed expiry or stored credentials that cannot be parsed end recovery in "not connected". The principal is taken from the database, where it was written together with the cookies; it is not re-derived from the session's current subject.
+**Disconnected services.** An agent may start a supported push using dashboard-saved inputs. Only the owner approves on the phone. Three agent calls per service per ten minutes across tokens, joins included. Automatic card reconnect requires an opted-in, enrolled owner, confirmed expiry or proven cap, a ready helper and no suspension. Disable clears eligibility. Manual cancellation survives restart.
 
-**Dead session.** When a session is confirmed expired or was discarded, the service moves to "not connected" with a reason. The daemon then does nothing on its own: it does not start a login, open the dashboard or send notifications. The state is visible in the dashboard, and an agent's call gets the error "service not connected".
-
-**Login.** The TARA flow (Smart-ID QR or Mobile-ID) starts only on the owner's action in the dashboard. There is at most one login attempt per service at a time; starting another cancels the first. An attempt has its own unique ID and temporary cookie jar and lives in memory only; it publishes under the service mutex and only if its ID is still the current attempt, so a cancelled attempt that finishes late changes nothing. A single poller in the daemon serves every dashboard tab watching the attempt. The session is published, and the service becomes "connected", only after all of this succeeded: TARA accept, the redirect chain back to the portal, any service-specific exchange, an authenticated API request, identification of the principal, and the write to the database. Confirmation on the phone alone is not completion. Grants are bound to a principal: if the owner logs in as a different person, the old grants simply stop matching and give access to nothing, and the dashboard shows who the service is now connected as. TARA's and GovSSO's own cookies are discarded once the portal session exists. The dashboard does not remember the phone number or personal code typed for Mobile-ID.
-
-**Read only.** The session's HTTP client lets through only what was declared, and the rule differs for data and for login.
-
-*Data and maintenance.* A service declares its endpoints: exact HTTPS origin, method, path pattern, allowed parameters, and two properties — whether an agent may address it and whether it changes state. `GET /api/auth/current-user` is both the identity check and an agent-visible read, so one endpoint can serve several purposes; `/sso/refresh` and the switch are state-changing and not addressable by an agent. An agent's call can cause a switch only as a side effect of `as`, and only to an identity its token is granted. Requests are assembled by the daemon from a declared pattern and argument values: each value is encoded into exactly one path segment or one parameter, so a value may contain `/` or `+` (Terviseportaal's document ids are base64) but cannot change the shape of the path. Duplicate parameters are rejected. Redirects are not followed on these requests at all: the measured API never redirects, and a 3xx is a protocol failure. Parameters that select an identity (a company code in e-MTA) are generated by the service from the verified identity, never taken from the caller.
-
-*Login.* Redirect hops carry URLs issued by the server (`login_challenge`, `code`, `state`), so they cannot be assembled from declared parts. The login flow follows redirects by hand, one hop at a time, and checks only the host of each hop against an allow-list: the core's hosts (`tara.ria.ee`, `govsso.ria.ee`) plus the hosts the service declared for its own login steps. HTTPS only, with a limit on the number of hops. Login requests are never reachable from an agent.
+**HTTP authority.** One declared origin and scoped client per portal. Separate issuer routes, authentication, service operations and named tool effects. Use exact request validators on multiplexed paths and never follow a data redirect. E10 and E13 gate writes by service, principal, actor and selected tool. E11’s labelled fine acknowledgment is the only read-grant exception. Never replay a message mutation on ambiguity. Preserve a sent receipt even when follow-up completion fails.
 
 **Single instance.** The database is the single-instance guard. On start, before any listener opens, the daemon opens exactly one physical connection and holds it for the life of the process (one pinned connection, not a pool that may silently reopen it), puts it in exclusive locking mode, performs a write so that the lock is really taken, and checks that it holds it; a second daemon fails at this step and exits. All database access goes through that connection, and losing it is fatal. The lock belongs to the operating system's file handle, so it disappears when the process dies and a crash leaves nothing stale behind. No transaction is kept open to hold it. The scope is one database, in practice one OS user; this does not protect against copies of the database on different machines.
 
@@ -133,7 +100,7 @@ stateDiagram-v2
     Recovering --> Connected: session alive
     Recovering --> NotConnected: expired, or stored session unreadable
     Recovering --> Disabled: disabled in the dashboard
-    NotConnected --> LoggingIn: owner presses connect
+    NotConnected --> LoggingIn: owner, authorized agent or eligible card
     LoggingIn --> Connected: login fully verified and stored
     LoggingIn --> NotConnected: timeout, error or cancel
     LoggingIn --> Disabled: disabled in the dashboard
@@ -144,21 +111,23 @@ stateDiagram-v2
     NotConnected --> Disabled: disabled in the dashboard
 ```
 
-No transition out of `NotConnected` happens without the owner, and a service can be disabled from every state. `NotConnected` carries a reason (never connected, expired, unreadable) that the dashboard shows. Disabling a service moves its generation, cancels queued operations and any login attempt, and deletes the stored session; the principal, the actor cache and the grants stay, so enabling it again needs only a login.
+Disable invalidates the generation, active attempts, viewer access, queued operations, session and card eligibility. Retain the principal, actor cache and dormant grants. A later owner change leaves old grants unmatched.
 
 ## Storage
 
-One SQLite database holds all persistent state. A pure-Go driver is used so that the Windows build needs no C toolchain.
+One private SQLite database stores service and owner data. E17 keeps card.pin and card.lock separately in the private state directory.
 
 | Data | What is stored | Notes |
 | --- | --- | --- |
 | Services | Enabled flag | |
 | Sessions | Cookies with their full attributes (host-only scope, path, Secure, expiry), the session's user agent, service-specific credentials | Only what the portal needs after login; TARA's cookies are not kept |
-| Session lifecycle | Verified expiry, last successful refresh, the "unsettled since" timestamp if set | Written on every refresh, even when no cookie changed |
+| Session lifecycle | Effective expiry, binding, auth anchor, maintenance and unsettled timestamps | Atomic with cookie rotation |
 | Principals | The authenticated person per service | Separate from the active subject, which is never trusted from disk |
 | Actors | The identities a service reported, with the "can be acted as" state and when it was last confirmed | A cache; rebuilt from the portal |
-| Grants | Which token may use which service, as which actors, with or without raw reads; bound to a principal | |
-| Agent tokens | A hash of each token, its label, creation and revocation time | The token itself is shown once at creation and not stored |
+| Grants | Service, principal and actor, optional tool limits, write permission | Recheck at execution |
+| Agent tokens | Hash, label, creation, revocation and MayLogin | No bearer value retained |
+| Owner contact | Personal code and optional Mobile-ID phone, editable and clearable | Masked, absent from logs, audit, MCP, control socket and URLs |
+| Card reconnect | Owner, eligibility, suspension and stop code | No PIN in database |
 | Admin credential | A password hash | |
 | Audit log | One row per call, per denial of an authenticated agent and per administrative change | No response bodies; bounded by age and by size |
 
@@ -168,7 +137,7 @@ Rules the rest of the design relies on:
 
 - **The whole state directory is protected, not just the database file.** SQLite keeps a journal next to the database. The daemon creates the directory with owner-only access, refuses to start if an existing directory is more open than that, and keeps temporary storage in memory. Rollback-journal mode is used; with a single connection WAL brings nothing. `secure_delete` is on, so a deleted session does not linger in free pages.
 - **Transactions are short and never span portal I/O.** There is one connection, so a transaction that waited for a portal answer would stall every service. Dashboard queries over the audit log are paged, and retention cleanup runs in small batches.
-- **The jar is saved when it changes**, under the service mutex, and the lifecycle row on every refresh.
+- **Persist one session snapshot** under the service mutex on cookie or timing changes. Keep the original creation and authentication times.
 - **Audit is written in two steps.** An admission row is committed before the portal is touched and finalized with the outcome before the result is returned. A row left unfinished by a crash is marked "interrupted" on the next start. An administrative change and its audit row are committed in one transaction.
 - **One policy for storage failure.** The database is one local file, so its failures come together. If any write fails, the daemon enters "storage failed": it admits no agent calls and returns no results, keeps the live sessions refreshed in memory, shows the state in the dashboard and retries. It leaves the state when a write succeeds.
 - **A revocation or a disable is committed before it is acknowledged.**
@@ -181,15 +150,15 @@ A service is a Go package that describes one portal and registers with the daemo
 | --- | --- |
 | Name, title | Registration, the dashboard |
 | Declared endpoints: origin, method, path pattern, parameters, agent-addressable or not, state-changing or not; the hosts of its own login steps | The boundary the HTTP client enforces |
-| Login description: start URL and the steps before and after TARA | The core walks the TARA flow, the service adds its own steps |
+| Login bindings | Prepare, reusable authentication provider, finalize, exact routes and cookie scope |
 | Login completion: verify authentication; return the principal, the credentials to keep and the expiry | The session is published only after this |
-| Refresh: returns the verified expiry and retry information | The scheduler |
+| Session policy | Renew, Probe or Passive plus measured limits |
 | Liveness check, which is also what confirms expiry | Recovery, status, telling an expired session from a refused resource |
 | Outcome classification of portal answers | Telling an expired session from a refused actor or a malformed request |
 | Request construction: headers that depend on the subject, exact media types, where credentials go | Terviseportaal needs `x-upp-personal-code` and vendor media types; these are service knowledge |
 | Tools: name, description, argument schema, output schema, handler. A tool returns a projected, typed result, not the portal's raw JSON | The router gathers them into the shared MCP endpoint |
 | Identities: list them, establish one and verify it, say what the answer to a switch means, report whether each can be acted as | Working for a child or a company; an optional part |
-| Raw read: the path patterns an agent may fetch directly, if any | Off unless the service can enforce both read-only and the actor on those paths |
+| Tool effects | Read or explicitly scoped write with validated body, no raw access |
 
 ### Acting for someone else
 
@@ -235,7 +204,7 @@ sequenceDiagram
 
 ## MCP router
 
-Agents see one MCP endpoint with three meta-tools; the services' tools are not put into the shared tool list.
+Agents share one stateless endpoint. The base tools below remain available with a valid token. Services expose their own tools through describe and call.
 
 | Meta-tool | What it does |
 | --- | --- |
@@ -243,69 +212,45 @@ Agents see one MCP endpoint with three meta-tools; the services' tools are not p
 | describe service | The service's tools with descriptions, full argument schemas and output schemas |
 | call | Service, tool, arguments and the optional identity `as` |
 
-An agent does not see tool schemas up front, so the description returns them in full. Unknown arguments are rejected, including identity fields the MVP used (`person`, `id_code`). There are no login tools in MCP.
+Add login and login_status together only to authorized tokens. Recheck permissions on each invocation. Only method and binding selectors accompany the service. No personal inputs. Return a short-lived single-use viewer URL, bounded QR snapshot when possible, or the comparison code. A viewer has no admin powers.
 
-**Transport.** MCP over HTTP (Streamable HTTP). The listener binds to localhost by default. An owner whose agents run on other machines may bind it to the machine's Tailscale address instead; that is the owner's choice and the owner's setup, and the daemon offers nothing beyond the bind address for it. Tailscale already encrypts and authenticates the network, so the daemon terminates no TLS and needs no certificates; it has no public address. The three meta-tools are plain request and response, so the endpoint is stateless: there are no transport sessions to bind or expire, and every request is authenticated by its token. The `Origin` header is validated independently of the token, as the Streamable HTTP specification requires. Claude Code and Codex both speak Streamable HTTP, so a stdio proxy is not built now.
+**Transport.** MCP over HTTP (Streamable HTTP). The listener binds to localhost by default. An owner whose agents run on other machines may bind it to the machine's Tailscale address instead; that is the owner's choice and the owner's setup, and the daemon offers nothing beyond the bind address for it. Tailscale already encrypts and authenticates the network, so the daemon terminates no TLS and needs no certificates; it has no public address. The meta-tools are plain request and response, so the endpoint is stateless: there are no transport sessions to bind or expire, and every request is authenticated by its token. The `Origin` header is validated independently of the token, as the Streamable HTTP specification requires. Claude Code and Codex both speak Streamable HTTP, so a stdio proxy is not built now.
 
 **Clients.** Agents that run inside the private network are supported: Claude Code, Codex and other local MCP clients. ChatGPT is not supported: its connectors call the MCP server from OpenAI's cloud, which would need a public address.
 
-**Tokens and grants.** Each agent gets its own high-entropy token, issued in the dashboard and shown once; the database keeps only its hash. A grant names a service, the actors the token may act as and whether raw reads are allowed, and is bound to the service's principal. Authorization is checked twice: when the call arrives and again when its operation starts, against the current grants — a call that was queued before a revocation does not run, and disabling or replacing a session cancels its queue. A result that is already in flight when a token is revoked is still delivered.
+**Tokens and grants.** Store the token hash. Grants bind the principal and actor and may restrict tools and writes. Reauthorize queued work when it runs. The separate MayLogin flag never confers read or write access. Revocation before session publication prevents an agent start from committing.
 
 **Results.** Tools return projected, typed output — the fields an agent needs, not the portal's raw JSON — and the size limit applies to that. A 90 KB health certificate is therefore returned as its meaningful fields, not as a cut-off document. Where a result is a list that still exceeds the limit, it is returned bounded with an explicit "incomplete" marker and a way to ask for the next part. Errors are stable, machine-readable codes: not connected, denied, actor refused, queue full, timeout, upstream failure, storage failed.
 
-**Audit.** Every call, every denial of an authenticated agent and every administrative change writes a row: time, agent, service, tool, requested identity, verified identity, outcome code. Requests without a valid token are only counted in memory, so another host on the tailnet cannot grow the database. The row is admitted before the portal is touched and finalized before the result is returned (see [Storage](#storage)). Outcomes are structured codes, never the portal's error text. Response bodies are not stored, and the log is bounded by age and by size.
+**Audit.** Every call, every denial of an authenticated agent and every administrative change writes a row: time, agent, service, tool, requested identity, verified identity, outcome code. Requests without a valid token are only counted in memory, so another host on the tailnet cannot grow the database. The row is admitted before the portal is touched and finalized before the result is returned (see [Storage](#storage)). Outcomes are structured codes, never the portal's error text. Response bodies are not stored, and the log is bounded by age and by size. Exclude message text, subjects, contact details, tickets and authentication artifacts. Distinguish partial and unknown delivery.
 
 **Trust boundary.** Tokens and grants govern agents that reach the data through the router. They are not a defence against a process that runs under the owner's OS account and can read the database file directly; such a process is trusted by definition. Isolating agents from the daemon's files is outside this design.
 
 ## Dashboard
 
-The dashboard is the only place where the owner controls the daemon; agents cannot reach it.
+The password-protected dashboard manages portal and token settings. The owner socket handles login and status. Ticket holders see a single scoped attempt.
 
 | Function | Behaviour |
 | --- | --- |
-| Service list | Every service built into the binary; each can be enabled and disabled. A portal that is not in the binary cannot be added. |
-| Status | "Connected" with the verified expiry and last refresh, "recovering", or "not connected". There is no other signal of a dead session. |
-| Login | The owner presses "connect"; the dashboard shows the Smart-ID QR, redrawing it once a second, or the Mobile-ID control code. The service becomes "connected" when the login is fully verified, not when the phone confirms. |
-| Agent tokens | Issue with grants per service and actor, revoke. |
+| Service list | Enabled services first and a searchable catalog by category |
+| Status | Verified or estimated deadline, pending login, last maintenance and warnings |
+| Login | Select a supported binding and method. Save, edit or clear masked owner push details separately. |
+| Agent tokens | Issue, edit and revoke principal/actor grants, tool and write limits and optional MayLogin. |
 | Audit log | Who called which tool, as whom, with what outcome. |
 
-The dashboard starts nothing on its own: a login begins only on a click, and there is no background QR kept warm.
+A dashboard page load never starts a login. Explicit agent requests and eligible automatic card recovery use the same runner.
 
 Its security does not rest on the port number. The owner opens it in a browser at localhost when working on the same machine, or at the machine's internal Tailscale address from elsewhere; there is no TLS and no certificate. It has its own listener with an explicit bind address (localhost by default, otherwise the Tailscale address), a password stored as a hash, throttled login attempts, short-lived admin sessions, CSRF protection, `Host` and `Origin` validation, and no caching of QR or credential responses. An agent token never opens it.
 
 The first admin password is set in the browser: until one exists, every page of the dashboard leads to a setup page that asks for it, and that page closes for good once a password is stored. So whoever reaches the dashboard first sets the password; with the default bind address that is somebody on the machine itself. The password is changed later on the Password page, which asks for the current one. A lost password is reset on the machine with `tara-brokerd admin set-password`, while the daemon is stopped.
 
-Connecting a service with Smart-ID:
+**Live pages.** Exact ticket redemption and viewer routes run under the normal security headers, Host, Origin and setup checks. Admin routes retain session authentication and CSRF. Exchange each ticket once for a scoped browser credential. End it with its attempt. A comparison code may be displayed to the permitted agent and viewer. Neither receives the stored inputs.
 
-```mermaid
-sequenceDiagram
-    actor O as Owner
-    participant D as dashboard
-    participant C as core
-    participant T as TARA
-    participant P as Portal
-    O->>D: press connect
-    D->>C: begin login (cancels any earlier attempt)
-    C->>P: open the start URL
-    P-->>C: redirect to TARA
-    C->>T: start Smart-ID (QR)
-    loop once a second until confirmed
-        C->>T: GET poll
-        T-->>C: status and a re-signed link
-        D-->>O: fresh QR
-    end
-    O->>O: scan the QR, confirm with PIN1 on the phone
-    C->>T: accept
-    T-->>C: redirect chain back to the portal
-    C->>P: follow validated redirects, collect cookies
-    C->>P: authenticated request, identify the principal
-    C->>C: check the principal, store the session, schedule refresh
-    D-->>O: connected
-```
+Load provider JS only on an isolated approved integration site. The viewer permits that exact frame, checks source, origin, phase and challenge, and submits a single protected result. A manual browser chooser requires owner authorization. Only verified session-bound offers support stored agent pushes. The observed Dokobit widget alone does not prove that support. See contracts §11.
 
 ## Running it
 
-The daemon runs on Linux as a systemd service: the headless binary `tara-brokerd`, started by a unit and back by itself after a reboot, controlled through the dashboard, with the state directory in the owner's home. Sessions live indefinitely while the machine runs. A Docker image is secondary packaging of the same binary and is not designed separately.
+The daemon runs on Linux as a systemd service: the headless binary `tara-brokerd`, started by a unit and back by itself after a reboot, controlled through the dashboard, with the state directory in the owner's home. Session duration follows the selected binding and portal policy. A Docker image is secondary packaging of the same binary and is not designed separately.
 
 **`daemon.Run` has a lifecycle contract**, because every launcher depends on it:
 
@@ -316,7 +261,7 @@ The daemon runs on Linux as a systemd service: the headless binary `tara-brokerd
 **Windows is deferred.** The requirement stands — the daemon must also run on Windows as an application the owner starts by hand and that lives in the tray — but the application is not designed in this document and is not part of the current work. What is fixed now, so that it stays possible later:
 
 - The application will be a separate Go module with its own dependencies, build and release, coupled to the daemon only through `daemon.Run`. It is never built or shipped with the Linux daemon.
-- The daemon module itself must not depend on one operating system: no `flock`, no unix sockets, no reliance on `0600` permissions. The one platform-specific piece — creating the state directory with owner-only access — is an adapter in the daemon module behind build tags. The Windows adapter is written when the application is.
+- Linux and macOS support a private 0600 Unix control socket. The optional helper is Linux-only with PC/SC. A Windows adapter is deferred.
 - Open for that later design: the tray menu and whether it shows status, what quitting does to stored sessions, packaging and updates.
 
 ## Decisions
@@ -330,17 +275,17 @@ All decisions were taken by the project owner on 13 December 2026; the right-han
 | Sessions | One per service, operations queued | No parallel requests to one portal |
 | Switching identity | Made sure of for every call, never restored; how depends on one measurement | Either nothing extra (the portal checks the personal code) or two extra requests per call |
 | Choosing identity | Per call with `as`; omitted means the principal | The agent repeats the parameter for anyone else |
-| MCP | One endpoint, three meta-tools | The agent does not see service tools in the list and asks for the description first |
+| MCP | Three base tools and two permission-dependent login tools | Discovery is token-specific |
 | Network | Localhost or the owner's Tailscale network; no public address, no TLS in the daemon | ChatGPT cannot connect; transport security is Tailscale's |
 | Agent access | A token per agent with grants per service and actor | Tokens have to be issued and revoked |
 | Trust boundary | Tokens govern access through the router only | A process under the owner's OS account can read the database directly |
 | Dashboard | Separate listener, admin password | One more secret |
-| First admin password | Set by a local command of the daemon binary, never over the network | Needs shell access to the machine once |
-| Login | From the dashboard only, on the owner's click | An agent cannot restore a session itself |
-| Dead session | Status in the dashboard, an error to the agent; the daemon does nothing on its own | The owner learns of a dead session only by opening the dashboard or from an agent |
-| Read only | The core's HTTP client allows declared endpoints only; no redirects on data requests; agents address reads only | Actions on the portals (booking a doctor, filing a return) are impossible; every endpoint has to be declared |
-| Refresh | Indefinite while the service is enabled | A forgotten session lives until it is switched off by hand |
-| Storage | One unencrypted SQLite database; token hashes, not tokens | Access to the file or a backup equals access to the sessions |
+| First admin password | Owner setup page or local command | Protect first-run access |
+| Login | Owner, authorized agent or eligible card | Manual first enrollment |
+| Dead session | Explicit or eligible automatic reconnect | Recheck principal before saving |
+| Effects | Named writes and the E11 exception | No raw access or automatic mutation replay |
+| Refresh | Per-binding and per-portal bounds | Renewal cannot exceed the hard cap |
+| Storage | Private SQLite plus separate card files | Protect backups as credentials |
 | Audit | A log of calls, denials and admin changes without response bodies | The log cannot show what exactly an agent read |
 | Third parties in records | A grant for an actor covers everything the portal returns about that actor | A token for a child can learn the names of the child's relatives from the records |
 | Platforms | Linux under systemd now; Windows deferred | The daemon module stays free of single-OS features so that Windows remains possible |
@@ -351,12 +296,12 @@ All decisions were taken by the project owner on 13 December 2026; the right-han
 
 | In the MVP | In the daemon |
 | --- | --- |
-| MCP tools `login` and `login_wait` | Login in the dashboard only |
+| MVP login and wait | Permission-gated login and login_status with one-time viewer |
 | Tools `act`, `health_switch` and the file with the remembered identity | The `as` parameter per call |
 | `health_refresh`, which an agent calls before a batch of requests | The daemon refreshes; the agent does not know about it |
-| 23 tools in the shared MCP list | Three meta-tools |
+| 23 tools in the shared MCP list | Three base meta-tools and an optional login pair |
 | A `tara-broker mcp` process per agent and the `tara-keepalive` unit | One daemon reached over HTTP; no stdio command for now |
-| A raw `http_get` of any URL for everyone | Path patterns the service declared, and only with the raw-read grant |
+| Generic http_get | Typed declared tools only |
 | `session-*.json`, `pending-*.json`, `actors/*.json` files | One SQLite database; unfinished logins in memory only |
 | Raw portal JSON cut at 20 KB | Projected, typed results; lists paged with an explicit "incomplete" marker |
 
@@ -367,7 +312,7 @@ The design was reviewed three times on 13 December 2026 by two independent agent
 | Finding | Change |
 | --- | --- |
 | A cached active identity is wrong after a switch that timed out | The subject is "unknown" from the moment a switch is sent until it is verified against the portal |
-| A raw GET can call `/sso/refresh`, `/sso/login` or another company's URL | Declared operations by path and class; identity parameters generated by the service; raw reads off by default |
+| A raw GET can call `/sso/refresh`, `/sso/login` or another company's URL | Declared operations by path and class; identity parameters generated by the service; no raw reads |
 | After a restart the daemon could take a child for "self" | The principal is stored separately from the active subject and verified on recovery |
 | A lock per HTTP request lets the subject change inside one tool | The operation is the unit of exclusivity |
 | A short call timeout does not guarantee a timely refresh | Per-service workers, refresh scheduled by verified expiry with priority, bounded queue |
@@ -376,7 +321,7 @@ The design was reviewed three times on 13 December 2026 by two independent agent
 | Listing actors disclosed the whole family to a narrow token | Discovery filtered by grant; three-valued "can be acted as" |
 | A separate port is not a security boundary for the dashboard | Explicit bind address, TLS off loopback, CSRF, `Host`/`Origin` checks, throttling |
 | Login was "done" when the phone confirmed | Single-flight login published only after full verification |
-| Files, rename-based atomic writes and a lock file are fragile, especially on Windows | SQLite for all persistent state; an OS-held database lock as the single-instance guard |
+| Shared session files | SQLite sessions and single-instance locking, separate helper safety files |
 | Tokens in clear text; error text in the audit log | Token hashes; structured outcome codes |
 | Truncated JSON looks complete | Bounded results with an explicit marker |
 | The MVP and the daemon could overlap during cutover | Ordered cutover: stop the MVP first |
@@ -428,8 +373,8 @@ The main risk: the service contract is designed from a single working portal.
 | A contract from one example | e-MTA will not fit: its login and its way of selecting an identity are different | Identity handling, login steps and request construction are service methods, not core knowledge; the contract is revisited when e-MTA is connected |
 | A dead session without notifications | An agent's background task fails and the owner finds out later | Accepted knowingly; the error tells the agent plainly "service not connected, log in through the dashboard" |
 | Agents work worse with tools that are not in the list | Extra calls, argument mistakes | Full schemas in the service description, strict argument checking, stable error codes |
-| A perpetual session in an unencrypted database | A copy of the database gives access to medical data | Accepted knowingly; the recommendation is to exclude it from backups |
-| Declaring every endpoint is laborious | A new portal feature is unreachable until its path is declared | Accepted: it is the price of an enforceable read-only rule |
+| Stolen state directory | Access to sessions and stored owner details | Restrict access and exclude from uncontrolled backups |
+| Declaring every endpoint is laborious | A new portal feature is unreachable until its path is declared | Review every operation and restrict each effect by tool |
 
 Facts about the portals that are not measured and that the design depends on, most important first:
 
@@ -439,7 +384,7 @@ Facts about the portals that are not measured and that the design depends on, mo
 4. Whether Terviseportaal resets the active subject by itself, for example on refresh or after inactivity.
 5. Whether the session can go directly from one child to another or must pass through the principal.
 6. Whether a switch can still be applied after its request timed out.
-7. Whether there is an absolute session lifetime despite successful refreshes; the measurements cover a short period only.
+7. GovSSO web sessions have a 12 h cap. Confirm each independent portal lifetime and refresh permission separately.
 8. Whether the portal has a logout endpoint, so that disabling a service can end the session on the portal too.
 9. Whether one Smart-ID confirmation can establish sessions on several portals.
 10. How e-MTA's login, company selection and session expiry work today.
@@ -448,14 +393,4 @@ ChatGPT's requirements for MCP servers are written from memory and were not chec
 
 ## Order of work
 
-First the whole daemon on one portal (Terviseportaal), then e-MTA as the first service written against the finished contract.
-
-1. Measurements on a live session from the list above; the first six shape the identity handling and come first.
-2. `store`: the SQLite schema, migrations, the pinned connection with the exclusive lock, the protected state directory.
-3. The core together with the service contract and the `health` service — the core's interfaces are the contract, so they are written against a real service: the TARA flow with single-flight login and the hop-by-hop redirect rule, session objects under a per-service mutex, the operation scheduler with deadlines, identity handling as the first measurement dictates, background recovery, the HTTP client that enforces declared endpoints. The core is tested against a fake portal that keeps a server-side subject and can delay or lose a switch.
-4. The router: MCP over HTTP, three meta-tools, tokens and grants, two-step audit, projected results.
-5. The dashboard: status, login by QR and Mobile-ID, enabling services, tokens, the log, its security measures, the local command for the admin password.
-6. Cutover on Linux, in this order: stop `tara-keepalive.service` and every `tara-broker mcp` process and make sure they cannot restart; wait until none is running; start the daemon; log in afresh rather than importing the MVP's session file.
-7. The `emta` service: reconnaissance of the login and of selecting the company, then the package against the contract; this is also where the contract is checked against a second portal.
-
-Deferred, outside this order: the Windows application and a stdio proxy.
+Use the [plan queue](plan/README.md). The catalog and runner precede agent login, policy and the helper. Native and widget-backed patient portals follow. Both include separately authorized doctor messaging. All implementation tests are offline. The owner chooses and initiates the first real send.

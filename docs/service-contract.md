@@ -16,28 +16,30 @@ flowchart LR
     router -- "Run, Status, Actors" --> broker
     dash -- "Status, Enable, BeginLogin, ..." --> broker
     broker --> core
-    core -- "calls: CompleteLogin, Refresh, Liveness,<br/>Current, Switch, ListActors, tool handlers" --> plugin
+    core -- "calls: CompleteLogin, optional Refresh, Liveness,<br/>Current, Switch, ListActors, tool handlers" --> plugin
     plugin -- "Do(declared endpoint)" --> client
     client --> core
     core -- "HTTP with the session's cookies" --> portal
 ```
 
-There are two boundaries, and each has an interface and a mock:
+The shared test boundaries are
 
 | Boundary | Interface | Real implementation | Mock |
 | --- | --- | --- | --- |
 | router and dashboard → core | `tara.Broker` | `tara.Core` | `taratest.FakeBroker` |
 | plugin → core | `tara.Client` | the session's client inside `tara.Core` | `taratest.FakeClient` |
 
-The plugin itself is the third interface (`tara.Service`, `tara.IdentityService`, `service.Provider`); the core calls it.
+A portal implements service.Plugin. An identity provider implements authn.Provider and is exercised against authntest.Runtime. The core owns both transports.
 
 ## What a plugin provides
 
 | Piece | Interface | Required |
 | --- | --- | --- |
 | Name, title, origin, declared endpoints | `tara.Service` | yes |
-| Where login starts and which extra hosts the chain may pass | `tara.Service` | yes |
-| `CompleteLogin`, `Refresh`, `Liveness` | `tara.Service` | yes |
+| Manifest, binding callbacks, cookie rules and session policy | `service.Plugin` | yes |
+| CompleteLogin and Liveness | `tara.Service` | yes |
+| Refresh | `tara.Refresher` | Renew only |
+| VerifySelf | `tara.SelfVerifier` | self-only portals requiring an explicit current-person check |
 | `Current`, `Switch`, `ListActors` | `tara.IdentityService` | only if the portal lets one person act for others |
 | Tools | `service.Provider` | yes, at least one |
 
@@ -45,10 +47,12 @@ The plugin itself is the third interface (`tara.Service`, `tara.IdentityService`
 
 | Method | When | Client mode | Subject of the session at that moment |
 | --- | --- | --- | --- |
-| `Endpoints`, `Origin`, `Name`, `Title`, `LoginStart`, `LoginHosts`, `Tools` | at start, and whenever needed | — | — |
-| `CompleteLogin` | once, after the login chain has come back to the service's origin | service | the person who just logged in |
-| `Liveness` | during recovery; after a 401 or 403 from anything else | service | unknown |
-| `Refresh` | before the session expires, and before an operation that would not fit | service | unknown |
+| Name, Title, Origin, Endpoints, Tools, Manifest | construction and immutable reads | — | — |
+| Prepare, provider.Run, Finalize | once per successful attempt | scoped authentication | unpublished |
+| CompleteLogin | after finalization | service | verify principal |
+| Liveness | recovery, Probe or expiry confirmation | service | unknown |
+| Refresh | Renew before expiry | service | unknown |
+| VerifySelf | completion, recovery and before a self-only operation | service | must equal enrolled owner |
 | `Current` | at the start of every agent operation; after a switch; at the end of an operation while the session is flagged unsettled | service | this is what it finds out |
 | `Switch` | when `Current` is not the wanted actor | service | not the wanted actor |
 | `ListActors` | after login, after recovery, on "rediscover" | service | verified to be the principal |
@@ -56,8 +60,8 @@ The plugin itself is the third interface (`tara.Service`, `tara.IdentityService`
 
 ## What the core guarantees to a plugin
 
-1. **One call at a time per session.** Everything done on a published session — tool handlers, `Liveness`, `Refresh`, `Current`, `Switch`, `ListActors` — runs one after another, and no two portal requests of one session overlap. The declaration methods (`Name`, `Title`, `Origin`, `Endpoints`, `Tools`, `LoginStart`, `LoginHosts`) can be called at any time from any goroutine and must return the same values every time. `CompleteLogin` runs on a new session that nothing else uses yet; it may overlap with work on the old session. A stateless plugin needs no locking.
-2. **The client is the only way to the portal.** It carries the session's cookies, sets `User-Agent` and `Accept-Language` itself, adds the headers the plugin passes, follows no redirects and returns the status as it is. Its errors are the ones listed in contracts section 5.
+1. **One call at a time per session.** Everything done on a published session — tool handlers, `Liveness`, `Refresh`, `Current`, `Switch`, `ListActors` — runs one after another, and no two portal requests of one session overlap. The declaration methods (`Name`, `Title`, `Origin`, `Endpoints`, `Tools`, `Manifest`) can be called at any time from any goroutine and must return the same values every time. `CompleteLogin` runs on a new session that nothing else uses yet; it may overlap with work on the old session. A stateless plugin needs no locking.
+2. **The scoped client is the only portal transport.** The broker controls headers, Origin, cookies, limits, authorization and redirect refusal. The attempt runtime alone handles declared authentication redirects.
 3. **`op.Subject` is verified.** When a tool handler runs, the core has just read from the portal that the session resolves to `op.Subject`.
 4. **A deadline.** The `ctx` of a tool handler and of actor discovery ends before the session's refresh reserve. `Liveness`, `Refresh` and `CompleteLogin` get a context limited to one request timeout. `Switch` gets a context that neither the caller nor a shutdown can cancel, with its own timeout. The client refuses requests once the operation is over, whatever `ctx` the plugin passes.
 5. **Arguments are passed through untouched.** `args` is exactly what the agent sent; the core does not validate it.
@@ -67,18 +71,18 @@ The plugin itself is the third interface (`tara.Service`, `tara.IdentityService`
 
 1. **Stateless between calls.** No fields that change after construction: no cached personal code, no cached expiry, no "current actor". Everything a method needs comes from its arguments or from the portal.
 2. **Only declared endpoints, only through the client.** No `net/http` client of its own, no other network access, no file access, no goroutines, no timers.
-3. **Tools only read.** A tool handler requests only endpoints with `AgentReadable: true`. The client refuses anything else, so a violation shows up as `bad_request`. A handler does not keep `op.Client` after it returns: the client stops working then.
-4. **The person comes from `op.Subject`.** No tool has an argument that names a person or a company. Parameters that select an identity are built from `op.Subject`.
+3. **Effects follow tool authority.** Read endpoints require AgentReadable and any OnlyTool match. A write requires the exact AgentWriteTool, Write and an execution-time grant. No generic SAVE or DELETE. Validate shared paths by exact payload. Only the reviewed E11 acknowledgment is a read-grant effect. Release the client on return.
+4. **Patient scope comes from verified identity.** Derive patient IDs from verified portal context. An explicit clinic, thread or action ID is a target that must be checked for membership. Reject uncertain scope or roles.
 5. **Strict arguments.** Every handler starts with `service.DecodeArgs`; an unknown argument is `bad_request` and no request is sent.
 6. **The status mapping below, without exceptions.**
 7. **Nothing from a response body in an error.** Error messages are fixed strings written in the plugin, plus at most a status code.
-8. **Bounded, projected results.** A tool returns chosen fields, not the portal's JSON, and stays under `tara.ResultLimit` bytes when marshalled. Lists use the envelope of contracts section 7 (`items`, `total`, `offset`, `complete`, `next_offset`) and return whole items; a single document is never cut.
+8. **Bounded projected results.** Use contracts §7 whole-item paging and explicit delivery receipts. Never log clinical content, stored inputs or authentication data.
 9. **`Liveness` is the authority on expiry.** It returns `tara.ErrExpired` only when the portal's own session check says the session is dead.
 10. **`Current` is cheap and safe to repeat.** It is called several times per operation.
 
 ## Status mapping
 
-What a plugin returns for a portal answer. `Client.Do` itself returns an error only for transport failures, redirects and undeclared requests; for any HTTP status it returns the response.
+Apply the table to ordinary reads and service operations. Require authenticated evidence even on 200. Explicit anonymous flags or null user may establish expiry. Missing fields are malformed. For a dispatched mutation preserve confirmed delivery, partial follow-up or unknown outcome under contracts §7. Never replay a mutation after a lost response or failed identity check.
 
 | Situation | In `Liveness` | In `Switch` | Everywhere else |
 | --- | --- | --- | --- |
@@ -95,21 +99,14 @@ What a plugin returns for a portal answer. `Client.Do` itself returns an error o
 
 ## Testing a plugin
 
-A plugin is tested at three levels. The first two need no core and no network at all.
-
-1. **Unit tests with `taratest.FakeClient`.** The fake client holds canned answers per endpoint name and enforces the same request rules as the real one (`tara.CheckRequest`). A test builds an `Op` with `taratest.NewOp`, calls the handler, and asserts the result and the requests that were made.
-2. **The conformance suite: `taratest.CheckProvider(t, provider, cases, identity)`.** Every plugin must pass it. It checks mechanically: declarations are valid; schemas are objects with `additionalProperties: false`; an unknown argument is refused without a request; a 401 or 403 becomes `ErrMaybeExpired`; a 500 whose body holds a marker string produces an error that does not contain the marker; a broken connection is passed on unchanged; no tool asks for an endpoint that is not agent-readable; requests name the subject and never the principal; results stay under the limit; and the service methods (`Liveness`, `Refresh`, `CompleteLogin`, `Current`, `Switch`, `ListActors`) classify statuses as the table above says. It cannot check statelessness of the code itself, the absence of goroutines and file access, or the choice of fields: a reviewer reads the plugin for those.
-3. **One integration test against the fake portal** through a real `tara.Core`: login, a call as the principal, a call as a represented person. This is the only level that needs `testutil/fakeportal` to know the portal's routes.
-
-The dashboard and the router are tested the other way round: against `taratest.FakeBroker`, which stands in for the whole core. They never need a portal, real or fake.
+1. Exercise every typed tool against taratest.FakeClient with exact endpoint, actor and payload checks. Include refusal, oversized result and secret-marker cases.
+2. Run TestConformance via taratest.CheckProvider. Cover every tool, named write, effect and applicable identity and maintenance strategy. Provider packages run authntest.CheckProvider with no network.
+3. Run TestPortalLifecycle via taratest.CheckPortal and a plugin-local fake using testutil/fakeportal.Transport. Test each advertised login, calls, permitted switching, expiry, rotation, recovery and disable. Never skip either kit.
 
 ## Adding a service: checklist
 
-1. `docs/<name>-portal.md`: the measured login chain, endpoints, statuses.
-2. The endpoints table; keep out of it everything that must never be reachable.
-3. `Service` methods with the status mapping.
-4. `IdentityService`, if the portal has representation.
-5. Tools: schema, description, projection.
-6. Unit tests, `CheckProvider`, one integration test with routes added to the fake portal.
-7. Add the constructor to the service list in `daemon` (`productionDeps`).
-8. A rehearsal against the real portal with a separate state directory.
+1. Scaffold a folder with `go run ./internal/portalgen new -dir health/providers/example -id example -flow native`. Record approved origins, identity evidence, side effects, time bounds, limits and unsupported features in its README.
+2. Implement Plugin, Manifest, binding to an existing provider, declared endpoints, scope verification and closed typed tools in the folder. Use a separate provider package for a new authentication protocol. Keep all transport, clocks, files and secrets in the broker.
+3. Add synthetic fixtures, local fake, unit, conformance and lifecycle tests. Reject arbitrary resources, ambiguous patients and unsafe retries. Document every write and test it only against a fake.
+4. Remove portal.pending after proof, run `go run ./internal/portalgen generate`, review the generated catalog and run the repository gate. Only catalog/providers_gen.go changes outside the folder for a new portal on an existing provider.
+5. Require source and evidence review. Never load untrusted Go. SENIOR and owner handle authorized rehearsal. The owner initiates any first live send.
