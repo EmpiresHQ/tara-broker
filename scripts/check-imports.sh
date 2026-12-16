@@ -18,8 +18,18 @@ MODULE='github.com/EmpiresHQ/tara-broker'
 # backtick and without the closing one.
 IMPORT_RE='["`]'"$MODULE"'/[^"`[:space:]]*'
 
-# What contracts section 1 lets *test* files import on top of their own row.
-TEST_EXCEPTIONS='tara/taratest testutil/fakeportal store service services/health services/fines services/eesti'
+# What contracts section 1 lets *test* files import on top of their own row,
+# everywhere. authn and its test helper join it from E18: provider and core
+# tests run against them, and the fake-only guard below keeps authn/authntest
+# out of production files.
+TEST_EXCEPTIONS='tara/taratest testutil/fakeportal store service authn authn/authntest'
+
+# The extra imports of section 1 that belong only to *core and edge
+# integration tests* - the existing fixture portals and the one provider the
+# login chain walks. Outside those directories, and in every portal package
+# whose own row does not name them, a test file importing a sibling portal is
+# still an error.
+INTEGRATION_EXCEPTIONS='providers/govsso services/health services/fines services/eesti'
 
 status=0
 
@@ -65,10 +75,16 @@ may_import() {
 	list=$(go_files "$dir" "$kind" 1)
 	[ -n "$list" ] || return 0
 	for f in $(grep -lE -- "$IMPORT_RE" $list); do
+		allowed=$*
+		# The one per-file row of the table: catalog/providers_gen.go is
+		# generated and alone imports the portal leaves (contracts section 1).
+		[ "$f" = "catalog/providers_gen.go" ] && allowed="service services/*"
 		for p in $(module_imports "$f"); do
 			ok=0
-			for a in "$@"; do
-				[ "$a" = "$p" ] && ok=1
+			for a in $allowed; do
+				case $p in
+				$a) ok=1 ;;
+				esac
 			done
 			[ "$ok" -eq 1 ] || complain "$f: $dir/ may not import $p"
 		done
@@ -77,30 +93,49 @@ may_import() {
 
 # row DIR ALLOWED...: one row of the table, applied to the non-test files of
 # DIR with the row's own permissions and to its test files with the test
-# exceptions added.
+# exceptions added; the core and edge directories add the integration
+# exceptions, which let their end-to-end tests import the fixture portals and
+# the login-chain provider.
 row() {
 	dir=$1
 	shift
 	may_import "$dir" src "$@"
-	may_import "$dir" test "$@" $TEST_EXCEPTIONS
+	exc=$TEST_EXCEPTIONS
+	case $dir in
+	tara|router|dashboard|daemon|cmd/tara-brokerd)
+		exc="$exc $INTEGRATION_EXCEPTIONS" ;;
+	esac
+	may_import "$dir" test "$@" $exc
 }
 
 # The rows of the table in contracts section 1, one line each.
 row store                    # may import no package of this module
-row tara                   store
-row tara/taratest          tara service
-row service                tara
-row services/health        tara service
-row services/fines         tara service
-row services/eesti         tara service
-row update                 tara
-row router                 tara service store
-row dashboard              tara store service
-row daemon                 tara service store services/health services/fines services/eesti router dashboard update
-row cmd/tara-brokerd       daemon store dashboard tara agents update
-row testutil/fakeportal    # may import no package of this module
-row skills                 # may import no package of this module
-row agents                 skills
+row authn                    # may import no package of this module
+row authn/authntest          authn
+row providers/govsso         authn
+row providers/direct         authn
+row providers/dokobit        authn
+row tara                     store authn internal/loginqr
+row tara/taratest            tara service authn store testutil/fakeportal
+row service                  tara authn
+row services/health          tara service authn providers/govsso providers/direct providers/dokobit
+row services/fines           tara service authn providers/govsso providers/direct providers/dokobit
+row services/eesti           tara service authn providers/govsso providers/direct providers/dokobit
+row catalog                  service
+row internal/portalgen       # may import no package of this module
+row internal/loginqr         # may import no package of this module
+row internal/liveqr          tara authn store
+row update                   tara
+row router                   tara service store authn internal/loginqr internal/liveqr
+row dashboard                tara store service authn internal/loginqr internal/liveqr
+# Until E18-T8 the daemon still imports the three concrete portals directly;
+# contracts section 1 keeps that exception open until then.
+row daemon                   tara service store services/health services/fines services/eesti router dashboard update catalog authn internal/liveqr
+row cmd/tara-brokerd         daemon store dashboard tara agents update authn internal/loginqr
+row testutil/fakeportal      # may import no package of this module
+row testutil/writecheck        router service tara store   # test harness only
+row skills                   # may import no package of this module
+row agents                   skills
 
 # No file outside mvp/, tests included, imports the old code.
 for f in $(go_files . all); do
@@ -111,7 +146,9 @@ for f in $(go_files . all); do
 done
 
 # A fake is for tests only: no non-test file outside fakeportal/taratest
-# imports one, whatever the row says.
+# imports one, whatever the row says. Contracts section 1 lets the taratest
+# package itself use testutil/fakeportal; no other production file may, and
+# authn/authntest stays out of production entirely.
 for f in $(go_files . src); do
 	case $f in
 	tara/taratest/*) ;;
@@ -119,9 +156,14 @@ for f in $(go_files . src); do
 		complain "$f: a non-test file outside tara/taratest/ may not import tara/taratest" ;;
 	esac
 	case $f in
-	testutil/*) ;;
+	testutil/*|tara/taratest/*) ;;
 	*) module_imports "$f" | grep -qx 'testutil/fakeportal' &&
-		complain "$f: a non-test file outside testutil/ may not import testutil/fakeportal" ;;
+		complain "$f: a non-test file outside testutil/ and tara/taratest/ may not import testutil/fakeportal" ;;
+	esac
+	case $f in
+	authn/authntest/*) ;;
+	*) module_imports "$f" | grep -qx 'authn/authntest' &&
+		complain "$f: a non-test file outside authn/authntest/ may not import authn/authntest" ;;
 	esac
 done
 
