@@ -308,7 +308,7 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 		return err
 	}
 	if ctrlLn != nil {
-		ctrlPath := controlSocketPath(cfg.StateDir)
+		ctrlPath := ControlSocketPath(cfg.StateDir)
 		cleanup = append(cleanup, func() {
 			_ = ctrlLn.Close()
 			_ = os.Remove(ctrlPath)
@@ -440,7 +440,7 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	}
 	if ctrlLn != nil {
 		_ = ctrlLn.Close()
-		_ = os.Remove(controlSocketPath(cfg.StateDir))
+		_ = os.Remove(ControlSocketPath(cfg.StateDir))
 	}
 	gate.close()
 
