@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/EmpiresHQ/tara-broker/authn"
 )
 
 // svc is one service as the core holds it: the plugin, the identity interface
@@ -14,6 +16,11 @@ import (
 type svc struct {
 	def   Service
 	ident IdentityService // nil when def does not implement it
+
+	// policy is the compiled policy this service runs on, copied out of
+	// Options.Policies by New; nil is the explicit test-only bare fixture
+	// (login disabled, legacy maintenance defaults).
+	policy *Policy
 
 	mu        sync.Mutex // the state mutex: guards every field below
 	gen       uint64     // moves whenever sess is replaced or removed
@@ -131,6 +138,45 @@ func (s *svc) admitLocked() error {
 		return Errf(CodeNotConnected, "shutting down")
 	}
 	return nil
+}
+
+// copiedPolicy returns a policy that shares no slice with the one the caller
+// holds: the cookie rules and the login bindings, with every list inside each
+// binding, become new ones. An authentication provider is an immutable
+// declaration and travels as it is.
+func copiedPolicy(p Policy) Policy {
+	out := p
+	if p.Cookies != nil {
+		out.Cookies = append([]CookieRule(nil), p.Cookies...)
+	}
+	if p.Login.Bindings != nil {
+		out.Login.Bindings = make([]authn.Binding, len(p.Login.Bindings))
+		for i, b := range p.Login.Bindings {
+			out.Login.Bindings[i] = copiedBinding(b)
+		}
+	}
+	return out
+}
+
+// copiedBinding copies one declared binding and the lists it holds.
+func copiedBinding(b authn.Binding) authn.Binding {
+	out := b
+	if b.Allowed != nil {
+		out.Allowed = append([]authn.Method(nil), b.Allowed...)
+	}
+	if b.Routes != nil {
+		out.Routes = append([]authn.Route(nil), b.Routes...)
+	}
+	if b.ProviderRoutes != nil {
+		out.ProviderRoutes = make([]authn.OriginRule, len(b.ProviderRoutes))
+		for i, rule := range b.ProviderRoutes {
+			if rule.Routes != nil {
+				rule.Routes = append([]authn.Route(nil), rule.Routes...)
+			}
+			out.ProviderRoutes[i] = rule
+		}
+	}
+	return out
 }
 
 // signal wakes the worker. It never blocks.

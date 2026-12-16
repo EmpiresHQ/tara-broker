@@ -80,8 +80,48 @@ func New(opts Options) (*Core, error) {
 		c.order = append(c.order, name)
 	}
 
+	// A non-nil policy map must cover the services exactly and hold a policy
+	// that is valid on the origin of its own service: the compiled declarations
+	// of contracts section 6 are checked again here, because the core runs on
+	// them. A nil map is the explicit test-only bare fixture: no declarations,
+	// login disabled and the legacy maintenance defaults.
+	if opts.Policies != nil {
+		if err := c.bindPolicies(opts.Policies); err != nil {
+			return nil, err
+		}
+	}
+
 	c.workCtx, c.cancelWork = context.WithCancel(context.Background())
 	return c, nil
+}
+
+// bindPolicies validates the policy map against the services it must cover and
+// copies each entry into its service. The cover is checked in both directions
+// first — the map must name every service and nothing else — and only then the
+// declarations themselves, so a policy of a service the core does not have is
+// reported as such whatever its contents are. A policy is stored as its own
+// value, so no later change to the caller's map moves what the core runs on.
+func (c *Core) bindPolicies(policies map[string]Policy) error {
+	for _, name := range c.order {
+		if _, declared := policies[name]; !declared {
+			return Errf(CodeBadRequest, "service %q has no policy", name)
+		}
+	}
+	for name := range policies {
+		if _, known := c.svcs[name]; !known {
+			return Errf(CodeBadRequest, "policy for unknown service %q", name)
+		}
+	}
+	for _, name := range c.order {
+		s := c.svcs[name]
+		policy := policies[name]
+		if err := ValidatePolicy(policy, s.def.Origin()); err != nil {
+			return Errf(CodeBadRequest, "policy for service %q is invalid", name)
+		}
+		stored := copiedPolicy(policy)
+		s.policy = &stored
+	}
+	return nil
 }
 
 // Start reads the stored state of every service first, and starts one worker

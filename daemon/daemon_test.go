@@ -16,6 +16,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/EmpiresHQ/tara-broker/catalog"
 	"github.com/EmpiresHQ/tara-broker/dashboard"
 	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/services/health"
@@ -153,6 +154,55 @@ func seedToken(t *testing.T, p *fakeportal.Portal, st *store.Store) string {
 	}
 	grants := []store.Grant{{Service: testService, PrincipalID: testPrincipalID, ActorID: testPrincipalID}}
 	if _, err := st.CreateToken(testTokenLabel, hash, grants, p.Clock.Now().Unix(), nil); err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+	return token
+}
+
+// seedLoginFor is what an earlier run left behind for one named service: the
+// enabled flag, the principal and a session the fake portal accepts. The same
+// portal can hold the session of a second plugin under its own name.
+func seedLoginFor(t *testing.T, p *fakeportal.Portal, st *store.Store, service string) {
+	t.Helper()
+	p.AddPerson(testPrincipalID, testPrincipal)
+	value := p.NewSession(testPrincipalID)
+	now := p.Clock.Now()
+	if err := st.SetServiceEnabled(service, true, nil); err != nil {
+		t.Fatalf("storing the enabled flag: %v", err)
+	}
+	err := st.SaveLogin(store.Principal{ID: testPrincipalID, Name: testPrincipal}, store.Session{
+		Service:   service,
+		UserAgent: tara.DefaultUserAgent,
+		Cookies: []store.Cookie{{
+			Name:     "__Host-SESSION",
+			Value:    value,
+			Domain:   "portal.test",
+			HostOnly: true,
+			Path:     "/",
+			Secure:   true,
+			HTTPOnly: true,
+			Expires:  now.Add(time.Hour).Unix(),
+		}},
+		ExpiresAt:   now.Add(15 * time.Minute).Unix(),
+		RefreshedAt: now.Unix(),
+		CreatedAt:   now.Unix(),
+	})
+	if err != nil {
+		t.Fatalf("storing the session: %v", err)
+	}
+}
+
+// seedTokenFor stores an agent token with every tool of one service granted to
+// the principal, and returns its string. The token is a secret: it is returned
+// and never printed.
+func seedTokenFor(t *testing.T, p *fakeportal.Portal, st *store.Store, service, label string) string {
+	t.Helper()
+	token, hash, err := tara.NewAgentToken()
+	if err != nil {
+		t.Fatalf("NewAgentToken: %v", err)
+	}
+	grants := []store.Grant{{Service: service, PrincipalID: testPrincipalID, ActorID: testPrincipalID}}
+	if _, err := st.CreateToken(label, hash, grants, p.Clock.Now().Unix(), nil); err != nil {
 		t.Fatalf("CreateToken: %v", err)
 	}
 	return token
@@ -760,20 +810,111 @@ func TestStoreIsClosedLast(t *testing.T) {
 	}
 }
 
-// TestDaemonRegistersFines checks that the production daemon registers the
-// fines provider after health.
-func TestDaemonRegistersFines(t *testing.T) {
-	providers := productionDeps().services()
-	if len(providers) != 3 {
-		t.Fatalf("the daemon registers %d service provider(s), want 3", len(providers))
-	}
-	want := []string{"health", "fines"}
-	for i, name := range want {
-		if got := providers[i].Name(); got != name {
-			t.Errorf("service provider %d is %q, want %q", i, got, name)
+// providerByName returns the provider of one name from a list, and its index.
+func providerByName(providers []service.Provider, name string) (service.Provider, int) {
+	for i, p := range providers {
+		if p.Name() == name {
+			return p, i
 		}
 	}
-	fines := providers[1]
+	return nil, -1
+}
+
+// TestDaemonUsesCatalog checks that the production daemon is built from the
+// generated catalog: the full discovered set of catalog.Providers, in its
+// order, is exactly what the daemon registers — no fixed total and no
+// hand-written list — and the production dependencies compile that same list
+// into one policy per service before the core is built.
+func TestDaemonUsesCatalog(t *testing.T) {
+	d := productionDeps()
+	got := d.services()
+	want := catalog.Providers()
+
+	if len(got) != len(want) {
+		t.Fatalf("the daemon registers %d service provider(s), the catalog discovers %d",
+			len(got), len(want))
+	}
+	if len(want) == 0 {
+		t.Fatalf("the catalog discovers no portal at all")
+	}
+	for i := range want {
+		if got[i].Name() != want[i].Name() {
+			t.Errorf("service provider %d is %q, the catalog has it at %q",
+				i, got[i].Name(), want[i].Name())
+		}
+		if got[i].Title() != want[i].Title() {
+			t.Errorf("provider %q has title %q, the catalog has %q",
+				want[i].Name(), got[i].Title(), want[i].Title())
+		}
+		if got[i].Origin() != want[i].Origin() {
+			t.Errorf("provider %q has origin %q, the catalog has %q",
+				want[i].Name(), got[i].Origin(), want[i].Origin())
+		}
+		gotTools, wantTools := toolNames(got[i]), toolNames(want[i])
+		if strings.Join(gotTools, ",") != strings.Join(wantTools, ",") {
+			t.Errorf("provider %q offers tools %v, the catalog has %v",
+				want[i].Name(), gotTools, wantTools)
+		}
+	}
+	// The catalog is the baseline, so its members carry their manifest: the
+	// daemon never registers a bare provider.
+	for _, p := range got {
+		if _, ok := p.(service.Plugin); !ok {
+			t.Errorf("provider %q is not a service.Plugin, the catalog registers only plugins", p.Name())
+		}
+	}
+
+	// The same list is compiled for the core, exactly as the run does it.
+	if d.policies == nil {
+		t.Fatalf("the production daemon has no policy compiler for its providers")
+	}
+	policies, err := d.policies(got)
+	if err != nil {
+		t.Fatalf("the production policy compiler failed: %v", err)
+	}
+	if len(policies) != len(want) {
+		t.Fatalf("the compiled map holds %d policies, want one per discovered portal (%d)",
+			len(policies), len(want))
+	}
+	for _, p := range want {
+		policy, ok := policies[p.Name()]
+		if !ok {
+			t.Errorf("the compiled map has no policy for %q", p.Name())
+			continue
+		}
+		if err := tara.ValidatePolicy(policy, p.Origin()); err != nil {
+			t.Errorf("the compiled policy of %q does not validate: %v", p.Name(), err)
+			continue
+		}
+		if wantMode := p.(service.Plugin).Manifest().Policy.Session.Mode; policy.Session.Mode != wantMode {
+			t.Errorf("the compiled policy of %q has mode %d, the manifest declares %d",
+				p.Name(), policy.Session.Mode, wantMode)
+		}
+	}
+}
+
+// toolNames is the ordered tool list of one provider.
+func toolNames(p service.Provider) []string {
+	tools := p.Tools()
+	names := make([]string, 0, len(tools))
+	for _, tl := range tools {
+		names = append(names, tl.Name)
+	}
+	return names
+}
+
+// TestDaemonRegistersFines checks that the production daemon registers the
+// fines provider after health, as the catalog orders them.
+func TestDaemonRegistersFines(t *testing.T) {
+	providers := productionDeps().services()
+	health, hi := providerByName(providers, "health")
+	fines, fi := providerByName(providers, "fines")
+	if health == nil || fines == nil {
+		t.Fatalf("the daemon registers neither the health nor the fines provider of the catalog")
+	}
+	if !(hi < fi) {
+		t.Errorf("fines is provider %d, health is %d: the catalog order is health before fines", fi, hi)
+	}
 	if got := fines.Origin(); got != "https://hoiatustrahv.politsei.ee" {
 		t.Errorf("fines Origin() = %q, want %q", got, "https://hoiatustrahv.politsei.ee")
 	}
@@ -789,12 +930,16 @@ func TestDaemonRegistersFines(t *testing.T) {
 // eesti provider after fines, with its tools.
 func TestDaemonRegistersEesti(t *testing.T) {
 	providers := productionDeps().services()
-	if len(providers) != 3 {
-		t.Fatalf("the daemon registers %d service provider(s), want 3", len(providers))
+	eesti, ei := providerByName(providers, "eesti")
+	fines, fi := providerByName(providers, "fines")
+	if eesti == nil || fines == nil {
+		t.Fatalf("the daemon registers neither the eesti nor the fines provider of the catalog")
 	}
-	eesti := providers[2]
+	if !(fi < ei) {
+		t.Errorf("eesti is provider %d, fines is %d: the catalog order is fines before eesti", ei, fi)
+	}
 	if got := eesti.Name(); got != "eesti" {
-		t.Errorf("service provider 2 is %q, want %q", got, "eesti")
+		t.Errorf("the eesti provider answers the name %q", got)
 	}
 	if got := eesti.Origin(); got != "https://www.eesti.ee" {
 		t.Errorf("eesti Origin() = %q, want %q", got, "https://www.eesti.ee")
@@ -814,6 +959,76 @@ func TestDaemonRegistersEesti(t *testing.T) {
 		if got := tools[i].Name; got != name {
 			t.Errorf("eesti tool %d is %q, want %q", i, got, name)
 		}
+	}
+}
+
+// TestInvalidCatalogNoStart checks that a policy map which does not cover the
+// provider list is refused before a worker ever runs: the daemon returns the
+// error, reports no ready, and the stored session is left untouched — the
+// portal sees not even the recovery request a started core would send.
+func TestInvalidCatalogNoStart(t *testing.T) {
+	p := fakeportal.New(t)
+	dir := seedDir(t, func(st *store.Store) {
+		seedLogin(t, p, st)
+	})
+
+	d := testDeps(p)
+	// The stand-in for a catalog whose policies were compiled from another
+	// provider list: the map covers none of the services this daemon runs.
+	d.policies = func([]service.Provider) (map[string]tara.Policy, error) {
+		return map[string]tara.Policy{}, nil
+	}
+
+	h := startRun(t, testConfig(dir), d)
+	err := h.wait(t)
+	h.requireNeverReady(t)
+	if err == nil {
+		t.Fatalf("run returned nil, want the refusal of a policy map that covers no service")
+	}
+	if code := tara.CodeOf(err); code != tara.CodeBadRequest {
+		t.Errorf("run error code = %q, want %q", code, tara.CodeBadRequest)
+	}
+	if want := `bad_request: service "health" has no policy`; err.Error() != want {
+		t.Errorf("run error = %v, want %q", err, want)
+	}
+	if got := p.Requests(); len(got) != 0 {
+		t.Errorf("the portal recorded %d request(s) after the refused start, want none: a worker ran", len(got))
+	}
+
+	// The refused start leaves the state directory free again.
+	st, oerr := store.Open(dir)
+	if oerr != nil {
+		t.Fatalf("opening the store after the refused start: %v", oerr)
+	}
+	st.Close()
+}
+
+// TestDaemonRejectsAnExtraPolicy checks the other direction of the exact
+// cover: a policy for a service the provider list does not have refuses the
+// start as well, and the invalid entry of the known service never reaches a
+// worker either.
+func TestDaemonRejectsAnExtraPolicy(t *testing.T) {
+	p := fakeportal.New(t)
+	dir := seedDir(t, func(st *store.Store) {
+		seedLogin(t, p, st)
+	})
+
+	d := testDeps(p)
+	d.policies = func([]service.Provider) (map[string]tara.Policy, error) {
+		return map[string]tara.Policy{
+			testService: {},
+			"ghost":     {},
+		}, nil
+	}
+
+	h := startRun(t, testConfig(dir), d)
+	err := h.wait(t)
+	h.requireNeverReady(t)
+	if err == nil || err.Error() != `bad_request: policy for unknown service "ghost"` {
+		t.Fatalf("run returned %v, want the refusal of the policy of an unknown service", err)
+	}
+	if got := p.Requests(); len(got) != 0 {
+		t.Errorf("the portal recorded %d request(s) after the refused start, want none", len(got))
 	}
 }
 

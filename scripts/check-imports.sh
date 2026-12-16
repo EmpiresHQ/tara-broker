@@ -154,9 +154,10 @@ row internal/liveqr          tara authn store
 row update                   tara
 row router                   tara service store authn internal/loginqr internal/liveqr
 row dashboard                tara store service authn internal/loginqr internal/liveqr
-# Until E18-T8 the daemon still imports the three concrete portals directly;
-# contracts section 1 keeps that exception open until then.
-row daemon                   tara service store services/health services/fines services/eesti router dashboard update catalog authn internal/liveqr
+# The daemon runs on the generated catalog: no production file of it imports a
+# concrete portal package any more (contracts section 1). Test files keep the
+# integration exception, so they can still build a portal over the fake.
+row daemon                   tara service store router dashboard update catalog authn internal/liveqr
 row cmd/tara-brokerd         daemon store dashboard tara agents update authn internal/loginqr
 row testutil/fakeportal      # may import no package of this module
 row testutil/writecheck        router service tara store   # test harness only

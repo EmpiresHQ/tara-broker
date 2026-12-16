@@ -16,8 +16,10 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/EmpiresHQ/tara-broker/catalog"
 	"github.com/EmpiresHQ/tara-broker/dashboard"
 	"github.com/EmpiresHQ/tara-broker/service"
+	"github.com/EmpiresHQ/tara-broker/services/health"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
@@ -718,5 +720,228 @@ func TestRestartKeepsSession(t *testing.T) {
 	}
 	if err := h2.stop(t); err != nil {
 		t.Errorf("the second run returned %v after its context ended, want nil", err)
+	}
+}
+
+// secondPortal stands for a portal the production catalog does not know: the
+// health plugin under its own name and title. Embedding keeps every method the
+// fake portal speaks (endpoints, liveness, login, tools, manifest), so the
+// daemon must take it in through the one provider list alone.
+type secondPortal struct {
+	*health.Service
+}
+
+func (s secondPortal) Name() string  { return "second" }
+func (s secondPortal) Title() string { return "Second portal" }
+
+// providerNameList is the ordered service name of a provider list.
+func providerNameList(providers []service.Provider) []string {
+	names := make([]string, 0, len(providers))
+	for _, p := range providers {
+		names = append(names, p.Name())
+	}
+	return names
+}
+
+// titlesOf is the ordered title of a provider list.
+func titlesOf(providers []service.Provider) []string {
+	titles := make([]string, 0, len(providers))
+	for _, p := range providers {
+		titles = append(titles, p.Title())
+	}
+	return titles
+}
+
+// missingToolRows returns the tool names the Tokens page does not offer as a
+// checkbox of one granted identity.
+func missingToolRows(page, grant string, tools []string) []string {
+	var missing []string
+	for _, name := range tools {
+		if !strings.Contains(page, `name="tool" value="`+grant+"|"+name+`"`) {
+			missing = append(missing, name)
+		}
+	}
+	return missing
+}
+
+// TestFourthPortalNoWiring appends a plugin the production catalog does not
+// know to the real discovered catalog and requires the whole resulting list in
+// all three places the one provider slice drives: the service status the daemon
+// reports (count and order of every catalog portal plus the injected one), the
+// dashboard — including the tool checkboxes the Tokens page offers for the
+// injected provider and its granted identity — and the tools an agent is
+// granted over MCP. The compile hook stands for the production one, so the
+// daemon must also compile that same complete list once, before the core.
+func TestFourthPortalNoWiring(t *testing.T) {
+	p := fakeportal.New(t)
+	dir := filepath.Join(ctlShortDir(t), "state")
+
+	// The full expected list: the catalog as the daemon registers it in
+	// production, then the injected portal last.
+	base := catalog.Providers()
+	wantNames := make([]string, 0, len(base)+1)
+	for _, prov := range base {
+		wantNames = append(wantNames, prov.Name())
+	}
+	wantNames = append(wantNames, "second")
+
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("opening the store to seed it: %v", err)
+	}
+	hash, err := dashboard.HashPassword(e2eAdminPassword)
+	if err != nil {
+		t.Fatalf("dashboard.HashPassword: %v", err)
+	}
+	if err := st.SetAdminHash(hash, p.Clock.Now().Unix(), nil); err != nil {
+		t.Fatalf("store.SetAdminHash: %v", err)
+	}
+	// Only the injected portal is connected: the catalog's own portals stay
+	// disabled, so nothing in this test addresses a host outside the fake.
+	seedLoginFor(t, p, st, "second")
+	secondToken := seedTokenFor(t, p, st, "second", "second-agent")
+	if err := st.Close(); err != nil {
+		t.Fatalf("closing the seeded store: %v", err)
+	}
+
+	d := testDeps(p)
+	d.services = func() []service.Provider {
+		return append(catalog.Providers(),
+			secondPortal{health.New(health.Options{Origin: p.URL})})
+	}
+	var compiled int
+	d.policies = func(providers []service.Provider) (map[string]tara.Policy, error) {
+		compiled++
+		if got := providerNameList(providers); strings.Join(got, ",") != strings.Join(wantNames, ",") {
+			t.Errorf("the daemon compiled %v, want the whole catalog then the injected portal %v",
+				got, wantNames)
+		}
+		return service.Compile(providers)
+	}
+
+	h := startRun(t, testConfig(dir), d)
+	info := h.waitReady(t)
+	if compiled != 1 {
+		t.Fatalf("the daemon compiled the provider list %d times, want once before the core", compiled)
+	}
+
+	// 1. The service status the daemon reports over its control socket: every
+	// catalog portal and the injected one, in the order of the one list.
+	sock := filepath.Join(dir, "control.sock")
+	resp, body := ctlDo(t, ctlUnixClient(sock), http.MethodGet, "/v1/services", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/services = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	type controlStatus struct {
+		Service string `json:"service"`
+		Title   string `json:"title"`
+		State   string `json:"state"`
+	}
+	var statuses []controlStatus
+	if err := json.Unmarshal(body, &statuses); err != nil {
+		t.Fatalf("GET /v1/services did not answer a JSON array: %v", err)
+	}
+	if len(statuses) != len(wantNames) {
+		t.Fatalf("the status list holds %d services, want %d (the catalog plus the injected portal)",
+			len(statuses), len(wantNames))
+	}
+	for i, want := range wantNames {
+		if statuses[i].Service != want {
+			t.Errorf("status %d names %q, want %q", i, statuses[i].Service, want)
+		}
+	}
+	if last := statuses[len(wantNames)-1]; last.Title != "Second portal" {
+		t.Errorf("the injected portal reports the title %q, want %q", last.Title, "Second portal")
+	}
+	for i, prov := range base {
+		if statuses[i].Title != prov.Title() {
+			t.Errorf("status %d reports the title %q, the catalog has %q",
+				i, statuses[i].Title, prov.Title())
+		}
+	}
+	fakeportal.Eventually(t, func() bool {
+		_, fresh := ctlDo(t, ctlUnixClient(sock), http.MethodGet, "/v1/services", "")
+		var now []controlStatus
+		if err := json.Unmarshal(fresh, &now); err != nil {
+			return false
+		}
+		for _, s := range now {
+			if s.Service == "second" {
+				return s.State == string(tara.StateConnected)
+			}
+		}
+		return false
+	})
+
+	// 2. The dashboard: every portal is a block of its own, and the Tokens page
+	// offers the injected portal's tools to its granted identity. Those rows
+	// come from the provider list the daemon handed the dashboard, so a portal
+	// that reached the core but not the dashboard would be missing here.
+	dash := newE2EDashboard(t, info.DashboardURL)
+	dash.login()
+	page := dash.page("/")
+	for _, want := range append(append([]string{}, titlesOf(base)...), "Second portal") {
+		if !strings.Contains(page, want) {
+			t.Errorf("the dashboard services page does not show %q", want)
+		}
+	}
+	wantTools := e2eProviderTools(t, d.services(), "second")
+	grant := "second|" + testPrincipalID + "|" + testPrincipalID
+	deadline := time.Now().Add(time.Second)
+	for {
+		tokensPage := dash.page("/tokens")
+		missing := missingToolRows(tokensPage, grant, wantTools)
+		if len(missing) == 0 {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatalf("the Tokens page offers no tool checkbox for the granted identity of the "+
+				"injected portal, missing %v", missing)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 3. The granted tools: an agent token of the injected plugin sees its
+	// service and its tool list through the router.
+	sess := connectMCP(t, info.MCPURL, secondToken)
+	var listing struct {
+		Services []struct {
+			Name string `json:"name"`
+		} `json:"services"`
+	}
+	if err := json.Unmarshal([]byte(toolText(t, callTool(t, sess, "list_services", nil))), &listing); err != nil {
+		t.Fatalf("list_services answered something that is not JSON: %v", err)
+	}
+	if len(listing.Services) != 1 || listing.Services[0].Name != "second" {
+		names := make([]string, 0, len(listing.Services))
+		for _, s := range listing.Services {
+			names = append(names, s.Name)
+		}
+		t.Fatalf("list_services names %v, want only the injected plugin", names)
+	}
+	var described struct {
+		Name  string `json:"name"`
+		Tools []struct {
+			Name string `json:"name"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal([]byte(toolText(t, callTool(t, sess, "describe_service",
+		map[string]any{"service": "second"}))), &described); err != nil {
+		t.Fatalf("describe_service answered something that is not JSON: %v", err)
+	}
+	if described.Name != "second" {
+		t.Errorf("describe_service names the service %q, want %q", described.Name, "second")
+	}
+	if len(described.Tools) != len(wantTools) {
+		t.Fatalf("describe_service lists %d tools, want %d", len(described.Tools), len(wantTools))
+	}
+	for i, want := range wantTools {
+		if described.Tools[i].Name != want {
+			t.Errorf("describe_service lists tool %d as %q, want %q", i, described.Tools[i].Name, want)
+		}
+	}
+
+	if err := h.stop(t); err != nil {
+		t.Errorf("run returned %v after its context ended, want nil", err)
 	}
 }
