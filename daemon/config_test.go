@@ -106,12 +106,12 @@ func TestAcceptsTailscale(t *testing.T) {
 
 func TestListenClosesFirstOnFailure(t *testing.T) {
 	// Both addresses are picked by the kernel here, so they never collide.
-	mcpLn, dashLn, err := listen(Config{MCPAddr: "127.0.0.1:0", DashboardAddr: "127.0.0.1:0"})
+	mcpLn, dashLn, err := listenResolved("127.0.0.1:0", "127.0.0.1:0", false, false)
 	if err != nil {
-		t.Fatalf("listen on two kernel-assigned addresses: %v", err)
+		t.Fatalf("listenResolved on two kernel-assigned addresses: %v", err)
 	}
 	if mcpLn == nil || dashLn == nil {
-		t.Fatalf("listen returned listeners %v and %v, want both", mcpLn, dashLn)
+		t.Fatalf("listenResolved returned listeners %v and %v, want both", mcpLn, dashLn)
 	}
 	mcpAddr := mcpLn.Addr().String()
 	dashAddr := dashLn.Addr().String()
@@ -127,12 +127,12 @@ func TestListenClosesFirstOnFailure(t *testing.T) {
 	}
 	defer dashLn.Close()
 
-	failedMCP, failedDash, err := listen(Config{MCPAddr: mcpAddr, DashboardAddr: dashAddr})
+	failedMCP, failedDash, err := listenResolved(mcpAddr, dashAddr, false, false)
 	if err == nil {
-		t.Fatalf("listen with the dashboard address taken = %v, %v, nil; want an error", failedMCP, failedDash)
+		t.Fatalf("listenResolved with the dashboard address taken = %v, %v, nil; want an error", failedMCP, failedDash)
 	}
 	if failedMCP != nil || failedDash != nil {
-		t.Fatalf("listen failed but returned listeners %v and %v, want nil", failedMCP, failedDash)
+		t.Fatalf("listenResolved failed but returned listeners %v and %v, want nil", failedMCP, failedDash)
 	}
 
 	// The MCP listener must have been closed: its address is free again.
