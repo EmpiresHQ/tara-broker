@@ -3,8 +3,6 @@ package dashboard
 import (
 	"context"
 	"net/http"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/store"
@@ -439,8 +437,9 @@ func localTimeText(at time.Time) string {
 }
 
 // updateBox turns the daemon's update status into the box the services page
-// shows. A release newer than the running version is offered according to the
-// update mode; a failed last check is shown even when no release is known.
+// shows. The daemon has decided Newer and formatted the version texts; this
+// page prints them and offers what the mode promises. A failed last check is
+// shown even when no release is offered.
 func (d *Dashboard) updateBox() updateBoxView {
 	if d.update == nil {
 		return updateBoxView{}
@@ -450,9 +449,9 @@ func (d *Dashboard) updateBox() updateBoxView {
 
 func newUpdateBox(st UpdateStatus) updateBoxView {
 	var box updateBoxView
-	if newerRelease(st.Current, st.Latest) {
+	if st.Newer {
 		box.Show = true
-		box.Summary = "Version " + formatVersion(st.Latest) + " is available (you run " + formatVersion(st.Current) + ")."
+		box.Summary = "Version " + st.Latest + " is available (you run " + st.Current + ")."
 		switch {
 		case st.Mode == "auto" && st.Pending != "":
 			box.Instruction = "It installs itself tonight at 04:00."
@@ -470,63 +469,4 @@ func newUpdateBox(st UpdateStatus) updateBoxView {
 		box.Error = st.Error
 	}
 	return box
-}
-
-// formatVersion shows a version with its leading v when it is a release
-// number that lacked one; a development build keeps its own name.
-func formatVersion(v string) string {
-	if v == "" || strings.HasPrefix(v, "v") {
-		return v
-	}
-	if _, ok := parseReleaseVersion(v); ok {
-		return "v" + v
-	}
-	return v
-}
-
-// newerRelease reports whether latest is a release newer than current. Both
-// must be vMAJOR.MINOR.PATCH; current may lack the leading v.
-func newerRelease(current, latest string) bool {
-	cur, ok := parseReleaseVersion(strings.TrimPrefix(current, "v"))
-	if !ok {
-		return false
-	}
-	if !strings.HasPrefix(latest, "v") {
-		return false
-	}
-	next, ok := parseReleaseVersion(latest[1:])
-	if !ok {
-		return false
-	}
-	for i := 0; i < 3; i++ {
-		if next[i] != cur[i] {
-			return next[i] > cur[i]
-		}
-	}
-	return false
-}
-
-// parseReleaseVersion parses MAJOR.MINOR.PATCH as three numbers.
-func parseReleaseVersion(s string) ([3]uint64, bool) {
-	var out [3]uint64
-	parts := strings.Split(s, ".")
-	if len(parts) != 3 {
-		return out, false
-	}
-	for i, part := range parts {
-		if part == "" {
-			return out, false
-		}
-		for j := 0; j < len(part); j++ {
-			if part[j] < '0' || part[j] > '9' {
-				return out, false
-			}
-		}
-		n, err := strconv.ParseUint(part, 10, 64)
-		if err != nil {
-			return out, false
-		}
-		out[i] = n
-	}
-	return out, true
 }

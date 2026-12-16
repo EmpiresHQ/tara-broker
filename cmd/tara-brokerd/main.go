@@ -12,7 +12,6 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"runtime"
 	"strings"
 	"syscall"
 
@@ -169,48 +168,28 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// updateDeps are the parts of "tara-brokerd update" a test replaces.
-type updateDeps struct {
-	Version    string
-	GOOS       string
-	Checker    daemon.UpdateChecker
-	Executable func() (string, error)
-	Writable   func(string) bool
-	Replace    func(string, []byte) error
-}
-
-// productionUpdateDeps is what the real update command is built of.
-func productionUpdateDeps() updateDeps {
-	return updateDeps{
-		Version:    version,
-		GOOS:       runtime.GOOS,
-		Checker:    &update.Checker{},
-		Executable: os.Executable,
-		Writable:   update.Writable,
-		Replace:    update.Replace,
+// productionUpdateOptions is what the real update command is built of. The
+// defaults of the rest are filled in one place: daemon.UpdateCommandLine.
+func productionUpdateOptions() daemon.UpdateCommandOptions {
+	return daemon.UpdateCommandOptions{
+		Version: version,
+		Checker: &update.Checker{},
 	}
 }
 
 // runUpdate implements "tara-brokerd update".
 func runUpdate(args []string, stdout, stderr io.Writer) int {
-	return updateCommand(args, stdout, stderr, productionUpdateDeps())
+	return updateCommand(args, stdout, stderr, productionUpdateOptions())
 }
 
 // updateCommand checks for a release once and prints the line an operator can
 // act on.
-func updateCommand(args []string, stdout, stderr io.Writer, d updateDeps) int {
+func updateCommand(args []string, stdout, stderr io.Writer, d daemon.UpdateCommandOptions) int {
 	if len(args) != 0 {
 		usage(stderr)
 		return 2
 	}
-	line, err := daemon.UpdateCommandLine(context.Background(), daemon.UpdateCommandOptions{
-		Version:    d.Version,
-		GOOS:       d.GOOS,
-		Checker:    d.Checker,
-		Executable: d.Executable,
-		Writable:   d.Writable,
-		Replace:    d.Replace,
-	})
+	line, err := daemon.UpdateCommandLine(context.Background(), d)
 	if err != nil {
 		return fail(stderr, err)
 	}

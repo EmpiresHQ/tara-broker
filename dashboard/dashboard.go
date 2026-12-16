@@ -66,11 +66,14 @@ type Options struct {
 	Update   func() UpdateStatus // nil: no update status to show
 }
 
-// UpdateStatus is the update state the dashboard shows: the running version,
-// the latest release the daemon last saw, and what it did or will do about it.
+// UpdateStatus is the update state the dashboard shows, ready to print: the
+// daemon has already formatted the version texts and decided Newer — whether
+// the latest release it last saw is newer than the running version. The
+// dashboard parses no versions itself.
 type UpdateStatus struct {
 	Current string
 	Latest  string
+	Newer   bool
 	Checked time.Time
 	Mode    string
 	Pending string
@@ -337,7 +340,7 @@ func (d *Dashboard) render(w http.ResponseWriter, r *http.Request, status int, p
 
 	pd := pageData{Data: data, NoChrome: page == "setup"}
 	if d.update != nil {
-		pd.Version = formatVersion(d.update().Current)
+		pd.Version = d.update().Current
 	}
 	if sess, ok := sessionFrom(r.Context()); ok {
 		pd.CSRF = sess.csrf

@@ -1035,6 +1035,7 @@ func TestUpdateBoxAuto(t *testing.T) {
 	status := &UpdateStatus{
 		Current: "v1.2.3",
 		Latest:  "v1.2.4",
+		Newer:   true,
 		Mode:    "auto",
 		Pending: "v1.2.4",
 		GOOS:    "linux",
@@ -1072,6 +1073,7 @@ func TestUpdateBoxMacOS(t *testing.T) {
 	status := &UpdateStatus{
 		Current: "v1.2.3",
 		Latest:  "v1.2.4",
+		Newer:   true,
 		Mode:    "report",
 		GOOS:    "darwin",
 	}
@@ -1099,8 +1101,9 @@ func TestUpdateBoxMacOS(t *testing.T) {
 	}
 }
 
-// TestUpdateBoxHiddenWhenCurrent: no update box is shown when the latest
-// release is not newer than the running version, including a dev build.
+// TestUpdateBoxHiddenWhenCurrent: the box shows what the daemon decided. The
+// version texts are not compared here (the comparison cases live in the
+// daemon's TestDashboardUpdateStatus); Newer alone opens and closes the box.
 func TestUpdateBoxHiddenWhenCurrent(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -1110,21 +1113,13 @@ func TestUpdateBoxHiddenWhenCurrent(t *testing.T) {
 		{
 			// The control row makes this test fail if the box never shows at
 			// all, so the hidden rows below prove the condition, not absence.
-			name:    "newer release control",
-			status:  UpdateStatus{Current: "v1.2.3", Latest: "v1.2.4", Mode: "auto", Pending: "v1.2.4", GOOS: "linux"},
+			name:    "the daemon says newer (control)",
+			status:  UpdateStatus{Current: "v1.2.3", Latest: "v1.2.4", Newer: true, Mode: "auto", Pending: "v1.2.4", GOOS: "linux"},
 			wantBox: true,
 		},
 		{
-			name:   "same version",
-			status: UpdateStatus{Current: "v1.2.3", Latest: "v1.2.3", Mode: "auto", GOOS: "linux"},
-		},
-		{
-			name:   "older latest",
-			status: UpdateStatus{Current: "v1.2.3", Latest: "v1.2.2", Mode: "auto", GOOS: "linux"},
-		},
-		{
-			name:   "dev build",
-			status: UpdateStatus{Current: "dev", Latest: "v1.2.3", Mode: "off-dev", GOOS: "linux"},
+			name:   "the daemon says not newer, whatever the texts look like",
+			status: UpdateStatus{Current: "v1.2.3", Latest: "v1.2.4", Newer: false, Mode: "auto", GOOS: "linux"},
 		},
 		{
 			name:   "no latest yet",
@@ -1156,6 +1151,26 @@ func TestUpdateBoxHiddenWhenCurrent(t *testing.T) {
 	}
 }
 
+// TestUpdateBoxShowsTheGivenTexts: the box prints the daemon's version texts
+// exactly as they arrive. The dashboard parses no versions: the daemon formats
+// the texts and decides Newer.
+func TestUpdateBoxShowsTheGivenTexts(t *testing.T) {
+	status := &UpdateStatus{
+		Current: "1.2.3-rc1",
+		Latest:  "next-release",
+		Newer:   true,
+		Mode:    "report",
+		GOOS:    "linux",
+	}
+	fx := newUpdateFixture(t, status, healthService(tara.StateDisabled))
+
+	page := fx.getServicesPage(t)
+	const want = "Version next-release is available (you run 1.2.3-rc1)."
+	if !strings.Contains(page, want) {
+		t.Errorf("the services page with the daemon's texts does not contain %q", want)
+	}
+}
+
 // TestUpdateBoxError: a failed last update check is shown in the warning style;
 // a newer release in report mode on Linux is shown with the update command.
 func TestUpdateBoxError(t *testing.T) {
@@ -1163,6 +1178,7 @@ func TestUpdateBoxError(t *testing.T) {
 	status := &UpdateStatus{
 		Current: "v1.2.3",
 		Latest:  "v1.2.4",
+		Newer:   true,
 		Mode:    "report",
 		GOOS:    "linux",
 		Error:   checkErr,
@@ -1180,8 +1196,9 @@ func TestUpdateBoxError(t *testing.T) {
 		}
 	}
 
-	// A failure is shown even when no newer release is known yet.
+	// A failure is shown even when the daemon knows no newer release.
 	status.Latest = ""
+	status.Newer = false
 	page = fx.getServicesPage(t)
 	for _, want := range []string{
 		`class="warning"`,
@@ -1224,6 +1241,7 @@ func TestServicesBothCopyPrompts(t *testing.T) {
 	status := &UpdateStatus{
 		Current: "v1.2.3",
 		Latest:  "v1.2.4",
+		Newer:   true,
 		Mode:    "report",
 		GOOS:    "darwin",
 	}
