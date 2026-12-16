@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -415,7 +416,7 @@ func (d *Dashboard) grantActors(service, grantPrincipal string) map[string]actor
 // grant names and only while the session still resolves to that principal.
 func (d *Dashboard) currentActors(service, grantPrincipal string) map[string]actorName {
 	before, err := d.broker.Status(service)
-	if err != nil || principalID(before) != grantPrincipal {
+	if err != nil || before.PrincipalID() != grantPrincipal {
 		return nil
 	}
 	actors, err := d.broker.Actors(service)
@@ -425,7 +426,7 @@ func (d *Dashboard) currentActors(service, grantPrincipal string) map[string]act
 		return nil
 	}
 	after, err := d.broker.Status(service)
-	if err != nil || principalID(after) != grantPrincipal {
+	if err != nil || after.PrincipalID() != grantPrincipal {
 		return nil
 	}
 	known := make(map[string]actorName, len(actors))
@@ -710,7 +711,7 @@ func (d *Dashboard) parseGrants(values, allToolValues, toolValues, toolWriteValu
 					continue
 				}
 				name := toolParts[3]
-				tool, ok := findServiceTool(tools, name)
+				tool, ok := service.FindTool(tools, name)
 				if !ok {
 					invalid[toolValue] = true
 					problems = append(problems, unknownToolText)
@@ -720,7 +721,7 @@ func (d *Dashboard) parseGrants(values, allToolValues, toolValues, toolWriteValu
 					continue
 				}
 				chosenNames[name] = true
-				chosen = append(chosen, store.ToolAccess{Name: name, Write: hasValue(toolWriteValues, toolValue)})
+				chosen = append(chosen, store.ToolAccess{Name: name, Write: slices.Contains(toolWriteValues, toolValue)})
 				selected[toolValue] = true
 				writing[toolValue] = tool.Write
 			}
@@ -732,7 +733,7 @@ func (d *Dashboard) parseGrants(values, allToolValues, toolValues, toolWriteValu
 				}
 				chosen = unknown
 			} else {
-				chosen = mergeToolAccess(chosen, unknown)
+				chosen = append(chosen, unknown...)
 			}
 			g.Tools = sortToolAccess(chosen)
 			g.Write = anyToolWrite(g.Tools)
@@ -759,43 +760,6 @@ func valueSet(values []string) map[string]bool {
 		set[v] = true
 	}
 	return set
-}
-
-// hasValue reports whether values holds want.
-func hasValue(values []string, want string) bool {
-	for _, v := range values {
-		if v == want {
-			return true
-		}
-	}
-	return false
-}
-
-// findServiceTool finds the tool of a provider with this name.
-func findServiceTool(tools []service.Tool, name string) (service.Tool, bool) {
-	for _, tool := range tools {
-		if tool.Name == name {
-			return tool, true
-		}
-	}
-	return service.Tool{}, false
-}
-
-// mergeToolAccess adds kept entries to chosen, dropping a name that is already
-// there.
-func mergeToolAccess(chosen, kept []store.ToolAccess) []store.ToolAccess {
-	seen := make(map[string]bool, len(chosen)+len(kept))
-	out := make([]store.ToolAccess, 0, len(chosen)+len(kept))
-	for _, list := range [][]store.ToolAccess{chosen, kept} {
-		for _, tool := range list {
-			if seen[tool.Name] {
-				continue
-			}
-			seen[tool.Name] = true
-			out = append(out, tool)
-		}
-	}
-	return out
 }
 
 // sortToolAccess returns the tools in the order the store reads them back.
@@ -828,10 +792,7 @@ func writeWithoutGrant(writeValues, grantValues []string) []string {
 	if len(writeValues) == 0 {
 		return nil
 	}
-	chosen := make(map[string]bool, len(grantValues))
-	for _, v := range grantValues {
-		chosen[v] = true
-	}
+	chosen := valueSet(grantValues)
 	for _, v := range writeValues {
 		if !chosen[v] {
 			return []string{writeWithoutGrantText}
@@ -847,10 +808,7 @@ func applyWrite(grants []store.Grant, writeValues []string) []store.Grant {
 	if len(writeValues) == 0 {
 		return grants
 	}
-	writes := make(map[string]bool, len(writeValues))
-	for _, v := range writeValues {
-		writes[v] = true
-	}
+	writes := valueSet(writeValues)
 	for i := range grants {
 		if grants[i].Tools == nil && writes[grantValueOf(grants[i])] {
 			grants[i].Write = true

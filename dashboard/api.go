@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -221,7 +222,7 @@ func exactJSONObject(data []byte, fields, grantFields []string) bool {
 			return false
 		}
 		key, ok := tok.(string)
-		if !ok || !hasJSONField(fields, key) {
+		if !ok || !slices.Contains(fields, key) {
 			return false
 		}
 		var raw json.RawMessage
@@ -261,16 +262,6 @@ func exactJSONArrayOfObjects(data []byte, fields []string) bool {
 	}
 	_, err = dec.Token()
 	return err == nil
-}
-
-// hasJSONField reports whether name is one of fields, exactly.
-func hasJSONField(fields []string, name string) bool {
-	for _, f := range fields {
-		if f == name {
-			return true
-		}
-	}
-	return false
 }
 
 // postAPILogin is POST /api/login: the admin login of the form, answered in
@@ -364,7 +355,7 @@ func (d *Dashboard) getAPIGrants(w http.ResponseWriter, r *http.Request) {
 		if item.Connected {
 			item.Actors = d.apiGrantActors(st)
 		}
-		principals[st.Service] = principalID(st)
+		principals[st.Service] = st.PrincipalID()
 		resp.Services = append(resp.Services, item)
 	}
 	if sess, ok := sessionFrom(r.Context()); ok {
@@ -437,7 +428,7 @@ func (d *Dashboard) apiGrantActors(st tara.Status) []apiActor {
 			"service", st.Service, "code", string(tara.CodeOf(err)))
 		return actors
 	}
-	if principalID(after) != st.Principal.ID {
+	if after.PrincipalID() != st.PrincipalID() {
 		return actors
 	}
 	for _, a := range known {
@@ -472,7 +463,7 @@ func (d *Dashboard) postAPITokens(w http.ResponseWriter, r *http.Request) {
 	if !recorded {
 		principals = make(map[string]string)
 		for _, st := range d.broker.Statuses() {
-			principals[st.Service] = principalID(st)
+			principals[st.Service] = st.PrincipalID()
 		}
 	}
 	values := make([]string, 0, len(req.Grants))

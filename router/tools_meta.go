@@ -122,7 +122,7 @@ func (r *Router) handleListServices(ctx context.Context, req *mcp.CallToolReques
 			r.logError("router: cannot read the status of a service", err)
 			return r.failAudited(a, "call", name, toolListServices, "", err)
 		}
-		principal := principalIDOf(st)
+		principal := st.PrincipalID()
 		if !a.mayUse(name, principal) {
 			continue
 		}
@@ -140,7 +140,7 @@ func (r *Router) handleListServices(ctx context.Context, req *mcp.CallToolReques
 			r.logError("router: cannot read the status of a service", err)
 			return r.failAudited(a, "call", name, toolListServices, "", err)
 		}
-		if principalIDOf(after) != principal {
+		if after.PrincipalID() != principal {
 			continue
 		}
 		visible := a.visibleActors(name, principal, all)
@@ -191,34 +191,6 @@ type describeTool struct {
 	Access       string          `json:"access"`
 }
 
-// usable finds the provider of a service and reports whether the agent may use
-// it. A service that does not exist and one the agent has no grant for are both
-// "not usable", and the caller answers them with the same words: the answer
-// never discloses which names exist.
-func (r *Router) usable(a agent, name string) (service.Provider, string, bool, error) {
-	for _, p := range r.opt.Services {
-		if p.Name() != name {
-			continue
-		}
-		st, err := r.opt.Broker.Status(name)
-		if err != nil {
-			return nil, "", false, err
-		}
-		principalID := principalIDOf(st)
-		return p, principalID, a.mayUse(name, principalID), nil
-	}
-	return nil, "", false, nil
-}
-
-// principalIDOf is the id of the principal a status names, and "" when it names
-// none.
-func principalIDOf(st tara.Status) string {
-	if st.Principal == nil {
-		return ""
-	}
-	return st.Principal.ID
-}
-
 // handleDescribe describes one service the agent may use: its tools with their
 // arguments and results.
 func (r *Router) handleDescribe(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -240,12 +212,12 @@ func (r *Router) handleDescribe(ctx context.Context, req *mcp.CallToolRequest) (
 			tara.Errf(tara.CodeBadRequest, "service is required"))
 	}
 
-	p, principalID, ok, err := r.usable(a, in.Service)
+	p, principalID, found, err := r.serviceAccess(in.Service)
 	if err != nil {
 		r.logError("router: cannot read the status of a service", err)
 		return r.failAudited(a, "call", in.Service, toolDescribeService, "", err)
 	}
-	if !ok {
+	if !found || !a.mayUse(in.Service, principalID) {
 		return r.failAudited(a, "denied", in.Service, toolDescribeService, "",
 			tara.Errf(tara.CodeDenied, "no access to this service"))
 	}

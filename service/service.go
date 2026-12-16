@@ -136,3 +136,13 @@ func argFieldNames(rt reflect.Type) map[string]bool {
 	}
 	return names
 }
+
+// FindTool finds the tool of a provider with this name.
+func FindTool(tools []Tool, name string) (Tool, bool) {
+	for _, tool := range tools {
+		if tool.Name == name {
+			return tool, true
+		}
+	}
+	return Tool{}, false
+}

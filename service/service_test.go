@@ -157,3 +157,30 @@ func TestDecodeArgsEmptyTagName(t *testing.T) {
 		}
 	}
 }
+
+func TestFindTool(t *testing.T) {
+	tools := []Tool{
+		{Name: "prescriptions", Description: "reads prescriptions"},
+		{Name: "book", Description: "books an appointment", Write: true},
+	}
+	got, ok := FindTool(tools, "book")
+	if !ok {
+		t.Fatal("FindTool(book) ok = false, want true")
+	}
+	if got.Name != "book" || got.Description != "books an appointment" || !got.Write {
+		t.Fatalf("FindTool(book) = name %q description %q write %v, want the book tool",
+			got.Name, got.Description, got.Write)
+	}
+	for _, name := range []string{"missing", "Book", "books an appointment", ""} {
+		got, ok := FindTool(tools, name)
+		if ok {
+			t.Fatalf("FindTool(%q) ok = true, want false", name)
+		}
+		if got.Name != "" {
+			t.Fatalf("FindTool(%q) name = %q, want empty", name, got.Name)
+		}
+	}
+	if got, ok := FindTool(nil, "book"); ok || got.Name != "" {
+		t.Fatalf("FindTool on an empty list = %q, %v, want empty and false", got.Name, ok)
+	}
+}
