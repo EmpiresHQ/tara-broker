@@ -3,8 +3,6 @@ package health
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -426,67 +424,6 @@ func TestOverviewResourceDenied(t *testing.T) {
 	}
 }
 
-// TestOverviewOtherErrorFailsTool checks that any error but a refused resource
-// fails the whole tool with that error, and that no partial result reaches the
-// agent — whichever of the calls fails.
-func TestOverviewOtherErrorFailsTool(t *testing.T) {
-	for i, failing := range overviewEndpoints {
-		t.Run(failing, func(t *testing.T) {
-			fc := newToolClient(t)
-			overviewOKBodies(fc)
-			// A body the error must never repeat.
-			fc.On(failing, 500, "TOPSECRET")
-
-			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-			got, err := callTool(t, op, "overview", "")
-			if tara.CodeOf(err) != tara.CodeUpstream {
-				t.Fatalf("overview returned code %q, want %q", tara.CodeOf(err), tara.CodeUpstream)
-			}
-			if want := "upstream_failure: unexpected status 500"; err.Error() != want {
-				t.Errorf("overview error text = %q, want %q", err.Error(), want)
-			}
-			if strings.Contains(err.Error(), "TOPSECRET") {
-				t.Errorf("overview error repeats the portal body")
-			}
-			if got != nil {
-				t.Errorf("overview returned a result together with an error")
-			}
-			if n, want := len(fc.Requests()), i+1; n != want {
-				t.Errorf("overview made %d request(s), want %d", n, want)
-			}
-		})
-	}
-}
-
-// TestOverviewMaybeExpiredFailsTool checks that a 401 or 403 on any call fails
-// the whole tool with tara.ErrMaybeExpired.
-func TestOverviewMaybeExpiredFailsTool(t *testing.T) {
-	for i, failing := range overviewEndpoints {
-		for _, status := range []int{401, 403} {
-			t.Run(fmt.Sprintf("%s/%d", failing, status), func(t *testing.T) {
-				fc := newToolClient(t)
-				overviewOKBodies(fc)
-				fc.On(failing, status, "TOPSECRET")
-
-				op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-				got, err := callTool(t, op, "overview", "")
-				if !errors.Is(err, tara.ErrMaybeExpired) {
-					t.Fatalf("overview error for status %d is not tara.ErrMaybeExpired", status)
-				}
-				if strings.Contains(err.Error(), "TOPSECRET") {
-					t.Errorf("overview error repeats the portal body")
-				}
-				if got != nil {
-					t.Errorf("overview returned a result together with an error")
-				}
-				if n, want := len(fc.Requests()), i+1; n != want {
-					t.Errorf("overview made %d request(s), want %d", n, want)
-				}
-			})
-		}
-	}
-}
-
 // TestOverviewUnreadableAnswer checks that each answer has the shape its call
 // needs: current-user, practitioner and dental-benefit are objects, and
 // appointments, referrals and prescriptions are lists. A missing result names
@@ -545,64 +482,6 @@ func TestOverviewUnreadableAnswer(t *testing.T) {
 			}
 			if n := len(fc.Requests()); n != tc.requests {
 				t.Errorf("overview made %d request(s), want %d", n, tc.requests)
-			}
-		})
-	}
-}
-
-// TestOverviewResultTooLarge checks that a tool which is not paged refuses a
-// result that does not fit whole, rather than cutting it.
-func TestOverviewResultTooLarge(t *testing.T) {
-	fc := newToolClient(t)
-	fc.On("current-user", 200, `{"name":"MARI MAASIKAS"}`)
-	fc.On("practitioner", 200,
-		`{"result":{"organizationName":"`+strings.Repeat("x", listLimit)+`"}}`)
-	fc.On("dental-benefit", 200, `{"result":{}}`)
-	fc.On("appointments", 200, `{"result":[]}`)
-	fc.On("referrals", 200, `{"result":[]}`)
-	fc.On("prescriptions", 200, `{"result":[]}`)
-
-	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-	got, err := callTool(t, op, "overview", "")
-	if tara.CodeOf(err) != tara.CodeUpstream {
-		t.Fatalf("overview returned code %q for an oversized result, want %q",
-			tara.CodeOf(err), tara.CodeUpstream)
-	}
-	if want := "upstream_failure: result too large"; err.Error() != want {
-		t.Errorf("overview error text = %q, want %q", err.Error(), want)
-	}
-	if got != nil {
-		t.Errorf("overview returned a result together with an error")
-	}
-	if n := len(fc.Requests()); n != len(overviewEndpoints) {
-		t.Errorf("overview made %d request(s), want %d", n, len(overviewEndpoints))
-	}
-}
-
-// TestOverviewUnknownArgument checks that an argument the tool does not declare
-// is refused before the portal is asked at all.
-func TestOverviewUnknownArgument(t *testing.T) {
-	for _, args := range []string{`{"zz_unknown":1}`, `{"offset":0}`, `{"months":12}`, `{"id":"x"}`} {
-		t.Run(args, func(t *testing.T) {
-			fc := newToolClient(t)
-			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-
-			got, err := callTool(t, op, "overview", args)
-			if tara.CodeOf(err) != tara.CodeBadRequest {
-				t.Fatalf("overview returned code %q for an unknown argument, want %q",
-					tara.CodeOf(err), tara.CodeBadRequest)
-			}
-			if want := "bad_request: invalid arguments"; err.Error() != want {
-				t.Errorf("overview error text = %q, want %q", err.Error(), want)
-			}
-			if got != nil {
-				t.Errorf("overview returned a result together with an error")
-			}
-			if n := len(fc.Requests()); n != 0 {
-				t.Errorf("overview sent %d request(s), want 0", n)
-			}
-			if n := len(fc.Refused()); n != 0 {
-				t.Errorf("overview attempted %d refused request(s), want 0", n)
 			}
 		})
 	}

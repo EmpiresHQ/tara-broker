@@ -160,9 +160,6 @@ func get(ctx context.Context, c tara.Client, endpoint string, pathArgs map[strin
 // getWithAccept is get with the Accept header given by the caller instead of
 // the endpoint table. get calls it with the table's value.
 func getWithAccept(ctx context.Context, c tara.Client, endpoint string, pathArgs map[string]string, q url.Values, personalCode, accept string) ([]byte, error) {
-	if c == nil {
-		return nil, errNoClient
-	}
 	header := make(http.Header, 2)
 	if accept != "" {
 		header.Set("Accept", accept)
@@ -170,12 +167,28 @@ func getWithAccept(ctx context.Context, c tara.Client, endpoint string, pathArgs
 	if personalCode != "" {
 		header.Set(personalCodeHeader, personalCode)
 	}
-	resp, err := c.Do(ctx, tara.Request{
+	resp, err := send(ctx, c, tara.Request{
 		Endpoint: endpoint,
 		PathArgs: pathArgs,
 		Query:    q,
 		Header:   header,
-	})
+	}, "")
+	if err != nil {
+		return nil, err
+	}
+	return resp.Body, nil
+}
+
+// send performs one request and maps the portal's answer to an error. A 2xx
+// answer is returned; a 400 is bad_request with badRequestError when the
+// caller names one, and otherwise falls through to the status table; a 401 or
+// 403 is tara.ErrMaybeExpired; a 404 is resource_denied; and every other
+// status is upstream_failure.
+func send(ctx context.Context, client tara.Client, req tara.Request, badRequestError string) (*tara.Response, error) {
+	if client == nil {
+		return nil, errNoClient
+	}
+	resp, err := client.Do(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +197,9 @@ func getWithAccept(ctx context.Context, c tara.Client, endpoint string, pathArgs
 	}
 	switch status := resp.Status; {
 	case status >= 200 && status < 300:
-		return resp.Body, nil
+		return resp, nil
+	case status == http.StatusBadRequest && badRequestError != "":
+		return nil, tara.Errf(tara.CodeBadRequest, "%s", badRequestError)
 	case status == http.StatusUnauthorized, status == http.StatusForbidden:
 		return nil, tara.ErrMaybeExpired
 	case status == http.StatusNotFound:

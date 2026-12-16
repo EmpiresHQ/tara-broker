@@ -295,56 +295,23 @@ func handleAppointments(ctx context.Context, op *tara.Op, args json.RawMessage) 
 
 // collectAppointments reads both appointment lists of the operation's subject
 // and returns one object with one key per endpoint. The classical appointments
-// are returned as the portal sent them; the registry bookings are projected. A
-// 404 of one call keeps its key with an error and the other list is still
-// returned. Any other error fails the whole tool.
+// are returned as the portal sent them; the registry bookings are projected.
 func collectAppointments(ctx context.Context, op *tara.Op, from, to string) (any, error) {
-	result := make(map[string]any, 2)
-
-	appts, present, err := fetchResult(ctx, op, "appointments", nil)
-	if err != nil {
-		err = op.Refusal(ctx, err)
-		if tara.CodeOf(err) != tara.CodeResourceDenied {
-			return nil, err
-		}
-		result["appointments"] = map[string]any{"error": string(tara.CodeResourceDenied)}
-	} else {
-		list, ok := appts.([]any)
-		if !present || !ok {
-			return nil, errUnreadableAnswer()
-		}
-		result["appointments"] = list
-	}
-
-	q := url.Values{"dateFrom": []string{from}, "dateTo": []string{to}}
-	registry, present, err := fetchResult(ctx, op, "digital-registry-appointments", q)
-	if err != nil {
-		err = op.Refusal(ctx, err)
-		if tara.CodeOf(err) != tara.CodeResourceDenied {
-			return nil, err
-		}
-		result["digital-registry-appointments"] =
-			map[string]any{"error": string(tara.CodeResourceDenied)}
-	} else {
-		list, ok := registry.([]any)
-		if !present || !ok {
-			return nil, errUnreadableAnswer()
-		}
-		items := make([]any, len(list))
-		for i, item := range list {
-			items[i] = projectRegistryAppointment(item)
-		}
-		result["digital-registry-appointments"] = items
-	}
-
-	size, err := jsonSize(result)
-	if err != nil {
-		return nil, err
-	}
-	if size > listLimit {
-		return nil, tara.Errf(tara.CodeUpstream, "result too large")
-	}
-	return result, nil
+	return collectResults(ctx, op,
+		portalCall{
+			endpoint: "appointments",
+			shape:    shapeList,
+		},
+		portalCall{
+			endpoint: "digital-registry-appointments",
+			query: url.Values{
+				"dateFrom": []string{from},
+				"dateTo":   []string{to},
+			},
+			shape:   shapeList,
+			perItem: projectRegistryAppointment,
+		},
+	)
 }
 
 // handleReferrals lists the referrals of the operation's subject.

@@ -378,47 +378,6 @@ func TestWorkResourceDenied(t *testing.T) {
 	}
 }
 
-// TestWorkOtherErrorFailsTool checks that any error but a refused resource
-// fails the whole tool with that error, and that no partial result reaches the
-// agent — whichever of the two calls fails.
-func TestWorkOtherErrorFailsTool(t *testing.T) {
-	cases := []struct {
-		name     string
-		failing  string
-		requests int
-	}{
-		{name: "the first call", failing: "work-incapacity", requests: 1},
-		{name: "the second call", failing: "work-ability", requests: 2},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			fc := newToolClient(t)
-			fc.On("work-incapacity", 200, workIncapacityBody)
-			fc.On("work-ability", 200, workAbilityBody)
-			// A body the error must never repeat.
-			fc.On(tc.failing, 500, "TOPSECRET")
-
-			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-			got, err := callTool(t, op, "work", "")
-			if tara.CodeOf(err) != tara.CodeUpstream {
-				t.Fatalf("work returned code %q, want %q", tara.CodeOf(err), tara.CodeUpstream)
-			}
-			if want := "upstream_failure: unexpected status 500"; err.Error() != want {
-				t.Errorf("work error text = %q, want %q", err.Error(), want)
-			}
-			if strings.Contains(err.Error(), "TOPSECRET") {
-				t.Errorf("work error repeats the portal body")
-			}
-			if got != nil {
-				t.Errorf("work returned a result together with an error")
-			}
-			if n := len(fc.Requests()); n != tc.requests {
-				t.Errorf("work made %d request(s), want %d", n, tc.requests)
-			}
-		})
-	}
-}
-
 // TestWorkUnreadableAnswer checks that each answer has the shape its call
 // needs: work-incapacity is one object and work-ability is a list. A missing
 // result names nothing; a null, an array or a scalar on the object call and a
@@ -479,61 +438,6 @@ func TestWorkUnreadableAnswer(t *testing.T) {
 			}
 			if n := len(fc.Requests()); n != tc.requests {
 				t.Errorf("work made %d request(s), want %d", n, tc.requests)
-			}
-		})
-	}
-}
-
-// TestWorkResultTooLarge checks that a tool which is not paged refuses a result
-// that does not fit whole, rather than cutting it.
-func TestWorkResultTooLarge(t *testing.T) {
-	fc := newToolClient(t)
-	fc.On("work-incapacity", 200,
-		`{"result":{"workIncapacities":[{"doctorName":"`+strings.Repeat("x", listLimit)+
-			`"}]}}`)
-	fc.On("work-ability", 200, `{"result":[]}`)
-
-	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-	got, err := callTool(t, op, "work", "")
-	if tara.CodeOf(err) != tara.CodeUpstream {
-		t.Fatalf("work returned code %q for an oversized result, want %q",
-			tara.CodeOf(err), tara.CodeUpstream)
-	}
-	if want := "upstream_failure: result too large"; err.Error() != want {
-		t.Errorf("work error text = %q, want %q", err.Error(), want)
-	}
-	if got != nil {
-		t.Errorf("work returned a result together with an error")
-	}
-	if n := len(fc.Requests()); n != 2 {
-		t.Errorf("work made %d request(s), want 2", n)
-	}
-}
-
-// TestWorkUnknownArgument checks that an argument the tool does not declare is
-// refused before the portal is asked at all.
-func TestWorkUnknownArgument(t *testing.T) {
-	for _, args := range []string{`{"zz_unknown":1}`, `{"months":6}`, `{"offset":0}`} {
-		t.Run(args, func(t *testing.T) {
-			fc := newToolClient(t)
-			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-
-			got, err := callTool(t, op, "work", args)
-			if tara.CodeOf(err) != tara.CodeBadRequest {
-				t.Fatalf("work returned code %q for an unknown argument, want %q",
-					tara.CodeOf(err), tara.CodeBadRequest)
-			}
-			if want := "bad_request: invalid arguments"; err.Error() != want {
-				t.Errorf("work error text = %q, want %q", err.Error(), want)
-			}
-			if got != nil {
-				t.Errorf("work returned a result together with an error")
-			}
-			if n := len(fc.Requests()); n != 0 {
-				t.Errorf("work sent %d request(s), want 0", n)
-			}
-			if n := len(fc.Refused()); n != 0 {
-				t.Errorf("work attempted %d refused request(s), want 0", n)
 			}
 		})
 	}

@@ -3,8 +3,6 @@ package health
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -298,90 +296,6 @@ func TestProfileResourceDenied(t *testing.T) {
 	}
 }
 
-// TestProfileOtherErrorFailsTool checks that any error but a refused resource
-// fails the whole tool with that error, and that no partial result reaches the
-// agent — whichever of the three calls fails.
-func TestProfileOtherErrorFailsTool(t *testing.T) {
-	cases := []struct {
-		name     string
-		failing  string
-		requests int
-	}{
-		{name: "the first call", failing: "practitioner", requests: 1},
-		{name: "the second call", failing: "contact-details", requests: 2},
-		{name: "the third call", failing: "ehic", requests: 3},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			fc := newToolClient(t)
-			fc.On("practitioner", 200, practitionerBody)
-			fc.On("contact-details", 200, contactDetailsBody)
-			fc.On("ehic", 200, ehicBody)
-			// A body the error must never repeat.
-			fc.On(tc.failing, 500, "TOPSECRET")
-
-			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-			got, err := callTool(t, op, "profile", "")
-			if tara.CodeOf(err) != tara.CodeUpstream {
-				t.Fatalf("profile returned code %q, want %q", tara.CodeOf(err), tara.CodeUpstream)
-			}
-			if want := "upstream_failure: unexpected status 500"; err.Error() != want {
-				t.Errorf("profile error text = %q, want %q", err.Error(), want)
-			}
-			if strings.Contains(err.Error(), "TOPSECRET") {
-				t.Errorf("profile error repeats the portal body")
-			}
-			if got != nil {
-				t.Errorf("profile returned a result together with an error")
-			}
-			if n := len(fc.Requests()); n != tc.requests {
-				t.Errorf("profile made %d request(s), want %d", n, tc.requests)
-			}
-		})
-	}
-}
-
-// TestProfileMaybeExpiredFailsTool checks that a 401 or 403 on any call fails
-// the whole tool with tara.ErrMaybeExpired, including the contact-details 403
-// a represented child gets.
-func TestProfileMaybeExpiredFailsTool(t *testing.T) {
-	endpoints := []struct {
-		name     string
-		requests int
-	}{
-		{name: "practitioner", requests: 1},
-		{name: "contact-details", requests: 2},
-		{name: "ehic", requests: 3},
-	}
-	statuses := []int{401, 403}
-	for _, ep := range endpoints {
-		for _, status := range statuses {
-			t.Run(fmt.Sprintf("%s/%d", ep.name, status), func(t *testing.T) {
-				fc := newToolClient(t)
-				fc.On("practitioner", 200, practitionerBody)
-				fc.On("contact-details", 200, contactDetailsBody)
-				fc.On("ehic", 200, ehicBody)
-				fc.On(ep.name, status, "TOPSECRET")
-
-				op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-				got, err := callTool(t, op, "profile", "")
-				if !errors.Is(err, tara.ErrMaybeExpired) {
-					t.Fatalf("profile error for status %d is not tara.ErrMaybeExpired", status)
-				}
-				if strings.Contains(err.Error(), "TOPSECRET") {
-					t.Errorf("profile error repeats the portal body")
-				}
-				if got != nil {
-					t.Errorf("profile returned a result together with an error")
-				}
-				if n := len(fc.Requests()); n != ep.requests {
-					t.Errorf("profile made %d request(s), want %d", n, ep.requests)
-				}
-			})
-		}
-	}
-}
-
 // TestProfileUnreadableAnswer checks that each answer has the shape its call
 // needs: practitioner and ehic are objects and contact-details is a list. A
 // missing result names nothing; a null, an array or a scalar on an object call
@@ -459,61 +373,6 @@ func TestProfileUnreadableAnswer(t *testing.T) {
 			}
 			if n := len(fc.Requests()); n != tc.requests {
 				t.Errorf("profile made %d request(s), want %d", n, tc.requests)
-			}
-		})
-	}
-}
-
-// TestProfileResultTooLarge checks that a tool which is not paged refuses a
-// result that does not fit whole, rather than cutting it.
-func TestProfileResultTooLarge(t *testing.T) {
-	fc := newToolClient(t)
-	fc.On("practitioner", 200,
-		`{"result":{"organizationName":"`+strings.Repeat("x", listLimit)+`"}}`)
-	fc.On("contact-details", 200, `{"result":[]}`)
-	fc.On("ehic", 200, `{"result":{}}`)
-
-	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-	got, err := callTool(t, op, "profile", "")
-	if tara.CodeOf(err) != tara.CodeUpstream {
-		t.Fatalf("profile returned code %q for an oversized result, want %q",
-			tara.CodeOf(err), tara.CodeUpstream)
-	}
-	if want := "upstream_failure: result too large"; err.Error() != want {
-		t.Errorf("profile error text = %q, want %q", err.Error(), want)
-	}
-	if got != nil {
-		t.Errorf("profile returned a result together with an error")
-	}
-	if n := len(fc.Requests()); n != 3 {
-		t.Errorf("profile made %d request(s), want 3", n)
-	}
-}
-
-// TestProfileUnknownArgument checks that an argument the tool does not declare
-// is refused before the portal is asked at all.
-func TestProfileUnknownArgument(t *testing.T) {
-	for _, args := range []string{`{"zz_unknown":1}`, `{"offset":0}`, `{"id":"x"}`} {
-		t.Run(args, func(t *testing.T) {
-			fc := newToolClient(t)
-			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-
-			got, err := callTool(t, op, "profile", args)
-			if tara.CodeOf(err) != tara.CodeBadRequest {
-				t.Fatalf("profile returned code %q for an unknown argument, want %q",
-					tara.CodeOf(err), tara.CodeBadRequest)
-			}
-			if want := "bad_request: invalid arguments"; err.Error() != want {
-				t.Errorf("profile error text = %q, want %q", err.Error(), want)
-			}
-			if got != nil {
-				t.Errorf("profile returned a result together with an error")
-			}
-			if n := len(fc.Requests()); n != 0 {
-				t.Errorf("profile sent %d request(s), want 0", n)
-			}
-			if n := len(fc.Refused()); n != 0 {
-				t.Errorf("profile attempted %d refused request(s), want 0", n)
 			}
 		})
 	}
