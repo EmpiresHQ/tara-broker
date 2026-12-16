@@ -245,33 +245,102 @@ func (d *Dashboard) noLiveToken() bool {
 	return true
 }
 
-// serviceActors reads the identities of one service. The status list and this
-// read are two calls, and the session can be replaced between them, so the
-// status is read again: the identities of the principal the session resolves to
-// now are not shown under the principal the status list named. When it changed,
-// the list is dropped; the next page shows both from the same read.
-func (d *Dashboard) serviceActors(st tara.Status) ([]actorView, tara.Code) {
-	actors, err := d.broker.Actors(st.Service)
-	if err != nil {
-		return nil, d.actorError(st.Service, err)
-	}
-	after, err := d.broker.Status(st.Service)
-	if err != nil {
-		return nil, d.actorError(st.Service, err)
-	}
-	if after.PrincipalID() != st.PrincipalID() {
-		return nil, ""
-	}
-	return actorViews(actors), ""
+// identitiesOutcome is how a confirmed identity read ended.
+type identitiesOutcome int
+
+const (
+	// identitiesOK: the status named the expected principal before and after
+	// the identity read, and the service is connected.
+	identitiesOK identitiesOutcome = iota
+	// identitiesChanged: the status named another principal.
+	identitiesChanged
+	// identitiesOffline: the service is not connected, or has no principal.
+	identitiesOffline
+	// identitiesFailed: a broker read failed; Code is the error's code and
+	// Stage names the read that failed.
+	identitiesFailed
+)
+
+// identitiesStage names the broker read that failed.
+type identitiesStage int
+
+const (
+	identitiesStageNone identitiesStage = iota
+	identitiesStageStatusBefore
+	identitiesStageActors
+	identitiesStageStatusAfter
+)
+
+// identitiesResult is what confirmedActors returns: the identities of one
+// service, the principal the broker confirmed them for, how the read ended,
+// the failed read's code and the stage that failed.
+type identitiesResult struct {
+	Actors    []tara.KnownActor
+	Principal string
+	Outcome   identitiesOutcome
+	Code      tara.Code
+	Stage     identitiesStage
 }
 
-// actorError logs a failed identity read as its code and reports the code the
-// block shows. The error's text stays out of both: it may quote the portal.
-func (d *Dashboard) actorError(service string, err error) tara.Code {
-	code := tara.CodeOf(err)
-	d.logger.Error("dashboard: cannot read the identities of a service",
-		"service", service, "code", string(code))
-	return code
+// confirmedActors reads the identities of one service together with the
+// service's status before and after the read, and reports the principal the
+// broker's status confirmed them for: a session can be replaced between any two
+// reads, so one principal's identities are never reported under another
+// principal's name.
+//
+// With offlineActors true, a service that is not connected before and after the
+// read still reports the identities the broker lists, for the pages that show
+// what a disconnected service retains. With offlineActors false, a service that
+// is not connected before the read is reported offline without reading its
+// identities: a grant must never be validated against a disconnected service's
+// retained list.
+func (d *Dashboard) confirmedActors(service string, offlineActors bool) identitiesResult {
+	before, err := d.broker.Status(service)
+	if err != nil {
+		return identitiesResult{Outcome: identitiesFailed, Stage: identitiesStageStatusBefore, Code: tara.CodeOf(err)}
+	}
+	if !offlineActors && (before.State != tara.StateConnected || before.Principal == nil) {
+		return identitiesResult{Principal: before.PrincipalID(), Outcome: identitiesOffline}
+	}
+	actors, err := d.broker.Actors(service)
+	if err != nil {
+		return identitiesResult{Principal: before.PrincipalID(), Outcome: identitiesFailed, Stage: identitiesStageActors, Code: tara.CodeOf(err)}
+	}
+	after, err := d.broker.Status(service)
+	if err != nil {
+		return identitiesResult{Principal: before.PrincipalID(), Outcome: identitiesFailed, Stage: identitiesStageStatusAfter, Code: tara.CodeOf(err)}
+	}
+	if after.PrincipalID() != before.PrincipalID() {
+		if after.State != tara.StateConnected || after.Principal == nil {
+			return identitiesResult{Principal: after.PrincipalID(), Outcome: identitiesOffline}
+		}
+		return identitiesResult{Principal: after.PrincipalID(), Outcome: identitiesChanged}
+	}
+	if before.State != tara.StateConnected || before.Principal == nil ||
+		after.State != tara.StateConnected || after.Principal == nil {
+		return identitiesResult{Actors: actors, Principal: before.PrincipalID(), Outcome: identitiesOffline}
+	}
+	return identitiesResult{Actors: actors, Principal: before.PrincipalID(), Outcome: identitiesOK}
+}
+
+// serviceActors reads the identities of one service for its block on the
+// services page. A service that is not connected is still accepted: the page
+// shows whatever identities its broker read returns for the principal the
+// status list named.
+func (d *Dashboard) serviceActors(st tara.Status) ([]actorView, tara.Code) {
+	res := d.confirmedActors(st.Service, true)
+	switch res.Outcome {
+	case identitiesFailed:
+		d.logger.Error("dashboard: cannot read the identities of a service",
+			"service", st.Service, "code", string(res.Code))
+		return nil, res.Code
+	case identitiesChanged:
+		return nil, ""
+	}
+	if res.Principal != st.PrincipalID() {
+		return nil, ""
+	}
+	return actorViews(res.Actors), ""
 }
 
 // newServiceView turns a status into what one block of the page shows. A
