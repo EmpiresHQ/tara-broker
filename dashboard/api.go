@@ -409,29 +409,32 @@ func (d *Dashboard) pruneSessionPrincipalsLocked() {
 }
 
 // apiGrantActors reads the identities of one connected service exactly as the
-// Tokens page's creation form does: the broker's list, confirmed by a second
-// status read so that identities of another principal are never offered.
+// Tokens page's creation form does: the broker's list, confirmed by the status
+// reads of the shared read so that identities of another principal are never
+// offered.
 func (d *Dashboard) apiGrantActors(st tara.Status) []apiActor {
 	actors := []apiActor{}
 	if st.Principal == nil {
 		return actors
 	}
-	known, err := d.broker.Actors(st.Service)
-	if err != nil {
-		d.logger.Error("dashboard: cannot read the identities of a service",
-			"service", st.Service, "code", string(tara.CodeOf(err)))
+	res := d.confirmedActors(st.Service, true)
+	switch res.Outcome {
+	case identitiesFailed:
+		if res.Stage == identitiesStageActors {
+			d.logger.Error("dashboard: cannot read the identities of a service",
+				"service", st.Service, "code", string(res.Code))
+		} else {
+			d.logger.Error("dashboard: cannot read a service",
+				"service", st.Service, "code", string(res.Code))
+		}
+		return actors
+	case identitiesChanged:
 		return actors
 	}
-	after, err := d.broker.Status(st.Service)
-	if err != nil {
-		d.logger.Error("dashboard: cannot read a service",
-			"service", st.Service, "code", string(tara.CodeOf(err)))
+	if res.Principal != st.Principal.ID {
 		return actors
 	}
-	if after.PrincipalID() != st.PrincipalID() {
-		return actors
-	}
-	for _, a := range known {
+	for _, a := range res.Actors {
 		actors = append(actors, apiActor{ID: a.ID, Name: a.Name, Relation: a.Relation})
 	}
 	return actors

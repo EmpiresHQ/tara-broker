@@ -415,22 +415,22 @@ func (d *Dashboard) grantActors(service, grantPrincipal string) map[string]actor
 // currentActors is the broker's identity list, used only for the principal the
 // grant names and only while the session still resolves to that principal.
 func (d *Dashboard) currentActors(service, grantPrincipal string) map[string]actorName {
-	before, err := d.broker.Status(service)
-	if err != nil || before.PrincipalID() != grantPrincipal {
+	res := d.confirmedActors(service, true)
+	switch res.Outcome {
+	case identitiesFailed:
+		if res.Stage == identitiesStageActors {
+			d.logger.Error("dashboard: cannot read the identities of a service",
+				"service", service, "code", string(res.Code))
+		}
+		return nil
+	case identitiesChanged:
 		return nil
 	}
-	actors, err := d.broker.Actors(service)
-	if err != nil {
-		d.logger.Error("dashboard: cannot read the identities of a service",
-			"service", service, "code", string(tara.CodeOf(err)))
+	if res.Principal != grantPrincipal || res.Actors == nil {
 		return nil
 	}
-	after, err := d.broker.Status(service)
-	if err != nil || after.PrincipalID() != grantPrincipal {
-		return nil
-	}
-	known := make(map[string]actorName, len(actors))
-	for _, a := range actors {
+	known := make(map[string]actorName, len(res.Actors))
+	for _, a := range res.Actors {
 		known[a.ID] = actorName{Name: a.Name, Relation: a.Relation}
 	}
 	return known
@@ -453,46 +453,37 @@ func (d *Dashboard) grantServices() []grantServiceView {
 			views = append(views, v)
 			continue
 		}
-		actors, err := d.broker.Actors(st.Service)
-		if err != nil {
-			d.logger.Error("dashboard: cannot read the identities of a service",
-				"service", st.Service, "code", string(tara.CodeOf(err)))
-			v.ActorsError = tara.CodeOf(err)
-			views = append(views, v)
-			continue
-		}
-		// The status list and the identities are two reads, and a session can
-		// be replaced between them. Ask for the status again: a checkbox value
-		// names the principal of the first read, so the identities of the next
-		// one must not be offered under it.
-		after, err := d.broker.Status(st.Service)
-		if err != nil {
-			d.logger.Error("dashboard: cannot read a service",
-				"service", st.Service, "code", string(tara.CodeOf(err)))
-			v.ActorsError = tara.CodeOf(err)
-			views = append(views, v)
-			continue
-		}
-		if after.State != tara.StateConnected || after.Principal == nil {
+		res := d.confirmedActors(st.Service, true)
+		switch res.Outcome {
+		case identitiesFailed:
+			if res.Stage == identitiesStageActors {
+				d.logger.Error("dashboard: cannot read the identities of a service",
+					"service", st.Service, "code", string(res.Code))
+			} else {
+				d.logger.Error("dashboard: cannot read a service",
+					"service", st.Service, "code", string(res.Code))
+			}
+			v.ActorsError = res.Code
+		case identitiesOffline:
 			v.NoPrincipal = true
-			views = append(views, v)
-			continue
-		}
-		if after.Principal.ID != st.Principal.ID {
+		case identitiesChanged:
 			v.PrincipalChanged = true
-			views = append(views, v)
-			continue
-		}
-		for _, a := range actors {
-			value := strings.Join([]string{st.Service, st.Principal.ID, a.ID}, grantSeparator)
-			v.Actors = append(v.Actors, grantActorView{
-				Value:    value,
-				Label:    actorLabel(a),
-				Name:     a.Name,
-				Relation: a.Relation,
-				AllTools: true,
-				Tools:    d.toolViews(st.Service, value, nil),
-			})
+		default:
+			if res.Principal != st.Principal.ID {
+				v.PrincipalChanged = true
+				break
+			}
+			for _, a := range res.Actors {
+				value := strings.Join([]string{st.Service, st.Principal.ID, a.ID}, grantSeparator)
+				v.Actors = append(v.Actors, grantActorView{
+					Value:    value,
+					Label:    actorLabel(a),
+					Name:     a.Name,
+					Relation: a.Relation,
+					AllTools: true,
+					Tools:    d.toolViews(st.Service, value, nil),
+				})
+			}
 		}
 		views = append(views, v)
 	}
@@ -610,6 +601,9 @@ func (d *Dashboard) parseGrants(values, allToolValues, toolValues, toolWriteValu
 	writing := make(map[string]bool)
 	ignored := make(map[string]bool)
 	invalid := make(map[string]bool)
+	// reads caches the one confirmed snapshot of each service for this
+	// submission: the broker's principal and its identities.
+	reads := make(map[string]identitiesResult)
 	ignoreTools := func(value string) {
 		prefix := value + grantSeparator
 		for _, v := range toolValues {
@@ -632,44 +626,44 @@ func (d *Dashboard) parseGrants(values, allToolValues, toolValues, toolWriteValu
 		}
 		serviceName, principalID, actorID := parts[0], parts[1], parts[2]
 
-		st, err := d.broker.Status(serviceName)
-		if err != nil {
-			if tara.CodeOf(err) == tara.CodeBadRequest {
+		// One confirmed snapshot per service for the whole submission, however
+		// many identities of that service are ticked.
+		res, ok := reads[serviceName]
+		if !ok {
+			res = d.confirmedActors(serviceName, false)
+			reads[serviceName] = res
+		}
+		if res.Outcome == identitiesFailed && res.Stage == identitiesStageStatusBefore {
+			if res.Code == tara.CodeBadRequest {
 				problems = append(problems, unknownServiceText)
 			} else {
 				d.logger.Error("dashboard: cannot read a service",
-					"service", serviceName, "code", string(tara.CodeOf(err)))
+					"service", serviceName, "code", string(res.Code))
 				problems = append(problems, unreadableServiceText)
 			}
 			continue
 		}
-		if st.State != tara.StateConnected || st.Principal == nil || st.Principal.ID != principalID {
+		// A submitted principal that differs from the broker-confirmed
+		// principal is stale, as is a snapshot of a service that is not
+		// connected or whose principal changed during the read. This is
+		// checked before a failed identity or final status read: a failed
+		// read must not turn a stale principal into an unreadable service.
+		if res.Outcome == identitiesOffline || res.Outcome == identitiesChanged || res.Principal != principalID {
 			problems = append(problems, stalePrincipalText)
 			continue
 		}
-
-		actors, err := d.broker.Actors(serviceName)
-		if err != nil {
-			d.logger.Error("dashboard: cannot read the identities of a service",
-				"service", serviceName, "code", string(tara.CodeOf(err)))
+		if res.Outcome == identitiesFailed {
+			if res.Stage == identitiesStageActors {
+				d.logger.Error("dashboard: cannot read the identities of a service",
+					"service", serviceName, "code", string(res.Code))
+			} else {
+				d.logger.Error("dashboard: cannot read a service",
+					"service", serviceName, "code", string(res.Code))
+			}
 			problems = append(problems, unreadableServiceText)
 			continue
 		}
-		// The status and the identities are two reads, and the session can be
-		// replaced between them: an identity of the principal connected now
-		// may not be granted under the id of the principal the form named.
-		after, err := d.broker.Status(serviceName)
-		if err != nil {
-			d.logger.Error("dashboard: cannot read a service",
-				"service", serviceName, "code", string(tara.CodeOf(err)))
-			problems = append(problems, unreadableServiceText)
-			continue
-		}
-		if after.State != tara.StateConnected || after.Principal == nil || after.Principal.ID != principalID {
-			problems = append(problems, stalePrincipalText)
-			continue
-		}
-		if !hasActor(actors, actorID) {
+		if !hasActor(res.Actors, actorID) {
 			problems = append(problems, unknownIdentityText)
 			continue
 		}
