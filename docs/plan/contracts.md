@@ -663,6 +663,12 @@ The handler uses DecodeArgs, validates §11 bounds, returns a CareQuery value an
 ```go
 // daemon
 func ControlSocketPath(stateDir string) string
+
+// package service
+func FindTool(tools []Tool, name string) (Tool, bool)
+
+// package tara
+func (st Status) PrincipalID() string // the principal's id, "" when unknown
 ```
 
 ## 8. The broker: what the router and the dashboard use
