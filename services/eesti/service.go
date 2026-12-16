@@ -4,6 +4,7 @@ package eesti
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -91,7 +92,7 @@ func (s *Service) Liveness(ctx context.Context, c tara.Client) (time.Time, error
 
 // Refresh extends the session and returns the new, verified expiry.
 func (s *Service) Refresh(ctx context.Context, c tara.Client) (time.Time, error) {
-	resp, err := doGet(ctx, c, "extend")
+	resp, err := doGet(ctx, c, "extend", nil, false)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -118,14 +119,24 @@ var (
 )
 
 // doGet performs a GET on a declared endpoint and returns the response
-// whatever its status. A transport error is passed on unchanged.
-func doGet(ctx context.Context, c tara.Client, endpoint string) (*tara.Response, error) {
+// whatever its status. A transport error is passed on unchanged. A correlated
+// request carries a fresh X-Correlation-Id.
+func doGet(ctx context.Context, c tara.Client, endpoint string, query url.Values, correlate bool) (*tara.Response, error) {
 	if c == nil {
 		return nil, errNoClient
 	}
+	header := http.Header{"Accept": []string{acceptJSON}}
+	if correlate {
+		id, err := newCorrelationID()
+		if err != nil {
+			return nil, err
+		}
+		header.Set("X-Correlation-Id", id)
+	}
 	resp, err := c.Do(ctx, tara.Request{
 		Endpoint: endpoint,
-		Header:   http.Header{"Accept": []string{acceptJSON}},
+		Query:    query,
+		Header:   header,
 	})
 	if err != nil {
 		return nil, err

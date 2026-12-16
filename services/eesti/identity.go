@@ -66,7 +66,7 @@ func (s *Service) toolUserinfo(ctx context.Context, c tara.Client) (*userinfo, e
 // readUserinfo performs the userinfo request and applies the status mapping
 // of the caller.
 func (s *Service) readUserinfo(ctx context.Context, c tara.Client, forTool bool) (*userinfo, error) {
-	resp, err := doGet(ctx, c, "userinfo")
+	resp, err := doGet(ctx, c, "userinfo", nil, false)
 	if err != nil {
 		return nil, err
 	}
