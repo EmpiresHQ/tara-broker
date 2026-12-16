@@ -193,47 +193,6 @@ func TestDentalResourceDenied(t *testing.T) {
 	}
 }
 
-// TestDentalOtherErrorFailsTool checks that any error but a refused resource
-// fails the whole tool with that error, and that no partial result reaches the
-// agent — whichever of the two calls fails.
-func TestDentalOtherErrorFailsTool(t *testing.T) {
-	cases := []struct {
-		name     string
-		failing  string
-		requests int
-	}{
-		{name: "the first call", failing: "dental", requests: 1},
-		{name: "the second call", failing: "dental-visits", requests: 2},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			fc := newToolClient(t)
-			fc.On("dental", 200, dentalToothBody)
-			fc.On("dental-visits", 200, dentalVisitBody)
-			// A body the error must never repeat.
-			fc.On(tc.failing, 500, "TOPSECRET")
-
-			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-			got, err := callTool(t, op, "dental", "")
-			if tara.CodeOf(err) != tara.CodeUpstream {
-				t.Fatalf("dental returned code %q, want %q", tara.CodeOf(err), tara.CodeUpstream)
-			}
-			if want := "upstream_failure: unexpected status 500"; err.Error() != want {
-				t.Errorf("dental error text = %q, want %q", err.Error(), want)
-			}
-			if strings.Contains(err.Error(), "TOPSECRET") {
-				t.Errorf("dental error repeats the portal body")
-			}
-			if got != nil {
-				t.Errorf("dental returned a result together with an error")
-			}
-			if n := len(fc.Requests()); n != tc.requests {
-				t.Errorf("dental made %d request(s), want %d", n, tc.requests)
-			}
-		})
-	}
-}
-
 // TestDentalUnreadableAnswer checks that both answers are lists: a null, an
 // object, a scalar and a missing result name no list at all, and a projected
 // empty list would reach the agent as if the portal had said so.
@@ -276,59 +235,5 @@ func TestDentalUnreadableAnswer(t *testing.T) {
 				}
 			})
 		}
-	}
-}
-
-// TestDentalResultTooLarge checks that a tool which is not paged refuses a
-// result that does not fit whole, rather than cutting it.
-func TestDentalResultTooLarge(t *testing.T) {
-	fc := newToolClient(t)
-	fc.On("dental", 200,
-		`{"result":[{"toothType":"`+strings.Repeat("x", listLimit)+`"}]}`)
-	fc.On("dental-visits", 200, `{"result":[]}`)
-
-	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-	got, err := callTool(t, op, "dental", "")
-	if tara.CodeOf(err) != tara.CodeUpstream {
-		t.Fatalf("dental returned code %q for an oversized result, want %q",
-			tara.CodeOf(err), tara.CodeUpstream)
-	}
-	if want := "upstream_failure: result too large"; err.Error() != want {
-		t.Errorf("dental error text = %q, want %q", err.Error(), want)
-	}
-	if got != nil {
-		t.Errorf("dental returned a result together with an error")
-	}
-	if n := len(fc.Requests()); n != 2 {
-		t.Errorf("dental made %d request(s), want 2", n)
-	}
-}
-
-// TestDentalUnknownArgument checks that an argument the tool does not declare
-// is refused before the portal is asked at all.
-func TestDentalUnknownArgument(t *testing.T) {
-	for _, args := range []string{`{"zz_unknown":1}`, `{"offset":0}`, `{"since":"2020-01-01"}`} {
-		t.Run(args, func(t *testing.T) {
-			fc := newToolClient(t)
-			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-
-			got, err := callTool(t, op, "dental", args)
-			if tara.CodeOf(err) != tara.CodeBadRequest {
-				t.Fatalf("dental returned code %q for an unknown argument, want %q",
-					tara.CodeOf(err), tara.CodeBadRequest)
-			}
-			if want := "bad_request: invalid arguments"; err.Error() != want {
-				t.Errorf("dental error text = %q, want %q", err.Error(), want)
-			}
-			if got != nil {
-				t.Errorf("dental returned a result together with an error")
-			}
-			if n := len(fc.Requests()); n != 0 {
-				t.Errorf("dental sent %d request(s), want 0", n)
-			}
-			if n := len(fc.Refused()); n != 0 {
-				t.Errorf("dental attempted %d refused request(s), want 0", n)
-			}
-		})
 	}
 }

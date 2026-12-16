@@ -160,47 +160,6 @@ func TestImmunizationsNotTheAnswer(t *testing.T) {
 	}
 }
 
-// TestImmunizationsOtherErrorFailsTool checks that any error but a refused
-// resource fails the whole tool with that error, and that no partial result
-// reaches the agent — whichever of the two calls fails.
-func TestImmunizationsOtherErrorFailsTool(t *testing.T) {
-	cases := []struct {
-		name     string
-		failing  string
-		requests int
-	}{
-		{name: "the first call", failing: "immunizations", requests: 1},
-		{name: "the second call", failing: "immunization-recommendations", requests: 2},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			fc := newToolClient(t)
-			// A body the error must never repeat.
-			fc.On("immunizations", 200, immunizationBody)
-			fc.On("immunization-recommendations", 200, recommendationBody)
-			fc.On(tc.failing, 500, "TOPSECRET")
-
-			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-			got, err := callTool(t, op, "immunizations", "")
-			if tara.CodeOf(err) != tara.CodeUpstream {
-				t.Fatalf("immunizations returned code %q, want %q", tara.CodeOf(err), tara.CodeUpstream)
-			}
-			if want := "upstream_failure: unexpected status 500"; err.Error() != want {
-				t.Errorf("immunizations error text = %q, want %q", err.Error(), want)
-			}
-			if strings.Contains(err.Error(), "TOPSECRET") {
-				t.Errorf("immunizations error repeats the portal body")
-			}
-			if got != nil {
-				t.Errorf("immunizations returned a result together with an error")
-			}
-			if n := len(fc.Requests()); n != tc.requests {
-				t.Errorf("immunizations made %d request(s), want %d", n, tc.requests)
-			}
-		})
-	}
-}
-
 // TestImmunizationsResourceDenied checks the rule for a 404: the key of that
 // call says the portal refused the resource and the other call is still
 // returned, so that one missing list does not hide the other.
@@ -270,60 +229,6 @@ func TestImmunizationsUnreadableAnswer(t *testing.T) {
 			}
 			if n := len(fc.Requests()); n != 1 {
 				t.Errorf("immunizations made %d request(s), want 1", n)
-			}
-		})
-	}
-}
-
-// TestImmunizationsResultTooLarge checks that a tool which is not paged
-// refuses a result that does not fit whole, rather than cutting it.
-func TestImmunizationsResultTooLarge(t *testing.T) {
-	fc := newToolClient(t)
-	fc.On("immunizations", 200,
-		`{"result":[{"preparation":"`+strings.Repeat("x", listLimit)+`"}]}`)
-	fc.On("immunization-recommendations", 200, `{"result":[]}`)
-
-	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-	got, err := callTool(t, op, "immunizations", "")
-	if tara.CodeOf(err) != tara.CodeUpstream {
-		t.Fatalf("immunizations returned code %q for an oversized result, want %q",
-			tara.CodeOf(err), tara.CodeUpstream)
-	}
-	if want := "upstream_failure: result too large"; err.Error() != want {
-		t.Errorf("immunizations error text = %q, want %q", err.Error(), want)
-	}
-	if got != nil {
-		t.Errorf("immunizations returned a result together with an error")
-	}
-	if n := len(fc.Requests()); n != 2 {
-		t.Errorf("immunizations made %d request(s), want 2", n)
-	}
-}
-
-// TestImmunizationsUnknownArgument checks that an argument the tool does not
-// declare is refused before the portal is asked at all.
-func TestImmunizationsUnknownArgument(t *testing.T) {
-	for _, args := range []string{`{"zz_unknown":1}`, `{"months":6}`} {
-		t.Run(args, func(t *testing.T) {
-			fc := newToolClient(t)
-			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-
-			got, err := callTool(t, op, "immunizations", args)
-			if tara.CodeOf(err) != tara.CodeBadRequest {
-				t.Fatalf("immunizations returned code %q for an unknown argument, want %q",
-					tara.CodeOf(err), tara.CodeBadRequest)
-			}
-			if want := "bad_request: invalid arguments"; err.Error() != want {
-				t.Errorf("immunizations error text = %q, want %q", err.Error(), want)
-			}
-			if got != nil {
-				t.Errorf("immunizations returned a result together with an error")
-			}
-			if n := len(fc.Requests()); n != 0 {
-				t.Errorf("immunizations sent %d request(s), want 0", n)
-			}
-			if n := len(fc.Refused()); n != 0 {
-				t.Errorf("immunizations attempted %d refused request(s), want 0", n)
 			}
 		})
 	}

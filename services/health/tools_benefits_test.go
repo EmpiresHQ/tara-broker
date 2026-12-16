@@ -1,6 +1,8 @@
 package health
 
 import (
+	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -173,49 +175,6 @@ func TestBenefitsResourceDenied(t *testing.T) {
 	}
 }
 
-// TestBenefitsOtherErrorFailsTool checks that any error but a refused resource
-// fails the whole tool with that error, and that no partial result reaches the
-// agent — whichever of the three calls fails.
-func TestBenefitsOtherErrorFailsTool(t *testing.T) {
-	cases := []struct {
-		name     string
-		failing  string
-		requests int
-	}{
-		{name: "the first call", failing: "dental-benefit", requests: 1},
-		{name: "the second call", failing: "dental-prosthesis-benefit", requests: 2},
-		{name: "the third call", failing: "blood-type", requests: 3},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			fc := newToolClient(t)
-			fc.On("dental-benefit", 200, benefitBody)
-			fc.On("dental-prosthesis-benefit", 200, prosthesisBody)
-			fc.On("blood-type", 200, bloodTypeBody)
-			// A body the error must never repeat.
-			fc.On(tc.failing, 500, "TOPSECRET")
-
-			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-			got, err := callTool(t, op, "benefits", "")
-			if tara.CodeOf(err) != tara.CodeUpstream {
-				t.Fatalf("benefits returned code %q, want %q", tara.CodeOf(err), tara.CodeUpstream)
-			}
-			if want := "upstream_failure: unexpected status 500"; err.Error() != want {
-				t.Errorf("benefits error text = %q, want %q", err.Error(), want)
-			}
-			if strings.Contains(err.Error(), "TOPSECRET") {
-				t.Errorf("benefits error repeats the portal body")
-			}
-			if got != nil {
-				t.Errorf("benefits returned a result together with an error")
-			}
-			if n := len(fc.Requests()); n != tc.requests {
-				t.Errorf("benefits made %d request(s), want %d", n, tc.requests)
-			}
-		})
-	}
-}
-
 // TestBenefitsUnreadableAnswer checks that an answer which does not hold what
 // its call needs is refused before the projection. A missing result names
 // nothing on any of the three calls; the two projected answers must really be
@@ -273,57 +232,286 @@ func TestBenefitsUnreadableAnswer(t *testing.T) {
 	}
 }
 
-// TestBenefitsResultTooLarge checks that a tool which is not paged refuses a
-// result that does not fit whole, rather than cutting it.
-func TestBenefitsResultTooLarge(t *testing.T) {
-	fc := newToolClient(t)
-	fc.On("dental-benefit", 200,
-		`{"result":{"benefitLevel":"`+strings.Repeat("x", listLimit)+`"}}`)
-	fc.On("dental-prosthesis-benefit", 200, `{"result":null}`)
-	fc.On("blood-type", 200, `{"result":{"bloodType":"A"}}`)
+// collectToolRow is one row of TestCollectToolsPortalErrors: a tool whose
+// answer is gathered by collectResults, a valid argument string, the portal
+// calls it makes in the declared order with a good 200 answer and an answer
+// that projects above listLimit for each, and the arguments it must refuse.
+type collectToolRow struct {
+	name      string
+	tool      string
+	args      string
+	endpoints []collectEndpoint
+	badArgs   []string
+}
 
-	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-	got, err := callTool(t, op, "benefits", "")
-	if tara.CodeOf(err) != tara.CodeUpstream {
-		t.Fatalf("benefits returned code %q for an oversized result, want %q",
-			tara.CodeOf(err), tara.CodeUpstream)
+// collectEndpoint is one portal call of a collectToolRow.
+type collectEndpoint struct {
+	name     string
+	body     string
+	tooLarge string
+}
+
+// TestCollectToolsPortalErrors checks the shared error rules of the tools whose
+// answer collectResults gathers: an answer other than a refused resource fails
+// the whole tool with that error, a 401 or 403 is tara.ErrMaybeExpired without
+// the portal body, a result that does not fit whole is refused, and an unknown
+// argument is refused before the portal is asked at all. The failure cases loop
+// over every call of the row, in the declared order.
+func TestCollectToolsPortalErrors(t *testing.T) {
+	big := strings.Repeat("x", listLimit)
+	rows := []collectToolRow{
+		{
+			name: "benefits",
+			tool: "benefits",
+			endpoints: []collectEndpoint{
+				{
+					name:     "dental-benefit",
+					body:     benefitBody,
+					tooLarge: `{"result":{"benefitLevel":"` + big + `"}}`,
+				},
+				{
+					name:     "dental-prosthesis-benefit",
+					body:     prosthesisBody,
+					tooLarge: `{"result":{"padding":"` + big + `"}}`,
+				},
+				{
+					name:     "blood-type",
+					body:     bloodTypeBody,
+					tooLarge: `{"result":{"bloodType":"` + big + `"}}`,
+				},
+			},
+			badArgs: []string{`{"zz_unknown":1}`, `{"offset":0}`},
+		},
+		{
+			name: "dental",
+			tool: "dental",
+			endpoints: []collectEndpoint{
+				{
+					name:     "dental",
+					body:     dentalToothBody,
+					tooLarge: `{"result":[{"toothType":"` + big + `"}]}`,
+				},
+				{
+					name:     "dental-visits",
+					body:     dentalVisitBody,
+					tooLarge: `{"result":[{"doctor":"` + big + `"}]}`,
+				},
+			},
+			badArgs: []string{`{"zz_unknown":1}`, `{"offset":0}`, `{"since":"2020-01-01"}`},
+		},
+		{
+			name: "immunizations",
+			tool: "immunizations",
+			endpoints: []collectEndpoint{
+				{
+					name:     "immunizations",
+					body:     immunizationBody,
+					tooLarge: `{"result":[{"preparation":"` + big + `"}]}`,
+				},
+				{
+					name:     "immunization-recommendations",
+					body:     recommendationBody,
+					tooLarge: `{"result":[{"reasonCode":"` + big + `"}]}`,
+				},
+			},
+			badArgs: []string{`{"zz_unknown":1}`, `{"months":6}`},
+		},
+		{
+			name: "profile",
+			tool: "profile",
+			endpoints: []collectEndpoint{
+				{
+					name:     "practitioner",
+					body:     practitionerBody,
+					tooLarge: `{"result":{"organizationName":"` + big + `"}}`,
+				},
+				{
+					name:     "contact-details",
+					body:     contactDetailsBody,
+					tooLarge: `{"result":[{"redirectEmailAddress":"` + big + `"}]}`,
+				},
+				{
+					name:     "ehic",
+					body:     ehicBody,
+					tooLarge: `{"result":{"insuranceValidUntil":"` + big + `"}}`,
+				},
+			},
+			badArgs: []string{`{"zz_unknown":1}`, `{"offset":0}`, `{"id":"x"}`},
+		},
+		{
+			name: "work",
+			tool: "work",
+			endpoints: []collectEndpoint{
+				{
+					name:     "work-incapacity",
+					body:     workIncapacityBody,
+					tooLarge: `{"result":{"workIncapacities":[{"doctorName":"` + big + `"}]}}`,
+				},
+				{
+					name:     "work-ability",
+					body:     workAbilityBody,
+					tooLarge: `{"result":[{"note":"` + big + `"}]}`,
+				},
+			},
+			badArgs: []string{`{"zz_unknown":1}`, `{"months":6}`, `{"offset":0}`},
+		},
+		{
+			name: "overview",
+			tool: "overview",
+			endpoints: []collectEndpoint{
+				{
+					name:     "current-user",
+					body:     overviewCurrentUserBody,
+					tooLarge: `{"permissions":["` + big + `"]}`,
+				},
+				{
+					name:     "practitioner",
+					body:     overviewPractitionerBody,
+					tooLarge: `{"result":{"organizationName":"` + big + `"}}`,
+				},
+				{
+					name:     "dental-benefit",
+					body:     overviewDentalBenefitBody,
+					tooLarge: `{"result":{"benefitLevel":"` + big + `"}}`,
+				},
+				{
+					name:     "appointments",
+					body:     overviewAppointmentsBody,
+					tooLarge: `{"result":[{"note":"` + big + `"}]}`,
+				},
+				{
+					name:     "referrals",
+					body:     overviewReferralsBody,
+					tooLarge: `{"result":[{"displayName":"` + big + `"}]}`,
+				},
+				{
+					name:     "prescriptions",
+					body:     overviewPrescriptionsBody,
+					tooLarge: `{"result":[{"prescriptionMeta":{"status":"` + big + `"}}]}`,
+				},
+			},
+			badArgs: []string{`{"zz_unknown":1}`, `{"offset":0}`, `{"months":12}`, `{"id":"x"}`},
+		},
 	}
-	if want := "upstream_failure: result too large"; err.Error() != want {
-		t.Errorf("benefits error text = %q, want %q", err.Error(), want)
-	}
-	if got != nil {
-		t.Errorf("benefits returned a result together with an error")
-	}
-	if n := len(fc.Requests()); n != 3 {
-		t.Errorf("benefits made %d request(s), want 3", n)
+
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			t.Run("other error", func(t *testing.T) {
+				for i, failing := range row.endpoints {
+					t.Run(failing.name, func(t *testing.T) {
+						fc := collectToolClient(t, row)
+						// A body the error must never repeat.
+						fc.On(failing.name, 500, "TOPSECRET")
+
+						op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+						got, err := callTool(t, op, row.tool, row.args)
+						if tara.CodeOf(err) != tara.CodeUpstream {
+							t.Fatalf("%s returned code %q, want %q", row.tool, tara.CodeOf(err), tara.CodeUpstream)
+						}
+						if want := "upstream_failure: unexpected status 500"; err.Error() != want {
+							t.Errorf("%s error text = %q, want %q", row.tool, err.Error(), want)
+						}
+						if strings.Contains(err.Error(), "TOPSECRET") {
+							t.Errorf("%s error repeats the portal body", row.tool)
+						}
+						if got != nil {
+							t.Errorf("%s returned a result together with an error", row.tool)
+						}
+						if n := len(fc.Requests()); n != i+1 {
+							t.Errorf("%s made %d request(s), want %d", row.tool, n, i+1)
+						}
+					})
+				}
+			})
+
+			t.Run("maybe expired", func(t *testing.T) {
+				for i, failing := range row.endpoints {
+					for _, status := range []int{401, 403} {
+						t.Run(fmt.Sprintf("%s/%d", failing.name, status), func(t *testing.T) {
+							fc := collectToolClient(t, row)
+							fc.On(failing.name, status, "TOPSECRET")
+
+							op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+							got, err := callTool(t, op, row.tool, row.args)
+							if !errors.Is(err, tara.ErrMaybeExpired) {
+								t.Fatalf("%s error for status %d is not tara.ErrMaybeExpired", row.tool, status)
+							}
+							if strings.Contains(err.Error(), "TOPSECRET") {
+								t.Errorf("%s error repeats the portal body", row.tool)
+							}
+							if got != nil {
+								t.Errorf("%s returned a result together with an error", row.tool)
+							}
+							if n := len(fc.Requests()); n != i+1 {
+								t.Errorf("%s made %d request(s), want %d", row.tool, n, i+1)
+							}
+						})
+					}
+				}
+			})
+
+			t.Run("result too large", func(t *testing.T) {
+				for _, oversized := range row.endpoints {
+					t.Run(oversized.name, func(t *testing.T) {
+						fc := collectToolClient(t, row)
+						fc.On(oversized.name, 200, oversized.tooLarge)
+
+						op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+						got, err := callTool(t, op, row.tool, row.args)
+						if tara.CodeOf(err) != tara.CodeUpstream {
+							t.Fatalf("%s returned code %q for an oversized result, want %q",
+								row.tool, tara.CodeOf(err), tara.CodeUpstream)
+						}
+						if want := "upstream_failure: result too large"; err.Error() != want {
+							t.Errorf("%s error text = %q, want %q", row.tool, err.Error(), want)
+						}
+						if got != nil {
+							t.Errorf("%s returned a result together with an error", row.tool)
+						}
+						if n := len(fc.Requests()); n != len(row.endpoints) {
+							t.Errorf("%s made %d request(s), want %d", row.tool, n, len(row.endpoints))
+						}
+					})
+				}
+			})
+
+			t.Run("unknown argument", func(t *testing.T) {
+				for _, args := range row.badArgs {
+					t.Run(args, func(t *testing.T) {
+						fc := newToolClient(t)
+						op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+
+						got, err := callTool(t, op, row.tool, args)
+						if tara.CodeOf(err) != tara.CodeBadRequest {
+							t.Fatalf("%s returned code %q for an unknown argument, want %q",
+								row.tool, tara.CodeOf(err), tara.CodeBadRequest)
+						}
+						if want := "bad_request: invalid arguments"; err.Error() != want {
+							t.Errorf("%s error text = %q, want %q", row.tool, err.Error(), want)
+						}
+						if got != nil {
+							t.Errorf("%s returned a result together with an error", row.tool)
+						}
+						if n := len(fc.Requests()); n != 0 {
+							t.Errorf("%s sent %d request(s), want 0", row.tool, n)
+						}
+						if n := len(fc.Refused()); n != 0 {
+							t.Errorf("%s attempted %d refused request(s), want 0", row.tool, n)
+						}
+					})
+				}
+			})
+		})
 	}
 }
 
-// TestBenefitsUnknownArgument checks that an argument the tool does not
-// declare is refused before the portal is asked at all.
-func TestBenefitsUnknownArgument(t *testing.T) {
-	for _, args := range []string{`{"zz_unknown":1}`, `{"offset":0}`} {
-		t.Run(args, func(t *testing.T) {
-			fc := newToolClient(t)
-			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-
-			got, err := callTool(t, op, "benefits", args)
-			if tara.CodeOf(err) != tara.CodeBadRequest {
-				t.Fatalf("benefits returned code %q for an unknown argument, want %q",
-					tara.CodeOf(err), tara.CodeBadRequest)
-			}
-			if want := "bad_request: invalid arguments"; err.Error() != want {
-				t.Errorf("benefits error text = %q, want %q", err.Error(), want)
-			}
-			if got != nil {
-				t.Errorf("benefits returned a result together with an error")
-			}
-			if n := len(fc.Requests()); n != 0 {
-				t.Errorf("benefits sent %d request(s), want 0", n)
-			}
-			if n := len(fc.Refused()); n != 0 {
-				t.Errorf("benefits attempted %d refused request(s), want 0", n)
-			}
-		})
+// collectToolClient registers the good 200 answer of every call of row on a
+// fresh agent-mode fake client.
+func collectToolClient(t *testing.T, row collectToolRow) *taratest.FakeClient {
+	t.Helper()
+	fc := newToolClient(t)
+	for _, ep := range row.endpoints {
+		fc.On(ep.name, 200, ep.body)
 	}
+	return fc
 }
