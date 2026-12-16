@@ -573,6 +573,164 @@ func TestStorageFailureBanner(t *testing.T) {
 	}
 }
 
+// TestConfirmedActorsOutcomes: the shared identity read returns the identities
+// of the principal the caller named, or says that the principal changed, that
+// the service is not connected, or that a read failed with its code.
+func TestConfirmedActorsOutcomes(t *testing.T) {
+	mari := tara.Actor{ID: "actor-mari", Name: "Mari Tamm", Kind: "person", Relation: "SELF"}
+	jaan := tara.KnownActor{
+		Actor:      tara.Actor{ID: "actor-jaan", Name: "Jaan Tamm", Kind: "person", Relation: "CHILD1"},
+		Switchable: tara.SwitchYes,
+	}
+	connectedHealth := func(principal tara.Actor, actors ...tara.KnownActor) taratest.FakeService {
+		return taratest.FakeService{
+			Name: "health", Title: "Terviseportaal", State: tara.StateConnected,
+			Principal: &principal, Actors: actors,
+		}
+	}
+
+	t.Run("confirmed", func(t *testing.T) {
+		fx := newServicesFixture(t, connectedHealth(mari, jaan))
+		res := fx.d.confirmedActors("health", true)
+		if res.Outcome != identitiesOK {
+			t.Errorf("confirmedActors ended in outcome %d, want identitiesOK", res.Outcome)
+		}
+		if res.Principal != mari.ID {
+			t.Errorf("confirmedActors confirmed principal %q, want %q", res.Principal, mari.ID)
+		}
+		if len(res.Actors) != 1 || res.Actors[0].ID != jaan.ID ||
+			res.Actors[0].Name != jaan.Name || res.Actors[0].Relation != jaan.Relation {
+			t.Errorf("confirmedActors returned %d actors, want the one identity the broker lists", len(res.Actors))
+		}
+		if res.Code != "" {
+			t.Errorf("confirmedActors code = %q, want none", string(res.Code))
+		}
+	})
+
+	t.Run("reports the broker's current principal", func(t *testing.T) {
+		fx := newServicesFixture(t, connectedHealth(mari, jaan))
+		fx.broker.SetStatus(otherPrincipal())
+		res := fx.d.confirmedActors("health", true)
+		if res.Outcome != identitiesOK {
+			t.Errorf("confirmedActors after a session switch ended in outcome %d, want identitiesOK for the current principal", res.Outcome)
+		}
+		if res.Principal != "actor-kadri" {
+			t.Errorf("confirmedActors confirmed principal %q, want the broker's current principal %q", res.Principal, "actor-kadri")
+		}
+	})
+
+	t.Run("changed during read", func(t *testing.T) {
+		fake := taratest.NewFakeBroker(connectedHealth(mari, jaan))
+		broker := &swappingBroker{FakeBroker: fake, after: otherPrincipal(), swaps: 1}
+		fx := newServicesFixtureOver(t, broker, fake)
+		res := fx.d.confirmedActors("health", true)
+		if res.Outcome != identitiesChanged {
+			t.Errorf("confirmedActors after a switch during the read ended in outcome %d, want identitiesChanged", res.Outcome)
+		}
+		if len(res.Actors) != 0 {
+			t.Errorf("confirmedActors returned %d actors for a principal that changed during the read, want none", len(res.Actors))
+		}
+	})
+
+	t.Run("not connected", func(t *testing.T) {
+		fake := taratest.NewFakeBroker(connectedHealth(mari, jaan))
+		fake.SetStatus(tara.Status{
+			Service: "health", Title: "Terviseportaal", State: tara.StateNotConnected,
+			Reason: "expired", Principal: &mari,
+		})
+		fx := newServicesFixtureOver(t, fake, fake)
+		res := fx.d.confirmedActors("health", true)
+		if res.Outcome != identitiesOffline {
+			t.Errorf("confirmedActors of a service that is not connected ended in outcome %d, want identitiesOffline", res.Outcome)
+		}
+		if res.Principal != mari.ID {
+			t.Errorf("confirmedActors of an offline service confirmed principal %q, want %q", res.Principal, mari.ID)
+		}
+		if len(res.Actors) != 1 || res.Actors[0].ID != jaan.ID {
+			t.Errorf("confirmedActors of an offline service returned %d actors, want the identity the broker still lists", len(res.Actors))
+		}
+
+		// For validation, a disconnected service is refused before its
+		// identities are read.
+		fake.ResetCalls()
+		res = fx.d.confirmedActors("health", false)
+		if res.Outcome != identitiesOffline {
+			t.Errorf("confirmedActors without offline identities ended in outcome %d, want identitiesOffline", res.Outcome)
+		}
+		if len(res.Actors) != 0 {
+			t.Errorf("confirmedActors without offline identities returned %d actors, want none", len(res.Actors))
+		}
+		assertServiceReads(t, fake, "health", 0, 1)
+	})
+
+	t.Run("not connected without a principal", func(t *testing.T) {
+		fake := taratest.NewFakeBroker(connectedHealth(mari, jaan))
+		fake.SetStatus(tara.Status{
+			Service: "health", Title: "Terviseportaal", State: tara.StateNotConnected, Reason: "expired",
+		})
+		fx := newServicesFixtureOver(t, fake, fake)
+		fake.ResetCalls()
+		res := fx.d.confirmedActors("health", false)
+		if res.Outcome != identitiesOffline {
+			t.Errorf("confirmedActors of a disconnected service ended in outcome %d, want identitiesOffline", res.Outcome)
+		}
+		if res.Principal != "" {
+			t.Errorf("confirmedActors of a disconnected service confirmed principal %q, want none", res.Principal)
+		}
+		if len(res.Actors) != 0 {
+			t.Errorf("confirmedActors of a disconnected service returned %d actors, want none", len(res.Actors))
+		}
+		assertServiceReads(t, fake, "health", 0, 1)
+	})
+
+	t.Run("identity read fails", func(t *testing.T) {
+		fx := newServicesFixture(t, connectedHealth(mari, jaan))
+		fx.broker.FailNext("Actors", tara.Errf(tara.CodeUpstream, "the portal said no"))
+		res := fx.d.confirmedActors("health", true)
+		if res.Outcome != identitiesFailed {
+			t.Errorf("confirmedActors after a failed identity read ended in outcome %d, want identitiesFailed", res.Outcome)
+		}
+		if res.Code != tara.CodeUpstream {
+			t.Errorf("confirmedActors code = %q, want %q", string(res.Code), string(tara.CodeUpstream))
+		}
+		if res.Stage != identitiesStageActors {
+			t.Errorf("confirmedActors stage = %d, want the identity-read stage", res.Stage)
+		}
+		if len(res.Actors) != 0 {
+			t.Errorf("confirmedActors returned %d actors after a failed read, want none", len(res.Actors))
+		}
+	})
+
+	t.Run("status read fails", func(t *testing.T) {
+		fx := newServicesFixture(t, connectedHealth(mari, jaan))
+		fx.broker.FailNext("Status", tara.Errf(tara.CodeStorage, "the disk made a noise"))
+		res := fx.d.confirmedActors("health", true)
+		if res.Outcome != identitiesFailed {
+			t.Errorf("confirmedActors after a failed status read ended in outcome %d, want identitiesFailed", res.Outcome)
+		}
+		if res.Code != tara.CodeStorage {
+			t.Errorf("confirmedActors code = %q, want %q", string(res.Code), string(tara.CodeStorage))
+		}
+		if res.Stage != identitiesStageStatusBefore {
+			t.Errorf("confirmedActors stage = %d, want the initial-status stage", res.Stage)
+		}
+	})
+
+	t.Run("unknown service", func(t *testing.T) {
+		fx := newServicesFixture(t, connectedHealth(mari, jaan))
+		res := fx.d.confirmedActors("nosuch", true)
+		if res.Outcome != identitiesFailed {
+			t.Errorf("confirmedActors of an unknown service ended in outcome %d, want identitiesFailed", res.Outcome)
+		}
+		if res.Code != tara.CodeBadRequest {
+			t.Errorf("confirmedActors code = %q, want %q", string(res.Code), string(tara.CodeBadRequest))
+		}
+		if res.Stage != identitiesStageStatusBefore {
+			t.Errorf("confirmedActors stage = %d, want the initial-status stage", res.Stage)
+		}
+	})
+}
+
 // TestPrincipalChangeDropsActors: the identities of one principal must never be
 // shown under another. The status list and the identity lists are two reads,
 // and a session can be replaced between them.

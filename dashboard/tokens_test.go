@@ -555,6 +555,314 @@ func TestCreateRejectsStalePrincipal(t *testing.T) {
 	}
 }
 
+// TestParseGrantsReadsIdentitiesOncePerService: a submission ticking several
+// identities of one service reads that service's status and identities once,
+// not once per identity.
+func TestParseGrantsReadsIdentitiesOncePerService(t *testing.T) {
+	broker := taratest.NewFakeBroker(
+		taratest.FakeService{
+			Name: "health", Title: "Terviseportaal", State: tara.StateConnected,
+			Principal: &tara.Actor{ID: tokenPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
+		},
+		taratest.FakeService{
+			Name: "emta", Title: "e-MTA", State: tara.StateConnected,
+			Principal: &tara.Actor{ID: "actor-emta", Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
+		},
+	)
+	broker.SetActors("health", tokensBrokerActors())
+	broker.SetActors("emta", []tara.KnownActor{
+		{Actor: tara.Actor{ID: "actor-emta", Name: "Mari Tamm", Kind: "person", Relation: "SELF"}, Switchable: tara.SwitchYes},
+		{Actor: tara.Actor{ID: "actor-emta-child", Name: "Jaan Tamm", Kind: "person", Relation: "CHILD1"}, Switchable: tara.SwitchYes},
+	})
+	fx := openTokensFixtureOver(t, filepath.Join(t.TempDir(), "state"), broker)
+	broker.ResetCalls()
+
+	values := []string{
+		grantValue("health", tokenPrincipal, tokenPrincipal),
+		grantValue("health", tokenPrincipal, tokenChild),
+		grantValue("emta", "actor-emta", "actor-emta"),
+		grantValue("emta", "actor-emta", "actor-emta-child"),
+	}
+	grants, problems := fx.d.parseGrants(values, nil, nil, nil, nil)
+	if len(problems) != 0 {
+		t.Fatalf("parseGrants on two valid identities of each service reported %d problems, want 0", len(problems))
+	}
+	if len(grants) != len(values) {
+		t.Fatalf("parseGrants returned %d grants, want %d", len(grants), len(values))
+	}
+	for i, g := range grants {
+		parts := strings.Split(values[i], grantSeparator)
+		if g.Service != parts[0] || g.PrincipalID != parts[1] || g.ActorID != parts[2] {
+			t.Errorf("grant %d does not name the service, principal and actor of its value", i)
+		}
+	}
+
+	actors, statuses := map[string]int{}, map[string]int{}
+	for _, c := range broker.Calls() {
+		switch c.Method {
+		case "Actors":
+			actors[c.Service]++
+		case "Status":
+			statuses[c.Service]++
+		}
+	}
+	for _, service := range []string{"health", "emta"} {
+		if actors[service] != 1 {
+			t.Errorf("parseGrants read the identities of %s %d times for two grants, want once", service, actors[service])
+		}
+		if statuses[service] != 2 {
+			t.Errorf("parseGrants read the status of %s %d times for two grants, want twice (before and after the identities)", service, statuses[service])
+		}
+	}
+}
+
+// finalStatusFailBroker makes the second Status call of a service fail: the
+// status read after the identity list.
+type finalStatusFailBroker struct {
+	*taratest.FakeBroker
+	err  error
+	seen int
+}
+
+func (b *finalStatusFailBroker) Status(service string) (tara.Status, error) {
+	b.seen++
+	if b.seen == 2 {
+		return tara.Status{}, b.err
+	}
+	return b.FakeBroker.Status(service)
+}
+
+// assertServiceReads fails unless the broker recorded exactly the wanted number
+// of identity and status reads of service.
+func assertServiceReads(t *testing.T, broker *taratest.FakeBroker, service string, actors, statuses int) {
+	t.Helper()
+	gotActors, gotStatuses := 0, 0
+	for _, c := range broker.Calls() {
+		if c.Service != service {
+			continue
+		}
+		switch c.Method {
+		case "Actors":
+			gotActors++
+		case "Status":
+			gotStatuses++
+		}
+	}
+	if gotActors != actors {
+		t.Errorf("the broker recorded %d identity reads of %s, want %d", gotActors, service, actors)
+	}
+	if gotStatuses != statuses {
+		t.Errorf("the broker recorded %d status reads of %s, want %d", gotStatuses, service, statuses)
+	}
+}
+
+// TestParseGrantsMixedPrincipalsReadServiceOnce: a submission that names two
+// principals for one service is read once, against the broker's confirmed
+// principal and identities; whichever order the values come in, the live one
+// becomes a grant and the other is refused as stale.
+func TestParseGrantsMixedPrincipalsReadServiceOnce(t *testing.T) {
+	t.Run("live then stale", func(t *testing.T) {
+		fx := newTokensFixture(t)
+		fx.broker.ResetCalls()
+
+		grants, problems := fx.d.parseGrants([]string{
+			grantValue("health", tokenPrincipal, tokenPrincipal),
+			grantValue("health", "actor-other", tokenChild),
+		}, nil, nil, nil, nil)
+		if len(problems) != 1 || problems[0] != stalePrincipalText {
+			t.Fatalf("parseGrants with a stale principal reported %d problems, want the one stale-principal sentence", len(problems))
+		}
+		if len(grants) != 1 || grants[0].PrincipalID != tokenPrincipal || grants[0].ActorID != tokenPrincipal {
+			t.Errorf("parseGrants returned %d grants, want the one live grant", len(grants))
+		}
+		assertServiceReads(t, fx.broker, "health", 1, 2)
+	})
+
+	t.Run("stale then live", func(t *testing.T) {
+		fx := newTokensFixture(t)
+		fx.broker.ResetCalls()
+
+		grants, problems := fx.d.parseGrants([]string{
+			grantValue("health", "actor-other", tokenChild),
+			grantValue("health", tokenPrincipal, tokenChild),
+		}, nil, nil, nil, nil)
+		if len(problems) != 1 || problems[0] != stalePrincipalText {
+			t.Fatalf("parseGrants with a stale principal first reported %d problems, want the one stale-principal sentence", len(problems))
+		}
+		if len(grants) != 1 || grants[0].PrincipalID != tokenPrincipal || grants[0].ActorID != tokenChild {
+			t.Errorf("parseGrants returned %d grants, want the one live grant", len(grants))
+		}
+		assertServiceReads(t, fx.broker, "health", 1, 2)
+	})
+}
+
+// TestParseGrantsRejectsDisconnectedServiceWithoutReadingIdentities: a service
+// that is not connected keeps its principal and cached identities, but a grant
+// for it is stale before any identity read, so a failing identity read cannot
+// replace the stale-principal sentence.
+func TestParseGrantsRejectsDisconnectedServiceWithoutReadingIdentities(t *testing.T) {
+	fake := taratest.NewFakeBroker(taratest.FakeService{
+		Name: "health", Title: "Terviseportaal", State: tara.StateConnected,
+		Principal: &tara.Actor{ID: tokenPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
+	})
+	fake.SetActors("health", tokensBrokerActors())
+	fx := openTokensFixtureOver(t, filepath.Join(t.TempDir(), "state"), fake)
+
+	fake.SetStatus(tara.Status{
+		Service: "health", Title: "Terviseportaal", State: tara.StateNotConnected, Reason: "expired",
+		Principal: &tara.Actor{ID: tokenPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
+	})
+	fake.ResetCalls()
+	fake.FailNext("Actors", tara.Errf(tara.CodeStorage, "the disk made a noise"))
+
+	grants, problems := fx.d.parseGrants([]string{
+		grantValue("health", tokenPrincipal, tokenChild),
+	}, nil, nil, nil, nil)
+	if len(problems) != 1 || problems[0] != stalePrincipalText {
+		t.Fatalf("parseGrants for a disconnected service reported %d problems, want the one stale-principal sentence", len(problems))
+	}
+	if len(grants) != 0 {
+		t.Errorf("parseGrants returned %d grants for a disconnected service, want 0", len(grants))
+	}
+	assertServiceReads(t, fx.broker, "health", 0, 1)
+}
+
+// TestParseGrantsFailureStageMessage: only an unknown service (the first
+// status read answering bad_request) is reported as an unknown service. A
+// failed identity read or final status read is unreadable, whatever its code.
+func TestParseGrantsFailureStageMessage(t *testing.T) {
+	t.Run("unknown service", func(t *testing.T) {
+		fx := newTokensFixture(t)
+		fx.broker.ResetCalls()
+		_, problems := fx.d.parseGrants([]string{grantValue("nosuch", tokenPrincipal, tokenChild)}, nil, nil, nil, nil)
+		if len(problems) != 1 || problems[0] != unknownServiceText {
+			t.Errorf("parseGrants for an unknown service reported %d problems, want the unknown-service sentence", len(problems))
+		}
+	})
+
+	t.Run("identity read fails", func(t *testing.T) {
+		fx := newTokensFixture(t)
+		fx.broker.FailNext("Actors", tara.Errf(tara.CodeBadRequest, "the portal said no"))
+		_, problems := fx.d.parseGrants([]string{grantValue("health", tokenPrincipal, tokenChild)}, nil, nil, nil, nil)
+		if len(problems) != 1 || problems[0] != unreadableServiceText {
+			t.Errorf("parseGrants after a failed identity read with bad_request reported %d problems, want the unreadable-service sentence", len(problems))
+		}
+	})
+
+	t.Run("final status fails", func(t *testing.T) {
+		fake := taratest.NewFakeBroker(taratest.FakeService{
+			Name: "health", Title: "Terviseportaal", State: tara.StateConnected,
+			Principal: &tara.Actor{ID: tokenPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
+			Actors:    tokensBrokerActors(),
+		})
+		broker := &finalStatusFailBroker{FakeBroker: fake, err: tara.Errf(tara.CodeBadRequest, "the portal said no")}
+		fx := newServicesFixtureOver(t, broker, fake)
+		broker.seen = 0
+		_, problems := fx.d.parseGrants([]string{grantValue("health", tokenPrincipal, tokenChild)}, nil, nil, nil, nil)
+		if len(problems) != 1 || problems[0] != unreadableServiceText {
+			t.Errorf("parseGrants after a failed final status read with bad_request reported %d problems, want the unreadable-service sentence", len(problems))
+		}
+	})
+}
+
+// TestIdentityReadFailureLogging: each caller logs a failed broker read with
+// its own message, and currentActors stays silent when a status read fails.
+func TestIdentityReadFailureLogging(t *testing.T) {
+	t.Run("currentActors ignores status failures in the log", func(t *testing.T) {
+		fx := newAPIFixture(t, apiTestMCPURL, apiHealthService())
+		fx.broker.FailNext("Status", tara.Errf(tara.CodeStorage, "the disk made a noise"))
+		fx.logs.Reset()
+		if known := fx.d.currentActors("health", tokenPrincipal); known != nil {
+			t.Errorf("currentActors after a failed status read returned %d identities, want none", len(known))
+		}
+		if logs := fx.logs.String(); logs != "" {
+			t.Error("currentActors logged a failed status read; the read is skipped silently")
+		}
+	})
+
+	t.Run("currentActors logs identity failures", func(t *testing.T) {
+		fx := newAPIFixture(t, apiTestMCPURL, apiHealthService())
+		fx.broker.FailNext("Actors", tara.Errf(tara.CodeUpstream, "the portal said no"))
+		fx.logs.Reset()
+		_ = fx.d.currentActors("health", tokenPrincipal)
+		if logs := fx.logs.String(); !strings.Contains(logs, "cannot read the identities of a service") {
+			t.Error("currentActors did not log a failed identity read with its own message")
+		}
+	})
+
+	t.Run("parseGrants logs the stage that failed", func(t *testing.T) {
+		fx := newAPIFixture(t, apiTestMCPURL, apiHealthService())
+		fx.broker.FailNext("Actors", tara.Errf(tara.CodeUpstream, "the portal said no"))
+		fx.logs.Reset()
+		_, _ = fx.d.parseGrants([]string{grantValue("health", tokenPrincipal, tokenChild)}, nil, nil, nil, nil)
+		logs := fx.logs.String()
+		if !strings.Contains(logs, "cannot read the identities of a service") || strings.Contains(logs, "cannot read a service") {
+			t.Error("parseGrants did not log a failed identity read with its own message")
+		}
+
+		fx.broker.FailNext("Status", tara.Errf(tara.CodeUpstream, "the portal said no"))
+		fx.logs.Reset()
+		_, _ = fx.d.parseGrants([]string{grantValue("health", tokenPrincipal, tokenChild)}, nil, nil, nil, nil)
+		if logs := fx.logs.String(); !strings.Contains(logs, "cannot read a service") {
+			t.Error("parseGrants did not log a failed status read with its own message")
+		}
+	})
+}
+
+// TestPostTokensStalePrincipalWinsOverFailedReads: a grant of a principal other
+// than the one the service is connected as is refused as stale even when the
+// identity read or the final status read fails; the failure does not turn it
+// into an unreadable-service error.
+func TestPostTokensStalePrincipalWinsOverFailedReads(t *testing.T) {
+	t.Run("identity read fails", func(t *testing.T) {
+		fx := newTokensFixture(t)
+		form := fx.tokensForm(t, tokenLabel, grantValue("health", "actor-other", tokenChild))
+		fx.broker.FailNext("Actors", tara.Errf(tara.CodeStorage, "the disk made a noise"))
+
+		rec := fx.send(t, http.MethodPost, "/tokens", form)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("POST /tokens with a stale principal while the identity read fails: status %d, want 400", rec.Code)
+		}
+		page := body(t, rec)
+		if !strings.Contains(page, stalePrincipalText) {
+			t.Errorf("the answer does not say %q", stalePrincipalText)
+		}
+		if strings.Contains(page, unreadableServiceText) {
+			t.Errorf("the answer says %q for a stale principal, want the stale-principal sentence", unreadableServiceText)
+		}
+		if n := tokenCount(t, fx.store); n != 0 {
+			t.Errorf("the store holds %d tokens after a refused stale principal, want 0", n)
+		}
+	})
+
+	t.Run("final status read fails", func(t *testing.T) {
+		fake := taratest.NewFakeBroker(taratest.FakeService{
+			Name: "health", Title: "Terviseportaal", State: tara.StateConnected,
+			Principal: &tara.Actor{ID: tokenPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
+			Actors:    tokensBrokerActors(),
+		})
+		broker := &finalStatusFailBroker{FakeBroker: fake, err: tara.Errf(tara.CodeStorage, "the disk made a noise")}
+		fx := newServicesFixtureOver(t, broker, fake)
+		form := fx.tokensForm(t, tokenLabel, grantValue("health", "actor-other", tokenChild))
+		broker.seen = 0
+
+		rec := fx.send(t, http.MethodPost, "/tokens", form)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("POST /tokens with a stale principal while the final status read fails: status %d, want 400", rec.Code)
+		}
+		page := body(t, rec)
+		if !strings.Contains(page, stalePrincipalText) {
+			t.Errorf("the answer does not say %q", stalePrincipalText)
+		}
+		if strings.Contains(page, unreadableServiceText) {
+			t.Errorf("the answer says %q for a stale principal, want the stale-principal sentence", unreadableServiceText)
+		}
+		if n := tokenCount(t, fx.store); n != 0 {
+			t.Errorf("the store holds %d tokens after a refused stale principal, want 0", n)
+		}
+	})
+}
+
 // TestCreateRejectsPrincipalChangeDuringValidation: the status and the
 // identity list are two reads, and the session can be replaced between them. A
 // grant must not be accepted from the identities of one principal under the id
