@@ -1,19 +1,14 @@
-# E16. Login from the terminal and a stream for a tray app
+# E16. Terminal login, agent login and one-time live pages
 
-**Executor: CODER**, three tasks. Goes after the release v0.2.0.
+**Executor: CODER**. T1 and T2 merged (`bd75279`, `b5e7ca4`). The old T3 is withdrawn. Assign T3a–T3h in order after E19. Read `contracts.md` and the assigned row. Each CODER row is one branch and one commit under the plan README rules, including Red, Green, Refactor and all four repository checks in addition to **Accept**. Use only synthetic fixtures, the injected clock and local fakes. A listed test file may be created. No live traffic.
 
-## Decisions (SENIOR, owner 2026-12-15)
+## Decisions (owner, 2026-12-16)
 
-- The owner logs in without opening the dashboard: `tara-brokerd login health` draws the Smart-ID QR in the terminal and redraws it whenever the link changes (about once a second), until the login is done. A tray app later uses the same thing as a stream of JSON lines and draws the QR itself.
-- **Agents and daemons usually run on headless servers (VPS)** (owner, 2026-12-15). Nothing here may need a screen or a browser on the daemon's host. The terminal QR works over `ssh`; the JSON stream works as `ssh host tara-brokerd login -json health` for a tray app on the owner's laptop; and, best, **the agent itself shows the login** (T3).
-- The command talks to the running daemon through a **unix socket in the state directory**, `control.sock`, mode 0600, in the state directory (0700). The file permissions are the authentication: whoever can open it is the owner's own user. No password, no TCP port. Linux and macOS.
-- The socket offers only login and status. Nothing on it creates tokens, grants or changes settings.
-- A login started from the socket is the same attempt as one started from the dashboard (`Broker.BeginLogin`), and is audited the same way (`Kind "admin"`, the dashboard's login tool name, outcome).
-- **Agents may start a login (T3)**, overriding the earlier rule that logins start only on the owner's action in the dashboard. Only tokens the owner marks `may log in` get the tool. Starting is harmless on its own: nothing connects until the owner confirms on their phone, and the session must be the same person the service was connected as before (a different person's confirmation is thrown away), so a stranger scanning the QR gains nothing.
-- A Smart-ID QR changes every second and the Smart-ID server rejects stale ones, so a picture in a chat goes stale. The agent therefore gets a **one-time link to a live QR page** on the dashboard (open on the laptop, scan with the phone), plus a terminal-drawn snapshot for agents in a terminal next to the owner.
-- The Smart-ID link and the Mobile-ID personal code are never logged, never written to disk, never put in a URL or a process argument.
+- Headless VPS support stays. Terminal QR and JSON still work over SSH. E19 replaces the historical raw Mobile-ID socket/CLI fields with selectors for saved dashboard details. No agent or socket field carries the owner's personal code or phone.
+- A token needs MayLogin and a current grant tied to an already enrolled principal. An agent may start a supported stored classic Smart-ID or Mobile-ID push immediately. Show the comparison code on the live page and agent surface as soon as available. Approval remains on the phone. No agent card use, new enrollment, arbitrary recipient or second approval screen.
+- Charge even a join to the shared service limit. Only matching agent attempts may be joined. One-time links survive neither attempt end nor daemon restart. Browser SDK work follows in E22.
 
----
+## Merged record, historical behavior through T2
 
 ## E16-T1. The daemon's control socket
 
@@ -49,22 +44,141 @@
 
 **Accept:** `GOPROXY=off go test -race -count=1 ./cmd/... ./daemon/` and `sh scripts/check-imports.sh`
 
-## E16-T3. Agents start the login: the `login` and `login_status` tools
+---
 
-**Files:** `router/tools_meta.go`, `router/login.go` (new), `router/login_test.go` (new), `router/authz.go` (the new permission), `store/tokens.go`, `store/schema.go` (or wherever the schema version and migrations live), `store/tokens_test.go`, `dashboard/tokens.go`, `dashboard/templates/layout.html` (the grant form partial), `dashboard/login_flow.go`, `dashboard/dashboard.go` (the route), `dashboard/templates/login_live.html` (new), their tests, `docs/plan/contracts.md` is NOT yours.
+## E16-T3a. Persist MayLogin with grants
+
+**Goal** — Change a token’s access atomically.
+
+**Files:** `store/store.go`, `store/store_test.go`, `store/schema.go`, `store/schema_test.go`, `store/tokens.go`, `store/tokens_test.go`.
 
 **Do**
 
-1. **Permission.** A token gets `MayLogin bool` (store: a column on the tokens table, next schema version, default false; `CreateToken` and the token edit save it). The grant form gets one checkbox `May start a login (the agent shows you the QR)`; the tokens table shows `login` in the Access column when set.
-2. **`login` tool** (listed only for tokens with `MayLogin`): arguments `{"service":"health"}`. The service must be one the token has a grant in. If it is connected: answer `already connected`. Otherwise `BeginLogin(service, smartid-qr)` (an attempt already in progress is reused, never replaced), mark the attempt as started by this token, and answer with:
-   - `url`: `<dashboard base>/live/<ticket>`, where the ticket is 32 random bytes in base64url, valid for this attempt only and at most 5 minutes, usable without the dashboard password; the page shows only the live QR of that attempt (the same QR drawing and polling as the login page) and its state, nothing else, and stops working when the attempt ends. The dashboard base is the address the owner reaches the dashboard at: `Config.ExtraHosts`' first dashboard host if set, else the dashboard listen address.
-   - `qr_text`: the current QR drawn with `ToSmallString(false)`, with the note `This picture changes every second; if your Smart-ID app refuses it, open the url.`
-   - `next`: `Call login_status to wait for the owner.`
-   Audited: `Kind "call"`, the token's agent, the service, tool `login`, outcome.
-3. **`login_status` tool**: `{"service":"health"}`; waits up to 50 s for the attempt to leave `pending`, then answers `{"state","qr_text"}` (a fresh picture while pending), `done` with the person it is connected as, or `failed` with the error. Only for the token that started it or any `MayLogin` token with a grant in that service.
-4. **Same person only.** When an agent-started attempt finishes as a different principal than the service's last known one (the store keeps it; a service never connected before accepts anyone), the new session is discarded, the attempt fails with `the login was confirmed by a different person`, and the old state stays. Logins started in the dashboard keep today's behaviour.
-5. Rate limit: at most 3 `login` calls per service per 10 minutes across all tokens; more → `too many login attempts, wait`.
+1. Apply v5 after E19 v4. Add Token.MayLogin, Access and exact §9 methods. Include flag on every scan, list, find, insert and edit. CreateToken defaults off, ReplaceGrants preserves the flag transactionally.
+2. Write token, grants, tool rows and supplied audit together. CanLogin requires live token, flag, enabled service, current nonempty stored principal and a matching grant including child-only grants.
 
-**Tests:** `TestLoginToolHiddenWithoutPermission`, `TestLoginToolStartsAttempt` (url with a ticket, qr_text, audit row), `TestLoginToolReusesAttempt`, `TestLoginToolAlreadyConnected`, `TestLoginToolNoGrant`, `TestLiveQRPageNeedsTicket` (a wrong or ended ticket is 404; the page needs no dashboard session), `TestLiveQRPageShowsOnlyQR`, `TestLoginStatusWaitsThenDone`, `TestLoginDifferentPersonDiscarded`, `TestLoginRateLimit`, `TestMayLoginSaved` (store and the form).
+**Tests:** `TestV5DefaultsOff` migrates existing grants and installer tokens unchanged. `TestReplaceAccessRollback` forces failed audit with no partial flag change. `TestRevokedMayLogin` covers revocation, flag removal, stale owner and disabled service. `TestGrantWrapperPreservesFlag` keeps E13 limits.
 
-**Accept:** `GOPROXY=off go test -race -count=1 ./...` and `sh scripts/check-imports.sh`
+**Accept:** `GOPROXY=off go test -race -count=1 ./store && sh scripts/check-imports.sh`
+
+**Do not** add an independent setter or infer permission from Write.
+
+## E16-T3b. Let the owner grant login
+
+**Goal** — Expose explicit token-level opt-in on both forms.
+
+**Files:** `dashboard/tokens.go`, `dashboard/tokens_test.go`, `dashboard/templates/tokens.html`, `dashboard/templates/token_edit.html`, `dashboard/api_test.go`.
+
+**Do**
+
+1. Use CreateTokenWithAccess and ReplaceAccess. Add unchecked May start a login on creation, save and redisplay on edit and validation errors. Explain this includes sending approved-method pushes for granted services. Show login badge in Access.
+2. Keep existing principal and tool validation. Verify the installer still uses legacy creation and rejects may_login JSON.
+
+**Tests:** `TestMayLoginSaved` covers create, read, edit and uncheck. `TestMayLoginValidation` retains selections without committing errors. `TestInstallerCannotOptIn` checks unknown field and false default.
+
+**Accept:** `GOPROXY=off go test -race -count=1 ./dashboard && sh scripts/check-imports.sh`
+
+**Do not** add a service-level grant shortcut or installer control.
+
+## E16-T3c. Guard admission and publication
+
+**Goal** — Discard an unauthorized or different-person login before saving anything.
+
+**Files:** `store/sessions.go`, `store/sessions_test.go`, `store/tokens.go`, `store/tokens_test.go`, `tara/broker.go`, `tara/broker_test.go`, `tara/svc.go`, `tara/svc_test.go`, `tara/login.go`, `tara/login_test.go`, `tara/login_runtime.go`, `tara/login_runtime_test.go`, `tara/login_finish.go`, `tara/login_finish_test.go`, `tara/taratest/broker.go`, `tara/taratest/broker_test.go`.
+
+**Do**
+
+1. Pin source, starter token, expected principal, offer and push revision at admission. Require CanLogin, matching stored personal code for pushes and no caller inputs. Reject owner/auto conflicts. Atomically join only the same active agent selection and principal, retaining starter. Recheck immediately before the single push.
+2. Inside loginUpdate verify generation, deadline and principal again. SaveAgentLogin rechecks enabled service, starter authorization, expected owner and applicable revision inside the session write transaction. No authorization means no publication. Use fixed different-person failure. Do not disturb grants or actor cache. Create and close one separate login-completion audit per new agent attempt, including cancellations.
+
+**Tests:** `TestLoginDifferentPersonDiscarded` checks old rows, cache, failure text and zero discovery. `TestRevokeBeforeSave` covers stale contact, grant removal and flag loss. `TestAgentCannotReplaceOwner` includes never enrolled. `TestConcurrentJoin` gets one ID, one push and one completion audit. `TestAgentHasNoCard` rejects local signing.
+
+**Accept:** `GOPROXY=off go test -race -count=1 ./store ./tara/... && sh scripts/check-imports.sh`
+
+**Do not** implement post-save rollback or permit actor switching as a login substitute.
+
+## E16-T3d. Issue single-use viewer credentials
+
+**Goal** — Bind a short-lived browser capability to one authorized attempt.
+
+**Files:** `internal/liveqr/manager.go`, `internal/liveqr/manager_test.go`, `internal/liveqr/ticket.go`, `internal/liveqr/ticket_test.go`.
+
+**Do**
+
+1. Implement §11 Manager and IssueOwner, IssueAgent, Redeem, View and Invalidate. Store digests of independent 32-byte random ticket and viewer secrets. Bind to attempt, service, source, starter, issuer, principal, deadline and offer. Add a public random view ID and per-view nonce.
+2. Consume atomically. Check current authorization and snapshot outside the manager mutex then revalidate entry. Enforce caps, purge expired entries, invalidate on cancellation, replacement, disable, revocation, shutdown and end. Use no background persistence.
+
+**Tests:** `TestOneRedemptionRace` permits one winner. `TestTicketDiesWithAttempt` covers replacement, terminal, time and shutdown. `TestRevokedTicket` checks both starter and joiner. `TestViewerScope` rejects swapped credentials and owner tickets on agent attempts. `TestViewerBounds` rejects overflow without eviction of valid sessions.
+
+**Accept:** `GOPROXY=off go test -race -count=1 ./internal/liveqr && sh scripts/check-imports.sh`
+
+**Do not** hold a lock across broker or storage calls or retain a raw token URL.
+
+## E16-T3e. Mount the standalone viewer
+
+**Goal** — Allow only ticket redemption and scoped viewing outside admin authentication.
+
+**Files:** `dashboard/dashboard.go`, `dashboard/dashboard_test.go`, `dashboard/live.go`, `dashboard/live_test.go`, `dashboard/login_flow.go`, `dashboard/login_flow_test.go`, `dashboard/auth_test.go`, `dashboard/middleware_test.go`, `dashboard/templates/login_live.html`, `dashboard/static/live.js`.
+
+**Do**
+
+1. Inject the viewer interface. Match only §11 exact GET paths inside header, Host, Origin and setup checks before admin routes. Require canonical paths and valid credentials, reject HEAD and aliases. On redemption set scoped cookie then 303 to clean URL. A same-origin landing may be needed for cross-site Strict cookies.
+2. Use a standalone template with local script and shared image helper. No-store, no-referrer, frame denial, restrictive CSP, no request logs. Show only fresh QR or control code and generic state. Poll scoped status. Erase prompt and stop on expiry, failure or 404.
+
+**Tests:** `TestLiveQRPageNeedsTicket` covers wrong, replayed and expired credentials. `TestLiveHasNoAdminData` excludes layout, IDs, contacts and error detail. `TestLiveRouteMatrix` covers HEAD, encoded paths, nested routes, POST and untouched admin CSRF. `TestLiveCompare` shows leading zero then erases.
+
+**Accept:** `GOPROXY=off go test -race -count=1 ./dashboard && sh scripts/check-imports.sh`
+
+**Do not** exempt a whole prefix from auth, add credential entry or start a push on GET.
+
+## E16-T3f. Authorize, limit and start agent login
+
+**Goal** — Start or join a compatible attempt through one audited router handler.
+
+**Files:** `router/router.go`, `router/router_test.go`, `router/token.go`, `router/token_test.go`, `router/authz.go`, `router/authz_test.go`, `router/tools.go`, `router/tools_test.go`, `router/tools_meta.go`, `router/tools_meta_test.go`, `router/login.go`, `router/login_test.go`, `router/http_test.go`.
+
+**Do**
+
+1. Carry MayLogin through resolve and reload. Build immutable stateless server variants selected by authenticated request. Stage the login handler internally and leave discovery off until T3g. Strict service, optional method/binding, default available QR only. Check grant, principal and effective offer. No inputs or card.
+2. Admit at most three authorized login calls in any rolling ten minutes per service across tokens including joins and connected replies. Reserve under a mutex with injected clock. Audit denial or begin before portal activity. Connected returns already connected. Otherwise call BeginLogin and check source and ID again.
+3. Issue a fresh viewer URL through injected issuer, include fresh bounded QR text or comparison code when available. Withhold on audit failure, invalidate undelivered ticket. Keep starter’s completion independent of the call.
+
+**Tests:** `TestLoginToolNoGrant` covers stale and disabled. `TestLoginToolReusesAttempt` checks distinct URLs with one push. `TestLoginToolAlreadyConnected` issues no ticket. `TestLoginRateLimit` covers two tokens, races, boundary and another service. `TestNoAgentIdentifiers` rejects extra and duplicate keys before broker. `TestLoginToolStartsAttempt` checks audit and response size.
+
+**Accept:** `GOPROXY=off go test -race -count=1 ./router && sh scripts/check-imports.sh`
+
+**Do not** mutate shared SDK registrations, log URLs or hold the rate mutex during I/O.
+
+## E16-T3g. Wait and expose the authorized pair
+
+**Goal** — Show both MCP login tools only to permitted callers.
+
+**Files:** `router/login.go`, `router/login_test.go`, `router/tools_meta.go`, `router/tools_meta_test.go`, `router/tools.go`, `router/tools_test.go`, `router/router.go`, `router/router_test.go`, `router/http_test.go`.
+
+**Do**
+
+1. Implement login_status(service) with captured ID and cancelable injected-clock wait up to 50 seconds. Return immediately on a newly available code, verifying, terminal or replacement. Recheck both authorizations before returning. No ticket, raw ID or contact fields. No extra charge for status.
+2. Enable both registrations only with Live configured and MayLogin on fresh resolution. Advertise eligible offers on granted services. Enforce handlers again on cached requests. Audit each call and refusal. Exercise a real SDK client on loopback httptest.
+
+**Tests:** `TestToolsListTokenIsolation` alternates tokens against one handler, three versus five tools. `TestLoginStatusWaitsThenDone` covers timeout, cancel and early code. `TestRevokedDuringWait` denies late prompt. `TestChildGrantNoOwnerDisclosure` returns only state on success. `TestLoginToolHiddenWithoutPermission` also covers missing Live.
+
+**Accept:** `GOPROXY=off go test -race -count=1 ./router && sh scripts/check-imports.sh`
+
+**Do not** wait through an available comparison code or reveal an owner-started attempt.
+
+## E16-T3h. Wire the daemon once
+
+**Goal** — Prove agent-to-browser login with the real local stack.
+
+**Files:** `daemon/daemon.go`, `daemon/daemon_test.go`, `daemon/listen.go`, `daemon/listen_test.go`, `daemon/control.go`, `daemon/control_test.go`, `daemon/e2e_test.go`, `router/router.go`, `router/router_test.go`, `dashboard/dashboard.go`, `dashboard/dashboard_test.go`, `docs/control-socket.md`.
+
+**Do**
+
+1. Construct one manager after binding dashboard. Derive validated base from first configured dashboard Host or actual listener, retaining port and IPv6 brackets. Reject paths, userinfo, fragments, unapproved hosts and forwarded-header inference. Wire identical instance to router, dashboard and control, close on shutdown.
+2. Run a local stateless SDK client, actual dashboard handler and fake portal through approval, publication, restart, refusal and revocation. Include a stored push with no additional owner form and a headless link. Document loopback tunneling and ticket sensitivity.
+
+**Tests:** `TestMCPToTicketToSession` covers QR, PNG and push comparison with a prior owner. `TestConfiguredBase` checks hostile Host, IPv6 and actual port. `TestTicketInvalidAfterRestart` refuses prior credentials. `TestAuditNoQR` scans audit and logs for secret markers including saved values.
+
+**Accept:** `GOPROXY=off go test -race -count=1 ./... && sh scripts/check-imports.sh`
+
+**Do not** enable browser SDK methods or use the running daemon for acceptance.

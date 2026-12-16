@@ -30,7 +30,7 @@ These rules apply to every task. A task may add to them, never relax them.
 3. **Touch only the files the task lists** under "Files". Creating other files, or editing files of another package, is not allowed unless the task says so. Two files are always allowed: `docs/plan/QUESTIONS.md` (rule 10), and `export_test.go` in the package the task works on (test-only hooks).
 4. **The old code is gone from the tree.** The earlier command-line version lived under `mvp/` and was removed by the owner's decision; never recreate that directory. When a task points you to one of its files, read it from history: `git show 52c62b3:mvp/<path>`.
 5. **Never contact a real portal, and never use the network.** No request to `tara.ria.ee`, `govsso.ria.ee`, `minu.terviseportaal.ee`, `emta.ee` or any other internet host, from code, tests or the shell. Tests use the fakes: `tara/taratest` and `testutil/fakeportal`. A test may open a listener on `127.0.0.1` (`httptest.NewServer`) where a task says so; that is not "the network". Work with `GOPROXY=off`: every module you need is already in the module cache (E1-T3). If a build asks for a download, stop and follow rule 10.
-6. **No new dependencies.** The only third-party modules allowed are the four in `contracts.md` section 1. Everything else is the Go standard library. Never run `go get`.
+6. **No new dependencies.** Use only the exact modules in contracts §1. E17-T2a may record the already approved scard pin and checksum from a SENIOR-prepared offline module cache. No `go get`, network or other module changes. Missing metadata means rule 10.
 7. **Every task ends with all of these passing**, run from the repository root:
    ```
    gofmt -l . | grep -v '^mvp/'      # must print nothing
@@ -72,7 +72,7 @@ The code has two interfaces at which a part can be replaced by a fake, and the p
 | `tara.Broker` | `*tara.Core` | `taratest.FakeBroker` | `router`, `dashboard` |
 | `tara.Client` | the core's client | `taratest.FakeClient` | every service plugin (a portal of a ministry or agency) |
 
-Every plugin must also pass the conformance suite `taratest.CheckProvider`. The rules a plugin and the core owe each other are in [../service-contract.md](../service-contract.md). The real parts meet in exactly two places: one integration test per plugin (plugin + real core + fake portal) and the daemon's end-to-end test (E7-T4).
+Every active portal must pass `taratest.CheckProvider` and, from E20, `taratest.CheckPortal`. Provider packages use `authntest.CheckProvider` with a scripted `authn.Runtime`. The router and dashboard keep FakeBroker. See [the plugin contract](../service-contract.md).
 
 ## Epics
 
@@ -127,8 +127,16 @@ The owner adds work here; it is done in this order, one task at a time.
 4. [E13-tool-permissions.md](E13-tool-permissions.md) — a token limited to chosen tools of a service, each with read or write access (owner, 2026-12-15; replaces the E10 rule "no finer level").
 5. [E14-install.md](E14-install.md) — a one-link install: an agent installs and sets up everything from one page (macOS through Homebrew, Linux through a download, no Windows yet), `agents install` asks about people (issue #1, owner 2026-12-15).
 6. [E15-updates.md](E15-updates.md) — updates of the daemon: Linux installs signed releases itself at 04:00, macOS reports the brew command (owner, 2026-12-15).
-7. [E16-cli-login.md](E16-cli-login.md) — login from the terminal (QR drawn in it) and a JSON stream for a tray app, over a unix socket (owner, 2026-12-15).
-8. [E17-id-card.md](E17-id-card.md) — the daemon logs in by itself with the owner's ID card in a reader and stored PIN1, never risking the card's lock (owner, 2026-12-15).
-9. [E8-emta.md](E8-emta.md), the tax office, comes after these: a private person opens it once a year, so it is a plugin for people who run a company.
+7. [E16-cli-login.md](E16-cli-login.md) T1 and T2 merged. Control socket and CLI are the baseline.
+8. [E18-catalog.md](E18-catalog.md) — generated constructors and authentication interfaces.
+9. [E19-login-runner.md](E19-login-runner.md) — common runner, owner contact record (v4), dashboard and paired socket/CLI upgrade.
+10. [E16-cli-login.md](E16-cli-login.md) T3a–T3h — agent login and one-time viewer, MayLogin (v5). The original T3 is retired.
+11. [E20-session-policy.md](E20-session-policy.md) — durable bounds (v6), authorization, conformance and scaffolding.
+12. [E17-id-card.md](E17-id-card.md) — T1a, T2a–c, T3a–d, T4. Reconnect eligibility (v7) follows v6.
+13. [E21-eperearstikeskus.md](E21-eperearstikeskus.md) — native patient login, reads and doctor messages.
+14. [E22-dokobit-perearst24.md](E22-dokobit-perearst24.md) — approved browser integration and patient conversations with writes.
+15. [E8-emta.md](E8-emta.md) remains later. E23 settings and eID Easy are deferred.
+
+In E16–E22 each numbered CODER heading, including its letter suffix, is one commit. Use the assigned epic's common rules and wire tables as part of that row. The focused command supplements rule 7. A pending package is excluded from discovery and forbidden in releases. Evidence gates belong to SENIOR with the owner. Never transmit a real doctor message as a test. Only the owner may initiate the first live send.
 
 A measurement needs the owner's own login and is done with the owner.
