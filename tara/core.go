@@ -335,6 +335,20 @@ func (c *Core) Disable(service, by string) error {
 	s.reason = ""
 	s.needRecover = false
 	s.needDiscover = false
+	s.clearWorkLocked()
+	s.failPending(disabled)
+	waiters := s.discoverWaiters
+	s.discoverWaiters = nil
+	s.mu.Unlock()
+
+	answerAll(waiters, disabled)
+	s.signal()
+	return nil
+}
+
+// clearWorkLocked zeroes the retry and "not saved yet" fields that belong to
+// the session being replaced or forgotten. Call it with s.mu held.
+func (s *svc) clearWorkLocked() {
 	s.refreshRetryAt = time.Time{}
 	s.refreshBackoff = 0
 	s.recoverRetryAt = time.Time{}
@@ -343,17 +357,15 @@ func (c *Core) Disable(service, by string) error {
 	s.cookiesDirty = false
 	s.unsettledDirty = false
 	s.persistRetryAt = time.Time{}
-	s.failPending(disabled)
-	waiters := s.discoverWaiters
-	s.discoverWaiters = nil
-	s.mu.Unlock()
+}
 
+// answerAll delivers err to every waiting caller. Each channel has room for
+// one value and is answered once, so the send never blocks.
+func answerAll(waiters []chan error, err error) {
 	for _, ch := range waiters {
 		select {
-		case ch <- disabled:
+		case ch <- err:
 		default:
 		}
 	}
-	s.signal()
-	return nil
 }

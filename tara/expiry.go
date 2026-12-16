@@ -30,14 +30,7 @@ func (c *Core) expire(s *svc, gen uint64, reason string) bool {
 		s.reason = reason
 		s.needRecover = false
 		s.needDiscover = false
-		s.refreshRetryAt = time.Time{}
-		s.refreshBackoff = 0
-		s.recoverRetryAt = time.Time{}
-		s.recoverBackoff = 0
-		s.expiryDirty = false
-		s.cookiesDirty = false
-		s.unsettledDirty = false
-		s.persistRetryAt = time.Time{}
+		s.clearWorkLocked()
 		s.failPending(dead)
 		waiters = s.discoverWaiters
 		s.discoverWaiters = nil
@@ -47,12 +40,7 @@ func (c *Core) expire(s *svc, gen uint64, reason string) bool {
 		// The session this verdict is about is no longer the live one.
 		return false
 	}
-	for _, ch := range waiters {
-		select {
-		case ch <- dead:
-		default:
-		}
-	}
+	answerAll(waiters, dead)
 	s.signal()
 	return true
 }
