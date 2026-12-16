@@ -113,7 +113,7 @@ func loginCommand(ctx context.Context, args []string, stdin io.Reader, stdout, s
 	}
 	service := fs.Arg(0)
 
-	dir := *stateDir
+	dir := flagOrEnv(*stateDir, "TARA_BROKERD_STATE_DIR")
 	if dir == "" {
 		def, err := daemon.DefaultStateDir()
 		if err != nil {
@@ -128,6 +128,10 @@ func loginCommand(ctx context.Context, args []string, stdin io.Reader, stdout, s
 		return fail(stderr, fmt.Errorf("the daemon is not running (no control socket in %s)", dir))
 	}
 	_ = conn.Close()
+
+	if !d.Terminal && !*jsonOut && !*mobileID {
+		return fail(stderr, errors.New("the QR code needs a terminal; use ssh -t or -json"))
+	}
 
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -147,7 +151,7 @@ func loginCommand(ctx context.Context, args []string, stdin io.Reader, stdout, s
 		var interrupted bool
 		phone, idCode, interrupted, err = loginReadMobileID(ctx, stdin, stderr, *jsonOut)
 		if interrupted {
-			return loginInterrupted(client, base, servicePath)
+			return 130
 		}
 		if err != nil {
 			return fail(stderr, err)

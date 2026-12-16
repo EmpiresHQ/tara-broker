@@ -170,6 +170,37 @@ func TestSetPasswordFromStdin(t *testing.T) {
 	}
 }
 
+// TestSetPasswordStateDirFromEnv: when --state-dir is not given, admin
+// set-password uses the directory named by TARA_BROKERD_STATE_DIR.
+func TestSetPasswordStateDirFromEnv(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	t.Setenv("TARA_BROKERD_STATE_DIR", dir)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	const password = "env-state-directory-password"
+
+	res := runBin(t, password+"\n", "admin", "set-password")
+	if res.code != 0 {
+		t.Fatalf("exit code = %d, want 0", res.code)
+	}
+	if strings.Contains(res.stdout+res.stderr, password) {
+		t.Fatalf("the command printed the password")
+	}
+
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open after set-password: %v", err)
+	}
+	defer st.Close()
+
+	hash, err := st.AdminHash()
+	if err != nil {
+		t.Fatalf("AdminHash in the environment's state directory: %v", err)
+	}
+	if !dashboard.CheckPassword(hash, password) {
+		t.Errorf("the stored hash does not accept the password that was set")
+	}
+}
+
 // TestSetPasswordWhileRunning: while a daemon holds the state directory the
 // command refuses with the one message an operator can act on, and changes
 // nothing.
