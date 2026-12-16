@@ -14,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 )
 
@@ -277,36 +276,27 @@ func (d *Dashboard) postAPILogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	d.auth.cred.Lock()
-	defer d.auth.cred.Unlock()
-	hash, err := d.store.AdminHash()
-	if err != nil {
-		d.logger.Error("dashboard: cannot read the admin password", "error", err)
-		writeAPIError(w, http.StatusServiceUnavailable, storageFailureText)
-		return
-	}
-
-	d.auth.pauseAfterHashRead()
-	sess, result, at, err := d.auth.attempt(hash, *req.Password)
-	if err != nil {
-		d.logger.Error("dashboard: cannot start an admin session", "error", err)
+	res := d.tryLogin(*req.Password)
+	if res.err != nil {
+		if errors.Is(res.err, errAdminHashUnavailable) {
+			writeAPIError(w, http.StatusServiceUnavailable, storageFailureText)
+			return
+		}
 		writeAPIError(w, http.StatusInternalServerError, apiInternalText)
 		return
 	}
 
-	switch result {
+	switch res.result {
 	case loginThrottled:
 		writeAPIJSON(w, http.StatusTooManyRequests, apiThrottleResponse{
 			Error:             apiTooManyText,
-			RetryAfterSeconds: d.apiRetryAfter(at),
+			RetryAfterSeconds: d.apiRetryAfter(res.at),
 		})
 	case loginFailed:
-		d.auditLogin(at, "denied")
 		writeAPIError(w, http.StatusUnauthorized, apiWrongPasswordText)
 	default:
-		d.auditLogin(at, "ok")
-		setSessionCookie(w, sess.id)
-		writeAPIJSON(w, http.StatusOK, apiLoginResponse{CSRF: sess.csrf})
+		setSessionCookie(w, res.sess.id)
+		writeAPIJSON(w, http.StatusOK, apiLoginResponse{CSRF: res.sess.csrf})
 	}
 }
 
@@ -490,24 +480,12 @@ func (d *Dashboard) postAPITokens(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token, hash, err := tara.NewAgentToken()
+	created, token, err := d.createToken(req.Label, grants)
 	if err != nil {
-		d.logger.Error("dashboard: cannot make an agent token")
-		writeAPIError(w, http.StatusInternalServerError, apiInternalText)
-		return
-	}
-
-	now := d.clock.Now()
-	created, err := d.store.CreateToken(req.Label, hash, grants, now.Unix(), &store.AuditRow{
-		At:             now.Unix(),
-		Kind:           "admin",
-		Agent:          adminAgent,
-		Tool:           "token-create",
-		RequestedActor: req.Label,
-		Outcome:        "ok",
-	})
-	if err != nil {
-		d.logger.Error("dashboard: cannot store an agent token")
+		if errors.Is(err, errTokenRandom) {
+			writeAPIError(w, http.StatusInternalServerError, apiInternalText)
+			return
+		}
 		writeAPIError(w, http.StatusInternalServerError, tokenNotCreatedText)
 		return
 	}
