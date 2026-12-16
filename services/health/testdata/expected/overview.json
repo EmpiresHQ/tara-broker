@@ -12,8 +12,16 @@
   "practitioner": {
     "insured": true,
     "insuredUntil": "2019-08-17",
+    "practitionerCode": "P66607",
     "practitionerName": "MARI MAASIKAS",
-    "organizationName": "Lorem ipsum dolor"
+    "practitionerListName": "Q8244",
+    "organizationName": "Lorem ipsum dolor",
+    "organizationRegCode": "92402380",
+    "platform": {
+      "code": "WA139",
+      "name": "Lorem ipsum",
+      "url": "min.qbbvnqms76.jp"
+    }
   },
   "dental-benefit": {
     "insurance": true,

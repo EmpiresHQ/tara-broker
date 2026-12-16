@@ -3,7 +3,9 @@ package tara
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -415,5 +417,207 @@ func TestIdentity403DeadSession(t *testing.T) {
 	}
 	if got := trace.finishes(); got != 1 {
 		t.Fatalf("Finish ran %d times, want once", got)
+	}
+}
+
+// TestRefusalLogHasStepAndStatus checks that the refusal log line of the core
+// carries the endpoint name and the HTTP status of the refused request, and
+// never the query, the body, an actor id or a personal code.
+func TestRefusalLogHasStepAndStatus(t *testing.T) {
+	f, _, sink := newLoggedRefreshTest(t)
+	f.p.FailAlways(http.MethodGet, "/api/data", http.StatusForbidden, "TOPSECRET")
+	f.p.ResetRequests()
+
+	result, _, err := f.c.Run(context.Background(), runService, "", RunHooks{},
+		func(ctx context.Context, op *Op) (any, error) {
+			resp, derr := op.Client.Do(ctx, Request{
+				Endpoint: "data",
+				Query:    url.Values{"q": []string{"QUERY-MARKER"}},
+				Header:   http.Header{"x-upp-personal-code": []string{op.Subject.ID}},
+			})
+			if derr != nil {
+				return nil, derr
+			}
+			if resp.Status == http.StatusForbidden {
+				return nil, op.Refusal(ctx, ErrMaybeExpired)
+			}
+			return nil, Errf(CodeUpstream, "unexpected status %d", resp.Status)
+		})
+	if CodeOf(err) != CodeResourceDenied {
+		t.Fatalf("a refused part gave code %q, want %q", CodeOf(err), CodeResourceDenied)
+	}
+	if err == nil || err.Error() != "resource_denied: the portal refused this request" {
+		t.Fatalf("a refused part did not give our own resource refusal")
+	}
+	if result != nil {
+		t.Fatalf("a refused part returned a result together with an error")
+	}
+	if got := livenessCount(f.p); got != 1 {
+		t.Fatalf("the core checked the session %d time(s), want once", got)
+	}
+	records := sink.withMessage("operation failed")
+	if len(records) != 1 {
+		t.Fatalf("the core logged %d operation failed line(s), want one", len(records))
+	}
+	rec := records[0]
+	if got := stringAttr(t, rec, "service"); got != runService {
+		t.Errorf("the refusal log service = %q, want %q", got, runService)
+	}
+	if got := stringAttr(t, rec, "code"); got != string(CodeResourceDenied) {
+		t.Errorf("the refusal log code = %q, want %q", got, CodeResourceDenied)
+	}
+	if got := stringAttr(t, rec, "endpoint"); got != "data" {
+		t.Errorf("the refusal log endpoint = %q, want %q", got, "data")
+	}
+	status, ok := rec.Attrs["status"]
+	if !ok {
+		t.Fatalf("the refusal log line has no attribute %q", "status")
+	}
+	if status.Kind() != slog.KindInt64 || status.Int64() != http.StatusForbidden {
+		t.Errorf("the refusal log status = %v, want %d", status.Any(), http.StatusForbidden)
+	}
+	if len(rec.Attrs) != 4 {
+		t.Errorf("the refusal log line has %d attribute(s), want 4", len(rec.Attrs))
+	}
+	text := sink.allText()
+	for _, secret := range []string{testPrincipalID, "TOPSECRET", "QUERY-MARKER"} {
+		if strings.Contains(text, secret) {
+			t.Errorf("the refusal log repeats request data that must not be logged")
+		}
+	}
+}
+
+// TestRefusalAfterRunRejected checks that an Op kept after its operation ended
+// cannot start a liveness check or expire the session.
+func TestRefusalAfterRunRejected(t *testing.T) {
+	f := newIdentityTest(t)
+	f.p.FailAlways(http.MethodGet, "/api/data", http.StatusForbidden, "TOPSECRET")
+	f.p.FailAlways(http.MethodGet, "/sso/token-info", http.StatusUnauthorized, "")
+
+	var retained *Op
+	_, _, err := f.c.Run(context.Background(), runService, "", RunHooks{},
+		func(ctx context.Context, op *Op) (any, error) {
+			retained = op
+			return "ok", nil
+		})
+	if err != nil {
+		t.Fatalf("Run returned an error (code %q)", CodeOf(err))
+	}
+	if retained == nil {
+		t.Fatalf("the handler got no operation")
+	}
+	before := livenessCount(f.p)
+
+	refErr := retained.Refusal(context.Background(), ErrMaybeExpired)
+	if CodeOf(refErr) != CodeBadRequest {
+		t.Fatalf("Refusal on a finished operation gave code %q, want %q",
+			CodeOf(refErr), CodeBadRequest)
+	}
+	if refErr == nil || refErr.Error() != "bad_request: operation is over" {
+		t.Fatalf("Refusal on a finished operation did not give our operation-over error")
+	}
+	if got := livenessCount(f.p); got != before {
+		t.Errorf("Refusal on a finished operation made %d liveness check(s), want none", got-before)
+	}
+	if got := stateOf(f.s); got != StateConnected {
+		t.Errorf("Refusal on a finished operation left the service in state %q, want %q",
+			got, StateConnected)
+	}
+}
+
+// TestRefusalBindsCheckToOperationContext checks that a session check started
+// by Op.Refusal is bounded by the operation's own deadline, not a detached
+// caller context.
+func TestRefusalBindsCheckToOperationContext(t *testing.T) {
+	var plugin *deadlineService
+	f := newPluginExecTest(t, func(p *fakeportal.Portal) Service {
+		plugin = &deadlineService{testService: newTestService(p)}
+		return plugin
+	})
+	f.p.FailAlways(http.MethodGet, "/api/data", http.StatusForbidden, "TOPSECRET")
+	now := f.p.Clock.Now()
+	f.s.mu.Lock()
+	f.s.sess.setExpiry(now.Add(RefreshReserve+MinOpBudget+time.Second), now)
+	f.s.refreshRetryAt = now.Add(time.Hour)
+	f.s.mu.Unlock()
+
+	var opDeadline time.Time
+	_, _, err := f.c.Run(context.Background(), runService, "", RunHooks{},
+		func(ctx context.Context, op *Op) (any, error) {
+			deadline, ok := ctx.Deadline()
+			if !ok {
+				return nil, Errf(CodeBadRequest, "operation has no deadline")
+			}
+			opDeadline = deadline
+			resp, derr := op.Client.Do(ctx, execDataRequest(op.Subject.ID))
+			if derr != nil {
+				return nil, derr
+			}
+			if resp.Status != http.StatusForbidden {
+				return nil, Errf(CodeUpstream, "unexpected status %d", resp.Status)
+			}
+			return nil, op.Refusal(context.Background(), ErrMaybeExpired)
+		})
+	if CodeOf(err) != CodeResourceDenied {
+		t.Fatalf("a refused part gave code %q, want %q", CodeOf(err), CodeResourceDenied)
+	}
+	deadline, seen := plugin.checkDeadline()
+	if !seen {
+		t.Fatalf("the session check got a context without a deadline")
+	}
+	if deadline.After(opDeadline) {
+		t.Errorf("the session check deadline is %s after the operation deadline",
+			deadline.Sub(opDeadline).Round(time.Second))
+	}
+}
+
+// TestRefusalLogKeepsRefusalAfterLaterRequest checks that a later successful
+// request does not erase the endpoint and status of the last refusal.
+func TestRefusalLogKeepsRefusalAfterLaterRequest(t *testing.T) {
+	f, _, sink := newLoggedRefreshTest(t)
+	f.p.FailAlways(http.MethodGet, "/api/data", http.StatusForbidden, "TOPSECRET")
+	f.p.ResetRequests()
+
+	result, _, err := f.c.Run(context.Background(), runService, "", RunHooks{},
+		func(ctx context.Context, op *Op) (any, error) {
+			resp, derr := op.Client.Do(ctx, execDataRequest(op.Subject.ID))
+			if derr != nil {
+				return nil, derr
+			}
+			if resp.Status != http.StatusForbidden {
+				return nil, Errf(CodeUpstream, "unexpected status %d", resp.Status)
+			}
+			resp2, derr := op.Client.Do(ctx, Request{
+				Endpoint: "doc",
+				PathArgs: map[string]string{"id": "x"},
+				Header:   http.Header{"x-upp-personal-code": []string{op.Subject.ID}},
+			})
+			if derr != nil {
+				return nil, derr
+			}
+			if resp2.Status != http.StatusOK {
+				return nil, Errf(CodeUpstream, "unexpected status %d", resp2.Status)
+			}
+			return nil, op.Refusal(ctx, ErrMaybeExpired)
+		})
+	if CodeOf(err) != CodeResourceDenied {
+		t.Fatalf("a refused part gave code %q, want %q", CodeOf(err), CodeResourceDenied)
+	}
+	if result != nil {
+		t.Fatalf("a refused part returned a result together with an error")
+	}
+	records := sink.withMessage("operation failed")
+	if len(records) != 1 {
+		t.Fatalf("the core logged %d operation failed line(s), want one", len(records))
+	}
+	if got := stringAttr(t, records[0], "endpoint"); got != "data" {
+		t.Errorf("the refusal log endpoint = %q, want %q", got, "data")
+	}
+	status, ok := records[0].Attrs["status"]
+	if !ok {
+		t.Fatalf("the refusal log line has no attribute %q", "status")
+	}
+	if status.Kind() != slog.KindInt64 || status.Int64() != http.StatusForbidden {
+		t.Errorf("the refusal log status = %v, want %d", status.Any(), http.StatusForbidden)
 	}
 }

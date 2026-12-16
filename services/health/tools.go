@@ -130,7 +130,9 @@ type portalCall struct {
 //
 // A call the portal refuses with 404 keeps its key with an error and the other
 // answers are still returned, so that one missing document does not hide the
-// rest. Any other error fails the whole tool with that error, unchanged.
+// rest. A 401 or 403 is classified by the core as resource_denied or a dead
+// session; a refused resource keeps its key with an error in the same way, and
+// any other code still fails the whole tool with that error, unchanged.
 func collectResults(ctx context.Context, op *tara.Op, calls ...portalCall) (any, error) {
 	result := make(map[string]any, len(calls))
 	for _, call := range calls {
@@ -143,6 +145,7 @@ func collectResults(ctx context.Context, op *tara.Op, calls ...portalCall) (any,
 			value, present, err = fetchResult(ctx, op, call.endpoint, call.query)
 		}
 		if err != nil {
+			err = op.Refusal(ctx, err)
 			if tara.CodeOf(err) != tara.CodeResourceDenied {
 				return nil, err
 			}
