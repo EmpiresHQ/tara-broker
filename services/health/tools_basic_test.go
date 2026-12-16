@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -808,4 +809,74 @@ func TestReferralsMatchesExpected(t *testing.T) {
 
 func TestPrescriptionsMatchesExpected(t *testing.T) {
 	requireMatchesExpected(t, "prescriptions", "prescriptions.json", `{"months":12,"offset":0}`)
+}
+
+// TestAppointmentsKeepsOtherPart checks through the real core that a 403 on
+// either appointment endpoint marks only that part resource_denied and still
+// returns the other list exactly.
+func TestAppointmentsKeepsOtherPart(t *testing.T) {
+	cases := []struct {
+		name        string
+		refusedPath string
+		refusedKey  string
+	}{
+		{
+			name:        "appointments refused",
+			refusedPath: "/api/appointments",
+			refusedKey:  "appointments",
+		},
+		{
+			name:        "digital registry appointments refused",
+			refusedPath: "/api/digital-registry/appointments",
+			refusedKey:  "digital-registry-appointments",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, p, svc := newIntegrationCore(t)
+			completeIntegrationLogin(t, c, p)
+			p.SetData("/api/appointments", integrationPrincipalID,
+				testdata(t, "appointments.json"))
+			p.SetData("/api/digital-registry/appointments", integrationPrincipalID,
+				testdata(t, "digital-registry-appointments.json"))
+			p.FailAlways(http.MethodGet, tc.refusedPath, http.StatusForbidden, "TOPSECRET")
+			p.ResetRequests()
+
+			appointments := integrationTool(t, svc, "appointments")
+			result, subject, err := c.Run(context.Background(), integrationService, "",
+				tara.RunHooks{},
+				func(ctx context.Context, op *tara.Op) (any, error) {
+					return appointments.Handler(ctx, op, json.RawMessage(`{}`))
+				})
+			if err != nil {
+				t.Fatalf("appointments with one refused part returned code %q", tara.CodeOf(err))
+			}
+			if subject.ID != integrationPrincipalID {
+				t.Fatalf("appointments reported a subject other than the principal")
+			}
+			if result == nil {
+				t.Fatalf("appointments with one refused part returned no result")
+			}
+			want, ok := decodeJSON(t, testdata(t, "expected/appointments.json")).(map[string]any)
+			if !ok {
+				t.Fatalf("the expected appointments fixture is not an object")
+			}
+			want[tc.refusedKey] = decodeJSON(t, `{"error":"resource_denied"}`)
+			if !reflect.DeepEqual(decodeJSON(t, jsonText(t, result)), want) {
+				t.Errorf("appointments with %s refused did not keep the other part exactly",
+					tc.refusedKey)
+			}
+			if strings.Contains(jsonText(t, result), "TOPSECRET") {
+				t.Errorf("appointments result repeats the refused portal body")
+			}
+			for _, path := range []string{"/api/appointments", "/api/digital-registry/appointments"} {
+				if got := requestCount(p, http.MethodGet, path); got != 1 {
+					t.Errorf("appointments requested %s %d time(s), want once", path, got)
+				}
+			}
+			if got := requestCount(p, http.MethodGet, "/sso/token-info"); got != 1 {
+				t.Errorf("appointments checked the session %d time(s), want once", got)
+			}
+		})
+	}
 }

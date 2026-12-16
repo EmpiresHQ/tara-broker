@@ -1,7 +1,9 @@
 package tara
 
 import (
+	"context"
 	"errors"
+	"net/http"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -748,5 +750,32 @@ func TestClearWorkResetsEveryField(t *testing.T) {
 		if !f.IsZero() {
 			t.Fatalf("field %s is not zero after clearWorkLocked", name)
 		}
+	}
+}
+
+// TestDiscoveryRefusalLogsNothing checks that a refused identity-list read
+// during discovery, which has no operation client, writes no "operation
+// failed" line that would look like a failed tool call.
+func TestDiscoveryRefusalLogsNothing(t *testing.T) {
+	f, _, sink := newLoggedRefreshTest(t)
+	f.p.FailAlways(http.MethodGet, "/api/auth/representatives", http.StatusForbidden, "TOPSECRET")
+	f.p.ResetRequests()
+
+	err := f.c.Rediscover(context.Background(), runService)
+	if CodeOf(err) != CodeResourceDenied {
+		t.Fatalf("a discovery the portal refused gave code %q, want %q",
+			CodeOf(err), CodeResourceDenied)
+	}
+	if err == nil || err.Error() != "resource_denied: the portal refused this request" {
+		t.Fatalf("a discovery the portal refused did not give our own resource refusal")
+	}
+	if got := livenessCount(f.p); got != 1 {
+		t.Fatalf("the core checked the session %d time(s), want once", got)
+	}
+	if records := sink.withMessage("operation failed"); len(records) != 0 {
+		t.Fatalf("a refused discovery logged %d operation failed line(s), want none", len(records))
+	}
+	if got := stateOf(f.s); got != StateConnected {
+		t.Fatalf("a refused discovery left the service in state %q, want %q", got, StateConnected)
 	}
 }
