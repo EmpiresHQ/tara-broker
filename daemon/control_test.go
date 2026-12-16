@@ -613,6 +613,7 @@ func TestControlEventsStream(t *testing.T) {
 
 	b.SetLogin("health", tara.LoginView{
 		AttemptID: "attempt-1", Method: tara.LoginSmartIDQR, State: "done",
+		DeviceLink: "C", ControlCode: "4321",
 	})
 	third, raw := decode(ctlNextLine(t, clock, lines, errc))
 	if third.State != "done" {
@@ -623,6 +624,9 @@ func TestControlEventsStream(t *testing.T) {
 	}
 	if third.DeviceLink != "" {
 		t.Errorf("the third line carries a device_link, want none after done")
+	}
+	if third.ControlCode != "" {
+		t.Errorf("the third line carries a control_code, want none after done")
 	}
 	if hasKey(raw, "device_link") || hasKey(raw, "control_code") || hasKey(raw, "error") {
 		t.Errorf("the third line includes an empty field, want it omitted")
