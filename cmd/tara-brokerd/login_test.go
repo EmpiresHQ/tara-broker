@@ -123,7 +123,7 @@ func TestLoginDrawsQRPerLink(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := loginCommand(context.Background(),
 		[]string{"-state-dir", dir, "health"},
-		strings.NewReader(""), &stdout, &stderr, loginDeps{Terminal: true})
+		strings.NewReader(""), &stdout, &stderr, true)
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0", code)
 	}
@@ -176,7 +176,7 @@ func TestLoginStateDirFromEnv(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := loginCommand(context.Background(),
 		[]string{"-json", "health"},
-		strings.NewReader(""), &stdout, &stderr, loginDeps{Terminal: true})
+		strings.NewReader(""), &stdout, &stderr, true)
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0", code)
 	}
@@ -211,7 +211,7 @@ func TestLoginNoTerminalRefuses(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := loginCommand(context.Background(),
 		[]string{"-state-dir", dir, "health"},
-		strings.NewReader(""), &stdout, &stderr, loginDeps{})
+		strings.NewReader(""), &stdout, &stderr, false)
 	if code != 1 {
 		t.Fatalf("exit code = %d, want 1", code)
 	}
@@ -248,7 +248,7 @@ func TestLoginDone(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := loginCommand(context.Background(),
 		[]string{"-state-dir", dir, "health"},
-		strings.NewReader(""), &stdout, &stderr, loginDeps{Terminal: true})
+		strings.NewReader(""), &stdout, &stderr, true)
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0", code)
 	}
@@ -279,7 +279,7 @@ func TestLoginFailed(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := loginCommand(context.Background(),
 		[]string{"-state-dir", dir, "health"},
-		strings.NewReader(""), &stdout, &stderr, loginDeps{Terminal: true})
+		strings.NewReader(""), &stdout, &stderr, true)
 	if code != 1 {
 		t.Fatalf("exit code = %d, want 1", code)
 	}
@@ -289,6 +289,47 @@ func TestLoginFailed(t *testing.T) {
 	const want = "tara-brokerd: the owner did not confirm\n"
 	if stderr.String() != want {
 		t.Errorf("stderr = %q, want %q", stderr.String(), want)
+	}
+}
+
+// TestLoginUnreadableEventFields: an event whose attempt_id or method is not a
+// string is refused as an unreadable login event.
+func TestLoginUnreadableEventFields(t *testing.T) {
+	cases := []struct {
+		name  string
+		event string
+	}{
+		{"attempt_id", `{"attempt_id":1,"method":"smartid-qr","state":"done"}`},
+		{"method", `{"attempt_id":"attempt-1","method":1,"state":"done"}`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := startLoginFake(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/v1/login/health":
+					loginAnswer(t, w, "attempt-1")
+				case r.Method == http.MethodGet && r.URL.Path == "/v1/login/health/events":
+					loginEvents(w, c.event)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+
+			var stdout, stderr bytes.Buffer
+			code := loginCommand(context.Background(),
+				[]string{"-state-dir", dir, "health"},
+				strings.NewReader(""), &stdout, &stderr, true)
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1", code)
+			}
+			if stdout.Len() != 0 {
+				t.Errorf("stdout is not empty, want nothing on standard output")
+			}
+			const want = "tara-brokerd: the daemon sent an unreadable login event\n"
+			if stderr.String() != want {
+				t.Errorf("stderr = %q, want %q", stderr.String(), want)
+			}
+		})
 	}
 }
 
@@ -314,7 +355,7 @@ func TestLoginJSONPassesLines(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := loginCommand(context.Background(),
 		[]string{"-state-dir", dir, "-json", "health"},
-		strings.NewReader(""), &stdout, &stderr, loginDeps{Terminal: true})
+		strings.NewReader(""), &stdout, &stderr, true)
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0", code)
 	}
@@ -369,7 +410,7 @@ func TestLoginMobileIDAsksAndShowsCode(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := loginCommand(context.Background(),
 		[]string{"-state-dir", dir, "-mobile-id", "health"},
-		strings.NewReader(phone+"\n"+idCode+"\n"), &stdout, &stderr, loginDeps{Terminal: true})
+		strings.NewReader(phone+"\n"+idCode+"\n"), &stdout, &stderr, true)
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0", code)
 	}
@@ -396,7 +437,7 @@ func TestLoginNoDaemon(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := loginCommand(context.Background(),
 		[]string{"-state-dir", dir, "health"},
-		strings.NewReader(""), &stdout, &stderr, loginDeps{})
+		strings.NewReader(""), &stdout, &stderr, false)
 	if code != 1 {
 		t.Fatalf("exit code = %d, want 1", code)
 	}
@@ -474,7 +515,7 @@ func TestLoginInterruptDuringPostAnswer(t *testing.T) {
 	go func() {
 		resultCh <- loginCommand(ctx,
 			[]string{"-state-dir", dir, "health"},
-			strings.NewReader(""), &stdout, &stderr, loginDeps{Terminal: true})
+			strings.NewReader(""), &stdout, &stderr, true)
 	}()
 	<-postStarted
 	// Let the POST answer's headers reach the command before the interrupt,
@@ -540,7 +581,7 @@ func TestLoginInterruptDuringPartialEvent(t *testing.T) {
 	go func() {
 		resultCh <- loginCommand(ctx,
 			[]string{"-state-dir", dir, "health"},
-			strings.NewReader(""), &stdout, &stderr, loginDeps{Terminal: true})
+			strings.NewReader(""), &stdout, &stderr, true)
 	}()
 	<-partialSent
 	// Let the partial event line reach the command before the interrupt.
@@ -603,7 +644,7 @@ func TestLoginInterruptWhileAskingMobileID(t *testing.T) {
 			resultCh := make(chan int, 1)
 			args := append([]string{"-state-dir", dir}, c.args...)
 			go func() {
-				resultCh <- loginCommand(ctx, args, stdin, &stdout, &stderr, loginDeps{})
+				resultCh <- loginCommand(ctx, args, stdin, &stdout, &stderr, false)
 			}()
 			select {
 			case <-stdin.started:
@@ -663,7 +704,7 @@ func TestLoginJSONMobileIDDoesNotWaitForEOF(t *testing.T) {
 	go func() {
 		resultCh <- loginCommand(context.Background(),
 			[]string{"-state-dir", dir, "-json", "-mobile-id", "health"},
-			stdin, &stdout, &stderr, loginDeps{})
+			stdin, &stdout, &stderr, false)
 	}()
 
 	select {
@@ -720,7 +761,7 @@ func TestLoginInterruptCancels(t *testing.T) {
 	go func() {
 		resultCh <- loginCommand(ctx,
 			[]string{"-state-dir", dir, "health"},
-			strings.NewReader(""), &stdout, &stderr, loginDeps{Terminal: true})
+			strings.NewReader(""), &stdout, &stderr, true)
 	}()
 
 	select {

@@ -16,7 +16,7 @@
 
 **Do**
 
-1. After both TCP listeners are open, the daemon listens on `<StateDir>/control.sock`: remove a stale socket file first (one that no process accepts on; a live one means another daemon: fail like a busy port), `chmod 0600` before serving. Closed and removed at shutdown. A path longer than the platform's limit (104 bytes on macOS, 108 on Linux) is logged at `Warn` and the daemon runs without the socket.
+1. After both TCP listeners are open, the daemon listens on `<StateDir>/control.sock`: remove a stale socket file left by a dead daemon first (the store's directory lock already refuses a second daemon), `chmod 0600` before serving. Closed and removed at shutdown. A path longer than the platform's limit (104 bytes on macOS, 108 on Linux) is logged at `Warn` and the daemon runs without the socket.
 2. An `http.Server` on that listener with these routes, JSON in and out, `Content-Type: application/json`, bodies at most 4 KiB:
    - `GET /v1/services` → `[{"service","title","state","expires_at","last_error"}]` from `Broker.Status` (RFC 3339 times, empty when zero).
    - `POST /v1/login/{service}` with `{"method":"smartid-qr"}` or `{"method":"mobile-id","phone":"…","id_code":"…"}` → `BeginLogin`; 202 `{"attempt_id":"…"}`, 404 for an unknown or disabled service, 400 for a bad body, 409 with the broker's message when the service is already connected. Audited like the dashboard's begin (`store.AuditEvent`, the same tool name and outcome; nothing the owner typed).
@@ -24,7 +24,7 @@
    - `DELETE /v1/login/{service}` → `CancelLogin`, 204.
 3. `docs/control-socket.md`: the path, the permissions, the four routes with one example each, and that the tray app must redraw the QR on every new `device_link`.
 
-**Tests:** `TestControlSocketMode` (0600; removed at shutdown), `TestControlStaleSocketReplaced`, `TestControlLiveSocketFails`, `TestControlServices`, `TestControlLoginBeginAudited` (one audit row, no phone or code in it), `TestControlLoginUnknownService`, `TestControlEventsStream` (with `taratest.NewFakeBroker`: pending with link A, pending with link B, done → exactly three lines, then EOF), `TestControlEventsNoAttempt`, `TestControlCancel`, `TestControlBodyTooLarge`, `TestControlLongPathRunsWithout`.
+**Tests:** `TestControlSocketMode` (0600; removed at shutdown), `TestControlStaleSocketReplaced`, `TestControlServices`, `TestControlLoginBeginAudited` (one audit row, no phone or code in it), `TestControlLoginUnknownService`, `TestControlEventsStream` (with `taratest.NewFakeBroker`: pending with link A, pending with link B, done → exactly three lines, then EOF), `TestControlEventsNoAttempt`, `TestControlCancel`, `TestControlBodyTooLarge`, `TestControlLongPathRunsWithout`.
 
 **Accept:** `GOPROXY=off go test -race -count=1 ./daemon/` and `sh scripts/check-imports.sh`
 

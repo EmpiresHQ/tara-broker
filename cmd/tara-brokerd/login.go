@@ -14,7 +14,6 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -30,8 +29,6 @@ import (
 // by this file, and no error message carries one.
 
 const (
-	// loginSocketName is the control socket's file name in the state dir.
-	loginSocketName = "control.sock"
 	// loginDialTimeout bounds the probe that tells whether a daemon listens.
 	loginDialTimeout = 5 * time.Second
 	// loginCancelTimeout bounds the DELETE sent on an interrupt.
@@ -51,12 +48,6 @@ const (
 	loginSmartIDQR = "smartid-qr"
 	loginMobileID  = "mobile-id"
 )
-
-// loginDeps are the parts of the login command a test replaces.
-type loginDeps struct {
-	// Terminal is true when standard output is a terminal. Tests set it.
-	Terminal bool
-}
 
 // loginEvent is one NDJSON line of the control socket's events stream.
 type loginEvent struct {
@@ -85,9 +76,7 @@ type loginMobileIDInput struct {
 func runLogin(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	return loginCommand(ctx, args, stdin, stdout, stderr, loginDeps{
-		Terminal: loginStdoutIsTerminal(stdout),
-	})
+	return loginCommand(ctx, args, stdin, stdout, stderr, loginStdoutIsTerminal(stdout))
 }
 
 // loginStdoutIsTerminal reports whether w is a terminal.
@@ -98,7 +87,7 @@ func loginStdoutIsTerminal(w io.Writer) bool {
 
 // loginCommand runs one login against the daemon's control socket and returns
 // the process exit code.
-func loginCommand(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, d loginDeps) int {
+func loginCommand(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, terminal bool) int {
 	fs := flag.NewFlagSet("tara-brokerd login", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	stateDir := fs.String("state-dir", "", "state directory (default: the user's state directory)")
@@ -122,14 +111,14 @@ func loginCommand(ctx context.Context, args []string, stdin io.Reader, stdout, s
 		dir = def
 	}
 
-	sock := filepath.Join(dir, loginSocketName)
+	sock := daemon.ControlSocketPath(dir)
 	conn, err := net.DialTimeout("unix", sock, loginDialTimeout)
 	if err != nil {
 		return fail(stderr, fmt.Errorf("the daemon is not running (no control socket in %s)", dir))
 	}
 	_ = conn.Close()
 
-	if !d.Terminal && !*jsonOut && !*mobileID {
+	if !terminal && !*jsonOut && !*mobileID {
 		return fail(stderr, errors.New("the QR code needs a terminal; use ssh -t or -json"))
 	}
 
@@ -209,21 +198,18 @@ func loginCommand(ctx context.Context, args []string, stdin io.Reader, stdout, s
 		return fail(stderr, errors.New("the daemon did not answer the login events"))
 	}
 
-	return loginFollowEvents(ctx, client, base, servicePath, service, eventsResp.Body, stdout, stderr, d, *jsonOut)
+	return loginFollowEvents(ctx, client, base, servicePath, service, eventsResp.Body, stdout, stderr, terminal, *jsonOut)
 }
 
 // loginFollowEvents reads the event stream until the attempt ends, printing
 // what the mode asks for. It returns the process exit code.
 func loginFollowEvents(ctx context.Context, client *http.Client, base, servicePath, service string,
-	body io.Reader, stdout, stderr io.Writer, d loginDeps, jsonOut bool) int {
+	body io.Reader, stdout, stderr io.Writer, terminal bool, jsonOut bool) int {
 	br := bufio.NewReader(body)
 	var lastLink, lastCode string
 	for {
 		line, readErr := br.ReadBytes('\n')
 		if ctx.Err() != nil {
-			if closer, ok := body.(io.Closer); ok {
-				_ = closer.Close()
-			}
 			return loginInterrupted(client, base, servicePath)
 		}
 		if len(line) > 0 {
@@ -239,7 +225,7 @@ func loginFollowEvents(ctx context.Context, client *http.Client, base, servicePa
 			if err := json.Unmarshal(bytes.TrimRight(line, "\r\n"), &ev); err != nil {
 				return fail(stderr, errors.New("the daemon sent an unreadable login event"))
 			}
-			if d.Terminal && !jsonOut && ev.DeviceLink != "" && ev.DeviceLink != lastLink {
+			if terminal && !jsonOut && ev.DeviceLink != "" && ev.DeviceLink != lastLink {
 				lastLink = ev.DeviceLink
 				qr, err := qrcode.New(ev.DeviceLink, qrcode.Low)
 				if err != nil {
@@ -271,9 +257,6 @@ func loginFollowEvents(ctx context.Context, client *http.Client, base, servicePa
 		}
 		if readErr != nil {
 			if ctx.Err() != nil {
-				if closer, ok := body.(io.Closer); ok {
-					_ = closer.Close()
-				}
 				return loginInterrupted(client, base, servicePath)
 			}
 			if errors.Is(readErr, io.EOF) {

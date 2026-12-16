@@ -583,6 +583,11 @@ func Check(t *testing.T, c Case)
 
 Run against a connected temporary self-only instance. Args holds a JSON object with synthetic markers. Count remote mutation attempts only. Denied cases must leave this count unchanged. The authorized case checks the returned receipt or fixed error, delta in mutation count and audit outcome. Do not print Args, real identifiers or marker contents. The portal fake itself verifies exact request shapes.
 
+```go
+// daemon
+func ControlSocketPath(stateDir string) string
+```
+
 ## 8. The broker: what the router and the dashboard use
 
 The router and the dashboard never use `*tara.Core` directly. They take this interface, which `*tara.Core` implements and `taratest.FakeBroker` fakes.
