@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
 
@@ -904,5 +905,110 @@ func TestLoginHTTPUnchangedInInsecureMode(t *testing.T) {
 				t.Fatalf("in insecure mode the chain's last hop has request Host %q, want %q", hops[0].requestHost, tc.wantHost)
 			}
 		})
+	}
+}
+
+// TestCancelStaleID covers E19-T1: CancelAttempt cancels only the exact current
+// attempt, identified by its id and session generation. A stale id leaves a
+// replacement untouched.
+func TestCancelStaleID(t *testing.T) {
+	c, p := newLoginTest(t)
+
+	first := beginTestLogin(t, c)
+	p.WaitRequest(t, http.MethodGet, "/auth/init")
+
+	if c.CancelAttempt(runService, "") {
+		t.Fatalf("an empty attempt id cancelled an attempt")
+	}
+	if c.CancelAttempt("nope", first) {
+		t.Fatalf("an unknown service cancelled an attempt")
+	}
+
+	second := beginTestLogin(t, c)
+	if second == first {
+		t.Fatalf("BeginLogin returned the same attempt id twice")
+	}
+	if c.CancelAttempt(runService, first) {
+		t.Fatalf("a stale attempt id cancelled its replacement")
+	}
+	if view := loginOf(c); view.AttemptID != second || view.State != loginStatePending {
+		t.Fatalf("a stale cancellation changed the replacement's view")
+	}
+	if got := stateOf(testSvc(t, c)); got != StateLoggingIn {
+		t.Fatalf("a stale cancellation changed the service state to %q", got)
+	}
+
+	p.Clock.AdvanceUntil(t, LoginPoll, func() bool {
+		view := loginOf(c)
+		return view.AttemptID == second && view.DeviceLink != ""
+	})
+
+	if !c.CancelAttempt(runService, second) {
+		t.Fatalf("CancelAttempt did not cancel the current attempt")
+	}
+	if view := loginOf(c); view != (LoginView{}) {
+		t.Fatalf("a cancelled attempt left a view in state %q behind", view.State)
+	}
+	if got := stateOf(testSvc(t, c)); got != StateNotConnected {
+		t.Fatalf("a cancelled attempt left the service in state %q", got)
+	}
+
+	third := beginTestLogin(t, c)
+	if c.CancelAttempt(runService, second) {
+		t.Fatalf("the id of a cancelled attempt cancelled a later one")
+	}
+	if view := loginOf(c); view.AttemptID != third || view.State != loginStatePending {
+		t.Fatalf("a stale cancellation changed the later attempt's view")
+	}
+	if !c.CancelAttempt(runService, third) {
+		t.Fatalf("CancelAttempt did not cancel the fresh attempt")
+	}
+
+	// An attempt from another service generation is stale even when its id
+	// still matches what the service holds.
+	fourth := beginTestLogin(t, c)
+	s := testSvc(t, c)
+	s.mu.Lock()
+	s.gen++
+	s.mu.Unlock()
+	if c.CancelAttempt(runService, fourth) {
+		t.Fatalf("an attempt of an earlier generation was cancelled")
+	}
+	if view := loginOf(c); view.AttemptID != fourth {
+		t.Fatalf("a stale-generation cancellation cleared the attempt's view")
+	}
+}
+
+// TestOmittedMethodStartsSelectedOffer covers E19-T1: when no method is named
+// and the only advertised offer is Mobile-ID, the attempt must actually run
+// the Mobile-ID exchange rather than defaulting back to QR.
+func TestOmittedMethodStartsSelectedOffer(t *testing.T) {
+	offers := []authn.Offer{{
+		Binding: "govsso", Provider: "snap",
+		Method: authn.MethodMobileID, Input: authn.InputPhoneAndCode, Surface: authn.SurfaceCompare,
+	}}
+	c, p, _ := newSnapshotCore(t, offers)
+	if err := c.Enable(runService, "admin"); err != nil {
+		t.Fatalf("Enable returned an error: %v", err)
+	}
+	id, err := c.BeginLogin(runService, LoginOptions{Phone: midPhone, IDCode: midCode})
+	if err != nil {
+		t.Fatalf("BeginLogin returned an error: %v", err)
+	}
+	if id == "" {
+		t.Fatalf("BeginLogin returned an empty attempt id")
+	}
+	eventually(t, "the omitted-method login started no exchange", func() bool {
+		return countRequests(p, http.MethodPost, "/auth/mid/init") > 0 ||
+			countRequests(p, http.MethodPost, "/auth/sid/qr-code/init") > 0
+	})
+	if got := countRequests(p, http.MethodPost, "/auth/mid/init"); got != 1 {
+		t.Fatalf("the omitted method started the Mobile-ID exchange %d times, want 1", got)
+	}
+	if got := countRequests(p, http.MethodPost, "/auth/sid/qr-code/init"); got != 0 {
+		t.Fatalf("the omitted method started the QR exchange %d times, want 0", got)
+	}
+	if view := loginOf(c); view.Method != LoginMobileID {
+		t.Fatalf("the attempt's view names method %q, want %q", view.Method, LoginMobileID)
 	}
 }

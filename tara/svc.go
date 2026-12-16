@@ -196,3 +196,63 @@ func (s *svc) failPending(err error) {
 	}
 	s.pending = nil
 }
+
+// offerList returns fresh deep copies of the effective login offers this
+// service advertises: the provider offers allowed by each declared binding,
+// without browser-only or local-card forms that are not enabled yet.
+func (s *svc) offerList() []authn.Offer {
+	if s.policy == nil {
+		return nil
+	}
+	var out []authn.Offer
+	for _, b := range s.policy.Login.Bindings {
+		if b.Provider == nil {
+			continue
+		}
+		providerID := b.Provider.ID()
+		for _, o := range b.Provider.Offers() {
+			if o.Binding != b.Key || o.Provider != providerID {
+				continue
+			}
+			if !loginMethodAllowed(b.Allowed, o.Method) {
+				continue
+			}
+			if !loginOfferVisible(o) {
+				continue
+			}
+			out = append(out, copyLoginOffer(o))
+		}
+	}
+	return out
+}
+
+// loginMethodAllowed reports whether one binding's allowed list names m.
+func loginMethodAllowed(allowed []authn.Method, m authn.Method) bool {
+	for _, a := range allowed {
+		if a == m {
+			return true
+		}
+	}
+	return false
+}
+
+// loginOfferVisible hides the browser-only and local-card forms until their
+// epics enable them.
+func loginOfferVisible(o authn.Offer) bool {
+	if o.LocalCard {
+		return false
+	}
+	if o.Surface == authn.SurfaceWidget || o.Surface == authn.SurfaceRedirect {
+		return false
+	}
+	return true
+}
+
+// copyLoginOffer copies an offer and its nested choices slice.
+func copyLoginOffer(o authn.Offer) authn.Offer {
+	out := o
+	if o.Choices != nil {
+		out.Choices = append([]authn.Method(nil), o.Choices...)
+	}
+	return out
+}

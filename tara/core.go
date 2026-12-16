@@ -272,11 +272,13 @@ func (c *Core) Status(service string) (Status, error) {
 // before the mutex is taken: a plugin method is never called under it.
 func (c *Core) status(s *svc) Status {
 	name, title := s.def.Name(), s.def.Title()
+	offers := s.offerList()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	status := Status{
+		Offers:    offers,
 		Service:   name,
 		Title:     title,
 		State:     s.state,

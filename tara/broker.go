@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/store"
 )
 
@@ -22,6 +23,7 @@ type Broker interface {
 	BeginLogin(service string, opt LoginOptions) (attemptID string, err error)
 	Login(service string) LoginView
 	CancelLogin(service string)
+	CancelAttempt(service, attemptID string) bool
 
 	Run(ctx context.Context, service, actorID string, hooks RunHooks,
 		fn func(ctx context.Context, op *Op) (any, error),
@@ -86,6 +88,7 @@ const (
 
 // Status is one service as the dashboard and the router see it.
 type Status struct {
+	Offers      []authn.Offer
 	Service     string
 	Title       string
 	State       State
@@ -97,27 +100,56 @@ type Status struct {
 	Unsettled   bool
 }
 
-// LoginMethod is how the owner identifies themselves to TARA.
-type LoginMethod string
+// LoginMethod is how a person identifies themselves to a portal.
+type LoginMethod = authn.Method
 
 const (
-	LoginSmartIDQR LoginMethod = "smartid-qr"
-	LoginMobileID  LoginMethod = "mobile-id"
+	LoginSmartIDQR   LoginMethod = "smartid-qr"
+	LoginSmartIDCode LoginMethod = "smartid-code"
+	LoginMobileID    LoginMethod = "mobile-id"
+	LoginIDCard      LoginMethod = "id-card"
 )
 
-// LoginOptions selects a login method and carries the Mobile-ID fields.
+// LoginSource says who started a login attempt. Owner is the zero value.
+type LoginSource uint8
+
+const (
+	Owner LoginSource = iota
+	Agent
+	AutomaticCard
+)
+
+// LoginOptions selects a login attempt and carries the legacy Mobile-ID fields
+// kept for the internal owner fixtures only.
 type LoginOptions struct {
-	Method LoginMethod
-	Phone  string // mobile-id only, e.g. "+3725xxxxxxx"
-	IDCode string // mobile-id only
+	Binding           string
+	Method            LoginMethod
+	Phone             string // mobile-id only, e.g. "+3725xxxxxxx"
+	IDCode            string // mobile-id only
+	Source            LoginSource
+	TokenID           int64  // agent only
+	ExpectedPrincipal string // from trusted state
 }
 
-// LoginView is what the dashboard draws for a login attempt.
+// LoginView is what the dashboard draws for a login attempt and the socket
+// streams as events. It is never serialized wholesale.
 type LoginView struct {
-	AttemptID   string
-	Method      LoginMethod
-	State       string // "pending", "verifying", "done", "failed", or "" when there is no attempt
-	DeviceLink  string // smartid-qr: the current link to render as a QR code
-	ControlCode string // mobile-id: the 4 digits to compare on the phone
-	Error       string // a short message written by us
+	AttemptID      string
+	Binding        string
+	Provider       string
+	Method         LoginMethod
+	State          string // "pending", "verifying", "done", "failed", or "" when there is no attempt
+	DeviceLink     string // smartid-qr: the current link to render as a QR code
+	ControlCode    string // mobile-id: the 4 digits to compare on the phone
+	Error          string // a short message written by us
+	QRPNG          string // bounded Base64 PNG
+	Code           string // fixed error code
+	Surface        authn.Surface
+	Need           authn.InputKind
+	Revision       uint64
+	Deadline       time.Time
+	FrameUntil     time.Time
+	Source         LoginSource // internal consumers only
+	StarterID      int64       // never serialize the internal view
+	PinnedPersonID int64       // trusted internal reference only
 }

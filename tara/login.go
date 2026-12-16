@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/EmpiresHQ/tara-broker/authn"
 )
 
 // The messages a failed login attempt shows. The dashboard draws them, and none
@@ -49,6 +51,17 @@ const loginAccept = "application/json, text/plain, */*"
 // already recorded why. The caller has nothing left to do but stop.
 var errLoginStopped = errors.New("login stopped")
 
+// The fixed refusals of a login selection. They carry no caller-supplied value.
+const (
+	loginErrUnknownMethod      = "unknown login method"
+	loginErrBindingUnavailable = "login binding is not available"
+	loginErrMethodUnavailable  = "login method is not offered"
+	loginErrSelectionAmbiguous = "login selection is ambiguous"
+	loginErrSourceUnavailable  = "login source is not available"
+	loginErrUnknownSource      = "unknown login source"
+	loginErrMethodUnsupported  = "login method is not supported"
+)
+
 // loginRun is one attempt's own work: its own cookie jar and HTTP client, so
 // that nothing it does can touch the service's live session.
 type loginRun struct {
@@ -69,6 +82,13 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 	if !ok || s == nil {
 		return "", Errf(CodeBadRequest, "unknown service")
 	}
+	// Provider methods are never called under the service mutex: collect the
+	// effective offers before taking it, then select from that snapshot.
+	configured := s.policy != nil
+	var offers []authn.Offer
+	if configured {
+		offers = s.offerList()
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -79,7 +99,22 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 	if s.state != StateNotConnected && s.state != StateLoggingIn {
 		return "", Errf(CodeBadRequest, "service is not waiting for a login")
 	}
-	switch opt.Method {
+	switch opt.Source {
+	case Owner:
+	case Agent, AutomaticCard:
+		// Their source guards land with E16-T3c and E17.
+		return "", Errf(CodeBadRequest, loginErrSourceUnavailable)
+	default:
+		return "", Errf(CodeBadRequest, loginErrUnknownSource)
+	}
+	offer, err := selectLoginOffer(configured, offers, opt)
+	if err != nil {
+		return "", err
+	}
+	// The driver runs the method that was actually selected, not whatever the
+	// caller happened to leave in opt.Method.
+	opt.Method = offer.Method
+	switch offer.Method {
 	case LoginSmartIDQR:
 		// The QR exchange needs nothing but the method: the device link names
 		// the Smart-ID session once TARA hands one out.
@@ -90,7 +125,8 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 			return "", Errf(CodeBadRequest, "phone number and personal code are required")
 		}
 	default:
-		return "", Errf(CodeBadRequest, "unknown login method")
+		// Other methods arrive with the provider runner.
+		return "", Errf(CodeBadRequest, loginErrMethodUnsupported)
 	}
 
 	id, err := newLoginID()
@@ -102,11 +138,23 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 	}
 
 	ctx, cancel := context.WithCancel(c.workCtx)
+	deadline := c.clock.Now().Add(LoginTimeout)
 	a := &loginAttempt{
 		id:     id,
 		gen:    s.gen,
 		cancel: cancel,
-		view:   LoginView{AttemptID: id, Method: opt.Method, State: loginStatePending},
+		view: LoginView{
+			AttemptID: id,
+			Binding:   offer.Binding,
+			Provider:  offer.Provider,
+			Method:    offer.Method,
+			State:     loginStatePending,
+			Surface:   offer.Surface,
+			Need:      offer.Input,
+			Revision:  1,
+			Deadline:  deadline,
+			Source:    opt.Source,
+		},
 	}
 	s.login = a
 	s.state = StateLoggingIn
@@ -125,11 +173,93 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 		},
 		// The whole attempt, from this moment to publication, must finish
 		// before the deadline.
-		deadline: c.clock.Now().Add(LoginTimeout),
+		deadline: deadline,
 	}
 	c.wg.Add(1)
 	go l.run(ctx, opt)
 	return id, nil
+}
+
+// selectLoginOffer resolves a login selection against the service's declared
+// bindings and offers. With no method named it prefers Smart-ID QR only when
+// that method is advertised, and refuses an ambiguous or unsupported choice
+// before any request is sent.
+func selectLoginOffer(configured bool, offers []authn.Offer, opt LoginOptions) (authn.Offer, error) {
+	if !configured {
+		// Bare test fixtures keep the legacy two-method driver until E19-T4.
+		if opt.Binding != "" {
+			return authn.Offer{}, Errf(CodeBadRequest, loginErrBindingUnavailable)
+		}
+		switch opt.Method {
+		case "", LoginSmartIDQR:
+			return authn.Offer{Method: LoginSmartIDQR, Input: authn.InputNone, Surface: authn.SurfaceQRLink}, nil
+		case LoginMobileID:
+			return authn.Offer{Method: LoginMobileID, Input: authn.InputPhoneAndCode, Surface: authn.SurfaceCompare}, nil
+		default:
+			if !validLoginMethod(opt.Method) {
+				return authn.Offer{}, Errf(CodeBadRequest, loginErrUnknownMethod)
+			}
+			return authn.Offer{}, Errf(CodeBadRequest, loginErrMethodUnavailable)
+		}
+	}
+	if opt.Method != "" && !validLoginMethod(opt.Method) {
+		return authn.Offer{}, Errf(CodeBadRequest, loginErrUnknownMethod)
+	}
+	candidates := offers
+	if opt.Binding != "" {
+		filtered := make([]authn.Offer, 0, len(candidates))
+		for _, o := range candidates {
+			if o.Binding == opt.Binding {
+				filtered = append(filtered, o)
+			}
+		}
+		if len(filtered) == 0 {
+			return authn.Offer{}, Errf(CodeBadRequest, loginErrBindingUnavailable)
+		}
+		candidates = filtered
+	}
+	if opt.Method != "" {
+		filtered := make([]authn.Offer, 0, len(candidates))
+		for _, o := range candidates {
+			if o.Method == opt.Method {
+				filtered = append(filtered, o)
+			}
+		}
+		if len(filtered) == 0 {
+			return authn.Offer{}, Errf(CodeBadRequest, loginErrMethodUnavailable)
+		}
+		if len(filtered) > 1 {
+			return authn.Offer{}, Errf(CodeBadRequest, loginErrSelectionAmbiguous)
+		}
+		return filtered[0], nil
+	}
+	var qrs []authn.Offer
+	for _, o := range candidates {
+		if o.Method == authn.MethodSmartIDQR {
+			qrs = append(qrs, o)
+		}
+	}
+	switch {
+	case len(qrs) == 1:
+		return qrs[0], nil
+	case len(qrs) > 1:
+		return authn.Offer{}, Errf(CodeBadRequest, loginErrSelectionAmbiguous)
+	case len(candidates) == 1:
+		return candidates[0], nil
+	case len(candidates) == 0:
+		return authn.Offer{}, Errf(CodeBadRequest, loginErrMethodUnavailable)
+	default:
+		return authn.Offer{}, Errf(CodeBadRequest, loginErrSelectionAmbiguous)
+	}
+}
+
+// validLoginMethod reports whether m is one of the four declared methods.
+func validLoginMethod(m LoginMethod) bool {
+	switch m {
+	case LoginSmartIDQR, LoginSmartIDCode, LoginMobileID, LoginIDCard:
+		return true
+	}
+	return false
 }
 
 // Login returns what the dashboard draws for the service's current attempt: a
@@ -145,7 +275,15 @@ func (c *Core) Login(service string) LoginView {
 	if s.login == nil {
 		return LoginView{}
 	}
-	return s.login.view
+	view := s.login.view
+	now := c.clock.Now()
+	switch {
+	case !view.Deadline.IsZero() && !now.Before(view.Deadline):
+		clearLoginFrame(&view)
+	case !view.FrameUntil.IsZero() && !now.Before(view.FrameUntil):
+		clearLoginFrame(&view)
+	}
+	return view
 }
 
 // CancelLogin gives up on the current attempt and puts the service back to not
@@ -165,9 +303,43 @@ func (c *Core) CancelLogin(service string) {
 	s.state = StateNotConnected
 }
 
+// CancelAttempt gives up on one exact attempt of the service. It reports
+// whether that attempt was the current one and was cancelled.
+func (c *Core) CancelAttempt(service, attemptID string) bool {
+	if attemptID == "" {
+		return false
+	}
+	s, ok := c.svcs[service]
+	if !ok || s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state != StateLoggingIn || s.login == nil {
+		return false
+	}
+	if s.login.id != attemptID || s.login.gen != s.gen {
+		return false
+	}
+	s.login.cancel()
+	s.login = nil
+	s.state = StateNotConnected
+	return true
+}
+
+// clearLoginFrame forgets the frame and comparison code of an old stage.
+func clearLoginFrame(view *LoginView) {
+	view.DeviceLink = ""
+	view.QRPNG = ""
+	view.ControlCode = ""
+}
+
 // loginUpdate runs fn under the state mutex, and only while the attempt is
 // still the service's own: a replaced or cancelled attempt, a service that was
 // disabled, and a daemon that is shutting down all change nothing.
+//
+// A phase change clears the old frame and code, and any visible change to the
+// snapshot advances its revision.
 func (c *Core) loginUpdate(s *svc, a *loginAttempt, fn func()) bool {
 	if s == nil || a == nil || fn == nil {
 		return false
@@ -177,7 +349,16 @@ func (c *Core) loginUpdate(s *svc, a *loginAttempt, fn func()) bool {
 	if s.closing || s.state != StateLoggingIn || s.login != a || s.gen != a.gen {
 		return false
 	}
+	before := a.view
 	fn()
+	after := a.view
+	if after.State != before.State {
+		clearLoginFrame(&after)
+	}
+	if after != before {
+		after.Revision = before.Revision + 1
+	}
+	a.view = after
 	return true
 }
 

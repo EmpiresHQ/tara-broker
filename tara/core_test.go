@@ -703,7 +703,7 @@ func TestStatusUnknownService(t *testing.T) {
 	if code := CodeOf(err); code != CodeBadRequest {
 		t.Fatalf("Status of an unknown service gave code %q, want %q", code, CodeBadRequest)
 	}
-	if status != (Status{}) {
+	if !reflect.DeepEqual(status, Status{}) {
 		t.Fatalf("Status of an unknown service returned a filled status, want the zero value")
 	}
 }

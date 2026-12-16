@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/tara"
 )
 
@@ -24,15 +25,18 @@ type FakeService struct {
 	Principal   *tara.Actor
 	Actors      []tara.KnownActor
 	Client      tara.Client // handed to tool handlers inside Run; may be nil
+	Offers      []authn.Offer
+	Clock       tara.Clock // nil means tara.RealClock{}
 }
 
 // Call is one recorded method call.
 type Call struct {
-	Method  string // "Enable", "Run", ...
-	Service string
-	By      string            // Enable and Disable only
-	ActorID string            // Run only
-	Login   tara.LoginOptions // BeginLogin only
+	Method    string // "Enable", "Run", ...
+	Service   string
+	By        string            // Enable and Disable only
+	ActorID   string            // Run only
+	Login     tara.LoginOptions // BeginLogin only
+	AttemptID string            // CancelAttempt only
 }
 
 // serviceState is everything the fake remembers about one service.
@@ -46,6 +50,19 @@ type serviceState struct {
 	// to not_connected. It is kept while the service is logging in or
 	// connected, where Status.Reason must be empty.
 	notConnectedReason string
+	// offersConfigured distinguishes explicitly declared offers (including
+	// empty or fully hidden sets) from an omitted Offers list, which keeps the
+	// legacy test-fixture login methods.
+	offersConfigured bool
+	clock            tara.Clock
+}
+
+// now reads the service clock; NewFakeBroker always installs one.
+func (s *serviceState) now() time.Time {
+	if s.clock == nil {
+		return tara.RealClock{}.Now()
+	}
+	return s.clock.Now()
 }
 
 // FakeBroker implements tara.Broker in memory. All methods are safe for
@@ -78,16 +95,23 @@ func NewFakeBroker(services ...FakeService) *FakeBroker {
 		if state == "" {
 			state = tara.StateDisabled
 		}
+		clock := s.Clock
+		if clock == nil {
+			clock = tara.RealClock{}
+		}
 		b.order = append(b.order, s.Name)
 		b.state[s.Name] = &serviceState{
 			status: tara.Status{
+				Offers:    visibleOffers(s.Offers),
 				Service:   s.Name,
 				Title:     s.Title,
 				State:     state,
 				Principal: copyActor(s.Principal),
 			},
-			actors: append([]tara.KnownActor(nil), s.Actors...),
-			client: s.Client,
+			actors:           append([]tara.KnownActor(nil), s.Actors...),
+			client:           s.Client,
+			offersConfigured: s.Offers != nil,
+			clock:            clock,
 		}
 	}
 	return b
@@ -104,6 +128,8 @@ func (b *FakeBroker) SetStatus(st tara.Status) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	svc := b.serviceLocked(st.Service, "SetStatus")
+	svc.offersConfigured = st.Offers != nil
+	st.Offers = visibleOffers(st.Offers)
 	svc.status = copyStatus(st)
 	if st.State == tara.StateNotConnected {
 		svc.notConnectedReason = st.Reason
@@ -140,8 +166,7 @@ func (b *FakeBroker) FinishLogin(service string, principal tara.Actor) {
 	svc.status.State = tara.StateConnected
 	svc.status.Reason = ""
 	svc.status.Principal = copyActor(&principal)
-	svc.login.State = "done"
-	svc.login.Error = ""
+	advanceLoginView(&svc.login, "done", "")
 }
 
 // FailLogin makes the current login attempt fail: state not_connected, view
@@ -153,8 +178,7 @@ func (b *FakeBroker) FailLogin(service, msg string) {
 	svc := b.serviceLocked(service, "FailLogin")
 	svc.status.State = tara.StateNotConnected
 	svc.status.Reason = svc.notConnectedReason
-	svc.login.State = "failed"
-	svc.login.Error = msg
+	advanceLoginView(&svc.login, "failed", msg)
 }
 
 // FailNext makes the next call of the named method return err. method is the
@@ -270,16 +294,27 @@ func (b *FakeBroker) BeginLogin(service string, opt tara.LoginOptions) (attemptI
 		return "", err
 	}
 	if svc.status.State != tara.StateNotConnected && svc.status.State != tara.StateLoggingIn {
-		return "", tara.Errf(tara.CodeBadRequest, "a login cannot start in state %q", string(svc.status.State))
+		return "", tara.Errf(tara.CodeBadRequest, "service is not waiting for a login")
 	}
-	switch opt.Method {
+	switch opt.Source {
+	case tara.Owner:
+	case tara.Agent, tara.AutomaticCard:
+		return "", tara.Errf(tara.CodeBadRequest, fakeLoginErrSourceUnavailable)
+	default:
+		return "", tara.Errf(tara.CodeBadRequest, fakeLoginErrUnknownSource)
+	}
+	offer, err := selectFakeOffer(svc.status.Offers, svc.offersConfigured, opt)
+	if err != nil {
+		return "", err
+	}
+	switch offer.Method {
 	case tara.LoginSmartIDQR:
 	case tara.LoginMobileID:
 		if opt.Phone == "" || opt.IDCode == "" {
-			return "", tara.Errf(tara.CodeBadRequest, "mobile-id needs a phone number and an identity code")
+			return "", tara.Errf(tara.CodeBadRequest, "phone number and personal code are required")
 		}
 	default:
-		return "", tara.Errf(tara.CodeBadRequest, "unknown login method")
+		return "", tara.Errf(tara.CodeBadRequest, fakeLoginErrMethodUnsupported)
 	}
 
 	// The reason belongs to not_connected; remember it for when the login ends.
@@ -291,8 +326,15 @@ func (b *FakeBroker) BeginLogin(service string, opt tara.LoginOptions) (attemptI
 	svc.status.Reason = ""
 	svc.login = tara.LoginView{
 		AttemptID: fmt.Sprintf("attempt-%d", svc.attempts),
-		Method:    opt.Method,
+		Binding:   offer.Binding,
+		Provider:  offer.Provider,
+		Method:    offer.Method,
 		State:     "pending",
+		Surface:   offer.Surface,
+		Need:      offer.Input,
+		Revision:  1,
+		Deadline:  svc.now().Add(tara.LoginTimeout),
+		Source:    opt.Source,
 	}
 	return svc.login.AttemptID, nil
 }
@@ -305,7 +347,41 @@ func (b *FakeBroker) Login(service string) tara.LoginView {
 	if !ok {
 		return tara.LoginView{}
 	}
-	return svc.login
+	view := svc.login
+	now := svc.now()
+	switch {
+	case !view.Deadline.IsZero() && !now.Before(view.Deadline):
+		clearFakePrompts(&view)
+	case !view.FrameUntil.IsZero() && !now.Before(view.FrameUntil):
+		clearFakePrompts(&view)
+	}
+	return view
+}
+
+func (b *FakeBroker) CancelAttempt(service, attemptID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.calls = append(b.calls, Call{Method: "CancelAttempt", Service: service, AttemptID: attemptID})
+	if attemptID == "" {
+		return false
+	}
+	svc, ok := b.state[service]
+	if !ok {
+		return false
+	}
+	if svc.status.State != tara.StateLoggingIn || svc.login.AttemptID != attemptID {
+		return false
+	}
+	b.cancelLocked(svc)
+	return true
+}
+
+// cancelLocked puts a logging-in service back to not connected and forgets
+// its view, keeping the reason it had before the attempt.
+func (b *FakeBroker) cancelLocked(svc *serviceState) {
+	svc.status.State = tara.StateNotConnected
+	svc.status.Reason = svc.notConnectedReason
+	svc.login = tara.LoginView{}
 }
 
 func (b *FakeBroker) CancelLogin(service string) {
@@ -321,9 +397,7 @@ func (b *FakeBroker) CancelLogin(service string) {
 	}
 	// Cancelling a login says nothing about why the previous session ended, so
 	// the reason it had before the attempt comes back.
-	svc.status.State = tara.StateNotConnected
-	svc.status.Reason = svc.notConnectedReason
-	svc.login = tara.LoginView{}
+	b.cancelLocked(svc)
 }
 
 // Run follows the order of events the real core documents: Reject or
@@ -516,8 +590,151 @@ func copyActor(a *tara.Actor) *tara.Actor {
 	return &c
 }
 
-// copyStatus copies a status, principal included.
+// copyStatus copies a status, principal and offers included.
 func copyStatus(st tara.Status) tara.Status {
 	st.Principal = copyActor(st.Principal)
+	st.Offers = copyOffers(st.Offers)
 	return st
+}
+
+// copyOffers copies offers and their nested choices slices.
+func copyOffers(in []authn.Offer) []authn.Offer {
+	if in == nil {
+		return nil
+	}
+	out := make([]authn.Offer, len(in))
+	for i, o := range in {
+		out[i] = copyOffer(o)
+	}
+	return out
+}
+
+func copyOffer(o authn.Offer) authn.Offer {
+	out := o
+	if o.Choices != nil {
+		out.Choices = append([]authn.Method(nil), o.Choices...)
+	}
+	return out
+}
+
+// visibleOffers copies the offers that are enabled at this stage: browser-only
+// forms wait for E22 and the local card waits for E17, as in the core.
+func visibleOffers(in []authn.Offer) []authn.Offer {
+	var out []authn.Offer
+	for _, o := range in {
+		if o.LocalCard || o.Surface == authn.SurfaceWidget || o.Surface == authn.SurfaceRedirect {
+			continue
+		}
+		out = append(out, copyOffer(o))
+	}
+	return out
+}
+
+// The fixed refusals of a login selection, kept identical to the core's.
+const (
+	fakeLoginErrUnknownMethod      = "unknown login method"
+	fakeLoginErrBindingUnavailable = "login binding is not available"
+	fakeLoginErrMethodUnavailable  = "login method is not offered"
+	fakeLoginErrSelectionAmbiguous = "login selection is ambiguous"
+	fakeLoginErrSourceUnavailable  = "login source is not available"
+	fakeLoginErrUnknownSource      = "unknown login source"
+	fakeLoginErrMethodUnsupported  = "login method is not supported"
+)
+
+// selectFakeOffer resolves a selection like the core does.
+func selectFakeOffer(offers []authn.Offer, configured bool, opt tara.LoginOptions) (authn.Offer, error) {
+	if !configured {
+		if opt.Binding != "" {
+			return authn.Offer{}, tara.Errf(tara.CodeBadRequest, fakeLoginErrBindingUnavailable)
+		}
+		switch opt.Method {
+		case "", tara.LoginSmartIDQR:
+			return authn.Offer{Method: tara.LoginSmartIDQR, Input: authn.InputNone, Surface: authn.SurfaceQRLink}, nil
+		case tara.LoginMobileID:
+			return authn.Offer{Method: tara.LoginMobileID, Input: authn.InputPhoneAndCode, Surface: authn.SurfaceCompare}, nil
+		default:
+			if !validFakeMethod(opt.Method) {
+				return authn.Offer{}, tara.Errf(tara.CodeBadRequest, fakeLoginErrUnknownMethod)
+			}
+			return authn.Offer{}, tara.Errf(tara.CodeBadRequest, fakeLoginErrMethodUnavailable)
+		}
+	}
+	if opt.Method != "" && !validFakeMethod(opt.Method) {
+		return authn.Offer{}, tara.Errf(tara.CodeBadRequest, fakeLoginErrUnknownMethod)
+	}
+	candidates := offers
+	if opt.Binding != "" {
+		filtered := make([]authn.Offer, 0, len(candidates))
+		for _, o := range candidates {
+			if o.Binding == opt.Binding {
+				filtered = append(filtered, o)
+			}
+		}
+		if len(filtered) == 0 {
+			return authn.Offer{}, tara.Errf(tara.CodeBadRequest, fakeLoginErrBindingUnavailable)
+		}
+		candidates = filtered
+	}
+	if opt.Method != "" {
+		filtered := make([]authn.Offer, 0, len(candidates))
+		for _, o := range candidates {
+			if o.Method == opt.Method {
+				filtered = append(filtered, o)
+			}
+		}
+		if len(filtered) == 0 {
+			return authn.Offer{}, tara.Errf(tara.CodeBadRequest, fakeLoginErrMethodUnavailable)
+		}
+		if len(filtered) > 1 {
+			return authn.Offer{}, tara.Errf(tara.CodeBadRequest, fakeLoginErrSelectionAmbiguous)
+		}
+		return filtered[0], nil
+	}
+	var qrs []authn.Offer
+	for _, o := range candidates {
+		if o.Method == authn.MethodSmartIDQR {
+			qrs = append(qrs, o)
+		}
+	}
+	switch {
+	case len(qrs) == 1:
+		return qrs[0], nil
+	case len(qrs) > 1:
+		return authn.Offer{}, tara.Errf(tara.CodeBadRequest, fakeLoginErrSelectionAmbiguous)
+	case len(candidates) == 1:
+		return candidates[0], nil
+	case len(candidates) == 0:
+		return authn.Offer{}, tara.Errf(tara.CodeBadRequest, fakeLoginErrMethodUnavailable)
+	default:
+		return authn.Offer{}, tara.Errf(tara.CodeBadRequest, fakeLoginErrSelectionAmbiguous)
+	}
+}
+
+func validFakeMethod(m tara.LoginMethod) bool {
+	switch m {
+	case tara.LoginSmartIDQR, tara.LoginSmartIDCode, tara.LoginMobileID, tara.LoginIDCard:
+		return true
+	}
+	return false
+}
+
+// clearFakePrompts forgets a frame, image and comparison code.
+func clearFakePrompts(v *tara.LoginView) {
+	v.DeviceLink = ""
+	v.QRPNG = ""
+	v.ControlCode = ""
+}
+
+// advanceLoginView moves the fake's view to a new phase, clearing the old
+// frame and code on a phase change and advancing its revision on any change.
+func advanceLoginView(v *tara.LoginView, state, msg string) {
+	before := *v
+	v.State = state
+	v.Error = msg
+	if v.State != before.State {
+		clearFakePrompts(v)
+	}
+	if *v != before {
+		v.Revision = before.Revision + 1
+	}
 }

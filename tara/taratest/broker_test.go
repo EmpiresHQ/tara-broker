@@ -4,12 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/authn"
+	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
+	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
 
 // FakeBroker must be the tara.Broker the router and the dashboard take.
@@ -276,8 +280,11 @@ func TestDisable(t *testing.T) {
 }
 
 func TestBeginLogin(t *testing.T) {
+	clock := fakeportal.NewFakeClock(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC))
+	deadline := clock.Now().Add(tara.LoginTimeout)
 	notConnected := connectedHealth()
 	notConnected.State = tara.StateNotConnected
+	notConnected.Clock = clock
 
 	t.Run("first attempt", func(t *testing.T) {
 		b := NewFakeBroker(notConnected)
@@ -295,7 +302,10 @@ func TestBeginLogin(t *testing.T) {
 		if st.State != tara.StateLoggingIn {
 			t.Fatalf("state is %q, want logging_in", st.State)
 		}
-		want := tara.LoginView{AttemptID: "attempt-1", Method: tara.LoginSmartIDQR, State: "pending"}
+		want := tara.LoginView{
+			AttemptID: "attempt-1", Method: tara.LoginSmartIDQR, State: "pending",
+			Surface: authn.SurfaceQRLink, Need: authn.InputNone, Revision: 1, Deadline: deadline,
+		}
 		if got := b.Login("health"); got != want {
 			t.Fatalf("login view is {AttemptID:%q Method:%q State:%q}, want attempt-1/smartid-qr/pending",
 				got.AttemptID, got.Method, got.State)
@@ -356,7 +366,10 @@ func TestBeginLogin(t *testing.T) {
 		if id != "attempt-1" {
 			t.Fatalf("attempt id is %q, want attempt-1 (the two failed calls must not count)", id)
 		}
-		want := tara.LoginView{AttemptID: "attempt-1", Method: tara.LoginMobileID, State: "pending"}
+		want := tara.LoginView{
+			AttemptID: "attempt-1", Method: tara.LoginMobileID, State: "pending",
+			Surface: authn.SurfaceCompare, Need: authn.InputPhoneAndCode, Revision: 1, Deadline: deadline,
+		}
 		if got := b.Login("health"); got != want {
 			t.Fatalf("login view is {AttemptID:%q Method:%q State:%q}, want attempt-1/mobile-id/pending",
 				got.AttemptID, got.Method, got.State)
@@ -1325,4 +1338,532 @@ func TestFailNextRejectsBadArgument(t *testing.T) {
 	if got, err := b.Actors("health"); err != nil || len(got) != 2 {
 		t.Fatalf("a rejected FailNext armed an injection: %d actors, error %v", len(got), err)
 	}
+}
+
+// parityService is the minimal tara.Service a core needs to validate options
+// and start a login attempt. Its protocol methods are never used here.
+type parityService struct{ origin string }
+
+func (s parityService) Name() string               { return "parity" }
+func (s parityService) Title() string              { return "Parity" }
+func (s parityService) Origin() string             { return s.origin }
+func (s parityService) Endpoints() []tara.Endpoint { return nil }
+func (s parityService) LoginStart() string         { return s.origin + "/sso/login" }
+func (s parityService) LoginHosts() []string       { return nil }
+func (s parityService) Refresh(context.Context, tara.Client) (time.Time, error) {
+	return time.Time{}, tara.Errf(tara.CodeUpstream, "not used")
+}
+func (s parityService) Liveness(context.Context, tara.Client) (time.Time, error) {
+	return time.Time{}, tara.Errf(tara.CodeUpstream, "not used")
+}
+func (s parityService) CompleteLogin(context.Context, tara.Client) (tara.Actor, time.Time, error) {
+	return tara.Actor{}, time.Time{}, tara.Errf(tara.CodeUpstream, "not used")
+}
+
+// parityProvider lists the offers of one binding and runs no protocol.
+type parityProvider struct {
+	id     string
+	offers []authn.Offer
+}
+
+func (p parityProvider) ID() string { return p.id }
+
+func (p parityProvider) Offers() []authn.Offer { return p.offers }
+
+func (p parityProvider) Run(context.Context, authn.Runtime, authn.Offer, authn.Start) (authn.Proof, error) {
+	return authn.Proof{}, nil
+}
+
+// parityOffers returns the valid offers named by methods for one binding.
+func parityOffers(binding, provider string, methods ...authn.Method) []authn.Offer {
+	out := make([]authn.Offer, 0, len(methods))
+	for _, m := range methods {
+		var o authn.Offer
+		o.Binding = binding
+		o.Provider = provider
+		o.Method = m
+		switch m {
+		case authn.MethodSmartIDQR:
+			o.Input = authn.InputNone
+			o.Surface = authn.SurfaceQRLink
+		case authn.MethodSmartIDCode:
+			o.Input = authn.InputPersonalCode
+			o.Surface = authn.SurfaceCompare
+		case authn.MethodMobileID:
+			o.Input = authn.InputPhoneAndCode
+			o.Surface = authn.SurfaceCompare
+		}
+		out = append(out, o)
+	}
+	return out
+}
+
+// parityBinding builds a binding that passes validation on the parity service.
+func parityBinding(key string, offers []authn.Offer) authn.Binding {
+	var allowed []authn.Method
+	seen := make(map[authn.Method]bool)
+	for _, o := range offers {
+		if !seen[o.Method] {
+			seen[o.Method] = true
+			allowed = append(allowed, o.Method)
+		}
+	}
+	return authn.Binding{
+		Key:      key,
+		Provider: parityProvider{id: key, offers: offers},
+		Allowed:  allowed,
+		Prepare: func(context.Context, authn.PortalIO, authn.Offer) (authn.Start, error) {
+			return authn.Start{}, nil
+		},
+		Finalize: func(context.Context, authn.PortalIO, authn.Proof) error { return nil },
+	}
+}
+
+// newParityCore builds a started, enabled core on the fake portal with the
+// declared bindings as its policy.
+func newParityCore(t *testing.T, bindings ...authn.Binding) (*tara.Core, *fakeportal.Portal) {
+	t.Helper()
+	p := fakeportal.New(t)
+	st, err := store.Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatalf("store.Open returned an error: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	c, err := tara.New(tara.Options{
+		Store:      st,
+		Services:   []tara.Service{parityService{origin: p.URL}},
+		Clock:      p.Clock,
+		Transport:  p.Transport(),
+		TARABase:   p.TARAURL,
+		GovSSOHost: "govsso.test",
+		Policies: map[string]tara.Policy{
+			"parity": {
+				Login:   tara.LoginPlan{Bindings: bindings},
+				Session: tara.SessionPolicy{Mode: tara.Passive},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("tara.New returned an error: %v", err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	if err := c.Enable("parity", "admin"); err != nil {
+		t.Fatalf("Enable returned an error: %v", err)
+	}
+	return c, p
+}
+
+// newParityFake builds the fake broker with the same effective offers and an
+// optional injectable clock.
+func newParityFake(offers []authn.Offer, clocks ...tara.Clock) *FakeBroker {
+	var clock tara.Clock
+	if len(clocks) > 0 {
+		clock = clocks[0]
+	}
+	return NewFakeBroker(FakeService{
+		Name:   "parity",
+		Title:  "Parity",
+		State:  tara.StateNotConnected,
+		Offers: offers,
+		Clock:  clock,
+	})
+}
+
+func parityOffersOf(bindings ...authn.Binding) []authn.Offer {
+	var out []authn.Offer
+	for _, b := range bindings {
+		if b.Provider != nil {
+			out = append(out, b.Provider.Offers()...)
+		}
+	}
+	return out
+}
+
+func checkParityView(t *testing.T, label string, core, fake tara.LoginView) {
+	t.Helper()
+	if core.State != fake.State || core.State != "pending" {
+		t.Fatalf("%s: state differs or is not pending", label)
+	}
+	if core.Binding != fake.Binding || core.Binding == "" {
+		t.Fatalf("%s: binding differs from the fake or is empty", label)
+	}
+	if core.Provider != fake.Provider || core.Provider == "" {
+		t.Fatalf("%s: provider differs from the fake or is empty", label)
+	}
+	if core.Method != fake.Method {
+		t.Fatalf("%s: method differs from the fake", label)
+	}
+	if core.Surface != fake.Surface {
+		t.Fatalf("%s: surface differs from the fake", label)
+	}
+	if core.Need != fake.Need {
+		t.Fatalf("%s: input need differs from the fake", label)
+	}
+	if core.Revision == 0 || fake.Revision != 1 {
+		t.Fatalf("%s: a new attempt has no initial revision", label)
+	}
+	if core.Source != fake.Source || core.Source != tara.Owner {
+		t.Fatalf("%s: source differs from the fake or is not owner", label)
+	}
+}
+
+// TestFakeOfferParity covers E19-T1: the core and FakeBroker resolve login
+// selections, refusals and cancellation identically.
+func TestFakeOfferParity(t *testing.T) {
+	qr := parityOffers("govsso", "govsso", authn.MethodSmartIDQR)
+	mobile := parityOffers("govsso", "govsso", authn.MethodMobileID)
+	both := parityOffers("govsso", "govsso", authn.MethodSmartIDQR, authn.MethodMobileID)
+
+	cases := []struct {
+		name       string
+		bindings   []authn.Binding
+		opt        tara.LoginOptions
+		wantErr    string
+		wantMethod tara.LoginMethod
+		wantBind   string
+	}{
+		{
+			name:       "qr selected by method",
+			bindings:   []authn.Binding{parityBinding("govsso", both)},
+			opt:        tara.LoginOptions{Method: tara.LoginSmartIDQR},
+			wantMethod: tara.LoginSmartIDQR,
+			wantBind:   "govsso",
+		},
+		{
+			name:       "qr preferred when no method is named",
+			bindings:   []authn.Binding{parityBinding("govsso", parityOffers("govsso", "govsso", authn.MethodMobileID, authn.MethodSmartIDQR))},
+			opt:        tara.LoginOptions{},
+			wantMethod: tara.LoginSmartIDQR,
+			wantBind:   "govsso",
+		},
+		{
+			name:       "only mobile is unambiguous when qr is not advertised",
+			bindings:   []authn.Binding{parityBinding("govsso", mobile)},
+			opt:        tara.LoginOptions{Phone: "+3725555555", IDCode: "60001019906"},
+			wantMethod: tara.LoginMobileID,
+			wantBind:   "govsso",
+		},
+		{
+			name:       "binding and method select one offer",
+			bindings:   []authn.Binding{parityBinding("govsso", both)},
+			opt:        tara.LoginOptions{Binding: "govsso", Method: tara.LoginMobileID, Phone: "+3725555555", IDCode: "60001019906"},
+			wantMethod: tara.LoginMobileID,
+			wantBind:   "govsso",
+		},
+		{
+			name: "hidden offers do not activate legacy fallback",
+			bindings: []authn.Binding{parityBinding("govsso", []authn.Offer{{
+				Binding: "govsso", Provider: "govsso",
+				Method: authn.MethodSmartIDCode, Input: authn.InputWidget, Surface: authn.SurfaceWidget,
+			}})},
+			opt:     tara.LoginOptions{Method: tara.LoginSmartIDQR},
+			wantErr: "bad_request: login method is not offered",
+		},
+		{
+			name:     "unsupported binding",
+			bindings: []authn.Binding{parityBinding("govsso", both)},
+			opt:      tara.LoginOptions{Binding: "smit", Method: tara.LoginSmartIDQR},
+			wantErr:  "bad_request: login binding is not available",
+		},
+		{
+			name:     "unsupported method",
+			bindings: []authn.Binding{parityBinding("govsso", qr)},
+			opt:      tara.LoginOptions{Method: tara.LoginMobileID, Phone: "+3725555555", IDCode: "60001019906"},
+			wantErr:  "bad_request: login method is not offered",
+		},
+		{
+			name:     "unknown method",
+			bindings: []authn.Binding{parityBinding("govsso", both)},
+			opt:      tara.LoginOptions{Method: tara.LoginMethod("sms")},
+			wantErr:  "bad_request: unknown login method",
+		},
+		{
+			name:     "ambiguous method across bindings",
+			bindings: []authn.Binding{parityBinding("govsso", qr), parityBinding("smit", parityOffers("smit", "smit", authn.MethodSmartIDQR))},
+			opt:      tara.LoginOptions{Method: tara.LoginSmartIDQR},
+			wantErr:  "bad_request: login selection is ambiguous",
+		},
+		{
+			name:     "ambiguous default qr across bindings",
+			bindings: []authn.Binding{parityBinding("govsso", qr), parityBinding("smit", parityOffers("smit", "smit", authn.MethodSmartIDQR))},
+			opt:      tara.LoginOptions{},
+			wantErr:  "bad_request: login selection is ambiguous",
+		},
+		{
+			name:     "agent source is refused",
+			bindings: []authn.Binding{parityBinding("govsso", both)},
+			opt:      tara.LoginOptions{Method: tara.LoginSmartIDQR, Source: tara.Agent, TokenID: 7},
+			wantErr:  "bad_request: login source is not available",
+		},
+		{
+			name:     "automatic card source is refused",
+			bindings: []authn.Binding{parityBinding("govsso", both)},
+			opt:      tara.LoginOptions{Method: tara.LoginSmartIDQR, Source: tara.AutomaticCard},
+			wantErr:  "bad_request: login source is not available",
+		},
+		{
+			name:     "unknown source is refused",
+			bindings: []authn.Binding{parityBinding("govsso", both)},
+			opt:      tara.LoginOptions{Method: tara.LoginSmartIDQR, Source: tara.LoginSource(99)},
+			wantErr:  "bad_request: unknown login source",
+		},
+		{
+			name:     "mobile needs both inputs",
+			bindings: []authn.Binding{parityBinding("govsso", mobile)},
+			opt:      tara.LoginOptions{Method: tara.LoginMobileID, Phone: "+3725555555"},
+			wantErr:  "bad_request: phone number and personal code are required",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			core, portal := newParityCore(t, tc.bindings...)
+			fake := newParityFake(parityOffersOf(tc.bindings...))
+
+			coreID, coreErr := core.BeginLogin("parity", tc.opt)
+			fakeID, fakeErr := fake.BeginLogin("parity", tc.opt)
+
+			if tc.wantErr != "" {
+				if coreErr == nil || fakeErr == nil {
+					t.Fatalf("BeginLogin accepted a refused selection")
+				}
+				if coreErr.Error() != tc.wantErr || fakeErr.Error() != tc.wantErr {
+					t.Fatalf("the refusal differs from the fixed message: core %q, fake %q, want %q",
+						coreErr.Error(), fakeErr.Error(), tc.wantErr)
+				}
+				if tara.CodeOf(coreErr) != tara.CodeBadRequest || tara.CodeOf(fakeErr) != tara.CodeBadRequest {
+					t.Fatalf("a refused selection did not carry the bad_request code")
+				}
+				if coreID != "" || fakeID != "" {
+					t.Fatalf("a refused selection returned an attempt id")
+				}
+				if n := len(portal.Requests()); n != 0 {
+					t.Fatalf("a refused selection sent %d requests, want none", n)
+				}
+				if core.Login("parity") != (tara.LoginView{}) || fake.Login("parity") != (tara.LoginView{}) {
+					t.Fatalf("a refused selection left a login view behind")
+				}
+				return
+			}
+
+			if coreErr != nil || fakeErr != nil {
+				t.Fatalf("BeginLogin refused a supported selection: core %v, fake %v", coreErr, fakeErr)
+			}
+			if coreID == "" || fakeID == "" {
+				t.Fatalf("a supported selection returned an empty attempt id")
+			}
+			coreView, fakeView := core.Login("parity"), fake.Login("parity")
+			checkParityView(t, tc.name, coreView, fakeView)
+			if coreView.Method != tc.wantMethod || fakeView.Method != tc.wantMethod {
+				t.Fatalf("%s: selected method is %q, want %q", tc.name, coreView.Method, tc.wantMethod)
+			}
+			if coreView.Binding != tc.wantBind || fakeView.Binding != tc.wantBind {
+				t.Fatalf("%s: selected binding is %q, want %q", tc.name, coreView.Binding, tc.wantBind)
+			}
+		})
+	}
+
+	t.Run("cancellation parity", func(t *testing.T) {
+		b := parityBinding("govsso", qr)
+		core, _ := newParityCore(t, b)
+		fake := newParityFake(parityOffersOf(b))
+
+		coreFirst, err := core.BeginLogin("parity", tara.LoginOptions{Method: tara.LoginSmartIDQR})
+		if err != nil {
+			t.Fatalf("core BeginLogin returned an error: %v", err)
+		}
+		fakeFirst, err := fake.BeginLogin("parity", tara.LoginOptions{Method: tara.LoginSmartIDQR})
+		if err != nil {
+			t.Fatalf("fake BeginLogin returned an error: %v", err)
+		}
+		coreSecond, err := core.BeginLogin("parity", tara.LoginOptions{Method: tara.LoginSmartIDQR})
+		if err != nil {
+			t.Fatalf("core replacement BeginLogin returned an error: %v", err)
+		}
+		fakeSecond, err := fake.BeginLogin("parity", tara.LoginOptions{Method: tara.LoginSmartIDQR})
+		if err != nil {
+			t.Fatalf("fake replacement BeginLogin returned an error: %v", err)
+		}
+
+		if core.CancelAttempt("parity", coreFirst) || fake.CancelAttempt("parity", fakeFirst) {
+			t.Fatalf("a stale attempt id cancelled its replacement")
+		}
+		if core.CancelAttempt("parity", "") || fake.CancelAttempt("parity", "") {
+			t.Fatalf("an empty attempt id cancelled an attempt")
+		}
+		if core.CancelAttempt("nope", coreSecond) || fake.CancelAttempt("nope", fakeSecond) {
+			t.Fatalf("an unknown service cancelled an attempt")
+		}
+		if cv, fv := core.Login("parity"), fake.Login("parity"); cv.AttemptID != coreSecond || fv.AttemptID != fakeSecond {
+			t.Fatalf("a stale cancellation changed the replacement's view")
+		}
+
+		if !core.CancelAttempt("parity", coreSecond) || !fake.CancelAttempt("parity", fakeSecond) {
+			t.Fatalf("CancelAttempt refused the current attempt")
+		}
+		if core.Login("parity") != (tara.LoginView{}) || fake.Login("parity") != (tara.LoginView{}) {
+			t.Fatalf("CancelAttempt left a view behind")
+		}
+		if core.CancelAttempt("parity", coreSecond) || fake.CancelAttempt("parity", fakeSecond) {
+			t.Fatalf("CancelAttempt cancelled an already cancelled attempt")
+		}
+	})
+
+	t.Run("explicit empty offers do not activate legacy fallback", func(t *testing.T) {
+		fake := newParityFake([]authn.Offer{})
+		id, err := fake.BeginLogin("parity", tara.LoginOptions{Method: tara.LoginSmartIDQR})
+		if err == nil || err.Error() != "bad_request: login method is not offered" {
+			t.Fatalf("explicitly empty offers did not refuse an unadvertised login")
+		}
+		if id != "" {
+			t.Fatalf("an explicitly empty offer set returned an attempt id")
+		}
+		if fake.Login("parity") != (tara.LoginView{}) {
+			t.Fatalf("an explicitly empty offer set left a login view behind")
+		}
+	})
+
+	t.Run("set status filters hidden offers and keeps configured emptiness", func(t *testing.T) {
+		qr := authn.Offer{
+			Binding: "govsso", Provider: "govsso",
+			Method: authn.MethodSmartIDQR, Input: authn.InputNone, Surface: authn.SurfaceQRLink,
+		}
+		hidden := authn.Offer{
+			Binding: "govsso", Provider: "govsso",
+			Method: authn.MethodSmartIDCode, Input: authn.InputWidget, Surface: authn.SurfaceWidget,
+		}
+		fake := NewFakeBroker(FakeService{Name: "parity", State: tara.StateNotConnected})
+		fake.SetStatus(tara.Status{Service: "parity", State: tara.StateNotConnected, Offers: []authn.Offer{qr, hidden}})
+		st, err := fake.Status("parity")
+		if err != nil {
+			t.Fatalf("Status returned an error: %v", err)
+		}
+		if len(st.Offers) != 1 || st.Offers[0].Method != authn.MethodSmartIDQR {
+			t.Fatalf("SetStatus did not filter hidden offers out of Status.Offers")
+		}
+		id, err := fake.BeginLogin("parity", tara.LoginOptions{})
+		if err != nil {
+			t.Fatalf("BeginLogin refused the visible offer: %v", err)
+		}
+		if view := fake.Login("parity"); view.Method != tara.LoginSmartIDQR {
+			t.Fatalf("the login view names method %q, want %q", view.Method, tara.LoginSmartIDQR)
+		}
+		if !fake.CancelAttempt("parity", id) {
+			t.Fatalf("CancelAttempt refused the current attempt")
+		}
+
+		fake2 := NewFakeBroker(FakeService{Name: "parity", State: tara.StateNotConnected})
+		fake2.SetStatus(tara.Status{Service: "parity", State: tara.StateNotConnected, Offers: []authn.Offer{hidden}})
+		st2, err := fake2.Status("parity")
+		if err != nil {
+			t.Fatalf("Status returned an error: %v", err)
+		}
+		if len(st2.Offers) != 0 {
+			t.Fatalf("SetStatus kept a hidden offer in Status.Offers")
+		}
+		id, err = fake2.BeginLogin("parity", tara.LoginOptions{Method: tara.LoginSmartIDQR})
+		if err == nil || err.Error() != "bad_request: login method is not offered" {
+			t.Fatalf("hidden offers fell back to legacy login methods")
+		}
+		if id != "" {
+			t.Fatalf("a hidden offer set returned an attempt id")
+		}
+	})
+
+	t.Run("expiry parity", func(t *testing.T) {
+		b := parityBinding("govsso", qr)
+		core, portal := newParityCore(t, b)
+		fake := newParityFake(parityOffersOf(b), portal.Clock)
+		coreID, err := core.BeginLogin("parity", tara.LoginOptions{Method: tara.LoginSmartIDQR})
+		if err != nil {
+			t.Fatalf("core BeginLogin returned an error: %v", err)
+		}
+		fakeID, err := fake.BeginLogin("parity", tara.LoginOptions{Method: tara.LoginSmartIDQR})
+		if err != nil {
+			t.Fatalf("fake BeginLogin returned an error: %v", err)
+		}
+		if coreID == "" || fakeID == "" {
+			t.Fatalf("BeginLogin returned an empty attempt id")
+		}
+		cv, fv := core.Login("parity"), fake.Login("parity")
+		if cv.Deadline.IsZero() || !cv.Deadline.Equal(fv.Deadline) {
+			t.Fatalf("core and fake login deadlines differ or are zero")
+		}
+		wantDeadline := portal.Clock.Now().Add(tara.LoginTimeout)
+		if !cv.Deadline.Equal(wantDeadline) || !fv.Deadline.Equal(wantDeadline) {
+			t.Fatalf("a new attempt's deadline is not LoginTimeout from now")
+		}
+
+		portal.Clock.AdvanceUntil(t, tara.LoginPoll, func() bool {
+			return core.Login("parity").DeviceLink != ""
+		})
+		cv = core.Login("parity")
+		if cv.DeviceLink == "" {
+			t.Fatalf("the core login never showed a device link")
+		}
+		fake.SetLogin("parity", cv)
+		if got := fake.Login("parity"); got.DeviceLink == "" {
+			t.Fatalf("the fake suppressed a live device link")
+		}
+		portal.Clock.Advance(tara.LoginTimeout)
+		afterCore, afterFake := core.Login("parity"), fake.Login("parity")
+		if afterCore.DeviceLink != "" || afterCore.QRPNG != "" || afterCore.ControlCode != "" {
+			t.Fatalf("the core kept a prompt after the attempt deadline")
+		}
+		if afterFake.DeviceLink != "" || afterFake.QRPNG != "" || afterFake.ControlCode != "" {
+			t.Fatalf("the fake kept a prompt after the attempt deadline")
+		}
+
+		now := portal.Clock.Now()
+		fake.SetLogin("parity", tara.LoginView{
+			AttemptID: "attempt-x", State: "pending",
+			DeviceLink: "L", QRPNG: "P", ControlCode: "C",
+			Deadline: now.Add(time.Hour), FrameUntil: now.Add(time.Second), Revision: 7,
+		})
+		if got := fake.Login("parity"); got.DeviceLink == "" || got.QRPNG == "" || got.ControlCode == "" {
+			t.Fatalf("the fake suppressed live prompts before the frame expired")
+		}
+		portal.Clock.Advance(time.Second)
+		got := fake.Login("parity")
+		if got.DeviceLink != "" || got.QRPNG != "" || got.ControlCode != "" {
+			t.Fatalf("the fake kept a frame or code after FrameUntil")
+		}
+
+		now = portal.Clock.Now()
+		fake.SetLogin("parity", tara.LoginView{
+			AttemptID: "attempt-y", State: "pending",
+			DeviceLink: "L", QRPNG: "P", ControlCode: "C",
+			Deadline: now.Add(time.Second), Revision: 8,
+		})
+		portal.Clock.Advance(time.Second)
+		got = fake.Login("parity")
+		if got.DeviceLink != "" || got.QRPNG != "" || got.ControlCode != "" {
+			t.Fatalf("the fake kept a frame or code after the attempt deadline")
+		}
+	})
+
+	t.Run("fake offers are deep copied", func(t *testing.T) {
+		offers := parityOffers("govsso", "govsso", authn.MethodSmartIDQR, authn.MethodMobileID)
+		fake := newParityFake(offers)
+
+		st, err := fake.Status("parity")
+		if err != nil {
+			t.Fatalf("Status returned an error: %v", err)
+		}
+		if !reflect.DeepEqual(st.Offers, offers) {
+			t.Fatalf("FakeBroker Status.Offers does not match the declared offers")
+		}
+		st.Offers[0].Binding = "mutated"
+		st.Offers[0].Method = authn.MethodIDCard
+		again, err := fake.Status("parity")
+		if err != nil {
+			t.Fatalf("second Status returned an error: %v", err)
+		}
+		if !reflect.DeepEqual(again.Offers, offers) {
+			t.Fatalf("mutating the returned status changed the fake's offers")
+		}
+	})
 }
