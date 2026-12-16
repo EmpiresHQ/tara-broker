@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/url"
+	"sort"
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/service"
@@ -260,23 +261,6 @@ func listResult(items []any, offset, max int) (map[string]any, error) {
 		return listEnvelope(nil, total, offset), nil
 	}
 
-	// Every window but the last one names the offset of the next one, so a
-	// window grows with each whole item; the first window that is too big ends
-	// the search.
-	var window map[string]any
-	fitted := 0
-	for end := offset; end < total; end++ {
-		candidate := listEnvelope(items[offset:end], total, offset)
-		size, err := jsonSize(candidate)
-		if err != nil {
-			return nil, err
-		}
-		if size > max {
-			break
-		}
-		window, fitted = candidate, end-offset
-	}
-
 	// The last window drops next_offset, so it can be the one that fits even
 	// when the window before it did not.
 	rest := listEnvelope(items[offset:], total, offset)
@@ -287,12 +271,31 @@ func listResult(items []any, offset, max int) (map[string]any, error) {
 	if size <= max {
 		return rest, nil
 	}
-	if fitted == 0 {
+
+	// Every earlier window names the offset of the next one, so its encoded
+	// size grows with each whole item. Search for the first prefix that does
+	// not fit; the one before it is the largest that does.
+	remaining := total - offset
+	var searchErr error
+	firstTooBig := sort.Search(remaining-1, func(i int) bool {
+		length := i + 1
+		candidate := listEnvelope(items[offset:offset+length], total, offset)
+		size, err := jsonSize(candidate)
+		if err != nil {
+			searchErr = err
+			return true
+		}
+		return size > max
+	})
+	if searchErr != nil {
+		return nil, searchErr
+	}
+	if firstTooBig == 0 {
 		// The item at offset does not fit even alone. An envelope whose
 		// next_offset equals its offset would never move forward.
 		return nil, tara.Errf(tara.CodeUpstream, "item too large")
 	}
-	return window, nil
+	return listEnvelope(items[offset:offset+firstTooBig], total, offset), nil
 }
 
 // listEnvelope is the envelope of contracts section 7 for a window of whole
