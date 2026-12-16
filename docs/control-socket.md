@@ -12,10 +12,10 @@ There is no password and no TCP port. The socket offers login and status only;
 nothing on it creates tokens, grants or changes settings.
 
 The daemon removes a stale socket file left by a dead process before listening.
-A live socket is another daemon, and the start fails. When the path is longer
-than the platform's limit (104 bytes on macOS, 108 on Linux), the daemon logs a
-warning and runs without the socket. The socket is closed and removed at
-shutdown.
+A second daemon on the same state directory is refused earlier by the store's
+directory lock. When the path is longer than the platform's limit (104 bytes on
+macOS, 108 on Linux), the daemon logs a warning and runs without the socket.
+The socket is closed and removed at shutdown.
 
 Every route speaks JSON (`Content-Type: application/json`), except the events
 stream, which is `application/x-ndjson`. Request bodies may be at most 4 KiB.

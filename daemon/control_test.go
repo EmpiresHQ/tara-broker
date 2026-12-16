@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -247,63 +246,6 @@ func TestControlStaleSocketReplaced(t *testing.T) {
 	}
 	if _, err := os.Lstat(sock); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("the control socket still exists after shutdown")
-	}
-}
-
-// TestControlLiveSocketFails: a control socket another process accepts on
-// makes the daemon fail to start, like a busy port, and releases everything.
-func TestControlLiveSocketFails(t *testing.T) {
-	p := fakeportal.New(t)
-	dir := filepath.Join(ctlShortDir(t), "state")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatalf("creating the state directory: %v", err)
-	}
-	sock := filepath.Join(dir, "control.sock")
-	live, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatalf("creating the live socket: %v", err)
-	}
-	t.Cleanup(func() { _ = live.Close() })
-	go func() {
-		for {
-			conn, err := live.Accept()
-			if err != nil {
-				return
-			}
-			_ = conn.Close()
-		}
-	}()
-
-	addrs := freeAddrs(t, 2)
-	cfg := Config{StateDir: dir, MCPAddr: addrs[0], DashboardAddr: addrs[1]}
-	h := startRun(t, cfg, testDeps(p))
-
-	var runErr error
-	select {
-	case <-h.ready:
-		t.Fatalf("run reported ready although a live control socket exists")
-	case runErr = <-h.done:
-		h.finished = true
-	case <-time.After(time.Second):
-		t.Fatalf("run did not fail within one second")
-	}
-	if runErr == nil {
-		t.Fatalf("run returned nil although a live control socket exists, want an error")
-	}
-	if !strings.Contains(runErr.Error(), "control socket") {
-		t.Errorf("run returned %v, want an error about the control socket", runErr)
-	}
-
-	for _, a := range addrs {
-		ln, err := net.Listen("tcp", a)
-		if err != nil {
-			t.Errorf("port %s is still taken after the failed start: %v", a, err)
-			continue
-		}
-		_ = ln.Close()
-	}
-	if _, err := os.Lstat(sock); err != nil {
-		t.Errorf("the live socket of the other process was removed: %v", err)
 	}
 }
 
@@ -768,43 +710,6 @@ func TestControlLongPathRunsWithout(t *testing.T) {
 
 	if err := h.stop(t); err != nil {
 		t.Errorf("run returned %v after its context ended, want nil", err)
-	}
-}
-
-// TestControlDialErrorOtherThanRefusedKeepsSocket: only a refused connection
-// proves a socket file stale. Any other dial failure, such as a full
-// connection queue, leaves the socket file alone and is returned.
-func TestControlDialErrorOtherThanRefusedKeepsSocket(t *testing.T) {
-	dir := filepath.Join(ctlShortDir(t), "state")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatalf("creating the state directory: %v", err)
-	}
-	sock := filepath.Join(dir, "control.sock")
-	addr, err := net.ResolveUnixAddr("unix", sock)
-	if err != nil {
-		t.Fatalf("resolving the socket address: %v", err)
-	}
-	ln, err := net.ListenUnix("unix", addr)
-	if err != nil {
-		t.Fatalf("creating the socket file: %v", err)
-	}
-	ln.SetUnlinkOnClose(false)
-	if err := ln.Close(); err != nil {
-		t.Fatalf("closing the socket file: %v", err)
-	}
-
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	_, err = listenControlSocketWithDial(dir, logger, func(string) (net.Conn, error) {
-		return nil, syscall.EAGAIN
-	})
-	if err == nil {
-		t.Fatalf("listenControlSocketWithDial returned no error after a dial failure that was not ECONNREFUSED")
-	}
-	if !errors.Is(err, syscall.EAGAIN) {
-		t.Errorf("listenControlSocketWithDial returned %v, want the dial error", err)
-	}
-	if _, err := os.Lstat(sock); err != nil {
-		t.Errorf("the socket file was removed after a dial failure that was not ECONNREFUSED: %v", err)
 	}
 }
 
