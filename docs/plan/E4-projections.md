@@ -392,10 +392,10 @@ Fixture: `ehic.json`. Paths kept:
 Expected: `expected/profile.json`. `OutputSchema`:
 
 ```json
-{"type": "object", "properties": {"practitioner": {"type": "object", "properties": {"insured": {"type": "boolean"}, "insuredUntil": {"type": ["string", "null"]}, "practitionerName": {"type": ["string", "null"]}, "practitionerCode": {"type": ["string", "null"]}, "practitionerListName": {"type": ["string", "null"]}, "organizationName": {"type": ["string", "null"]}, "organizationRegCode": {"type": ["string", "null"]}, "platform": {"type": ["object", "null"], "properties": {"name": {"type": ["string", "null"]}, "code": {"type": ["string", "null"]}, "url": {"type": ["string", "null"]}}}, "contacts": {"type": "array", "items": {"type": "object"}}, "error": {"type": ["string", "null"]}}}, "contact-details": {}, "ehic": {}}, "required": ["practitioner", "contact-details", "ehic"]}
+{"type": "object", "properties": {"practitioner": {"type": "object", "properties": {"insured": {"type": ["boolean", "null"]}, "insuredUntil": {"type": ["string", "null"]}, "practitionerName": {"type": ["string", "null"]}, "practitionerCode": {"type": ["string", "null"]}, "practitionerListName": {"type": ["string", "null"]}, "organizationName": {"type": ["string", "null"]}, "organizationRegCode": {"type": ["string", "null"]}, "platform": {"type": ["object", "null"], "properties": {"name": {"type": ["string", "null"]}, "code": {"type": ["string", "null"]}, "url": {"type": ["string", "null"]}}}, "contacts": {"type": ["array", "null"], "items": {"type": "object"}}, "error": {"type": "string"}}}, "contact-details": {}, "ehic": {}}, "required": ["practitioner", "contact-details", "ehic"]}
 ```
 
-The practitioner fields keep a portal `null` as `null`, so `insuredUntil`, `platform`, every practitioner string (including the platform strings and `error`) accept `null` in the schema.
+The practitioner fields keep a portal `null` as `null`, so `insured`, `insuredUntil`, `contacts`, `platform` and the practitioner strings (including the platform strings) accept `null` in the schema. `error` is written by the tool itself and is never `null`, so it stays a string.
 
 `practitioner.contacts` is the family doctor's public phone and address and is kept. `contact-details` answers 403 when the subject is a represented child: the tool classifies each call through the core, so a refused part becomes `{"error":"resource_denied"}` under its own key while the other parts are still returned. A dead session still fails the whole tool as `not_connected`.
 
@@ -568,10 +568,10 @@ Fixture: `prescriptions.json`. Paths kept:
 Expected: `expected/overview.json`. `OutputSchema`:
 
 ```json
-{"type": "object", "properties": {"current-user": {}, "practitioner": {"type": "object", "properties": {"insured": {"type": "boolean"}, "insuredUntil": {"type": ["string", "null"]}, "practitionerName": {"type": ["string", "null"]}, "practitionerCode": {"type": ["string", "null"]}, "practitionerListName": {"type": ["string", "null"]}, "organizationName": {"type": ["string", "null"]}, "organizationRegCode": {"type": ["string", "null"]}, "platform": {"type": ["object", "null"], "properties": {"name": {"type": ["string", "null"]}, "code": {"type": ["string", "null"]}, "url": {"type": ["string", "null"]}}}, "error": {"type": ["string", "null"]}}}, "dental-benefit": {}, "appointments": {}, "referrals": {}, "prescriptions": {}}, "required": ["current-user", "practitioner", "dental-benefit", "appointments", "referrals", "prescriptions"]}
+{"type": "object", "properties": {"current-user": {}, "practitioner": {"type": "object", "properties": {"insured": {"type": ["boolean", "null"]}, "insuredUntil": {"type": ["string", "null"]}, "practitionerName": {"type": ["string", "null"]}, "practitionerCode": {"type": ["string", "null"]}, "practitionerListName": {"type": ["string", "null"]}, "organizationName": {"type": ["string", "null"]}, "organizationRegCode": {"type": ["string", "null"]}, "platform": {"type": ["object", "null"], "properties": {"name": {"type": ["string", "null"]}, "code": {"type": ["string", "null"]}, "url": {"type": ["string", "null"]}}}, "error": {"type": "string"}}}, "dental-benefit": {}, "appointments": {}, "referrals": {}, "prescriptions": {}}, "required": ["current-user", "practitioner", "dental-benefit", "appointments", "referrals", "prescriptions"]}
 ```
 
-The `practitioner` schema in `overview` accepts `null` on the same fields as `profile`. `appointments`, `referrals` and `prescriptions` hold the projected array of items, not a list envelope; nothing is paged. `prescriptions` is read for 12 months and keeps fewer fields than the `prescriptions` tool, so that the whole result fits.
+The `practitioner` schema in `overview` accepts `null` on the same fields as `profile` (it keeps no `contacts`); `error` is always a string. `appointments`, `referrals` and `prescriptions` hold the projected array of items, not a list envelope; nothing is paged. `prescriptions` is read for 12 months and keeps fewer fields than the `prescriptions` tool, so that the whole result fits.
 
 
 ## `services`
