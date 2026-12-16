@@ -38,27 +38,6 @@ func isTailscale(ip netip.Addr) bool {
 	return false
 }
 
-// listen checks both addresses and opens the daemon's two listeners. When the
-// second fails, the first is closed again.
-func listen(cfg Config) (mcpLn, dashLn net.Listener, err error) {
-	if err := checkListenAddr(cfg.MCPAddr); err != nil {
-		return nil, nil, err
-	}
-	if err := checkListenAddr(cfg.DashboardAddr); err != nil {
-		return nil, nil, err
-	}
-	mcpLn, err = net.Listen("tcp", cfg.MCPAddr)
-	if err != nil {
-		return nil, nil, err
-	}
-	dashLn, err = net.Listen("tcp", cfg.DashboardAddr)
-	if err != nil {
-		mcpLn.Close()
-		return nil, nil, err
-	}
-	return mcpLn, dashLn, nil
-}
-
 // allowedHosts returns the Host header values the daemon answers to: the
 // listener's actual address, localhost on the same port, and extra.
 func allowedHosts(ln net.Listener, extra []string) []string {
