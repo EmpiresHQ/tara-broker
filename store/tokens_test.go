@@ -598,6 +598,42 @@ func TestGrantsOfUnlimitedIgnoresToolRows(t *testing.T) {
 	}
 }
 
+// TestGrantsOfLimitedWithoutToolRows: a limited grant whose grant_tools rows
+// are gone (removed in the database behind the store's back) must still read
+// back as limited: Tools non-nil and empty. nil means every tool, so reading
+// such a grant back as nil would hand a token the whole tool set it was never
+// granted.
+func TestGrantsOfLimitedWithoutToolRows(t *testing.T) {
+	s := openTest(t)
+	grants := []Grant{{
+		Service: "health", PrincipalID: "60001019906", ActorID: "60001019906",
+		Tools: []ToolAccess{{Name: "prescriptions"}, {Name: "appointments", Write: true}},
+	}}
+	tok, err := s.CreateToken(tokenTestLabel, testTokenHash(69), grants, tokenTestAt, nil)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+	if err := execRaw(s, `DELETE FROM grant_tools WHERE token_id = ?`, tok.ID); err != nil {
+		t.Fatalf("deleting the tool rows of a limited grant: %v", err)
+	}
+
+	got, err := s.GrantsOf(tok.ID)
+	if err != nil {
+		t.Fatalf("GrantsOf: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("GrantsOf returned %d grants, want 1", len(got))
+	}
+	if got[0].Tools == nil {
+		t.Error("GrantsOf returned a nil tool list for a limited grant with no tool rows, want an empty non-nil one")
+	} else if len(got[0].Tools) != 0 {
+		t.Errorf("GrantsOf returned %d tools for a limited grant with no tool rows, want 0", len(got[0].Tools))
+	}
+	if !got[0].Write {
+		t.Error("GrantsOf returned Write false for a limited grant stored with a writing tool, want the stored flag kept")
+	}
+}
+
 func TestGrantToolsInvalid(t *testing.T) {
 	cases := []struct {
 		name  string
