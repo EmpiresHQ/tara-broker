@@ -303,6 +303,7 @@ func collectAppointments(ctx context.Context, op *tara.Op, from, to string) (any
 
 	appts, present, err := fetchResult(ctx, op, "appointments", nil)
 	if err != nil {
+		err = op.Refusal(ctx, err)
 		if tara.CodeOf(err) != tara.CodeResourceDenied {
 			return nil, err
 		}
@@ -318,6 +319,7 @@ func collectAppointments(ctx context.Context, op *tara.Op, from, to string) (any
 	q := url.Values{"dateFrom": []string{from}, "dateTo": []string{to}}
 	registry, present, err := fetchResult(ctx, op, "digital-registry-appointments", q)
 	if err != nil {
+		err = op.Refusal(ctx, err)
 		if tara.CodeOf(err) != tara.CodeResourceDenied {
 			return nil, err
 		}

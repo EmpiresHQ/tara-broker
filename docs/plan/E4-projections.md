@@ -362,8 +362,12 @@ Fixture: `practitioner.json`. Paths kept:
 - `insured`
 - `insuredUntil`
 - `practitionerName`
+- `practitionerCode`
+- `practitionerListName`
 - `organizationName`
+- `organizationRegCode`
 - `platform.name`
+- `platform.code`
 - `platform.url`
 - `contacts`
 
@@ -388,10 +392,10 @@ Fixture: `ehic.json`. Paths kept:
 Expected: `expected/profile.json`. `OutputSchema`:
 
 ```json
-{"type": "object", "properties": {"practitioner": {}, "contact-details": {}, "ehic": {}}, "required": ["practitioner", "contact-details", "ehic"]}
+{"type": "object", "properties": {"practitioner": {"type": "object", "properties": {"insured": {"type": "boolean"}, "insuredUntil": {"type": "string"}, "practitionerName": {"type": "string"}, "practitionerCode": {"type": "string"}, "practitionerListName": {"type": "string"}, "organizationName": {"type": "string"}, "organizationRegCode": {"type": "string"}, "platform": {"type": "object", "properties": {"name": {"type": "string"}, "code": {"type": "string"}, "url": {"type": "string"}}}, "contacts": {"type": "array", "items": {"type": "object"}}, "error": {"type": "string"}}}, "contact-details": {}, "ehic": {}}, "required": ["practitioner", "contact-details", "ehic"]}
 ```
 
-`practitioner.contacts` is the family doctor's public phone and address and is kept. `contact-details` answers 403 when the subject is a represented child: that is `tara.ErrMaybeExpired` by the general rule, so `profile` for a child fails as a whole. Report it in `QUESTIONS.md` only if the conformance suite objects.
+`practitioner.contacts` is the family doctor's public phone and address and is kept. `contact-details` answers 403 when the subject is a represented child: the tool classifies each call through the core, so a refused part becomes `{"error":"resource_denied"}` under its own key while the other parts are still returned. A dead session still fails the whole tool as `not_connected`.
 
 ## `certificates`
 
@@ -510,7 +514,13 @@ Fixture: `practitioner.json`. Paths kept:
 - `insured`
 - `insuredUntil`
 - `practitionerName`
+- `practitionerCode`
+- `practitionerListName`
 - `organizationName`
+- `organizationRegCode`
+- `platform.name`
+- `platform.code`
+- `platform.url`
 
 ### key `dental-benefit`
 
@@ -556,7 +566,7 @@ Fixture: `prescriptions.json`. Paths kept:
 Expected: `expected/overview.json`. `OutputSchema`:
 
 ```json
-{"type": "object", "properties": {"current-user": {}, "practitioner": {}, "dental-benefit": {}, "appointments": {}, "referrals": {}, "prescriptions": {}}, "required": ["current-user", "practitioner", "dental-benefit", "appointments", "referrals", "prescriptions"]}
+{"type": "object", "properties": {"current-user": {}, "practitioner": {"type": "object", "properties": {"insured": {"type": "boolean"}, "insuredUntil": {"type": "string"}, "practitionerName": {"type": "string"}, "practitionerCode": {"type": "string"}, "practitionerListName": {"type": "string"}, "organizationName": {"type": "string"}, "organizationRegCode": {"type": "string"}, "platform": {"type": "object", "properties": {"name": {"type": "string"}, "code": {"type": "string"}, "url": {"type": "string"}}}, "error": {"type": "string"}}}, "dental-benefit": {}, "appointments": {}, "referrals": {}, "prescriptions": {}}, "required": ["current-user", "practitioner", "dental-benefit", "appointments", "referrals", "prescriptions"]}
 ```
 
 `appointments`, `referrals` and `prescriptions` hold the projected array of items, not a list envelope; nothing is paged. `prescriptions` is read for 12 months and keeps fewer fields than the `prescriptions` tool, so that the whole result fits.

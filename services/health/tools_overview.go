@@ -16,7 +16,27 @@ const (
 		"type": "object",
 		"properties": {
 			"current-user": {},
-			"practitioner": {},
+			"practitioner": {
+				"type": "object",
+				"properties": {
+					"insured": {"type": "boolean"},
+					"insuredUntil": {"type": "string"},
+					"practitionerName": {"type": "string"},
+					"practitionerCode": {"type": "string"},
+					"practitionerListName": {"type": "string"},
+					"organizationName": {"type": "string"},
+					"organizationRegCode": {"type": "string"},
+					"platform": {
+						"type": "object",
+						"properties": {
+							"name": {"type": "string"},
+							"code": {"type": "string"},
+							"url": {"type": "string"}
+						}
+					},
+					"error": {"type": "string"}
+				}
+			},
 			"dental-benefit": {},
 			"appointments": {},
 			"referrals": {},
@@ -42,7 +62,13 @@ var (
 		"insured",
 		"insuredUntil",
 		"practitionerName",
+		"practitionerCode",
+		"practitionerListName",
 		"organizationName",
+		"organizationRegCode",
+		"platform.name",
+		"platform.code",
+		"platform.url",
 	}
 	// overviewPrescriptionPaths are fewer fields than the prescriptions tool
 	// keeps, so that the whole overview result fits in one answer.

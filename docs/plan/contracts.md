@@ -603,6 +603,7 @@ type Op struct {
 	Principal Actor
 	Now       time.Time
 }
+func (op *Op) Refusal(ctx context.Context, err error) error // classify a mid-handler refusal; the session check runs at most once per operation
 ```
 
 A handler returns a value that `encoding/json` can marshal. It never returns a portal body as a string.
