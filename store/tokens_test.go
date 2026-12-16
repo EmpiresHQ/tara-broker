@@ -517,6 +517,87 @@ func TestGrantToolsNilMeansAll(t *testing.T) {
 	}
 }
 
+func TestGrantsOfMixedToolLists(t *testing.T) {
+	s := openTest(t)
+	grants := []Grant{
+		{
+			Service: "health", PrincipalID: "60001019906", ActorID: "60001019906",
+			Tools: []ToolAccess{{Name: "prescriptions"}, {Name: "appointments", Write: true}},
+		},
+		{Service: "health", PrincipalID: "60001019906", ActorID: "51203011234"},
+		{
+			Service: "eesti", PrincipalID: "60001019906", ActorID: "60001019906",
+			Tools: []ToolAccess{{Name: "data_use"}},
+		},
+		{Service: "eesti", PrincipalID: "60001019906", ActorID: "51203011234"},
+	}
+	tok, err := s.CreateToken(tokenTestLabel, testTokenHash(67), grants, tokenTestAt, nil)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+
+	got, err := s.GrantsOf(tok.ID)
+	if err != nil {
+		t.Fatalf("GrantsOf: %v", err)
+	}
+	want := []Grant{
+		{Service: "eesti", PrincipalID: "60001019906", ActorID: "51203011234"},
+		{
+			Service: "eesti", PrincipalID: "60001019906", ActorID: "60001019906",
+			Tools: []ToolAccess{{Name: "data_use"}},
+		},
+		{Service: "health", PrincipalID: "60001019906", ActorID: "51203011234"},
+		{
+			Service: "health", PrincipalID: "60001019906", ActorID: "60001019906", Write: true,
+			Tools: []ToolAccess{{Name: "appointments", Write: true}, {Name: "prescriptions"}},
+		},
+	}
+	if diff := grantDiff(got, want); len(diff) > 0 {
+		t.Errorf("GrantsOf returned grants that differ in %s", strings.Join(diff, ", "))
+	}
+	if len(got) != len(want) {
+		t.Fatalf("GrantsOf returned %d grants, want %d", len(got), len(want))
+	}
+	for i, wantNil := range []bool{true, false, true, false} {
+		if (got[i].Tools == nil) != wantNil {
+			t.Errorf("grant %d has a nil tool list of %v, want nil of %v", i, got[i].Tools == nil, wantNil)
+		}
+	}
+	for i := 1; i < len(got[3].Tools); i++ {
+		if got[3].Tools[i-1].Name > got[3].Tools[i].Name {
+			t.Errorf("GrantsOf returned the tools out of name order at position %d", i)
+		}
+	}
+}
+
+func TestGrantsOfUnlimitedIgnoresToolRows(t *testing.T) {
+	s := openTest(t)
+	grants := []Grant{{Service: "health", PrincipalID: "60001019906", ActorID: "60001019906"}}
+	tok, err := s.CreateToken(tokenTestLabel, testTokenHash(68), grants, tokenTestAt, nil)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+	if err := execRaw(s,
+		`INSERT INTO grant_tools(token_id, service, principal_id, actor_id, tool, write) VALUES(?, ?, ?, ?, ?, 1)`,
+		tok.ID, "health", "60001019906", "60001019906", "prescriptions"); err != nil {
+		t.Fatalf("inserting a stray tool row for an unlimited grant: %v", err)
+	}
+
+	got, err := s.GrantsOf(tok.ID)
+	if err != nil {
+		t.Fatalf("GrantsOf: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("GrantsOf returned %d grants, want 1", len(got))
+	}
+	if got[0].Tools != nil {
+		t.Error("GrantsOf returned a non-nil tool list for an unlimited grant with a stray tool row, want nil")
+	}
+	if got[0].Write {
+		t.Error("GrantsOf returned Write true for a read-only unlimited grant, want false")
+	}
+}
+
 func TestGrantToolsInvalid(t *testing.T) {
 	cases := []struct {
 		name  string
