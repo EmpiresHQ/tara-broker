@@ -167,15 +167,9 @@ func (c *Core) worker(s *svc) {
 			c.refresh(s, snap.sess, snap.gen)
 		case actDiscover:
 			// The callers of Rediscover are answered only now, when the work they
-			// asked for is over. Each channel has capacity 1 and is written once,
-			// so a caller that gave up is never read and never blocks this send.
+			// asked for is over.
 			err := c.discover(s, snap.sess, snap.gen, snap.principal, snap.reset)
-			for _, ch := range snap.waiters {
-				select {
-				case ch <- err:
-				default:
-				}
-			}
+			answerAll(snap.waiters, err)
 		case actJob:
 			c.execute(s, j)
 			s.mu.Lock()
