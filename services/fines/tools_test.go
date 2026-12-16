@@ -225,6 +225,184 @@ func TestFinesWithoutSession(t *testing.T) {
 	}
 }
 
+// TestFineCall checks the shared request, status and decode step of the fine
+// tool for both reading and confirming.
+func TestFineCall(t *testing.T) {
+	const body = `{"valid":true,"msg":null,"data":{"trahviteateNr":"1234567890","trahvStaatusEnum":"TASUMATA","paymentEnabled":true}}`
+	const data = `{"trahviteateNr":"1234567890","trahvStaatusEnum":"TASUMATA","paymentEnabled":true}`
+
+	t.Run("reads a fine by number", func(t *testing.T) {
+		fc := newToolClient(t)
+		fc.On("fine", 200, body)
+		env, err := fineCall(context.Background(), fc, "fine", map[string]string{"nr": "1234567890"}, nil)
+		if err != nil {
+			t.Fatalf("fineCall returned error code %q", tara.CodeOf(err))
+		}
+		if env == nil || env.Valid == nil || !*env.Valid {
+			t.Fatalf("fineCall did not return a valid envelope")
+		}
+		if got := string(env.Data); got != data {
+			t.Errorf("fineCall data = %q, want %q", got, data)
+		}
+		reqs := fc.Requests()
+		if len(reqs) != 1 {
+			t.Fatalf("fineCall made %d request(s), want 1", len(reqs))
+		}
+		if reqs[0].Endpoint != "fine" {
+			t.Errorf("fineCall asked for %q, want %q", reqs[0].Endpoint, "fine")
+		}
+		if got := reqs[0].PathArgs["nr"]; got != "1234567890" {
+			t.Errorf("fineCall path argument nr = %q, want %q", got, "1234567890")
+		}
+		requireAccept(t, "fineCall read", reqs[0], "application/json")
+		requireNoContentType(t, "fineCall read", reqs[0])
+		if len(reqs[0].Body) != 0 {
+			t.Errorf("fineCall read sent a request body, want none")
+		}
+	})
+
+	t.Run("confirms a fine with the PUT body", func(t *testing.T) {
+		fc := newToolClient(t)
+		fc.On("received", 200, body)
+		put := []byte(`{"trahviteateNr":"1234567890"}`)
+		env, err := fineCall(context.Background(), fc, "received", nil, put)
+		if err != nil {
+			t.Fatalf("fineCall returned error code %q", tara.CodeOf(err))
+		}
+		if env == nil || env.Valid == nil || !*env.Valid {
+			t.Fatalf("fineCall did not return a valid envelope")
+		}
+		if got := string(env.Data); got != data {
+			t.Errorf("fineCall data = %q, want %q", got, data)
+		}
+		reqs := fc.Requests()
+		if len(reqs) != 1 {
+			t.Fatalf("fineCall made %d request(s), want 1", len(reqs))
+		}
+		if reqs[0].Endpoint != "received" {
+			t.Errorf("fineCall asked for %q, want %q", reqs[0].Endpoint, "received")
+		}
+		if len(reqs[0].PathArgs) != 0 {
+			t.Errorf("fineCall PUT sent %d path argument(s), want none", len(reqs[0].PathArgs))
+		}
+		requireAccept(t, "fineCall PUT", reqs[0], "application/json")
+		if got := reqs[0].Header.Get("Content-Type"); got != "application/json" {
+			t.Errorf("fineCall PUT Content-Type = %q, want %q", got, "application/json")
+		}
+		if got := string(reqs[0].Body); got != string(put) {
+			t.Errorf("fineCall PUT body = %q, want %q", got, string(put))
+		}
+	})
+
+	t.Run("status errors", func(t *testing.T) {
+		cases := []struct {
+			name             string
+			status           int
+			wantMaybeExpired bool
+			wantCode         tara.Code
+			wantText         string
+		}{
+			{name: "unauthorized", status: 401, wantMaybeExpired: true},
+			{name: "forbidden", status: 403, wantMaybeExpired: true},
+			{name: "not found", status: 404, wantCode: tara.CodeBadRequest, wantText: "bad_request: unknown fine number"},
+			{name: "server error", status: 500, wantCode: tara.CodeUpstream, wantText: "upstream_failure: unexpected status 500"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fc := newToolClient(t)
+				fc.On("received", tc.status, `{"detail":"`+testMarker+`"}`)
+				env, err := fineCall(context.Background(), fc, "received", nil, []byte(`{}`))
+				if err == nil {
+					t.Fatalf("fineCall returned no error for status %d", tc.status)
+				}
+				if env != nil {
+					t.Errorf("fineCall returned an envelope together with an error")
+				}
+				if tc.wantMaybeExpired {
+					if !errors.Is(err, tara.ErrMaybeExpired) {
+						t.Errorf("fineCall error is not tara.ErrMaybeExpired")
+					}
+				} else {
+					if got := tara.CodeOf(err); got != tc.wantCode {
+						t.Errorf("fineCall error code = %q, want %q", got, tc.wantCode)
+					}
+					if err.Error() != tc.wantText {
+						t.Errorf("fineCall error text = %q, want %q", err.Error(), tc.wantText)
+					}
+				}
+				if strings.Contains(err.Error(), testMarker) {
+					t.Errorf("fineCall error text carries the response body")
+				}
+			})
+		}
+	})
+
+	t.Run("malformed envelopes", func(t *testing.T) {
+		cases := []struct {
+			name string
+			body string
+		}{
+			{name: "bad JSON", body: `{"valid":`},
+			{name: "missing valid", body: `{"data":{"trahvStaatusEnum":"KATTESAAMATA"}}`},
+			{name: "null valid", body: `{"valid":null,"data":{"trahvStaatusEnum":"KATTESAAMATA"}}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fc := newToolClient(t)
+				fc.On("fine", 200, tc.body)
+				env, err := fineCall(context.Background(), fc, "fine", map[string]string{"nr": "1234567890"}, nil)
+				if err == nil {
+					t.Fatalf("fineCall returned no error for %s", tc.name)
+				}
+				if env != nil {
+					t.Errorf("fineCall returned an envelope together with an error")
+				}
+				if got := tara.CodeOf(err); got != tara.CodeUpstream {
+					t.Errorf("fineCall error code = %q, want %q", got, tara.CodeUpstream)
+				}
+				if want := "upstream_failure: unreadable answer"; err.Error() != want {
+					t.Errorf("fineCall error text = %q, want %q", err.Error(), want)
+				}
+			})
+		}
+	})
+
+	t.Run("refusal envelope is returned to the caller", func(t *testing.T) {
+		fc := newToolClient(t)
+		fc.On("fine", 200, `{"valid":false,"msg":"FORBIDDEN",`+
+			`"data":{"responseValidationEnum":"FORBIDDEN"}}`)
+		env, err := fineCall(context.Background(), fc, "fine", map[string]string{"nr": "1234567890"}, nil)
+		if err != nil {
+			t.Fatalf("fineCall returned error code %q", tara.CodeOf(err))
+		}
+		if env == nil || env.Valid == nil || *env.Valid {
+			t.Fatalf("fineCall did not return the refusal envelope")
+		}
+		if got := string(env.Msg); got != `"FORBIDDEN"` {
+			t.Errorf("fineCall msg = %q, want %q", got, `"FORBIDDEN"`)
+		}
+		if got := string(env.Data); got != `{"responseValidationEnum":"FORBIDDEN"}` {
+			t.Errorf("fineCall data = %q, want %q", got, `{"responseValidationEnum":"FORBIDDEN"}`)
+		}
+	})
+
+	t.Run("nil client", func(t *testing.T) {
+		env, err := fineCall(context.Background(), nil, "fine", nil, nil)
+		if err == nil {
+			t.Fatalf("fineCall returned no error for a nil client")
+		}
+		if env != nil {
+			t.Errorf("fineCall returned an envelope together with an error")
+		}
+		if got := tara.CodeOf(err); got != tara.CodeBadRequest {
+			t.Errorf("fineCall error code = %q, want %q", got, tara.CodeBadRequest)
+		}
+		if want := "bad_request: client is nil"; err.Error() != want {
+			t.Errorf("fineCall error text = %q, want %q", err.Error(), want)
+		}
+	})
+}
+
 func TestFineByNumber(t *testing.T) {
 	fc := newToolClient(t)
 	fc.On("fine", 200, testdata(t, "fine.json"))

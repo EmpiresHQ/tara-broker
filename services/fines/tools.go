@@ -425,6 +425,29 @@ type fineEnvelope struct {
 	Data  json.RawMessage `json:"data"`
 }
 
+// fineCall sends one fine request, checks its status and decodes the envelope.
+// A refusal is returned to the caller, who decides whether it is final.
+func fineCall(ctx context.Context, c tara.Client, endpoint string, pathArgs map[string]string, body []byte) (*fineEnvelope, error) {
+	resp, err := doJSON(ctx, c, endpoint, pathArgs, body)
+	if err != nil {
+		return nil, err
+	}
+	switch resp.Status {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return nil, tara.ErrMaybeExpired
+	case http.StatusNotFound:
+		return nil, tara.Errf(tara.CodeBadRequest, "unknown fine number")
+	}
+	if resp.Status < 200 || resp.Status >= 300 {
+		return nil, tara.Errf(tara.CodeUpstream, "unexpected status %d", resp.Status)
+	}
+	var envelope fineEnvelope
+	if err := decodeOne(resp.Body, &envelope); err != nil || envelope.Valid == nil {
+		return nil, errUnreadableAnswer
+	}
+	return &envelope, nil
+}
+
 // fineDataFields are the fields of the data object the fine tool branches on.
 type fineDataFields struct {
 	TrahvStaatusEnum       string `json:"trahvStaatusEnum"`
@@ -454,23 +477,9 @@ func handleFine(ctx context.Context, op *tara.Op, args json.RawMessage) (any, er
 	if err := checkOp(op); err != nil {
 		return nil, err
 	}
-	resp, err := doJSON(ctx, op.Client, "fine", map[string]string{"nr": in.Number}, nil)
+	envelope, err := fineCall(ctx, op.Client, "fine", map[string]string{"nr": in.Number}, nil)
 	if err != nil {
 		return nil, err
-	}
-	switch resp.Status {
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return nil, tara.ErrMaybeExpired
-	case http.StatusNotFound:
-		return nil, tara.Errf(tara.CodeBadRequest, "unknown fine number")
-	}
-	if resp.Status < 200 || resp.Status >= 300 {
-		return nil, tara.Errf(tara.CodeUpstream, "unexpected status %d", resp.Status)
-	}
-
-	var envelope fineEnvelope
-	if err := decodeOne(resp.Body, &envelope); err != nil || envelope.Valid == nil {
-		return nil, errUnreadableAnswer
 	}
 	if !*envelope.Valid {
 		reason := refusalReason(envelope.Msg, envelope.Data)
@@ -495,32 +504,15 @@ func handleFine(ctx context.Context, op *tara.Op, args json.RawMessage) (any, er
 
 // confirmFine sends one PUT confirmation for the fine and returns its data.
 func confirmFine(ctx context.Context, c tara.Client, confirmed, number string) (any, error) {
-	endpoint := "received"
-	if confirmed == "noted" {
-		endpoint = "noted"
-	}
 	body, err := json.Marshal(struct {
 		Number string `json:"trahviteateNr"`
 	}{Number: number})
 	if err != nil {
 		return nil, tara.Errf(tara.CodeBadRequest, "could not build the confirmation body")
 	}
-	resp, err := doJSON(ctx, c, endpoint, nil, body)
+	envelope, err := fineCall(ctx, c, confirmed, nil, body)
 	if err != nil {
 		return nil, err
-	}
-	switch resp.Status {
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return nil, tara.ErrMaybeExpired
-	case http.StatusNotFound:
-		return nil, tara.Errf(tara.CodeBadRequest, "unknown fine number")
-	}
-	if resp.Status < 200 || resp.Status >= 300 {
-		return nil, tara.Errf(tara.CodeUpstream, "unexpected status %d", resp.Status)
-	}
-	var envelope fineEnvelope
-	if err := decodeOne(resp.Body, &envelope); err != nil || envelope.Valid == nil {
-		return nil, errUnreadableAnswer
 	}
 	if !*envelope.Valid {
 		return nil, refusedFine(refusalReason(envelope.Msg, envelope.Data))
