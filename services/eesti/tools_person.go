@@ -255,42 +255,42 @@ func (s *Service) personTools() []service.Tool {
 			Description:  personDescription,
 			InputSchema:  json.RawMessage(noArgumentsSchema),
 			OutputSchema: json.RawMessage(personOutputSchema),
-			Handler:      s.handlePerson,
+			Handler:      s.noArguments(s.handlePerson),
 		},
 		{
 			Name:         "documents",
 			Description:  documentsDescription,
 			InputSchema:  json.RawMessage(noArgumentsSchema),
 			OutputSchema: json.RawMessage(documentsOutputSchema),
-			Handler:      s.handleDocuments,
+			Handler:      s.noArguments(s.handleDocuments),
 		},
 		{
 			Name:         "vehicles",
 			Description:  vehiclesDescription,
 			InputSchema:  json.RawMessage(noArgumentsSchema),
 			OutputSchema: json.RawMessage(vehiclesOutputSchema),
-			Handler:      s.handleVehicles,
+			Handler:      s.noArguments(s.handleVehicles),
 		},
 		{
 			Name:         "real_estate",
 			Description:  realEstateDescription,
 			InputSchema:  json.RawMessage(noArgumentsSchema),
 			OutputSchema: json.RawMessage(realEstateOutputSchema),
-			Handler:      s.handleRealEstate,
+			Handler:      s.noArguments(s.handleRealEstate),
 		},
 		{
 			Name:         "health_insurance",
 			Description:  healthInsuranceDescription,
 			InputSchema:  json.RawMessage(noArgumentsSchema),
 			OutputSchema: json.RawMessage(healthInsuranceOutputSchema),
-			Handler:      s.handleHealthInsurance,
+			Handler:      s.noArguments(s.handleHealthInsurance),
 		},
 		{
 			Name:         "notary",
 			Description:  notaryDescription,
 			InputSchema:  json.RawMessage(noArgumentsSchema),
 			OutputSchema: json.RawMessage(notaryOutputSchema),
-			Handler:      s.handleNotary,
+			Handler:      s.noArguments(s.handleNotary),
 		},
 		{
 			Name:         "sick_leave",
@@ -309,24 +309,37 @@ func (s *Service) personTools() []service.Tool {
 	}
 }
 
-// personGet performs a GET on a personal-page endpoint. A transport error is
-// passed on unchanged.
-func personGet(ctx context.Context, c tara.Client, endpoint string, query url.Values) (*tara.Response, error) {
-	if c == nil {
-		return nil, errNoClient
+// noArguments wraps a handler of a tool that takes no arguments: it decodes
+// empty arguments, checks the operation and refuses a session acting as a
+// company.
+func (s *Service) noArguments(handler func(context.Context, *tara.Op) (any, error)) service.Handler {
+	return func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		var in struct{}
+		if err := service.DecodeArgs(args, &in); err != nil {
+			return nil, err
+		}
+		if err := checkOp(op); err != nil {
+			return nil, err
+		}
+		if _, err := s.personUserinfo(ctx, op.Client); err != nil {
+			return nil, err
+		}
+		return handler(ctx, op)
 	}
-	resp, err := c.Do(ctx, tara.Request{
-		Endpoint: endpoint,
-		Query:    query,
-		Header:   http.Header{"Accept": []string{acceptJSON}},
-	})
+}
+
+// personBody performs a GET on a personal-page endpoint and checks its status:
+// 401 and 403 are a possibly expired session, anything but 200 an upstream
+// failure.
+func personBody(ctx context.Context, c tara.Client, endpoint string, query url.Values) ([]byte, error) {
+	resp, err := doGet(ctx, c, endpoint, query, false)
 	if err != nil {
 		return nil, err
 	}
-	if resp == nil {
-		return nil, errNoResponse
+	if err := trackerStatus(resp.Status); err != nil {
+		return nil, err
 	}
-	return resp, nil
+	return resp.Body, nil
 }
 
 // isJSONNull reports whether raw is the JSON literal null.
@@ -478,25 +491,12 @@ func expiresInDays(src map[string]json.RawMessage, key string, today time.Time) 
 }
 
 // handlePerson reads the population register entry of the session.
-func (s *Service) handlePerson(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
-	var in struct{}
-	if err := service.DecodeArgs(args, &in); err != nil {
-		return nil, err
-	}
-	if err := checkOp(op); err != nil {
-		return nil, err
-	}
-	if _, err := s.personUserinfo(ctx, op.Client); err != nil {
-		return nil, err
-	}
-	resp, err := personGet(ctx, op.Client, "person", nil)
+func (s *Service) handlePerson(ctx context.Context, op *tara.Op) (any, error) {
+	body, err := personBody(ctx, op.Client, "person", nil)
 	if err != nil {
 		return nil, err
 	}
-	if err := trackerStatus(resp.Status); err != nil {
-		return nil, err
-	}
-	src, err := parseRawObject(resp.Body, errUnreadablePerson)
+	src, err := parseRawObject(body, errUnreadablePerson)
 	if err != nil {
 		return nil, err
 	}
@@ -535,30 +535,17 @@ func (s *Service) handlePerson(ctx context.Context, op *tara.Op, args json.RawMe
 }
 
 // handleDocuments reads the identity documents and driving licences.
-func (s *Service) handleDocuments(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
-	var in struct{}
-	if err := service.DecodeArgs(args, &in); err != nil {
-		return nil, err
-	}
-	if err := checkOp(op); err != nil {
-		return nil, err
-	}
-	if _, err := s.personUserinfo(ctx, op.Client); err != nil {
-		return nil, err
-	}
+func (s *Service) handleDocuments(ctx context.Context, op *tara.Op) (any, error) {
 	today, err := tallinnToday(opNow(op))
 	if err != nil {
 		return nil, err
 	}
 
-	docsResp, err := personGet(ctx, op.Client, "documents", nil)
+	docsBody, err := personBody(ctx, op.Client, "documents", nil)
 	if err != nil {
 		return nil, err
 	}
-	if err := trackerStatus(docsResp.Status); err != nil {
-		return nil, err
-	}
-	documents, err := projectArray(docsResp.Body, errUnreadableDocuments,
+	documents, err := projectArray(docsBody, errUnreadableDocuments,
 		func(src map[string]json.RawMessage) (map[string]any, error) {
 			item := make(map[string]any)
 			copyField(item, src, "typeCode", "type")
@@ -577,14 +564,11 @@ func (s *Service) handleDocuments(ctx context.Context, op *tara.Op, args json.Ra
 		return nil, err
 	}
 
-	licResp, err := personGet(ctx, op.Client, "licences", nil)
+	licBody, err := personBody(ctx, op.Client, "licences", nil)
 	if err != nil {
 		return nil, err
 	}
-	if err := trackerStatus(licResp.Status); err != nil {
-		return nil, err
-	}
-	licences, err := projectArray(licResp.Body, errUnreadableLicences,
+	licences, err := projectArray(licBody, errUnreadableLicences,
 		func(src map[string]json.RawMessage) (map[string]any, error) {
 			item := make(map[string]any)
 			copyField(item, src, "licenseNumber", "number")
@@ -627,25 +611,12 @@ func flagMember(out map[string]any, src map[string]json.RawMessage, from, to str
 }
 
 // handleVehicles reads the vehicles of the traffic register.
-func (s *Service) handleVehicles(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
-	var in struct{}
-	if err := service.DecodeArgs(args, &in); err != nil {
-		return nil, err
-	}
-	if err := checkOp(op); err != nil {
-		return nil, err
-	}
-	if _, err := s.personUserinfo(ctx, op.Client); err != nil {
-		return nil, err
-	}
-	resp, err := personGet(ctx, op.Client, "vehicles", url.Values{"size": []string{"100"}})
+func (s *Service) handleVehicles(ctx context.Context, op *tara.Op) (any, error) {
+	body, err := personBody(ctx, op.Client, "vehicles", url.Values{"size": []string{"100"}})
 	if err != nil {
 		return nil, err
 	}
-	if err := trackerStatus(resp.Status); err != nil {
-		return nil, err
-	}
-	vehicles, err := projectArray(resp.Body, errUnreadableVehicles,
+	vehicles, err := projectArray(body, errUnreadableVehicles,
 		func(src map[string]json.RawMessage) (map[string]any, error) {
 			item := make(map[string]any)
 			copyField(item, src, "registryNumber", "plate")
@@ -682,25 +653,12 @@ func (s *Service) handleVehicles(ctx context.Context, op *tara.Op, args json.Raw
 }
 
 // handleRealEstate reads the properties of the land register.
-func (s *Service) handleRealEstate(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
-	var in struct{}
-	if err := service.DecodeArgs(args, &in); err != nil {
-		return nil, err
-	}
-	if err := checkOp(op); err != nil {
-		return nil, err
-	}
-	if _, err := s.personUserinfo(ctx, op.Client); err != nil {
-		return nil, err
-	}
-	resp, err := personGet(ctx, op.Client, "properties", url.Values{"size": []string{"100"}})
+func (s *Service) handleRealEstate(ctx context.Context, op *tara.Op) (any, error) {
+	body, err := personBody(ctx, op.Client, "properties", url.Values{"size": []string{"100"}})
 	if err != nil {
 		return nil, err
 	}
-	if err := trackerStatus(resp.Status); err != nil {
-		return nil, err
-	}
-	properties, err := projectArray(resp.Body, errUnreadableProperties,
+	properties, err := projectArray(body, errUnreadableProperties,
 		func(src map[string]json.RawMessage) (map[string]any, error) {
 			item := make(map[string]any)
 			copyField(item, src, "propertyNumber", "number")
@@ -762,25 +720,113 @@ func projectBenefit(src map[string]json.RawMessage, unreadable error) (map[strin
 	return out, nil
 }
 
+// healthPart is one part of the health_insurance answer: the endpoint it
+// reads and the projection of a 200 answer into the result fields.
+type healthPart struct {
+	endpoint string
+	project  func(body []byte) (map[string]any, error)
+}
+
+// insuranceFields projects the insurance part.
+func insuranceFields(body []byte) (map[string]any, error) {
+	src, err := parseRawObject(body, errUnreadableInsurance)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]any)
+	copyField(out, src, "insured", "insured")
+	copyField(out, src, "insuredText", "insured_text")
+	copyField(out, src, "doctorName", "family_doctor")
+	copyField(out, src, "doctorCode", "family_doctor_code")
+	return out, nil
+}
+
+// ehicFields projects the European health insurance card part.
+func ehicFields(body []byte) (map[string]any, error) {
+	src, err := parseRawObject(body, errUnreadableInsurance)
+	if err != nil {
+		return nil, err
+	}
+	card := make(map[string]any)
+	copyField(card, src, "documentNumber", "number")
+	copyField(card, src, "statusCode", "status")
+	copyField(card, src, "statusText", "status_text")
+	copyField(card, src, "validFrom", "valid_from")
+	copyField(card, src, "validTo", "valid_to")
+	return map[string]any{"european_card": card}, nil
+}
+
+// benefitFields projects a dental or prosthetics benefit part under key.
+func benefitFields(key string) func([]byte) (map[string]any, error) {
+	return func(body []byte) (map[string]any, error) {
+		src, err := parseRawObject(body, errUnreadableBenefit)
+		if err != nil {
+			return nil, err
+		}
+		benefit, err := projectBenefit(src, errUnreadableBenefit)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{key: benefit}, nil
+	}
+}
+
+// payoutAccountFields projects the payout account part.
+func payoutAccountFields(body []byte) (map[string]any, error) {
+	src, err := parseRawObject(body, errUnreadablePayoutAccount)
+	if err != nil {
+		return nil, err
+	}
+	account := make(map[string]any)
+	copyField(account, src, "typeCode", "type")
+	copyField(account, src, "accountNumber", "account_number")
+	return map[string]any{"payout_account": account}, nil
+}
+
+// healthCertificatesFields projects the health certificates part.
+func healthCertificatesFields(body []byte) (map[string]any, error) {
+	certificates, err := projectArray(body, errUnreadableCertificates,
+		func(src map[string]json.RawMessage) (map[string]any, error) {
+			item := make(map[string]any)
+			copyField(item, src, "typeText", "type_text")
+			copyField(item, src, "decisionTypeText", "decision_text")
+			copyField(item, src, "statusCode", "status")
+			copyField(item, src, "statusText", "status_text")
+			copyField(item, src, "validFrom", "valid_from")
+			copyField(item, src, "validTo", "valid_to")
+			copyField(item, src, "restrictionTexts", "restrictions")
+			return item, nil
+		})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"health_certificates": certificates}, nil
+}
+
+// workAbilityFields projects the work ability part.
+func workAbilityFields(body []byte) (map[string]any, error) {
+	src, err := parseRawObject(body, errUnreadableWorkAbility)
+	if err != nil {
+		return nil, err
+	}
+	work := make(map[string]any)
+	copyField(work, src, "abilityScope", "scope")
+	copyField(work, src, "abilityPeriodStartDate", "from")
+	copyField(work, src, "abilityPeriodEndDate", "to")
+	copyField(work, src, "untilPensionAge", "until_pension_age")
+	copyField(work, src, "partialOrAbsentAbility", "partial_or_absent")
+	return map[string]any{"work_ability": work}, nil
+}
+
 // handleHealthInsurance reads the seven parts of the health insurance answer.
 // A part that answers a status other than 200, 401 or 403 is left out and
 // named in unavailable; an unreadable answer fails the whole tool.
-func (s *Service) handleHealthInsurance(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
-	var in struct{}
-	if err := service.DecodeArgs(args, &in); err != nil {
-		return nil, err
-	}
-	if err := checkOp(op); err != nil {
-		return nil, err
-	}
-	if _, err := s.personUserinfo(ctx, op.Client); err != nil {
-		return nil, err
-	}
+func (s *Service) handleHealthInsurance(ctx context.Context, op *tara.Op) (any, error) {
 	out := make(map[string]any)
 	unavailable := make([]string, 0)
 
 	fetch := func(endpoint string) ([]byte, bool, error) {
-		resp, err := personGet(ctx, op.Client, endpoint, nil)
+		resp, err := doGet(ctx, op.Client, endpoint, nil, false)
 		if err != nil {
 			return nil, false, err
 		}
@@ -797,125 +843,30 @@ func (s *Service) handleHealthInsurance(ctx context.Context, op *tara.Op, args j
 		return resp.Body, true, nil
 	}
 
-	body, ok, err := fetch("insurance")
-	if err != nil {
-		return nil, err
+	parts := []healthPart{
+		{endpoint: "insurance", project: insuranceFields},
+		{endpoint: "ehic", project: ehicFields},
+		{endpoint: "dental", project: benefitFields("dental_benefit")},
+		{endpoint: "prosthetics", project: benefitFields("prosthetics_benefit")},
+		{endpoint: "payout_account", project: payoutAccountFields},
+		{endpoint: "health_certificates", project: healthCertificatesFields},
+		{endpoint: "work_ability", project: workAbilityFields},
 	}
-	if ok {
-		src, err := parseRawObject(body, errUnreadableInsurance)
+	for _, part := range parts {
+		body, ok, err := fetch(part.endpoint)
 		if err != nil {
 			return nil, err
 		}
-		copyField(out, src, "insured", "insured")
-		copyField(out, src, "insuredText", "insured_text")
-		copyField(out, src, "doctorName", "family_doctor")
-		copyField(out, src, "doctorCode", "family_doctor_code")
-	}
-
-	body, ok, err = fetch("ehic")
-	if err != nil {
-		return nil, err
-	}
-	if ok {
-		src, err := parseRawObject(body, errUnreadableInsurance)
+		if !ok {
+			continue
+		}
+		fields, err := part.project(body)
 		if err != nil {
 			return nil, err
 		}
-		card := make(map[string]any)
-		copyField(card, src, "documentNumber", "number")
-		copyField(card, src, "statusCode", "status")
-		copyField(card, src, "statusText", "status_text")
-		copyField(card, src, "validFrom", "valid_from")
-		copyField(card, src, "validTo", "valid_to")
-		out["european_card"] = card
-	}
-
-	body, ok, err = fetch("dental")
-	if err != nil {
-		return nil, err
-	}
-	if ok {
-		src, err := parseRawObject(body, errUnreadableBenefit)
-		if err != nil {
-			return nil, err
+		for key, value := range fields {
+			out[key] = value
 		}
-		benefit, err := projectBenefit(src, errUnreadableBenefit)
-		if err != nil {
-			return nil, err
-		}
-		out["dental_benefit"] = benefit
-	}
-
-	body, ok, err = fetch("prosthetics")
-	if err != nil {
-		return nil, err
-	}
-	if ok {
-		src, err := parseRawObject(body, errUnreadableBenefit)
-		if err != nil {
-			return nil, err
-		}
-		benefit, err := projectBenefit(src, errUnreadableBenefit)
-		if err != nil {
-			return nil, err
-		}
-		out["prosthetics_benefit"] = benefit
-	}
-
-	body, ok, err = fetch("payout_account")
-	if err != nil {
-		return nil, err
-	}
-	if ok {
-		src, err := parseRawObject(body, errUnreadablePayoutAccount)
-		if err != nil {
-			return nil, err
-		}
-		account := make(map[string]any)
-		copyField(account, src, "typeCode", "type")
-		copyField(account, src, "accountNumber", "account_number")
-		out["payout_account"] = account
-	}
-
-	body, ok, err = fetch("health_certificates")
-	if err != nil {
-		return nil, err
-	}
-	if ok {
-		certificates, err := projectArray(body, errUnreadableCertificates,
-			func(src map[string]json.RawMessage) (map[string]any, error) {
-				item := make(map[string]any)
-				copyField(item, src, "typeText", "type_text")
-				copyField(item, src, "decisionTypeText", "decision_text")
-				copyField(item, src, "statusCode", "status")
-				copyField(item, src, "statusText", "status_text")
-				copyField(item, src, "validFrom", "valid_from")
-				copyField(item, src, "validTo", "valid_to")
-				copyField(item, src, "restrictionTexts", "restrictions")
-				return item, nil
-			})
-		if err != nil {
-			return nil, err
-		}
-		out["health_certificates"] = certificates
-	}
-
-	body, ok, err = fetch("work_ability")
-	if err != nil {
-		return nil, err
-	}
-	if ok {
-		src, err := parseRawObject(body, errUnreadableWorkAbility)
-		if err != nil {
-			return nil, err
-		}
-		work := make(map[string]any)
-		copyField(work, src, "abilityScope", "scope")
-		copyField(work, src, "abilityPeriodStartDate", "from")
-		copyField(work, src, "abilityPeriodEndDate", "to")
-		copyField(work, src, "untilPensionAge", "until_pension_age")
-		copyField(work, src, "partialOrAbsentAbility", "partial_or_absent")
-		out["work_ability"] = work
 	}
 
 	out["unavailable"] = unavailable
@@ -926,25 +877,12 @@ func (s *Service) handleHealthInsurance(ctx context.Context, op *tara.Op, args j
 }
 
 // handleNotary reads the notarial transactions unchanged.
-func (s *Service) handleNotary(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
-	var in struct{}
-	if err := service.DecodeArgs(args, &in); err != nil {
-		return nil, err
-	}
-	if err := checkOp(op); err != nil {
-		return nil, err
-	}
-	if _, err := s.personUserinfo(ctx, op.Client); err != nil {
-		return nil, err
-	}
-	resp, err := personGet(ctx, op.Client, "notary", nil)
+func (s *Service) handleNotary(ctx context.Context, op *tara.Op) (any, error) {
+	body, err := personBody(ctx, op.Client, "notary", nil)
 	if err != nil {
 		return nil, err
 	}
-	if err := trackerStatus(resp.Status); err != nil {
-		return nil, err
-	}
-	transactions, err := rawArrayAnswer(resp.Body, errUnreadableNotary)
+	transactions, err := rawArrayAnswer(body, errUnreadableNotary)
 	if err != nil {
 		return nil, err
 	}
@@ -972,26 +910,9 @@ func (s *Service) handleSickLeave(ctx context.Context, op *tara.Op, args json.Ra
 	if err := checkOp(op); err != nil {
 		return nil, err
 	}
-	today, err := tallinnToday(opNow(op))
+	from, to, err := parsePeriod(in.From, in.To, defaultSickLeaveDays, opNow(op))
 	if err != nil {
 		return nil, err
-	}
-	from := today.AddDate(0, 0, -defaultSickLeaveDays)
-	to := today
-	if in.From != nil {
-		from, err = parseDate("from", *in.From)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if in.To != nil {
-		to, err = parseDate("to", *in.To)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if from.After(to) {
-		return nil, tara.Errf(tara.CodeBadRequest, "from is after to")
 	}
 	if _, err := s.personUserinfo(ctx, op.Client); err != nil {
 		return nil, err
@@ -1001,14 +922,11 @@ func (s *Service) handleSickLeave(ctx context.Context, op *tara.Op, args json.Ra
 		"toDate":   []string{to.Format(dateLayout)},
 		"size":     []string{"100"},
 	}
-	resp, err := personGet(ctx, op.Client, "sick_leave", query)
+	body, err := personBody(ctx, op.Client, "sick_leave", query)
 	if err != nil {
 		return nil, err
 	}
-	if err := trackerStatus(resp.Status); err != nil {
-		return nil, err
-	}
-	certificates, err := rawArrayAnswer(resp.Body, errUnreadableSickLeave)
+	certificates, err := rawArrayAnswer(body, errUnreadableSickLeave)
 	if err != nil {
 		return nil, err
 	}
@@ -1048,14 +966,11 @@ func (s *Service) handleTaxDebt(ctx context.Context, op *tara.Op, args json.RawM
 	if _, err := s.personUserinfo(ctx, op.Client); err != nil {
 		return nil, err
 	}
-	resp, err := personGet(ctx, op.Client, "tax_debt", url.Values{"date": []string{date}})
+	body, err := personBody(ctx, op.Client, "tax_debt", url.Values{"date": []string{date}})
 	if err != nil {
 		return nil, err
 	}
-	if err := trackerStatus(resp.Status); err != nil {
-		return nil, err
-	}
-	src, err := parseRawObject(resp.Body, errUnreadableTaxDebt)
+	src, err := parseRawObject(body, errUnreadableTaxDebt)
 	if err != nil {
 		return nil, err
 	}

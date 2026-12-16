@@ -110,34 +110,6 @@ func newCorrelationID() (string, error) {
 		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
 }
 
-// trackerGet performs one Andmejälgija request: it carries Accept and a fresh
-// X-Correlation-Id, and returns the response whatever its status. A transport
-// error is passed on unchanged.
-func trackerGet(ctx context.Context, c tara.Client, endpoint string, query url.Values) (*tara.Response, error) {
-	if c == nil {
-		return nil, errNoClient
-	}
-	id, err := newCorrelationID()
-	if err != nil {
-		return nil, err
-	}
-	resp, err := c.Do(ctx, tara.Request{
-		Endpoint: endpoint,
-		Query:    query,
-		Header: http.Header{
-			"Accept":           []string{acceptJSON},
-			"X-Correlation-Id": []string{id},
-		},
-	})
-	if err != nil {
-		return nil, err
-	}
-	if resp == nil {
-		return nil, errNoResponse
-	}
-	return resp, nil
-}
-
 // trackerStatus maps a data-request status: 401 and 403 are a possibly expired
 // session, everything but 200 is an upstream failure (400 included).
 func trackerStatus(status int) error {
@@ -162,7 +134,7 @@ type rawDataSystem struct {
 
 // fetchDataSystems reads the register list.
 func fetchDataSystems(ctx context.Context, c tara.Client) ([]rawDataSystem, error) {
-	resp, err := trackerGet(ctx, c, "data_systems", nil)
+	resp, err := doGet(ctx, c, "data_systems", nil, true)
 	if err != nil {
 		return nil, err
 	}
@@ -289,6 +261,34 @@ func parseDate(field, s string) (time.Time, error) {
 	return dateOnly(t), nil
 }
 
+// parsePeriod resolves a tool's from/to period. The defaults count back
+// defaultDays from today in Europe/Tallinn; an explicit argument is parsed
+// strictly. A period that ends before it starts is refused.
+func parsePeriod(fromArg, toArg *string, defaultDays int, now time.Time) (from, to time.Time, err error) {
+	today, err := tallinnToday(now)
+	if err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	from = today.AddDate(0, 0, -defaultDays)
+	to = today
+	if fromArg != nil {
+		from, err = parseDate("from", *fromArg)
+		if err != nil {
+			return time.Time{}, time.Time{}, err
+		}
+	}
+	if toArg != nil {
+		to, err = parseDate("to", *toArg)
+		if err != nil {
+			return time.Time{}, time.Time{}, err
+		}
+	}
+	if from.After(to) {
+		return time.Time{}, time.Time{}, tara.Errf(tara.CodeBadRequest, "from is after to")
+	}
+	return from, to, nil
+}
+
 // rawUsage is one row of findUsageResponses.
 type rawUsage struct {
 	LogTime        string `json:"logTime"`
@@ -402,31 +402,9 @@ func (s *Service) handleDataUse(ctx context.Context, op *tara.Op, args json.RawM
 		limit = *in.Limit
 	}
 
-	loc, err := time.LoadLocation(tallinnZone)
+	from, to, err := parsePeriod(in.From, in.To, defaultPeriodDays, opNow(op))
 	if err != nil {
-		return nil, errTimeZone
-	}
-	now := op.Now
-	if now.IsZero() {
-		now = tara.RealClock{}.Now()
-	}
-	today := dateOnly(now.In(loc))
-	from := today.AddDate(0, 0, -defaultPeriodDays)
-	to := today
-	if in.From != nil {
-		from, err = parseDate("from", *in.From)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if in.To != nil {
-		to, err = parseDate("to", *in.To)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if from.After(to) {
-		return nil, tara.Errf(tara.CodeBadRequest, "from is after to")
+		return nil, err
 	}
 
 	if _, err := s.personUserinfo(ctx, op.Client); err != nil {
@@ -450,7 +428,7 @@ func (s *Service) handleDataUse(ctx context.Context, op *tara.Op, args json.RawM
 	}
 
 	query := url.Values{"dataSystemCodes": []string{strings.Join(keys, ",")}}
-	resp, err := trackerGet(ctx, op.Client, "usages", query)
+	resp, err := doGet(ctx, op.Client, "usages", query, true)
 	if err != nil {
 		return nil, err
 	}
