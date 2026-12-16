@@ -292,9 +292,10 @@ func TestLoginFailed(t *testing.T) {
 	}
 }
 
-// TestLoginUnreadableEventFields: an event whose attempt_id or method is not a
-// string is refused as an unreadable login event.
-func TestLoginUnreadableEventFields(t *testing.T) {
+// TestLoginRejectsNonStringEventMetadata: an event whose attempt_id or method
+// is not a string is refused as an unreadable login event, even though the
+// login command does not use either metadata field.
+func TestLoginRejectsNonStringEventMetadata(t *testing.T) {
 	cases := []struct {
 		name  string
 		event string

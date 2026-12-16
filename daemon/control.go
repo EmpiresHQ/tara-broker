@@ -38,11 +38,6 @@ func ControlSocketPath(stateDir string) string {
 	return filepath.Join(stateDir, controlSocketName)
 }
 
-// controlSocketPath is the package's internal name for ControlSocketPath.
-func controlSocketPath(stateDir string) string {
-	return ControlSocketPath(stateDir)
-}
-
 // controlSocketPathLimit is the longest socket path the platform's unix socket
 // address holds, including the terminating NUL.
 func controlSocketPathLimit() int {

@@ -51,8 +51,6 @@ const (
 
 // loginEvent is one NDJSON line of the control socket's events stream.
 type loginEvent struct {
-	AttemptID   string `json:"attempt_id"`
-	Method      string `json:"method"`
 	State       string `json:"state"`
 	DeviceLink  string `json:"device_link"`
 	ControlCode string `json:"control_code"`
@@ -221,7 +219,13 @@ func loginFollowEvents(ctx context.Context, client *http.Client, base, servicePa
 					fmt.Fprintln(stdout)
 				}
 			}
-			var ev loginEvent
+			// The attempt_id and method fields are not used here, but a
+			// non-string value in either still makes the event unreadable.
+			var ev struct {
+				loginEvent
+				AttemptID string `json:"attempt_id"`
+				Method    string `json:"method"`
+			}
 			if err := json.Unmarshal(bytes.TrimRight(line, "\r\n"), &ev); err != nil {
 				return fail(stderr, errors.New("the daemon sent an unreadable login event"))
 			}
