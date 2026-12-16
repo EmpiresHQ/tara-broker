@@ -61,7 +61,7 @@ func (r *Router) handleCall(ctx context.Context, req *mcp.CallToolRequest) (*mcp
 		return r.failAudited(a, "denied", in.Service, in.Tool, in.As,
 			tara.Errf(tara.CodeDenied, "no access to this service"))
 	}
-	tool, ok := findTool(p.Tools(), in.Tool)
+	tool, ok := service.FindTool(p.Tools(), in.Tool)
 	if !ok {
 		return r.failAudited(a, "denied", in.Service, in.Tool, in.As,
 			tara.Errf(tara.CodeBadRequest, "unknown tool"))
@@ -248,17 +248,7 @@ func (r *Router) serviceAccess(name string) (p service.Provider, principalID str
 		if err != nil {
 			return nil, "", false, err
 		}
-		return candidate, principalIDOf(st), true, nil
+		return candidate, st.PrincipalID(), true, nil
 	}
 	return nil, "", false, nil
-}
-
-// findTool is the tool of a provider with this name.
-func findTool(tools []service.Tool, name string) (service.Tool, bool) {
-	for _, tool := range tools {
-		if tool.Name == name {
-			return tool, true
-		}
-	}
-	return service.Tool{}, false
 }

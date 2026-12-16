@@ -259,7 +259,7 @@ func (d *Dashboard) serviceActors(st tara.Status) ([]actorView, tara.Code) {
 	if err != nil {
 		return nil, d.actorError(st.Service, err)
 	}
-	if principalID(after) != principalID(st) {
+	if after.PrincipalID() != st.PrincipalID() {
 		return nil, ""
 	}
 	return actorViews(actors), ""
@@ -272,15 +272,6 @@ func (d *Dashboard) actorError(service string, err error) tara.Code {
 	d.logger.Error("dashboard: cannot read the identities of a service",
 		"service", service, "code", string(code))
 	return code
-}
-
-// principalID is the id of the principal a status names, and "" when it names
-// none: a session that went from a principal to none changed too.
-func principalID(st tara.Status) string {
-	if st.Principal == nil {
-		return ""
-	}
-	return st.Principal.ID
 }
 
 // newServiceView turns a status into what one block of the page shows. A

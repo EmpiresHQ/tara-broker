@@ -121,3 +121,12 @@ type Op struct {
 	Now       time.Time
 	refusal   *refusalState // core, service and generation of this operation
 }
+
+// PrincipalID is the id of the principal a status names, and "" when it names
+// none.
+func (st Status) PrincipalID() string {
+	if st.Principal == nil {
+		return ""
+	}
+	return st.Principal.ID
+}
