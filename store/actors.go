@@ -87,14 +87,12 @@ func (s *Store) ListActors(service, principalID string) ([]ActorRow, error) {
 // value other than the three the schema allows is a caller error and never
 // reaches the database.
 func (s *Store) SetSwitchable(service, principalID, actorID, value string, at int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	switch value {
 	case "yes", "no", "unknown":
 	default:
 		return fmt.Errorf("switchable value %q is not one of yes, no, unknown", value)
 	}
-	return s.writeLocked(func(tx *sql.Tx) error {
+	return s.write(func(tx *sql.Tx) error {
 		res, err := tx.Exec(
 			`UPDATE actors SET switchable = ?, checked_at = ?
 			 WHERE service = ? AND principal_id = ? AND id = ?`,
