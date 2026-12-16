@@ -1126,6 +1126,47 @@ func TestRevoke(t *testing.T) {
 	}
 }
 
+// TestRevokeAlreadyRevokedToken: a token that is revoked already can be revoked
+// again without an error, and the route still writes its audit row. Its edit
+// page stays a 404.
+func TestRevokeAlreadyRevokedToken(t *testing.T) {
+	fx := newTokensFixture(t)
+	tok, _ := seedToken(t, fx.store, tokenLabel, store.Grant{
+		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild,
+	})
+	path := "/tokens/" + strconv.FormatInt(tok.ID, 10) + "/revoke"
+	form := url.Values{"csrf": {csrfOfPage(t, fx.getTokens(t))}}
+	if rec := fx.send(t, http.MethodPost, path, form); rec.Code != http.StatusSeeOther {
+		t.Fatalf("first revoke: status %d, want 303", rec.Code)
+	}
+	if rec := fx.getEdit(t, tok.ID); rec.Code != http.StatusNotFound {
+		t.Errorf("GET /tokens/%d/edit for a revoked token: status %d, want 404", tok.ID, rec.Code)
+	}
+
+	rowsBefore := len(auditRows(t, fx.store))
+	rec := fx.send(t, http.MethodPost, path, form)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("second revoke of a revoked token: status %d, want 303", rec.Code)
+	}
+	if loc := rec.Result().Header.Get("Location"); loc != "/tokens" {
+		t.Errorf("second revoke: Location %q, want /tokens", loc)
+	}
+	rows := auditRows(t, fx.store)
+	if len(rows) != rowsBefore+1 {
+		t.Fatalf("the audit holds %d rows after the second revoke, want %d", len(rows), rowsBefore+1)
+	}
+	got := rows[0]
+	if got.Tool != "token-revoke" {
+		t.Errorf("second revoke audit row's tool is %q, want %q", got.Tool, "token-revoke")
+	}
+	if got.RequestedActor != tokenLabel {
+		t.Errorf("second revoke audit row does not carry the label as the requested actor")
+	}
+	if got.Outcome != "ok" {
+		t.Errorf("second revoke audit row's outcome is %q, want %q", got.Outcome, "ok")
+	}
+}
+
 func TestTokenNotInAudit(t *testing.T) {
 	fx := newTokensFixture(t)
 
