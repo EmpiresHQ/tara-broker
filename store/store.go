@@ -208,7 +208,17 @@ func (s *Store) checkPragmas() error {
 	return nil
 }
 
-// migrate brings the schema up to version 3, or refuses a newer database.
+// schemaStep is one increment of the schema: the SQL that brings a database
+// from version from to version to. Each step runs in one transaction together
+// with the new schema_version.
+type schemaStep struct {
+	from int
+	to   int
+	sql  string
+}
+
+// migrate brings the schema up to the latest step, or refuses a newer
+// database. A new version is one more entry in steps and nothing else.
 func (s *Store) migrate() error {
 	ctx := context.Background()
 	var raw string
@@ -225,56 +235,43 @@ func (s *Store) migrate() error {
 		}
 	}
 
-	switch {
-	case version == 3:
-		return nil
-	case version > 3:
+	steps := []schemaStep{
+		{from: 0, to: 1, sql: schemaV1},
+		{from: 1, to: 2, sql: schemaV2},
+		{from: 2, to: 3, sql: schemaV3},
+	}
+	latest := steps[len(steps)-1].to
+	if version > latest {
 		return fmt.Errorf("database is newer than this binary (schema version %d)", version)
-	case version == 2:
-		return s.immediateTx(ctx, s.applySchemaV3)
-	case version == 1:
-		if err := s.immediateTx(ctx, s.applySchemaV2); err != nil {
+	}
+
+	version = max(version, 0)
+	for _, step := range steps {
+		if step.from != version {
+			continue
+		}
+		if err := s.immediateTx(ctx, func(ctx context.Context) error {
+			return s.applySchemaStep(ctx, step)
+		}); err != nil {
 			return err
 		}
-		return s.immediateTx(ctx, s.applySchemaV3)
+		version = step.to
 	}
-
-	if err := s.immediateTx(ctx, s.applySchemaV1); err != nil {
-		return err
+	if version != latest {
+		return fmt.Errorf("schema_version %d could not be migrated to %d", version, latest)
 	}
-	if err := s.immediateTx(ctx, s.applySchemaV2); err != nil {
-		return err
-	}
-	return s.immediateTx(ctx, s.applySchemaV3)
+	return nil
 }
 
-// applySchemaV1 runs the two statements of migrate's first transaction.
-func (s *Store) applySchemaV1(ctx context.Context) error {
-	if _, err := s.conn.ExecContext(ctx, schemaV1); err != nil {
+// applySchemaStep runs the two statements of one schema step's transaction:
+// the step's SQL and the new schema_version.
+func (s *Store) applySchemaStep(ctx context.Context, step schemaStep) error {
+	if _, err := s.conn.ExecContext(ctx, step.sql); err != nil {
 		return err
 	}
 	_, err := s.conn.ExecContext(ctx,
-		`INSERT INTO meta(key, value) VALUES('schema_version', '1') ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
-	return err
-}
-
-// applySchemaV2 runs the two statements of migrate's version-2 transaction.
-func (s *Store) applySchemaV2(ctx context.Context) error {
-	if _, err := s.conn.ExecContext(ctx, schemaV2); err != nil {
-		return err
-	}
-	_, err := s.conn.ExecContext(ctx,
-		`INSERT INTO meta(key, value) VALUES('schema_version', '2') ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
-	return err
-}
-
-// applySchemaV3 runs the two statements of migrate's version-3 transaction.
-func (s *Store) applySchemaV3(ctx context.Context) error {
-	if _, err := s.conn.ExecContext(ctx, schemaV3); err != nil {
-		return err
-	}
-	_, err := s.conn.ExecContext(ctx,
-		`INSERT INTO meta(key, value) VALUES('schema_version', '3') ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+		`INSERT INTO meta(key, value) VALUES('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		strconv.Itoa(step.to))
 	return err
 }
 
