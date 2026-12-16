@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"syscall"
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/store"
@@ -27,9 +26,6 @@ const (
 	controlBodyLimit = 4 << 10
 	// controlPollInterval is how often the events stream reads the login view.
 	controlPollInterval = 250 * time.Millisecond
-	// controlDialTimeout bounds the probe that tells a stale socket from a live
-	// one.
-	controlDialTimeout = 200 * time.Millisecond
 
 	// controlLoginBeginTool and controlAdminAgent are the audit row's tool and
 	// agent, the same ones the dashboard's login begin writes.
@@ -37,9 +33,14 @@ const (
 	controlAdminAgent     = "admin"
 )
 
-// controlSocketPath is the path of the control socket in stateDir.
-func controlSocketPath(stateDir string) string {
+// ControlSocketPath is the path of the daemon's control socket in stateDir.
+func ControlSocketPath(stateDir string) string {
 	return filepath.Join(stateDir, controlSocketName)
+}
+
+// controlSocketPath is the package's internal name for ControlSocketPath.
+func controlSocketPath(stateDir string) string {
+	return ControlSocketPath(stateDir)
 }
 
 // controlSocketPathLimit is the longest socket path the platform's unix socket
@@ -52,20 +53,11 @@ func controlSocketPathLimit() int {
 }
 
 // listenControlSocket opens the control socket in stateDir with mode 0600. A
-// stale socket file left by a dead daemon is removed; a live one is an error.
-// When the path is too long for a unix socket, it logs a warning and returns a
-// nil listener, so the daemon runs without the control socket.
+// stale socket file left by a dead daemon is removed. When the path is too
+// long for a unix socket, it logs a warning and returns a nil listener, so the
+// daemon runs without the control socket.
 func listenControlSocket(stateDir string, logger *slog.Logger) (net.Listener, error) {
-	return listenControlSocketWithDial(stateDir, logger, func(path string) (net.Conn, error) {
-		return net.DialTimeout("unix", path, controlDialTimeout)
-	})
-}
-
-// listenControlSocketWithDial is listenControlSocket with the stale-socket
-// probe injected, so that tests can present a dial failure that is not a
-// refused connection.
-func listenControlSocketWithDial(stateDir string, logger *slog.Logger, dial func(string) (net.Conn, error)) (net.Listener, error) {
-	path := controlSocketPath(stateDir)
+	path := ControlSocketPath(stateDir)
 	if limit := controlSocketPathLimit(); len(path) >= limit {
 		logger.Warn("control socket path is too long; running without the control socket",
 			"bytes", len(path), "limit", limit)
@@ -77,17 +69,6 @@ func listenControlSocketWithDial(stateDir string, logger *slog.Logger, dial func
 	case err == nil:
 		if fi.Mode()&os.ModeSocket == 0 {
 			return nil, fmt.Errorf("control socket path is occupied by a file that is not a socket")
-		}
-		conn, derr := dial(path)
-		if derr == nil {
-			_ = conn.Close()
-			return nil, errors.New("control socket is already in use by another daemon")
-		}
-		// Only a refused connection proves the file stale. Any other dial
-		// failure, such as a full connection queue on a live socket, leaves
-		// the socket file for its owner and is reported as it is.
-		if !errors.Is(derr, syscall.ECONNREFUSED) {
-			return nil, derr
 		}
 		if rerr := os.Remove(path); rerr != nil {
 			return nil, rerr

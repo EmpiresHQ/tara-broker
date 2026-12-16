@@ -660,6 +660,11 @@ type CareQuery struct {
 
 The handler uses DecodeArgs, validates §11 bounds, returns a CareQuery value and never uses an operation or client. A nil operation must work. The router supplies the final projection per §11. CheckProvider requires a successful stored query case and rejects malformed/unknown arguments and attempted client use. Keep ordinary endpoint status, scope and transport cases for all HTTP handlers. Registration rejects any other stored operation or a competing source.
 
+```go
+// daemon
+func ControlSocketPath(stateDir string) string
+```
+
 ## 8. The broker: what the router and the dashboard use
 
 The router and the dashboard never use `*tara.Core` directly. They take this interface, which `*tara.Core` implements and `taratest.FakeBroker` fakes.
