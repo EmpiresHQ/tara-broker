@@ -1,11 +1,8 @@
 package health
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
-	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -563,42 +560,20 @@ func handleSlots(ctx context.Context, op *tara.Op, args json.RawMessage) (any, e
 // no personal-code header: the person is in the body. A 400 means the agent's
 // filter was wrong, not that the portal is broken.
 func postSlots(ctx context.Context, op *tara.Op, body []byte) (*slotsResponse, error) {
-	resp, err := op.Client.Do(ctx, tara.Request{
+	resp, err := send(ctx, op.Client, tara.Request{
 		Endpoint: "digital-registry-slots",
 		Header: http.Header{
 			"Accept":       []string{acceptRegistrySlots},
 			"Content-Type": []string{contentTypeJSON},
 		},
 		Body: body,
-	})
+	}, "the portal refused this search")
 	if err != nil {
 		return nil, err
 	}
-	if resp == nil {
-		return nil, errNoResponse
-	}
-	switch status := resp.Status; {
-	case status >= 200 && status < 300:
-	case status == http.StatusBadRequest:
-		return nil, tara.Errf(tara.CodeBadRequest, "the portal refused this search")
-	case status == http.StatusUnauthorized, status == http.StatusForbidden:
-		return nil, tara.ErrMaybeExpired
-	case status == http.StatusNotFound:
-		return nil, tara.Errf(tara.CodeResourceDenied, "not found")
-	case status == http.StatusTooManyRequests:
-		return nil, tara.Errf(tara.CodeUpstream, "rate limited")
-	default:
-		return nil, tara.Errf(tara.CodeUpstream, "unexpected status %d", status)
-	}
 	var answer slotsResponse
-	dec := json.NewDecoder(bytes.NewReader(resp.Body))
-	dec.UseNumber()
-	if err := dec.Decode(&answer); err != nil {
-		return nil, errUnreadableAnswer()
-	}
-	var extra any
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		return nil, errUnreadableAnswer()
+	if err := decodeOne(resp.Body, &answer); err != nil {
+		return nil, err
 	}
 	return &answer, nil
 }

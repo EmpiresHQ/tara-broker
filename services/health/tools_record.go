@@ -1,11 +1,8 @@
 package health
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
-	"io"
 	"net/http"
 	"strings"
 
@@ -192,38 +189,13 @@ func fetchWithAccept(ctx context.Context, op *tara.Op, endpoint string, pathArgs
 		header.Set("Accept", accept)
 	}
 	header.Set(personalCodeHeader, op.Subject.ID)
-	resp, err := op.Client.Do(ctx, tara.Request{
+	resp, err := send(ctx, op.Client, tara.Request{
 		Endpoint: endpoint,
 		PathArgs: pathArgs,
 		Header:   header,
-	})
+	}, "unknown id: pass record_id of a history item unchanged")
 	if err != nil {
 		return err
 	}
-	if resp == nil {
-		return errNoResponse
-	}
-	switch status := resp.Status; {
-	case status >= 200 && status < 300:
-	case status == http.StatusBadRequest:
-		return tara.Errf(tara.CodeBadRequest, "unknown id: pass record_id of a history item unchanged")
-	case status == http.StatusUnauthorized, status == http.StatusForbidden:
-		return tara.ErrMaybeExpired
-	case status == http.StatusNotFound:
-		return tara.Errf(tara.CodeResourceDenied, "not found")
-	case status == http.StatusTooManyRequests:
-		return tara.Errf(tara.CodeUpstream, "rate limited")
-	default:
-		return tara.Errf(tara.CodeUpstream, "unexpected status %d", status)
-	}
-	dec := json.NewDecoder(bytes.NewReader(resp.Body))
-	dec.UseNumber()
-	if err := dec.Decode(v); err != nil {
-		return tara.Errf(tara.CodeUpstream, "unreadable answer")
-	}
-	var extra any
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		return tara.Errf(tara.CodeUpstream, "unreadable answer")
-	}
-	return nil
+	return decodeOne(resp.Body, v)
 }

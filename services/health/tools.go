@@ -83,18 +83,23 @@ func fetch(ctx context.Context, op *tara.Op, endpoint string, pathArgs map[strin
 	if err != nil {
 		return err
 	}
-	// UseNumber keeps every number as it was written: an id above 2^53 must
-	// not be rounded into a different document.
+	return decodeOne(body, v)
+}
+
+// decodeOne decodes one JSON value from the portal into v and refuses a
+// malformed answer or data after it. UseNumber keeps every number as it was
+// written: an id above 2^53 must not be rounded into a different document. The
+// message is ours: the body is the portal's and is never repeated.
+func decodeOne(body []byte, v any) error {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
 	if err := dec.Decode(v); err != nil {
-		// The message is ours: the body is the portal's and is never repeated.
-		return tara.Errf(tara.CodeUpstream, "unreadable answer")
+		return errUnreadableAnswer()
 	}
 	// The answer is one JSON value and nothing after it.
 	var extra any
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		return tara.Errf(tara.CodeUpstream, "unreadable answer")
+		return errUnreadableAnswer()
 	}
 	return nil
 }
@@ -123,6 +128,9 @@ type portalCall struct {
 	// whole is true for an endpoint whose answer is the object itself and
 	// not wrapped in a result key, like current-user.
 	whole bool
+	// perItem, when not nil, maps every element of a list answer; the call's
+	// shape must be shapeList.
+	perItem func(any) any
 }
 
 // collectResults runs the portal calls of one tool and returns one object with
@@ -157,6 +165,17 @@ func collectResults(ctx context.Context, op *tara.Op, calls ...portalCall) (any,
 			// Projecting an answer of the wrong shape would hand the agent an
 			// empty object or list the portal never sent.
 			return nil, errUnreadableAnswer()
+		}
+		if call.perItem != nil {
+			list, ok := value.([]any)
+			if !ok {
+				return nil, errUnreadableAnswer()
+			}
+			projected := make([]any, len(list))
+			for i, item := range list {
+				projected[i] = call.perItem(item)
+			}
+			value = projected
 		}
 		if call.paths == nil {
 			result[call.endpoint] = value
