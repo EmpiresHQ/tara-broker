@@ -38,14 +38,7 @@ func closeAdmission(s *svc, shuttingDown error) {
 	}
 	s.mu.Unlock()
 
-	// A waiter's channel has capacity 1 and is written once, so this send never
-	// blocks: a caller that has stopped waiting simply never reads it.
-	for _, ch := range waiters {
-		select {
-		case ch <- shuttingDown:
-		default:
-		}
-	}
+	answerAll(waiters, shuttingDown)
 	s.signal()
 }
 

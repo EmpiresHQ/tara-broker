@@ -208,14 +208,7 @@ func (l *loginRun) publish(sess *session, principal Actor, exp, now time.Time) {
 		s.reason = ""
 		s.lastErr = ""
 		s.needDiscover = true
-		s.refreshRetryAt = time.Time{}
-		s.refreshBackoff = 0
-		s.recoverRetryAt = time.Time{}
-		s.recoverBackoff = 0
-		s.expiryDirty = false
-		s.cookiesDirty = false
-		s.unsettledDirty = false
-		s.persistRetryAt = time.Time{}
+		s.clearWorkLocked()
 		l.a.view.State = loginStateDone
 	})
 }
