@@ -57,6 +57,12 @@ type RunHooks struct {
 
 // Options configures a Core.
 type Options struct {
+	// Policies is the compiled policy of every service, keyed by the service
+	// name: what service.Compile returns. A nil map means bare test
+	// fixtures, with login disabled and the legacy maintenance defaults; a
+	// non-nil map must exactly cover Services with entries that pass
+	// ValidatePolicy, which tara.New checks from E18-T8.
+	Policies          map[string]Policy
 	Store             *store.Store
 	Services          []Service
 	Clock             Clock             // nil means RealClock

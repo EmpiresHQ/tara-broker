@@ -1,0 +1,502 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/EmpiresHQ/tara-broker/authn"
+	"github.com/EmpiresHQ/tara-broker/tara"
+)
+
+// The manifest tests run on synthetic plugins only: a fixed https origin,
+// one scripted authn provider per binding, and tools with closed schemas.
+
+const testOrigin = "https://svc.example"
+
+// fakeProvider is a scripted authn.Provider: it keeps its offers in a
+// mutable field and counts every call, so a test can change the declaration
+// after Compile and see whether the compiled policy still reaches it.
+type fakeProvider struct {
+	id          string
+	binding     string
+	offers      []authn.Offer
+	idCalls     int
+	offersCalls int
+	runs        int
+}
+
+func (f *fakeProvider) ID() string {
+	f.idCalls++
+	return f.id
+}
+
+func (f *fakeProvider) Offers() []authn.Offer {
+	f.offersCalls++
+	return f.offers
+}
+
+func (f *fakeProvider) Run(context.Context, authn.Runtime, authn.Offer, authn.Start) (authn.Proof, error) {
+	f.runs++
+	return authn.Proof{Kind: authn.SessionInJar}, nil
+}
+
+// qrOffer is the plain Smart-ID QR offer on one binding and provider.
+func qrOffer(binding, provider string) authn.Offer {
+	return authn.Offer{
+		Binding:  binding,
+		Provider: provider,
+		Method:   authn.MethodSmartIDQR,
+		Input:    authn.InputNone,
+		Surface:  authn.SurfaceQRLink,
+	}
+}
+
+// testBinding returns a binding that passes authn.ValidateBinding on
+// testOrigin: the QR method, one route, working Prepare and Finalize.
+func testBinding(key string) authn.Binding {
+	return authn.Binding{
+		Key: key,
+		Provider: &fakeProvider{
+			id:      key,
+			binding: key,
+			offers:  []authn.Offer{qrOffer(key, key)},
+		},
+		Allowed: []authn.Method{authn.MethodSmartIDQR},
+		Routes:  []authn.Route{{Key: "start", Method: "GET", Path: "/sso/login"}},
+		Prepare: func(context.Context, authn.PortalIO, authn.Offer) (authn.Start, error) {
+			return authn.Start{}, nil
+		},
+		Finalize: func(context.Context, authn.PortalIO, authn.Proof) error { return nil },
+	}
+}
+
+// fakePlugin is a complete, valid portal declaration unless a test breaks
+// one of its parts.
+type fakePlugin struct {
+	name     string
+	origin   string
+	tools    []Tool
+	manifest Manifest
+}
+
+var _ Plugin = (*fakePlugin)(nil)
+
+func (p *fakePlugin) Name() string   { return p.name }
+func (p *fakePlugin) Title() string  { return "Fake portal" }
+func (p *fakePlugin) Origin() string { return p.origin }
+func (p *fakePlugin) Endpoints() []tara.Endpoint {
+	return []tara.Endpoint{{Name: "data", Method: "GET", Path: "/api/data", AgentReadable: true}}
+}
+func (p *fakePlugin) LoginStart() string   { return p.origin + "/sso/login" }
+func (p *fakePlugin) LoginHosts() []string { return nil }
+func (p *fakePlugin) CompleteLogin(context.Context, tara.Client) (tara.Actor, time.Time, error) {
+	return tara.Actor{}, time.Time{}, nil
+}
+func (p *fakePlugin) Refresh(context.Context, tara.Client) (time.Time, error) {
+	return time.Time{}, nil
+}
+func (p *fakePlugin) Liveness(context.Context, tara.Client) (time.Time, error) {
+	return time.Time{}, nil
+}
+func (p *fakePlugin) Tools() []Tool      { return p.tools }
+func (p *fakePlugin) Manifest() Manifest { return p.manifest }
+
+// validPlugin returns a plugin named name whose every declaration passes.
+func validPlugin(name string) *fakePlugin {
+	return &fakePlugin{
+		name:   name,
+		origin: testOrigin,
+		tools:  []Tool{validTool("one")},
+		manifest: Manifest{
+			Category: "state",
+			Icon:     "shield",
+			Order:    10,
+			Policy:   validPolicy(),
+		},
+	}
+}
+
+func validPolicy() tara.Policy {
+	return tara.Policy{
+		Login:   tara.LoginPlan{Bindings: []authn.Binding{testBinding("govsso")}},
+		Session: tara.SessionPolicy{Mode: tara.Renew, Margin: 5 * time.Minute},
+		Cookies: []tara.CookieRule{{Name: "SESSION", Path: "/", Required: true}},
+	}
+}
+
+func validTool(name string) Tool {
+	return Tool{
+		Name:        name,
+		Description: "Reads one thing.",
+		InputSchema: json.RawMessage(`{"type":"object","additionalProperties":false}`),
+		Handler:     func(context.Context, *tara.Op, json.RawMessage) (any, error) { return nil, nil },
+	}
+}
+
+// wantCompileFails asserts Compile refuses providers: with a bad_request
+// whose message names want, and with no policy map handed back.
+func wantCompileFails(t *testing.T, providers []Provider, want string) {
+	t.Helper()
+	got, err := Compile(providers)
+	if err == nil {
+		t.Fatalf("Compile returned no error, want one mentioning %q", want)
+	}
+	if code := tara.CodeOf(err); code != tara.CodeBadRequest {
+		t.Fatalf("code = %q, want bad_request (err %q)", code, err)
+	}
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("err = %q, want it to mention %q", err, want)
+	}
+	if got != nil {
+		t.Fatalf("Compile returned a map together with its error: %v", got)
+	}
+}
+
+func TestCompileRejectsDuplicates(t *testing.T) {
+	// Control: distinct services, bindings, routes and tools compile, and
+	// the map is keyed by the existing service names.
+	alpha := validPlugin("alpha")
+	beta := validPlugin("beta")
+	beta.origin = "https://other.example"
+	beta.manifest.Policy.Login.Bindings = []authn.Binding{
+		testBinding("govsso"),
+		testBinding("smit"),
+	}
+	beta.tools = []Tool{validTool("one"), validTool("two")}
+	got, err := Compile([]Provider{alpha, beta})
+	if err != nil {
+		t.Fatalf("Compile of distinct providers returned an error: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("Compile returned %d policies, want 2", len(got))
+	}
+	if _, ok := got["alpha"]; !ok {
+		t.Fatalf("Compile has no policy for service alpha: %v", keysOf(got))
+	}
+	if _, ok := got["beta"]; !ok {
+		t.Fatalf("Compile has no policy for service beta: %v", keysOf(got))
+	}
+
+	t.Run("duplicate service", func(t *testing.T) {
+		other := validPlugin("alpha")
+		other.origin = "https://other.example"
+		wantCompileFails(t, []Provider{validPlugin("alpha"), other}, "service")
+	})
+
+	t.Run("duplicate binding", func(t *testing.T) {
+		p := validPlugin("a")
+		p.manifest.Policy.Login.Bindings = []authn.Binding{
+			testBinding("govsso"),
+			testBinding("govsso"),
+		}
+		wantCompileFails(t, []Provider{p}, "binding")
+	})
+
+	t.Run("duplicate route", func(t *testing.T) {
+		p := validPlugin("a")
+		b := testBinding("govsso")
+		b.Routes = []authn.Route{
+			{Key: "start", Method: "GET", Path: "/sso/login"},
+			{Key: "start", Method: "POST", Path: "/sso/accept"},
+		}
+		p.manifest.Policy.Login.Bindings = []authn.Binding{b}
+		wantCompileFails(t, []Provider{p}, "route")
+	})
+
+	t.Run("duplicate tool", func(t *testing.T) {
+		p := validPlugin("a")
+		p.tools = []Tool{validTool("one"), validTool("one")}
+		wantCompileFails(t, []Provider{p}, "tool")
+	})
+}
+
+func keysOf(m map[string]tara.Policy) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
+
+// bareProvider is a Provider without a Manifest: a legacy test fixture that
+// Compile cannot give a policy for.
+type bareProvider struct{ name string }
+
+func (b bareProvider) Name() string   { return b.name }
+func (b bareProvider) Title() string  { return "Bare" }
+func (b bareProvider) Origin() string { return testOrigin }
+func (b bareProvider) Endpoints() []tara.Endpoint {
+	return []tara.Endpoint{{Name: "data", Method: "GET", Path: "/api/data", AgentReadable: true}}
+}
+func (b bareProvider) LoginStart() string   { return testOrigin + "/sso/login" }
+func (b bareProvider) LoginHosts() []string { return nil }
+func (b bareProvider) CompleteLogin(context.Context, tara.Client) (tara.Actor, time.Time, error) {
+	return tara.Actor{}, time.Time{}, nil
+}
+func (b bareProvider) Refresh(context.Context, tara.Client) (time.Time, error) {
+	return time.Time{}, nil
+}
+func (b bareProvider) Liveness(context.Context, tara.Client) (time.Time, error) {
+	return time.Time{}, nil
+}
+func (b bareProvider) Tools() []Tool { return nil }
+
+var _ Provider = bareProvider{}
+
+func TestCompileRejectsBadList(t *testing.T) {
+	t.Run("empty list", func(t *testing.T) {
+		wantCompileFails(t, nil, "provider")
+	})
+	t.Run("nil provider", func(t *testing.T) {
+		wantCompileFails(t, []Provider{nil}, "provider")
+	})
+	t.Run("typed nil portal", func(t *testing.T) {
+		// A nil *fakePlugin inside a non-nil interface: the plain == nil
+		// check passes and the first method call would panic.
+		wantCompileFails(t, []Provider{(*fakePlugin)(nil)}, "provider")
+	})
+	t.Run("provider without a manifest", func(t *testing.T) {
+		wantCompileFails(t, []Provider{bareProvider{name: "old"}}, "manifest")
+	})
+}
+
+func TestBadTool(t *testing.T) {
+	// Control: the valid tool compiles.
+	if _, err := Compile([]Provider{validPlugin("a")}); err != nil {
+		t.Fatalf("Compile of the valid plugin returned an error: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		mut  func(*Tool)
+		want string
+	}{
+		{"no name", func(tl *Tool) { tl.Name = "" }, "name"},
+		{"no description", func(tl *Tool) { tl.Description = "" }, "description"},
+		{"nil handler", func(tl *Tool) { tl.Handler = nil }, "handler"},
+		{"missing schema", func(tl *Tool) { tl.InputSchema = nil }, "schema"},
+		{"open schema", func(tl *Tool) {
+			tl.InputSchema = json.RawMessage(`{"type":"object"}`)
+		}, "schema"},
+		{"additionalProperties true", func(tl *Tool) {
+			tl.InputSchema = json.RawMessage(`{"type":"object","additionalProperties":true}`)
+		}, "schema"},
+		{"additionalProperties not a bool", func(tl *Tool) {
+			tl.InputSchema = json.RawMessage(`{"type":"object","additionalProperties":"false"}`)
+		}, "schema"},
+		{"schema is not an object", func(tl *Tool) {
+			tl.InputSchema = json.RawMessage(`[1,2]`)
+		}, "schema"},
+		{"schema type is not object", func(tl *Tool) {
+			tl.InputSchema = json.RawMessage(`{"type":"array","additionalProperties":false}`)
+		}, "schema"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			bad := validTool("one")
+			c.mut(&bad)
+			p := validPlugin("a")
+			p.tools = []Tool{bad}
+			wantCompileFails(t, []Provider{p}, "tool")
+		})
+	}
+}
+
+func TestPolicyCopies(t *testing.T) {
+	cookies := []tara.CookieRule{{Name: "SESSION", Path: "/keep", Required: true}}
+	allowed := []authn.Method{authn.MethodSmartIDQR, authn.MethodSmartIDCode}
+	routes := []authn.Route{{Key: "start", Method: "GET", Path: "/sso/login"}}
+	ruleRoutes := []authn.Route{{Key: "poll", Method: "GET", Path: "/poll"}}
+	providerRoutes := []authn.OriginRule{{Origin: "https://issuer.example", Routes: ruleRoutes}}
+	choices := []authn.Method{authn.MethodSmartIDCode, authn.MethodSmartIDQR}
+	prov := &fakeProvider{
+		id:      "govsso",
+		binding: "govsso",
+		offers: []authn.Offer{
+			qrOffer("govsso", "govsso"),
+			{
+				Binding:  "govsso",
+				Provider: "govsso",
+				Method:   authn.MethodSmartIDCode,
+				Input:    authn.InputWidget,
+				Surface:  authn.SurfaceWidget,
+				Choices:  choices,
+			},
+		},
+	}
+	b := authn.Binding{
+		Key:            "govsso",
+		Provider:       prov,
+		Allowed:        allowed,
+		Routes:         routes,
+		ProviderRoutes: providerRoutes,
+		Prepare: func(context.Context, authn.PortalIO, authn.Offer) (authn.Start, error) {
+			return authn.Start{}, nil
+		},
+		Finalize: func(context.Context, authn.PortalIO, authn.Proof) error { return nil },
+		MaxAge:   12 * time.Hour,
+	}
+	bindings := []authn.Binding{b}
+	pol := tara.Policy{
+		Login:   tara.LoginPlan{Bindings: bindings},
+		Session: tara.SessionPolicy{Mode: tara.Renew, Margin: 5 * time.Minute, MaxAge: time.Hour},
+		Cookies: cookies,
+	}
+	p := validPlugin("a")
+	p.manifest.Policy = pol
+
+	got, err := Compile([]Provider{p})
+	if err != nil {
+		t.Fatalf("Compile returned an error: %v", err)
+	}
+	compiled, ok := got["a"]
+	if !ok {
+		t.Fatalf("Compile has no policy for service a: %v", keysOf(got))
+	}
+
+	// Mutate every nested slice of the original declaration in place. The
+	// compiled result must not move.
+	cookies[0].Name = "STOLEN"
+	cookies[0].Path = "/evil"
+	bindings[0].Key = "other"
+	allowed[0] = authn.MethodMobileID
+	routes[0].Method = "DELETE"
+	routes[0].Path = "/gone"
+	providerRoutes[0].Origin = "https://evil.example"
+	ruleRoutes[0].Key = "renamed"
+
+	if len(compiled.Cookies) != 1 {
+		t.Fatalf("compiled has %d cookie rules, want 1", len(compiled.Cookies))
+	}
+	if compiled.Cookies[0].Name != "SESSION" || compiled.Cookies[0].Path != "/keep" || !compiled.Cookies[0].Required {
+		t.Fatalf("compiled cookie rule changed: %+v", compiled.Cookies[0])
+	}
+	if len(compiled.Login.Bindings) != 1 {
+		t.Fatalf("compiled has %d bindings, want 1", len(compiled.Login.Bindings))
+	}
+	cb := compiled.Login.Bindings[0]
+	if cb.Key != "govsso" {
+		t.Fatalf("compiled binding key changed: %q", cb.Key)
+	}
+	if cb.MaxAge != 12*time.Hour {
+		t.Fatalf("compiled binding MaxAge = %v, want 12h", cb.MaxAge)
+	}
+	if len(cb.Allowed) != 2 || cb.Allowed[0] != authn.MethodSmartIDQR || cb.Allowed[1] != authn.MethodSmartIDCode {
+		t.Fatalf("compiled allowed methods changed: %v", cb.Allowed)
+	}
+	if len(cb.Routes) != 1 || cb.Routes[0] != (authn.Route{Key: "start", Method: "GET", Path: "/sso/login"}) {
+		t.Fatalf("compiled routes changed: %v", cb.Routes)
+	}
+	if len(cb.ProviderRoutes) != 1 {
+		t.Fatalf("compiled has %d provider rules, want 1", len(cb.ProviderRoutes))
+	}
+	cr := cb.ProviderRoutes[0]
+	if cr.Origin != "https://issuer.example" {
+		t.Fatalf("compiled provider origin changed: %q", cr.Origin)
+	}
+	if len(cr.Routes) != 1 || cr.Routes[0].Key != "poll" {
+		t.Fatalf("compiled provider routes changed: %v", cr.Routes)
+	}
+	if compiled.Session != (tara.SessionPolicy{Mode: tara.Renew, Margin: 5 * time.Minute, MaxAge: time.Hour}) {
+		t.Fatalf("compiled session policy changed: %+v", compiled.Session)
+	}
+
+	// The authentication provider must not stay reachable through the
+	// compiled binding either: its ID and offers were snapshotted before
+	// validation, once each, and later changes must not show.
+	prov.id = "changed"
+	prov.offers[0].Method = authn.MethodMobileID
+	prov.offers[1].Choices[0] = authn.MethodMobileID
+	if prov.idCalls != 1 {
+		t.Fatalf("the compiled policy asked the original provider for its ID %d times, want once", prov.idCalls)
+	}
+	if prov.offersCalls != 1 {
+		t.Fatalf("the compiled policy asked the original provider for its offers %d times, want once", prov.offersCalls)
+	}
+	if got := cb.Provider.ID(); got != "govsso" {
+		t.Fatalf("compiled provider ID changed: %q", got)
+	}
+	offers := cb.Provider.Offers()
+	if len(offers) != 2 {
+		t.Fatalf("compiled provider lists %d offers, want 2", len(offers))
+	}
+	wantPlain := qrOffer("govsso", "govsso")
+	if offers[0].Binding != wantPlain.Binding || offers[0].Provider != wantPlain.Provider ||
+		offers[0].Method != wantPlain.Method || offers[0].Input != wantPlain.Input ||
+		offers[0].Surface != wantPlain.Surface || len(offers[0].Choices) != 0 {
+		t.Fatalf("compiled plain offer changed: %+v", offers[0])
+	}
+	if offers[1].Method != authn.MethodSmartIDCode || offers[1].Input != authn.InputWidget || offers[1].Surface != authn.SurfaceWidget {
+		t.Fatalf("compiled chooser offer changed: %+v", offers[1])
+	}
+	if len(offers[1].Choices) != 2 || offers[1].Choices[0] != authn.MethodSmartIDCode || offers[1].Choices[1] != authn.MethodSmartIDQR {
+		t.Fatalf("compiled chooser choices changed: %v", offers[1].Choices)
+	}
+	// Every call returns a fresh copy: changing one answer must not move
+	// the next.
+	offers[1].Choices[1] = authn.MethodMobileID
+	again := cb.Provider.Offers()
+	if len(again[1].Choices) != 2 || again[1].Choices[1] != authn.MethodSmartIDQR {
+		t.Fatalf("compiled chooser choices are not a fresh copy: %v", again[1].Choices)
+	}
+	// Run still reaches the original provider.
+	proof, err := cb.Provider.Run(context.Background(), nil, offers[0], authn.Start{})
+	if err != nil {
+		t.Fatalf("Run returned an error: %v", err)
+	}
+	if proof.Kind != authn.SessionInJar {
+		t.Fatalf("proof kind = %d, want SessionInJar", proof.Kind)
+	}
+	if prov.runs != 1 {
+		t.Fatalf("the original provider ran %d times, want once", prov.runs)
+	}
+}
+
+func TestCompileRejectsBadManifest(t *testing.T) {
+	cases := []struct {
+		name string
+		mut  func(*Manifest)
+		want string
+	}{
+		{"empty category", func(m *Manifest) { m.Category = "" }, "category"},
+		{"empty category segment", func(m *Manifest) { m.Category = "health//labs" }, "category"},
+		{"uppercase category", func(m *Manifest) { m.Category = "Health" }, "category"},
+		{"category with space", func(m *Manifest) { m.Category = "state " }, "category"},
+		{"category with dot path", func(m *Manifest) { m.Category = "../etc" }, "category"},
+		{"empty icon", func(m *Manifest) { m.Icon = "" }, "icon"},
+		{"icon with slash", func(m *Manifest) { m.Icon = "a/b" }, "icon"},
+		{"negative order", func(m *Manifest) { m.Order = -1 }, "order"},
+		{"unknown method in a binding", func(m *Manifest) {
+			b := testBinding("govsso")
+			b.Allowed = []authn.Method{"carrier-pigeon"}
+			m.Policy.Login.Bindings = []authn.Binding{b}
+		}, "method"},
+		{"impossible schedule", func(m *Manifest) {
+			m.Policy.Session = tara.SessionPolicy{Mode: tara.Probe}
+		}, "probe"},
+		{"malformed cookie", func(m *Manifest) {
+			m.Policy.Cookies = []tara.CookieRule{{Name: "a=b", Path: "/"}}
+		}, "cookie"},
+		{"typed nil authn provider", func(m *Manifest) {
+			b := testBinding("govsso")
+			b.Provider = (*fakeProvider)(nil)
+			m.Policy.Login.Bindings = []authn.Binding{b}
+		}, "provider"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p := validPlugin("a")
+			c.mut(&p.manifest)
+			wantCompileFails(t, []Provider{p}, c.want)
+		})
+	}
+	// Order zero is legal: it sorts last, it is not broken.
+	p := validPlugin("a")
+	p.manifest.Order = 0
+	if _, err := Compile([]Provider{p}); err != nil {
+		t.Fatalf("Compile of a zero-order plugin returned an error: %v", err)
+	}
+}
