@@ -272,15 +272,7 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 			if goos == "" {
 				goos = runtime.GOOS
 			}
-			return dashboard.UpdateStatus{
-				Current: st.Current,
-				Latest:  st.Latest,
-				Checked: st.Checked,
-				Mode:    st.Mode,
-				Pending: st.Pending,
-				Error:   st.Error,
-				GOOS:    goos,
-			}
+			return st.dashboardStatus(goos)
 		},
 	})
 	if err != nil {

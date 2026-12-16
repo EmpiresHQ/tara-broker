@@ -113,5 +113,5 @@ Read the cited finding before each task: it names the lines, the fix and the tes
 ## Additions (senior, 2026-12-16)
 
 **HF4-T6 runs later.** It runs after E18 has merged, on master, as the first task before E19, keeping its ID HF4-T6.
-- Its Files list also includes `dashboard/dashboard.go` (the `UpdateStatus` declaration only) and `daemon/daemon.go` (the daemon-to-dashboard `UpdateStatus` conversion only). The common "Do not touch" rule does not cover these two changes.
+- Its Files list also includes `dashboard/dashboard.go` (the `UpdateStatus` declaration only, plus `pd.Version = d.update().Current` in `render`) and `daemon/daemon.go` (the daemon-to-dashboard `UpdateStatus` conversion only). The common "Do not touch" rule does not cover these two changes.
 - HF4 runs T1-T5 and T7-T11 first.

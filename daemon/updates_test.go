@@ -652,3 +652,123 @@ func TestUpdateErrorKeepsRunning(t *testing.T) {
 		}
 	})
 }
+
+// TestDashboardUpdateStatus: the daemon hands the dashboard its decision and
+// its formatted texts — Newer, and the version strings ready to show — and the
+// conversion passes the rest of the status through untouched. The release
+// comparison cases live here, not in the dashboard.
+func TestDashboardUpdateStatus(t *testing.T) {
+	checked := time.Date(2026, 1, 1, 12, 2, 0, 0, time.Local)
+	cases := []struct {
+		name      string
+		status    UpdateStatus
+		wantNewer bool
+		wantTexts [2]string
+	}{
+		{
+			name:      "newer release",
+			status:    UpdateStatus{Current: "v1.2.3", Latest: "v1.2.4", Checked: checked, Mode: "auto", Pending: "v1.2.4"},
+			wantNewer: true,
+			wantTexts: [2]string{"v1.2.3", "v1.2.4"},
+		},
+		{
+			name:      "same version",
+			status:    UpdateStatus{Current: "v1.2.3", Latest: "v1.2.3", Checked: checked, Mode: "auto"},
+			wantNewer: false,
+			wantTexts: [2]string{"v1.2.3", "v1.2.3"},
+		},
+		{
+			name:      "older latest",
+			status:    UpdateStatus{Current: "v1.2.3", Latest: "v1.2.2", Checked: checked, Mode: "auto"},
+			wantNewer: false,
+			wantTexts: [2]string{"v1.2.3", "v1.2.2"},
+		},
+		{
+			name:      "dev build",
+			status:    UpdateStatus{Current: "dev", Latest: "v1.2.3", Checked: checked, Mode: "off-dev"},
+			wantNewer: false,
+			wantTexts: [2]string{"dev", "v1.2.3"},
+		},
+		{
+			name:      "no latest yet",
+			status:    UpdateStatus{Current: "v1.2.3", Checked: checked, Mode: "report"},
+			wantNewer: false,
+			wantTexts: [2]string{"v1.2.3", ""},
+		},
+		{
+			name:      "release number without its v is shown with one",
+			status:    UpdateStatus{Current: "1.2.3", Latest: "v1.2.4", Checked: checked, Mode: "report"},
+			wantNewer: true,
+			wantTexts: [2]string{"v1.2.3", "v1.2.4"},
+		},
+		{
+			name:      "a latest that is not a release tag is not newer, but is shown as a release",
+			status:    UpdateStatus{Current: "v1.2.3", Latest: "1.2.4", Checked: checked, Mode: "report"},
+			wantNewer: false,
+			wantTexts: [2]string{"v1.2.3", "v1.2.4"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			goos := "linux"
+			got := tc.status.dashboardStatus(goos)
+			if got.Newer != tc.wantNewer {
+				t.Errorf("Newer = %v, want %v", got.Newer, tc.wantNewer)
+			}
+			if got.Current != tc.wantTexts[0] {
+				t.Errorf("Current = %q, want %q", got.Current, tc.wantTexts[0])
+			}
+			if got.Latest != tc.wantTexts[1] {
+				t.Errorf("Latest = %q, want %q", got.Latest, tc.wantTexts[1])
+			}
+			if got.Checked != tc.status.Checked {
+				t.Errorf("Checked = %v, want %v", got.Checked, tc.status.Checked)
+			}
+			if got.Mode != tc.status.Mode {
+				t.Errorf("Mode = %q, want %q", got.Mode, tc.status.Mode)
+			}
+			if got.Pending != tc.status.Pending {
+				t.Errorf("Pending = %q, want %q", got.Pending, tc.status.Pending)
+			}
+			if got.Error != tc.status.Error {
+				t.Errorf("Error = %q, want %q", got.Error, tc.status.Error)
+			}
+			if got.GOOS != goos {
+				t.Errorf("GOOS = %q, want %q", got.GOOS, goos)
+			}
+		})
+	}
+}
+
+// TestDashboardUpdateStatusUsesTheOneRule: an unprefixed release is a release
+// for the mode, the texts and the comparison at once — one rule, no drift.
+func TestDashboardUpdateStatusUsesTheOneRule(t *testing.T) {
+	start := time.Date(2026, 1, 1, 12, 0, 0, 0, time.Local)
+	u := newUpdater(updateSettings{
+		clock:      fakeportal.NewFakeClock(start),
+		checker:    &fakeChecker{latestTag: "v1.2.4"},
+		logger:     discardLogger(),
+		version:    "1.2.3",
+		autoUpdate: true,
+		goos:       "linux",
+		executable: func() (string, error) { return updateTestExe(t), nil },
+		writable:   func(string) bool { return true },
+		replace:    func(string, []byte) error { return nil },
+		services:   []string{"health"},
+	})
+	st := u.Status()
+	if st.Mode != "auto" {
+		t.Fatalf("update mode = %q, want %q", st.Mode, "auto")
+	}
+	st.Latest = "v1.2.4"
+	dash := st.dashboardStatus("linux")
+	if !dash.Newer {
+		t.Error("Newer = false for 1.2.3 with latest v1.2.4, want true")
+	}
+	if dash.Current != "v1.2.3" {
+		t.Errorf("Current = %q, want %q", dash.Current, "v1.2.3")
+	}
+	if dash.Latest != "v1.2.4" {
+		t.Errorf("Latest = %q, want %q", dash.Latest, "v1.2.4")
+	}
+}

@@ -669,6 +669,9 @@ func FindTool(tools []Tool, name string) (Tool, bool)
 
 // package tara
 func (st Status) PrincipalID() string // the principal's id, "" when unknown
+
+// package update
+func IsRelease(v string) bool // whether v is a release version vMAJOR.MINOR.PATCH, leading v optional
 ```
 
 ## 8. The broker: what the router and the dashboard use

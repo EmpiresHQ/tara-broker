@@ -171,6 +171,15 @@ func Newer(current, tag string) bool {
 	return compareVersions(next, cur) > 0
 }
 
+// IsRelease reports whether v names a release: the form vMAJOR.MINOR.PATCH,
+// the leading "v" optional. A build whose version is not of that form is a
+// development build and never updates. This is the release rule in one place;
+// the daemon and the dashboard take their decision from it.
+func IsRelease(v string) bool {
+	_, err := parseVersion(strings.TrimPrefix(v, "v"))
+	return err == nil
+}
+
 func parseTag(tag string) ([3]uint64, error) {
 	if !strings.HasPrefix(tag, "v") {
 		return [3]uint64{}, errors.New("not a release tag")

@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/daemon"
 	"github.com/EmpiresHQ/tara-broker/dashboard"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/update"
@@ -303,7 +304,7 @@ func (f *fakeUpdateChecker) Fetch(_ context.Context, tag string) ([]byte, error)
 }
 
 // runUpdateTest runs updateCommand in-process with the injected deps.
-func runUpdateTest(d updateDeps, args ...string) (int, string, string) {
+func runUpdateTest(d daemon.UpdateCommandOptions, args ...string) (int, string, string) {
 	var stdout, stderr bytes.Buffer
 	code := updateCommand(args, &stdout, &stderr, d)
 	return code, stdout.String(), stderr.String()
@@ -314,7 +315,7 @@ func runUpdateTest(d updateDeps, args ...string) (int, string, string) {
 func TestUpdateCommand(t *testing.T) {
 	t.Run("development build", func(t *testing.T) {
 		checker := &fakeUpdateChecker{latestTag: "v1.2.4", fetchBinary: []byte("new binary")}
-		code, stdout, stderr := runUpdateTest(updateDeps{
+		code, stdout, stderr := runUpdateTest(daemon.UpdateCommandOptions{
 			Version: "dev",
 			GOOS:    "linux",
 			Checker: checker,
@@ -335,7 +336,7 @@ func TestUpdateCommand(t *testing.T) {
 
 	t.Run("already up to date on Linux", func(t *testing.T) {
 		checker := &fakeUpdateChecker{latestTag: "v1.2.3"}
-		code, stdout, stderr := runUpdateTest(updateDeps{
+		code, stdout, stderr := runUpdateTest(daemon.UpdateCommandOptions{
 			Version: "v1.2.3",
 			GOOS:    "linux",
 			Checker: checker,
@@ -365,7 +366,7 @@ func TestUpdateCommand(t *testing.T) {
 		}
 		checker := &fakeUpdateChecker{latestTag: "v1.2.4", fetchBinary: []byte("new binary")}
 		var replacedPath string
-		code, stdout, stderr := runUpdateTest(updateDeps{
+		code, stdout, stderr := runUpdateTest(daemon.UpdateCommandOptions{
 			Version:    "v1.2.3",
 			GOOS:       "linux",
 			Checker:    checker,
@@ -412,7 +413,7 @@ func TestUpdateCommand(t *testing.T) {
 		executableCalled := false
 		writableCalled := false
 		replaceCalled := false
-		code, stdout, stderr := runUpdateTest(updateDeps{
+		code, stdout, stderr := runUpdateTest(daemon.UpdateCommandOptions{
 			Version: "v1.2.3",
 			GOOS:    "darwin",
 			Checker: checker,
@@ -449,7 +450,7 @@ func TestUpdateCommand(t *testing.T) {
 
 	t.Run("macOS up to date", func(t *testing.T) {
 		checker := &fakeUpdateChecker{latestTag: "v1.2.3"}
-		code, stdout, stderr := runUpdateTest(updateDeps{
+		code, stdout, stderr := runUpdateTest(daemon.UpdateCommandOptions{
 			Version: "v1.2.3",
 			GOOS:    "darwin",
 			Checker: checker,
@@ -471,7 +472,7 @@ func TestUpdateCommand(t *testing.T) {
 			t.Fatalf("writing the old binary: %v", err)
 		}
 		checker := &fakeUpdateChecker{latestTag: "v1.2.4", fetchBinary: []byte("new binary")}
-		code, stdout, stderr := runUpdateTest(updateDeps{
+		code, stdout, stderr := runUpdateTest(daemon.UpdateCommandOptions{
 			Version:    "v1.2.3",
 			GOOS:       "linux",
 			Checker:    checker,
@@ -494,7 +495,7 @@ func TestUpdateCommand(t *testing.T) {
 
 	t.Run("check fails", func(t *testing.T) {
 		checker := &fakeUpdateChecker{latestErr: errors.New("the release check failed")}
-		code, stdout, stderr := runUpdateTest(updateDeps{
+		code, stdout, stderr := runUpdateTest(daemon.UpdateCommandOptions{
 			Version: "v1.2.3",
 			GOOS:    "linux",
 			Checker: checker,
@@ -520,7 +521,7 @@ func TestUpdateCommand(t *testing.T) {
 			fetchErr:  errors.New("the release signature does not verify"),
 		}
 		replaceCalled := false
-		code, stdout, stderr := runUpdateTest(updateDeps{
+		code, stdout, stderr := runUpdateTest(daemon.UpdateCommandOptions{
 			Version:    "v1.2.3",
 			GOOS:       "linux",
 			Checker:    checker,
@@ -546,7 +547,7 @@ func TestUpdateCommand(t *testing.T) {
 	})
 
 	t.Run("extra argument", func(t *testing.T) {
-		code, stdout, stderr := runUpdateTest(updateDeps{Version: "v1.2.3", GOOS: "linux", Checker: &fakeUpdateChecker{latestTag: "v1.2.3"}}, "now")
+		code, stdout, stderr := runUpdateTest(daemon.UpdateCommandOptions{Version: "v1.2.3", GOOS: "linux", Checker: &fakeUpdateChecker{latestTag: "v1.2.3"}}, "now")
 		if code != 2 {
 			t.Errorf("exit code = %d, want 2", code)
 		}

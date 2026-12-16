@@ -766,3 +766,33 @@ func TestPublicKeyParses(t *testing.T) {
 		t.Error("defaultPublicKey does not match the PublicKey constant")
 	}
 }
+
+func TestIsRelease(t *testing.T) {
+	cases := []struct {
+		version string
+		want    bool
+	}{
+		{"v1.2.3", true},
+		{"1.2.3", true},
+		{"v0.0.0", true},
+		{"v10.20.30", true},
+		{"dev", false},
+		{"", false},
+		{"v", false},
+		{"v1.2", false},
+		{"v1.2.3.4", false},
+		{"1.2.3.4", false},
+		{"v1.2.x", false},
+		{"vv1.2.3", false},
+		{"1..3", false},
+		{"1.2.3 ", false},
+		{"18446744073709551616.0.0", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.version, func(t *testing.T) {
+			if got := IsRelease(tc.version); got != tc.want {
+				t.Errorf("IsRelease(%q) = %v, want %v", tc.version, got, tc.want)
+			}
+		})
+	}
+}

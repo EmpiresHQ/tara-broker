@@ -8,11 +8,11 @@ import (
 	"log/slog"
 	"os"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/dashboard"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/update"
 )
@@ -106,31 +106,6 @@ type updater struct {
 	installOnce sync.Once
 }
 
-// releaseVersion reports whether v is a version of the form vMAJOR.MINOR.PATCH
-// (the leading v may be absent). A build whose version is not of that form is a
-// development build and never updates.
-func releaseVersion(v string) bool {
-	s := strings.TrimPrefix(v, "v")
-	parts := strings.Split(s, ".")
-	if len(parts) != 3 {
-		return false
-	}
-	for _, part := range parts {
-		if part == "" {
-			return false
-		}
-		for i := 0; i < len(part); i++ {
-			if part[i] < '0' || part[i] > '9' {
-				return false
-			}
-		}
-		if _, err := strconv.ParseUint(part, 10, 64); err != nil {
-			return false
-		}
-	}
-	return true
-}
-
 func newUpdater(s updateSettings) *updater {
 	clock := s.clock
 	if clock == nil {
@@ -160,7 +135,7 @@ func newUpdater(s updateSettings) *updater {
 	mode := "report"
 	exePath := ""
 	switch {
-	case !releaseVersion(s.version):
+	case !update.IsRelease(s.version):
 		mode = "off-dev"
 	case goos == "linux" && s.autoUpdate:
 		if path, err := executable(); err == nil && path != "" {
@@ -195,6 +170,22 @@ func (u *updater) Status() UpdateStatus {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	return u.status
+}
+
+// dashboardStatus converts the daemon's update status into the dashboard's.
+// The decision and the version texts are made ready here: the dashboard gets
+// Newer and formatted versions and parses nothing itself.
+func (s UpdateStatus) dashboardStatus(goos string) dashboard.UpdateStatus {
+	return dashboard.UpdateStatus{
+		Current: displayVersion(s.Current),
+		Latest:  displayVersion(s.Latest),
+		Newer:   update.Newer(s.Current, s.Latest),
+		Checked: s.Checked,
+		Mode:    s.Mode,
+		Pending: s.Pending,
+		Error:   s.Error,
+		GOOS:    goos,
+	}
 }
 
 func (u *updater) updateStatus(fn func(*UpdateStatus)) {
@@ -381,7 +372,7 @@ func UpdateCommandLine(ctx context.Context, opt UpdateCommandOptions) (string, e
 	if opt.Checker == nil {
 		return "", errors.New("no release checker")
 	}
-	if !releaseVersion(opt.Version) {
+	if !update.IsRelease(opt.Version) {
 		return "a development build does not update", nil
 	}
 	goos := opt.GOOS
@@ -432,9 +423,14 @@ func UpdateCommandLine(ctx context.Context, opt UpdateCommandOptions) (string, e
 	}
 }
 
+// displayVersion shows a version with its leading v when it is a release
+// number that lacked one; a development build keeps its own name.
 func displayVersion(v string) string {
-	if strings.HasPrefix(v, "v") {
+	if v == "" || strings.HasPrefix(v, "v") {
 		return v
 	}
-	return "v" + v
+	if update.IsRelease(v) {
+		return "v" + v
+	}
+	return v
 }
