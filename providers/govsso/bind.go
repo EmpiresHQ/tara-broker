@@ -1,6 +1,10 @@
 // Package govsso implements the GovSSO identity provider: the binding that
-// walks a portal's login chain to TARA and runs TARA's Smart-ID QR exchange
-// behind the authn.Provider contract. Production login still runs on the
+// walks a portal's login chain to TARA and runs TARA's Smart-ID QR and
+// Mobile-ID exchanges behind the authn.Provider contract. Mobile-ID carries
+// its confirmed attempt the whole way back to the portal through the accept
+// boundary (E18-T4); the QR exchange still ends at the tested accept
+// boundary with its session in the attempt jar, and its chain home joins it
+// when the driver moves over (E19-T4). Production login still runs on the
 // core's own driver; this package reproduces that behavior for the new
 // protocol (docs/plan/contracts.md section 6, E18-T3 and E18-T4).
 package govsso
@@ -10,6 +14,7 @@ import (
 	"errors"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/EmpiresHQ/tara-broker/authn"
 )
@@ -26,21 +31,25 @@ type Config struct {
 }
 
 // Bind compiles one portal's GovSSO binding: the provider for the portal's
-// own binding key, the methods TARA's login page really offers here (E18-T3:
-// Smart-ID QR only), the provider origins an attempt may request besides the
+// own binding key, the methods TARA's login page really offers here (Smart-ID
+// QR and Mobile-ID), the provider origins an attempt may request besides the
 // portal itself, and the preparation that hands the provider its start URL.
-// The completion is staged: Finalize checks the proof but performs nothing
-// until E18-T4 ports the accept boundary, and the GovSSO lifetime cap comes
-// with it.
+// The GovSSO route adds the twelve-hour lifetime cap measured on it; the SMIT
+// route declares only its extra hosts and carries no cap. Finalize is the
+// proof boundary: the accept chain runs inside the provider's Run, and
+// Finalize still checks only that the proof is well-shaped — the broker
+// proves the session on the portal itself.
 func Bind(c Config) authn.Binding {
 	key := bindingSMIT
 	if c.ViaGovSSO {
 		key = bindingGovSSO
 	}
 
+	routes := append(qrRoutes(), midRoutes()...)
+	routes = append(routes, acceptRoutes()...)
 	rules := []authn.OriginRule{{
 		Origin:           taraOrigin,
-		Routes:           qrRoutes(),
+		Routes:           routes,
 		AllowRedirectGET: true,
 	}}
 	if c.ViaGovSSO {
@@ -59,13 +68,21 @@ func Bind(c Config) authn.Binding {
 		})
 	}
 
+	// The twelve-hour cap belongs to sessions authenticated through GovSSO;
+	// the SMIT route never passes through it and adds no bound of its own.
+	var maxAge time.Duration
+	if c.ViaGovSSO {
+		maxAge = govSSOCap
+	}
+
 	return authn.Binding{
 		Key:            key,
 		Provider:       provider{key: key},
-		Allowed:        []authn.Method{authn.MethodSmartIDQR},
+		Allowed:        []authn.Method{authn.MethodSmartIDQR, authn.MethodMobileID},
 		ProviderRoutes: rules,
 		Prepare:        prepareStart(c.Start),
 		Finalize:       finalizeProof,
+		MaxAge:         maxAge,
 	}
 }
 
@@ -75,11 +92,13 @@ type provider struct{ key string }
 
 func (p provider) ID() string { return providerID }
 
-// Offers lists what this provider can do for its binding: the QR exchange
-// only, for now. TARA production answers the notification-based Smart-ID
-// route with 404 (docs/tara-login.md), so classic is never advertised, and
-// Mobile-ID joins this list with E18-T4. The offer is pure data, fresh
-// slices, identical between calls.
+// Offers lists what this provider can do for its binding: the two forms
+// TARA's login page really runs. TARA production answers the
+// notification-based Smart-ID route with 404 (docs/tara-login.md), so
+// classic is never advertised, and the card is no route of this provider.
+// Mobile-ID takes the phone number and the personal code and shows the
+// comparison (E18-T4). The offer is pure data, fresh slices, identical
+// between calls.
 func (p provider) Offers() []authn.Offer {
 	return []authn.Offer{{
 		Binding:  p.key,
@@ -87,6 +106,12 @@ func (p provider) Offers() []authn.Offer {
 		Method:   authn.MethodSmartIDQR,
 		Input:    authn.InputNone,
 		Surface:  authn.SurfaceQRLink,
+	}, {
+		Binding:  p.key,
+		Provider: providerID,
+		Method:   authn.MethodMobileID,
+		Input:    authn.InputPhoneAndCode,
+		Surface:  authn.SurfaceCompare,
 	}}
 }
 
@@ -98,20 +123,25 @@ func (p provider) Run(ctx context.Context, rt authn.Runtime, offer authn.Offer, 
 		return authn.Proof{}, errForeignOffer
 	}
 	if rt == nil {
-		return authn.Proof{}, errors.New("govsso: the attempt has no runtime")
+		return authn.Proof{}, errNoRuntime
 	}
 	if ctx == nil {
-		return authn.Proof{}, errors.New("govsso: the attempt has no context")
+		return authn.Proof{}, errNoContext
 	}
 	if err := ctx.Err(); err != nil {
 		return authn.Proof{}, err
 	}
 	switch offer.Method {
 	case authn.MethodSmartIDQR:
+		// Staged at the accept boundary, as E18-T3 tested it: the chain
+		// home of E18-T4 runs below for Mobile-ID and joins the QR flow
+		// when E19-T4 ports that flow's assertions.
 		return runQR(ctx, rt, start)
+	case authn.MethodMobileID:
+		return runMobile(ctx, rt, start)
 	default:
-		// smartid-code is disabled on TARA (docs/tara-login.md); mobile-id
-		// arrives with E18-T4; the card is never this provider's route.
+		// smartid-code is disabled on TARA (docs/tara-login.md); the card
+		// is never this provider's route.
 		return authn.Proof{}, errBadMethod
 	}
 }
@@ -123,7 +153,7 @@ func (p provider) Run(ctx context.Context, rt authn.Runtime, offer authn.Offer, 
 func prepareStart(start func() string) func(context.Context, authn.PortalIO, authn.Offer) (authn.Start, error) {
 	return func(ctx context.Context, pio authn.PortalIO, offer authn.Offer) (authn.Start, error) {
 		if ctx == nil {
-			return authn.Start{}, errors.New("govsso: the attempt has no context")
+			return authn.Start{}, errNoContext
 		}
 		if err := ctx.Err(); err != nil {
 			return authn.Start{}, err
@@ -171,12 +201,13 @@ func httpsStart(raw string) (string, bool) {
 	}
 }
 
-// finalizeProof is the staged accept boundary (E18-T3): until E18-T4 ports
-// the accept chain and its CSRF rotation, Finalize runs no portal operation
-// and checks only that the provider returned a well-shaped proof.
+// finalizeProof is the proof boundary: the accept chain ran inside Run, so
+// Finalize performs no portal operation and checks only that the provider
+// returned a well-shaped proof. The broker proves the session on the portal
+// before it saves anything (contracts section 6).
 func finalizeProof(ctx context.Context, pio authn.PortalIO, proof authn.Proof) error {
 	if ctx == nil {
-		return errors.New("govsso: the attempt has no context")
+		return errNoContext
 	}
 	if err := ctx.Err(); err != nil {
 		return err

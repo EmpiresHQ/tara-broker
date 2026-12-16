@@ -48,11 +48,11 @@ func TestBindingValidates(t *testing.T) {
 		if b.Provider.ID() != "govsso" {
 			t.Errorf("provider ID = %q, want %q", b.Provider.ID(), "govsso")
 		}
-		if want := []authn.Method{authn.MethodSmartIDQR}; !reflect.DeepEqual(b.Allowed, want) {
+		if want := []authn.Method{authn.MethodSmartIDQR, authn.MethodMobileID}; !reflect.DeepEqual(b.Allowed, want) {
 			t.Errorf("allowed methods = %v, want exactly %v", b.Allowed, want)
 		}
-		if b.MaxAge != 0 {
-			t.Errorf("MaxAge = %v, want 0 until E18-T4 adds the cap", b.MaxAge)
+		if b.MaxAge != 12*time.Hour {
+			t.Errorf("MaxAge = %v, want the GovSSO cap of twelve hours", b.MaxAge)
 		}
 		wantRules := []authn.OriginRule{
 			{
@@ -60,6 +60,9 @@ func TestBindingValidates(t *testing.T) {
 				Routes: []authn.Route{
 					{Key: "qr-init", Method: "POST", Path: "/auth/sid/qr-code/init"},
 					{Key: "qr-poll", Method: "GET", Path: "/auth/sid/qr-code/poll"},
+					{Key: "mid-init", Method: "POST", Path: "/auth/mid/init"},
+					{Key: "mid-poll", Method: "GET", Path: "/auth/mid/poll"},
+					{Key: "accept", Method: "POST", Path: "/auth/accept"},
 				},
 				AllowRedirectGET: true,
 			},
@@ -71,6 +74,16 @@ func TestBindingValidates(t *testing.T) {
 		}
 		if b.Prepare == nil || b.Finalize == nil {
 			t.Error("Bind must produce Prepare and Finalize")
+		}
+		// E18-T4: the provider offers exactly the two real TARA forms, each
+		// in its fixed shape, and every offer carries this binding's key.
+		offers := b.Provider.Offers()
+		wantOffers := []authn.Offer{
+			{Binding: "govsso", Provider: "govsso", Method: authn.MethodSmartIDQR, Input: authn.InputNone, Surface: authn.SurfaceQRLink},
+			{Binding: "govsso", Provider: "govsso", Method: authn.MethodMobileID, Input: authn.InputPhoneAndCode, Surface: authn.SurfaceCompare},
+		}
+		if !reflect.DeepEqual(offers, wantOffers) {
+			t.Errorf("the offer list is not the two fixed TARA forms")
 		}
 	})
 
@@ -84,6 +97,9 @@ func TestBindingValidates(t *testing.T) {
 		}
 		if b.Key != "smit" {
 			t.Errorf("binding key = %q, want %q", b.Key, "smit")
+		}
+		if b.MaxAge != 0 {
+			t.Error("the SMIT route carries the GovSSO cap; it must not")
 		}
 		for _, rule := range b.ProviderRoutes {
 			if rule.Origin == govSSOOrigin {
@@ -247,18 +263,21 @@ func TestPrepareHonoursCancellation(t *testing.T) {
 	}
 }
 
-// TestFinalizeStagedBoundary checks the E18-T3 boundary: Finalize accepts a
-// well-shaped proof without any portal operation (the accept chain itself
-// arrives with E18-T4) and refuses every malformed proof.
+// TestFinalizeStagedBoundary checks the proof boundary: Finalize accepts a
+// well-shaped proof — the QR session of E18-T3 and the landed proof of
+// E18-T4 alike — without any portal operation (the broker proves the session
+// on the portal itself), and refuses every malformed proof.
 func TestFinalizeStagedBoundary(t *testing.T) {
 	b := Bind(testConfig())
 
 	io := &recordingPortalIO{}
-	if err := b.Finalize(context.Background(), io, authn.Proof{Kind: authn.SessionInJar}); err != nil {
-		t.Errorf("Finalize of a sound proof: unexpected error %v", err)
+	for _, proof := range []authn.Proof{{Kind: authn.SessionInJar}, {Kind: authn.Landed}} {
+		if err := b.Finalize(context.Background(), io, proof); err != nil {
+			t.Errorf("Finalize of a sound proof: unexpected error %v", err)
+		}
 	}
 	if io.calls != 0 {
-		t.Errorf("the staged boundary performed %d portal operations, want none until E18-T4", io.calls)
+		t.Errorf("the boundary performed %d portal operations, want none", io.calls)
 	}
 
 	bad := []authn.Proof{
