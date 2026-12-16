@@ -13,12 +13,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/catalog"
 	"github.com/EmpiresHQ/tara-broker/dashboard"
 	"github.com/EmpiresHQ/tara-broker/router"
 	"github.com/EmpiresHQ/tara-broker/service"
-	"github.com/EmpiresHQ/tara-broker/services/eesti"
-	"github.com/EmpiresHQ/tara-broker/services/fines"
-	"github.com/EmpiresHQ/tara-broker/services/health"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 )
@@ -70,13 +68,20 @@ func (g *handlerGate) close() {
 	g.wg.Wait()
 }
 
-// deps are the parts of the daemon a test replaces: the service providers, a
-// hook into the core's options (the fake clock, the transport, the TARA
-// addresses), and the clock the daemon itself reads. They are a struct and not
-// package-level variables, so two tests can run one daemon each.
+// deps are the parts of the daemon a test replaces: the service providers, the
+// compiler of their policies, a hook into the core's options (the fake clock,
+// the transport, the TARA addresses), and the clock the daemon itself reads.
+// They are a struct and not package-level variables, so two tests can run one
+// daemon each.
 type deps struct {
-	services func() []service.Provider // production: the health plugin
-	core     func(o *tara.Options)     // production: nothing to change
+	// services is the one provider list: production takes it from the
+	// generated catalog, so a portal registers itself and nothing here names it.
+	services func() []service.Provider
+	// policies compiles a provider list into the map the core runs on;
+	// production: service.Compile. A test that leaves it nil keeps the explicit
+	// test-only bare-fixture case of contracts section 6.
+	policies func([]service.Provider) (map[string]tara.Policy, error)
+	core     func(o *tara.Options) // production: nothing to change
 	clock    tara.Clock
 	// mcpDefault and dashDefault are the addresses a first start tries when
 	// the caller gave none. Empty means the built-in defaults; tests set them
@@ -90,16 +95,13 @@ type deps struct {
 	logger   *slog.Logger
 }
 
-// productionDeps is what the real daemon is built of.
+// productionDeps is what the real daemon is built of: the generated catalog is
+// the one provider list, and its declarations are compiled into the policies
+// the core runs on.
 func productionDeps() deps {
 	return deps{
-		services: func() []service.Provider {
-			return []service.Provider{
-				health.New(health.Options{}),
-				fines.New(fines.Options{}),
-				eesti.New(eesti.Options{}),
-			}
-		},
+		services: catalog.Providers,
+		policies: service.Compile,
 		core: func(o *tara.Options) {
 			o.Logger = slog.Default()
 		},
@@ -213,11 +215,22 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	}
 
 	providers := d.services()
+	// The compiled policies travel with the same ordered list the dashboard
+	// and the router are given, and they are compiled before the core exists:
+	// a declaration that does not cover the services refuses the start rather
+	// than leaving a half-built daemon behind.
+	var policies map[string]tara.Policy
+	if d.policies != nil {
+		policies, err = d.policies(providers)
+		if err != nil {
+			return err
+		}
+	}
 	defs := make([]tara.Service, len(providers))
 	for i, p := range providers {
 		defs[i] = p
 	}
-	opts := tara.Options{Store: st, Services: defs, Clock: d.clock}
+	opts := tara.Options{Store: st, Services: defs, Policies: policies, Clock: d.clock}
 	hook(&opts)
 	core, err := tara.New(opts)
 	if err != nil {

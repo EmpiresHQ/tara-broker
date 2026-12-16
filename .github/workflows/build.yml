@@ -30,6 +30,8 @@ jobs:
         run: go test -race -count=1 ./...
       - name: import rules
         run: sh scripts/check-imports.sh
+      - name: portal catalog is up to date
+        run: go run ./internal/portalgen generate -check
       - name: formula script
         run: sh scripts/formula_test.sh
 

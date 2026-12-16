@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
@@ -701,5 +702,126 @@ func TestStatusUnknownService(t *testing.T) {
 	}
 	if status != (Status{}) {
 		t.Fatalf("Status of an unknown service returned a filled status, want the zero value")
+	}
+}
+
+// TestNewValidatesPolicies is E18-T8: a non-nil Options.Policies must cover
+// Services exactly, every entry must validate on the origin of its own
+// service, and a nil map stays the explicit test-only bare-fixture case.
+// Each refusal is checked by its exact message.
+func TestNewValidatesPolicies(t *testing.T) {
+	p := fakeportal.New(t)
+	st := testStore(t)
+	def := newTestService(p)
+	name := def.Name()
+	origin := def.Origin()
+
+	// The control: goodPolicy validates on this service's own origin.
+	if err := ValidatePolicy(goodPolicy(), origin); err != nil {
+		t.Fatalf("the control policy does not validate on the test origin: %v", err)
+	}
+
+	cases := []struct {
+		name     string
+		policies map[string]Policy
+		want     string // the exact error, "" for a core
+	}{
+		{
+			// The explicit test-only behavior: bare fixtures carry no
+			// declarations and keep the legacy defaults.
+			name:     "nil map",
+			policies: nil,
+		},
+		{
+			name:     "complete map",
+			policies: map[string]Policy{name: goodPolicy()},
+		},
+		{
+			name:     "empty map",
+			policies: map[string]Policy{},
+			want:     `bad_request: service "test" has no policy`,
+		},
+		{
+			name:     "missing service",
+			policies: map[string]Policy{"other": goodPolicy()},
+			want:     `bad_request: service "test" has no policy`,
+		},
+		{
+			name: "extra service",
+			policies: map[string]Policy{
+				name:    goodPolicy(),
+				"ghost": goodPolicy(),
+			},
+			want: `bad_request: policy for unknown service "ghost"`,
+		},
+		{
+			// The zero policy declares no binding and no mode.
+			name:     "invalid policy",
+			policies: map[string]Policy{name: {}},
+			want:     `bad_request: policy for service "test" is invalid`,
+		},
+		{
+			// A cookie scoped to another host does not validate on this
+			// service's origin.
+			name: "policy on another origin",
+			policies: map[string]Policy{name: {
+				Login:   LoginPlan{Bindings: []authn.Binding{policyBinding("govsso")}},
+				Session: SessionPolicy{Mode: Passive},
+				Cookies: []CookieRule{{Name: "SESSION", Path: "/", Domain: "elsewhere.example"}},
+			}},
+			want: `bad_request: policy for service "test" is invalid`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := testCoreOptions(st, p, def)
+			opts.Policies = tc.policies
+			c, err := New(opts)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("New returned an error: %v", err)
+				}
+				if c == nil {
+					t.Fatalf("New returned no core")
+				}
+				c.Close()
+				return
+			}
+			if c != nil {
+				c.Close()
+				t.Fatalf("New returned a core together with an error")
+			}
+			if err == nil || err.Error() != tc.want {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+			if CodeOf(err) != CodeBadRequest {
+				t.Fatalf("error code = %q, want %q", CodeOf(err), CodeBadRequest)
+			}
+		})
+	}
+}
+
+// TestNewPoliciesRejectADuplicateService checks that a policy keyed by a
+// service name the core does not have is refused even when every declared
+// service has one: the map must cover Services exactly, in both directions.
+func TestNewPoliciesRejectADuplicateService(t *testing.T) {
+	p := fakeportal.New(t)
+	st := testStore(t)
+	a := namedService{testService: newTestService(p), name: "alpha"}
+	b := namedService{testService: newTestService(p), name: "beta"}
+
+	opts := testCoreOptions(st, p, a, b)
+	opts.Policies = map[string]Policy{
+		"alpha": goodPolicy(),
+		"beta":  goodPolicy(),
+		"gamma": goodPolicy(),
+	}
+	c, err := New(opts)
+	if c != nil {
+		c.Close()
+		t.Fatalf("New returned a core together with an error")
+	}
+	if err == nil || err.Error() != `bad_request: policy for unknown service "gamma"` {
+		t.Fatalf("error = %v, want the unknown-policy-service refusal", err)
 	}
 }
