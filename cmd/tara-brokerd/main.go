@@ -248,7 +248,7 @@ func runAdmin(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	dir := *stateDir
+	dir := flagOrEnv(*stateDir, "TARA_BROKERD_STATE_DIR")
 	if dir == "" {
 		// The daemon fills in the same default, so the command and the daemon
 		// always agree on which file holds the password.

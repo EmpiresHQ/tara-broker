@@ -314,6 +314,10 @@ func (c *control) getLoginEvents(w http.ResponseWriter, r *http.Request) {
 	sent := false
 	for {
 		view := c.broker.Login(name)
+		if view.State == "done" || view.State == "failed" {
+			view.DeviceLink = ""
+			view.ControlCode = ""
+		}
 		if !sent || view != prev {
 			line, err := json.Marshal(controlEvent{
 				AttemptID:   view.AttemptID,

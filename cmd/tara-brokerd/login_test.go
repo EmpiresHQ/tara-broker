@@ -158,6 +158,77 @@ func TestLoginDrawsQRPerLink(t *testing.T) {
 	}
 }
 
+// TestLoginStateDirFromEnv: when -state-dir is not given, login finds the
+// control socket in the directory named by TARA_BROKERD_STATE_DIR.
+func TestLoginStateDirFromEnv(t *testing.T) {
+	dir := startLoginFake(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/login/health":
+			loginAnswer(t, w, "attempt-1")
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/login/health/events":
+			loginEvents(w, `{"attempt_id":"attempt-1","method":"smartid-qr","state":"done"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Setenv("TARA_BROKERD_STATE_DIR", dir)
+
+	var stdout, stderr bytes.Buffer
+	code := loginCommand(context.Background(),
+		[]string{"-json", "health"},
+		strings.NewReader(""), &stdout, &stderr, loginDeps{Terminal: true})
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0", code)
+	}
+	const want = `{"attempt_id":"attempt-1","method":"smartid-qr","state":"done"}` + "\n"
+	if stdout.String() != want {
+		t.Errorf("stdout = %q, want %q", stdout.String(), want)
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("stderr is not empty, want nothing on standard error")
+	}
+}
+
+// TestLoginNoTerminalRefuses: without a terminal and without -json or
+// -mobile-id the command refuses before sending anything to the daemon.
+func TestLoginNoTerminalRefuses(t *testing.T) {
+	requests := make(chan string, 4)
+	dir := startLoginFake(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case requests <- r.Method + " " + r.URL.Path:
+		default:
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/login/health":
+			loginAnswer(t, w, "attempt-1")
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/login/health/events":
+			loginEvents(w, `{"attempt_id":"attempt-1","method":"smartid-qr","state":"done"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+
+	var stdout, stderr bytes.Buffer
+	code := loginCommand(context.Background(),
+		[]string{"-state-dir", dir, "health"},
+		strings.NewReader(""), &stdout, &stderr, loginDeps{})
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("stdout is not empty, want nothing on standard output")
+	}
+	const want = "tara-brokerd: the QR code needs a terminal; use ssh -t or -json\n"
+	if stderr.String() != want {
+		t.Errorf("stderr = %q, want %q", stderr.String(), want)
+	}
+	select {
+	case got := <-requests:
+		t.Errorf("a request reached the control socket: %s", got)
+	default:
+	}
+}
+
 // TestLoginDone: a done event prints one line and exits 0.
 func TestLoginDone(t *testing.T) {
 	dir := startLoginFake(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -177,7 +248,7 @@ func TestLoginDone(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := loginCommand(context.Background(),
 		[]string{"-state-dir", dir, "health"},
-		strings.NewReader(""), &stdout, &stderr, loginDeps{})
+		strings.NewReader(""), &stdout, &stderr, loginDeps{Terminal: true})
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0", code)
 	}
@@ -208,7 +279,7 @@ func TestLoginFailed(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := loginCommand(context.Background(),
 		[]string{"-state-dir", dir, "health"},
-		strings.NewReader(""), &stdout, &stderr, loginDeps{})
+		strings.NewReader(""), &stdout, &stderr, loginDeps{Terminal: true})
 	if code != 1 {
 		t.Fatalf("exit code = %d, want 1", code)
 	}
@@ -403,7 +474,7 @@ func TestLoginInterruptDuringPostAnswer(t *testing.T) {
 	go func() {
 		resultCh <- loginCommand(ctx,
 			[]string{"-state-dir", dir, "health"},
-			strings.NewReader(""), &stdout, &stderr, loginDeps{})
+			strings.NewReader(""), &stdout, &stderr, loginDeps{Terminal: true})
 	}()
 	<-postStarted
 	// Let the POST answer's headers reach the command before the interrupt,
@@ -469,7 +540,7 @@ func TestLoginInterruptDuringPartialEvent(t *testing.T) {
 	go func() {
 		resultCh <- loginCommand(ctx,
 			[]string{"-state-dir", dir, "health"},
-			strings.NewReader(""), &stdout, &stderr, loginDeps{})
+			strings.NewReader(""), &stdout, &stderr, loginDeps{Terminal: true})
 	}()
 	<-partialSent
 	// Let the partial event line reach the command before the interrupt.
@@ -553,8 +624,8 @@ func TestLoginInterruptWhileAskingMobileID(t *testing.T) {
 			}
 			select {
 			case <-deleteCalled:
-			case <-time.After(time.Second):
-				t.Errorf("no DELETE request reached the control socket after the interrupt")
+				t.Errorf("a DELETE request reached the control socket although the login had not started")
+			default:
 			}
 			select {
 			case <-postCalled:
@@ -649,7 +720,7 @@ func TestLoginInterruptCancels(t *testing.T) {
 	go func() {
 		resultCh <- loginCommand(ctx,
 			[]string{"-state-dir", dir, "health"},
-			strings.NewReader(""), &stdout, &stderr, loginDeps{})
+			strings.NewReader(""), &stdout, &stderr, loginDeps{Terminal: true})
 	}()
 
 	select {
