@@ -77,6 +77,19 @@ func (c *Core) ensureSubject(ctx context.Context, s *svc, sess *session, gen uin
 	return c.actOnSwitch(ctx, s, sess, gen, principal, cur, want, cl)
 }
 
+// verifyActualActor is the final gate before data is requested on behalf of a
+// verified subject: the portal must have resolved the session to exactly the
+// actor asked for and that actor must be a person.
+func verifyActualActor(actual, want Actor) error {
+	if actual.ID == "" || want.ID == "" || actual.ID != want.ID {
+		return Errf(CodeUpstream, "identity could not be verified")
+	}
+	if actual.Kind != "person" {
+		return Errf(CodeActorRefused, "the actor is not a person")
+	}
+	return nil
+}
+
 // attemptSwitch sends one switch and applies the pass-through rule to its
 // error: an answer that has to be handed back unchanged comes back as the
 // error, and every other error leaves res to say how unknown the outcome is.

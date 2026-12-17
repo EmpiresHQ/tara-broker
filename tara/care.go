@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 
 	"github.com/EmpiresHQ/tara-broker/store"
 )
@@ -246,4 +247,319 @@ func (c *Core) recordCare(service string, principal, subject Actor, data CareDat
 // erase or delay them.
 func (c *Core) consumeToolCare(cl *client) error {
 	return cl.takeCareErr()
+}
+
+// The fixed maintenance audit of one background care lookup: a kind, agent and
+// tool that never vary, with only the service, opaque actor reference and
+// outcome filled in.
+const (
+	careAuditAgent = "worker"
+	careAuditTool  = "care-check"
+)
+
+// careWorkerCheck runs one worker-local background practitioner lookup for
+// actorID on the service's current session at generation gen. actorID ""
+// means the principal. It is called on the service's worker and never enqueues
+// a Run of its own; a stale generation, an unsettled or closing session, an
+// unsaved state or too little budget refuses the read before any data
+// request, and no refresh, retry loop or login is started on failure.
+func (c *Core) careWorkerCheck(s *svc, gen uint64, actorID string) (retErr error) {
+	if c == nil || s == nil || s.def == nil {
+		return Errf(CodeBadRequest, "service is missing")
+	}
+	name := s.def.Name()
+	cs, ok := s.def.(CareSource)
+	if !ok || name == "" || c.careSourceName() != name {
+		return Errf(CodeBadRequest, "care reporting is not enabled")
+	}
+	snap, err := s.snapshotCare(gen)
+	if err != nil {
+		return err
+	}
+	principal := snap.principal
+	requested := actorID
+	if requested == "" {
+		requested = principal.ID
+	}
+	sess := snap.sess
+	verified := ""
+	persistChanges := false
+	confirmedExpiry := false
+
+	// Cookie changes and switch state from a check that is still on the same
+	// session generation are persisted even when shutdown is in progress; the
+	// worker remains responsible for any dirty state that was there before and
+	// caused this lookup to be refused. Audit publication is decided under the
+	// state mutex so a concurrent generation change suppresses it, except for
+	// the one not_connected row of an expiry this lookup confirmed itself.
+	defer func() {
+		if persistChanges {
+			if current, _ := s.careGeneration(gen, sess); current {
+				if !c.persist(s, sess, gen) || !c.opts.Store.Healthy() {
+					if retErr == nil {
+						retErr = Errf(CodeStorage, "could not save state")
+					}
+				}
+			}
+		}
+		var aerr error
+		s.mu.Lock()
+		if careAuditAllowedLocked(s, gen, sess, confirmedExpiry) {
+			aerr = c.auditCareLookup(name, requested, verified, retErr, c.clock.Now().Unix())
+		}
+		s.mu.Unlock()
+		if aerr != nil && retErr == nil {
+			retErr = aerr
+		}
+		if retErr != nil {
+			c.logCareFailure(name, retErr)
+		}
+	}()
+
+	if snap.dirty || !c.opts.Store.Healthy() {
+		retErr = Errf(CodeStorage, "could not save state")
+		return retErr
+	}
+	persistChanges = true
+	if snap.unsettled {
+		retErr = Errf(CodeUpstream, "identity is not settled")
+		return retErr
+	}
+	target, err := c.resolveCareActor(s, principal, actorID)
+	if err != nil {
+		retErr = err
+		return retErr
+	}
+	// A care check never extends the session to fit its work: the budget is
+	// checked without the one refresh attempt a normal operation may make.
+	remaining, now, err := c.operationBudget(s, sess, gen, false)
+	if err != nil {
+		retErr = err
+		return retErr
+	}
+	opCtx, cancel := context.WithTimeout(c.workCtx, remaining)
+	defer cancel()
+
+	st := &refusalState{c: c, s: s, sess: sess, gen: gen}
+	subject, err := careSubject(opCtx, c, s, sess, gen, principal, target.ID)
+	if err != nil {
+		retErr = c.careWorkerError(opCtx, st, err)
+		confirmedExpiry = careRefusalExpired(st)
+		return retErr
+	}
+	if err := verifyActualActor(subject, target); err != nil {
+		retErr = shapeError(err)
+		return retErr
+	}
+	verified = subject.ID
+	if live, unsettled := s.careLive(gen, sess); !live || unsettled {
+		if unsettled {
+			retErr = Errf(CodeUpstream, "identity is not settled")
+		} else {
+			retErr = Errf(CodeNotConnected, "session changed")
+		}
+		return retErr
+	}
+
+	cl := &client{sess: sess, def: s.def, closed: new(atomic.Bool), opCtx: opCtx}
+	st.cl = cl
+	data, err := careRead(opCtx, cs, &Op{Client: cl, Subject: subject, Principal: principal, Now: now, refusal: st})
+	cl.closed.Store(true)
+	if err != nil {
+		retErr = c.careWorkerError(opCtx, st, err)
+		confirmedExpiry = careRefusalExpired(st)
+		return retErr
+	}
+	if opCtx.Err() != nil {
+		retErr = Errf(CodeTimeout, "request timed out")
+		return retErr
+	}
+	normalized, err := normalizeCareData(data)
+	if err != nil {
+		retErr = shapeError(err)
+		return retErr
+	}
+
+	at := c.clock.Now().Unix()
+	var writeErr error
+	skipped := false
+	ran, _ := s.publish(gen, func() error {
+		if s.sess != sess || s.state != StateConnected || s.closing || !sess.unsettledSince.IsZero() {
+			skipped = true
+			return nil
+		}
+		writeErr = c.recordCare(name, principal, subject, normalized, at)
+		return nil
+	})
+	if writeErr != nil {
+		retErr = writeErr
+		return retErr
+	}
+	if !ran || skipped {
+		s.mu.Lock()
+		closing := s.closing
+		s.mu.Unlock()
+		switch {
+		case closing:
+			retErr = Errf(CodeNotConnected, "shutting down")
+		case opCtx.Err() != nil:
+			retErr = Errf(CodeTimeout, "request timed out")
+		default:
+			retErr = Errf(CodeNotConnected, "session changed")
+		}
+		return retErr
+	}
+	return nil
+}
+
+// resolveCareActor snapshots the eligible person the check acts as: the
+// principal itself or one cached person under it that the portal has not
+// refused. A company, an unknown key or a SwitchNo actor is refused before any
+// request.
+func (c *Core) resolveCareActor(s *svc, principal Actor, actorID string) (Actor, error) {
+	if principal.ID == "" {
+		return Actor{}, Errf(CodeBadRequest, "principal is required")
+	}
+	if actorID == "" || actorID == principal.ID {
+		if principal.Kind != "person" {
+			return Actor{}, Errf(CodeActorRefused, "the actor is not a person")
+		}
+		return principal, nil
+	}
+	if s.ident == nil {
+		return Actor{}, Errf(CodeActorRefused, "this service has no other identities")
+	}
+	rows, err := c.opts.Store.ListActors(s.def.Name(), principal.ID)
+	if err != nil {
+		return Actor{}, Errf(CodeStorage, "could not read the actor list")
+	}
+	for _, row := range rows {
+		if row.ID != actorID {
+			continue
+		}
+		if row.Kind != "person" {
+			return Actor{}, Errf(CodeActorRefused, "the actor is not a person")
+		}
+		if Switchable(row.Switchable) == SwitchNo {
+			return Actor{}, Errf(CodeActorRefused, "the portal does not allow acting as this identity")
+		}
+		return Actor{ID: row.ID, Name: row.Name, Kind: row.Kind, Relation: row.Relation}, nil
+	}
+	return Actor{}, Errf(CodeActorRefused, "unknown actor")
+}
+
+// careRead calls the registered CareSource once with a panic of the plugin
+// contained, so a plugin fault cannot kill the worker.
+func careRead(ctx context.Context, cs CareSource, op *Op) (data CareData, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			data, err = CareData{}, Errf(CodeUpstream, "internal error")
+		}
+	}()
+	return cs.ReadCare(ctx, op)
+}
+
+// careSubject verifies the actual subject with the same panic containment as a
+// normal operation, so a fault in the plugin's identity calls becomes one fixed
+// upstream error instead of escaping the worker.
+func careSubject(ctx context.Context, c *Core, s *svc, sess *session, gen uint64, principal Actor, want string) (subject Actor, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			subject, err = Actor{}, Errf(CodeUpstream, "internal error")
+		}
+	}()
+	return c.ensureSubject(ctx, s, sess, gen, principal, want)
+}
+
+// careAuditAllowedLocked reports whether the fixed maintenance audit row of
+// this lookup may be written while the state mutex is held. An externally
+// canceled lookup (disable, replacement or shutdown) never audits; a lookup
+// that confirmed the expiry itself audits exactly once on the generation the
+// expiry produced.
+func careAuditAllowedLocked(s *svc, gen uint64, sess *session, confirmedExpiry bool) bool {
+	if s.closing {
+		return false
+	}
+	if confirmedExpiry {
+		return s.gen == gen+1 && s.state == StateNotConnected
+	}
+	return s.gen == gen && s.sess == sess && s.state == StateConnected
+}
+
+// careRefusalExpired reports whether the refusal decision of this lookup
+// confirmed that the portal declared the session dead.
+func careRefusalExpired(st *refusalState) bool {
+	if st == nil {
+		return false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.checked && st.expired
+}
+
+// careWorkerError maps an expiry sentinel through the normal confirmation and
+// shapes the error to what the core may keep. Before any expiry confirmation
+// it checks that the session and generation are still the live ones, so a
+// refusal that arrives after disable, replacement or shutdown returns
+// not_connected without another portal request.
+func (c *Core) careWorkerError(ctx context.Context, st *refusalState, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrMaybeExpired) || errors.Is(err, ErrExpired) {
+		if st == nil || st.s == nil {
+			return Errf(CodeNotConnected, "session changed")
+		}
+		st.s.mu.Lock()
+		current := st.s.gen == st.gen && st.s.sess == st.sess && st.s.state == StateConnected
+		closing := st.s.closing
+		st.s.mu.Unlock()
+		if closing {
+			return Errf(CodeNotConnected, "shutting down")
+		}
+		if !current {
+			return Errf(CodeNotConnected, "session changed")
+		}
+	}
+	err = st.decide(ctx, err)
+	return shapeError(err)
+}
+
+// auditCareLookup writes the one fixed admin maintenance row of a background
+// lookup: source, opaque actor references and outcome only.
+func (c *Core) auditCareLookup(service, requested, verified string, lookupErr error, at int64) error {
+	outcome := "ok"
+	if lookupErr != nil {
+		outcome = string(CodeOf(lookupErr))
+		if outcome == "" {
+			outcome = string(CodeUpstream)
+		}
+	}
+	err := c.opts.Store.AuditEvent(store.AuditRow{
+		At:             at,
+		Kind:           "admin",
+		Agent:          careAuditAgent,
+		Service:        service,
+		Tool:           careAuditTool,
+		RequestedActor: requested,
+		VerifiedActor:  verified,
+		Outcome:        outcome,
+	})
+	if err != nil {
+		return Errf(CodeStorage, "could not save state")
+	}
+	return nil
+}
+
+// logCareFailure writes one fixed diagnostic line with the service and the
+// error code only: no actor, no care value and no plugin text.
+func (c *Core) logCareFailure(service string, err error) {
+	if c == nil || c.opts.Logger == nil || err == nil {
+		return
+	}
+	code := CodeOf(err)
+	if code == "" {
+		code = CodeUpstream
+	}
+	c.opts.Logger.Warn("care check failed", "service", service, "code", string(code))
 }
