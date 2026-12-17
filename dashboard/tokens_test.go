@@ -146,11 +146,12 @@ func (fx *servicesFixture) attachDashboard(t *testing.T, s *store.Store) {
 func (fx *servicesFixture) attachDashboardWithServices(t *testing.T, s *store.Store, providers []service.Provider) {
 	t.Helper()
 	d, err := New(Options{
-		Broker:   fx.broker,
-		Store:    s,
-		Services: providers,
-		Clock:    fx.clock,
-		Hosts:    []string{testHost},
+		Broker:             fx.broker,
+		Store:              s,
+		Services:           providers,
+		Clock:              fx.clock,
+		Hosts:              []string{testHost},
+		PasswordIterations: testPasswordIterations,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)

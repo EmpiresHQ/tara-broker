@@ -58,11 +58,12 @@ func newContactFixture(t *testing.T, seeds ...contactSeed) *contactFixture {
 	clock := fakeportal.NewFakeClock(testStart)
 	var logs bytes.Buffer
 	d, err := New(Options{
-		Broker: broker,
-		Store:  s,
-		Clock:  clock,
-		Hosts:  []string{testHost},
-		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+		Broker:             broker,
+		Store:              s,
+		Clock:              clock,
+		Hosts:              []string{testHost},
+		Logger:             slog.New(slog.NewTextHandler(&logs, nil)),
+		PasswordIterations: testPasswordIterations,
 	})
 	if err != nil {
 		t.Fatalf("New failed")

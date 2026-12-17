@@ -18,28 +18,39 @@ import (
 )
 
 const (
-	passwordAlgorithm  = "pbkdf2-sha256"
-	passwordIterations = 600000
-	passwordSaltLen    = 16
-	passwordKeyLen     = 32
-	passwordMinLen     = 12
+	passwordAlgorithm     = "pbkdf2-sha256"
+	passwordIterations    = 600000
+	passwordMinIterations = 1000
+	passwordSaltLen       = 16
+	passwordKeyLen        = 32
+	passwordMinLen        = 12
 )
 
 // HashPassword returns the stored form of password. A password shorter than
 // passwordMinLen is refused; the message never contains the password.
 func HashPassword(password string) (string, error) {
+	return hashPassword(password, passwordIterations)
+}
+
+// hashPassword is the split-out derivation with an explicit iteration count.
+// A password shorter than passwordMinLen and a count below the minimum are
+// refused; neither message contains the password.
+func hashPassword(password string, iterations int) (string, error) {
 	if utf8.RuneCountInString(password) < passwordMinLen {
 		return "", errors.New("password must be at least 12 characters")
+	}
+	if iterations < passwordMinIterations {
+		return "", errors.New("password iterations are below the minimum")
 	}
 	salt := make([]byte, passwordSaltLen)
 	if _, err := rand.Read(salt); err != nil {
 		return "", errors.New("cannot read random bytes for the salt")
 	}
-	key, err := pbkdf2.Key(sha256.New, password, salt, passwordIterations, passwordKeyLen)
+	key, err := pbkdf2.Key(sha256.New, password, salt, iterations, passwordKeyLen)
 	if err != nil {
 		return "", errors.New("cannot derive the password key")
 	}
-	return passwordAlgorithm + "$" + strconv.Itoa(passwordIterations) + "$" +
+	return passwordAlgorithm + "$" + strconv.Itoa(iterations) + "$" +
 		base64.RawStdEncoding.EncodeToString(salt) + "$" +
 		base64.RawStdEncoding.EncodeToString(key), nil
 }

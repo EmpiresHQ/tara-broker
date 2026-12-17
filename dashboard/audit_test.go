@@ -150,10 +150,11 @@ func newAuditFixtureWithHooks(t *testing.T, people []auditPersonSeed, historic [
 	fake := taratest.NewFakeBroker(healthService(tara.StateConnected))
 	clock := fakeportal.NewFakeClock(testStart)
 	d, err := New(Options{
-		Broker: fake,
-		Store:  s,
-		Clock:  clock,
-		Hosts:  []string{testHost},
+		Broker:             fake,
+		Store:              s,
+		Clock:              clock,
+		Hosts:              []string{testHost},
+		PasswordIterations: testPasswordIterations,
 	})
 	if err != nil {
 		t.Fatalf("New returned an error: %v", err)
