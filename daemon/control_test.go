@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/png"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -19,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
@@ -34,6 +38,172 @@ const (
 	ctlRegistryCodeOne = "60001019906"
 	ctlRegistryCodeTwo = "51203011234"
 )
+
+// The synthetic owner contact the socket tests save. Neither value is ever
+// printed in a failure message.
+const (
+	ctlContactCode  = "39001020000"
+	ctlContactPhone = "+37250000011"
+)
+
+// ctlSeedAdmin creates the admin row an owner contact write requires.
+func ctlSeedAdmin(t *testing.T, st *store.Store, at time.Time) {
+	t.Helper()
+	if err := st.SetAdminHash("test-admin-hash", at.Unix(), nil); err != nil {
+		t.Fatalf("seeding the admin hash: %v", err)
+	}
+}
+
+// ctlSaveContact stores one synthetic owner contact and fails the test without
+// printing either value.
+func ctlSaveContact(t *testing.T, st *store.Store, at time.Time, code, phone string) {
+	t.Helper()
+	c, err := st.OwnerContact()
+	if err != nil {
+		t.Fatalf("reading the owner contact: %v", err)
+	}
+	c.Mode = "selected"
+	c.PersonID = 0
+	c.IDCode = code
+	c.Phone = phone
+	if err := st.SaveOwnerContact(c, at.Unix()); err != nil {
+		t.Fatalf("saving the synthetic owner contact: %v", err)
+	}
+}
+
+// ctlOfferJSON is the wire shape of one effective offer in GET /v1/services.
+type ctlOfferJSON struct {
+	Binding    string `json:"binding"`
+	Provider   string `json:"provider"`
+	Method     string `json:"method"`
+	Input      string `json:"input"`
+	Surface    string `json:"surface"`
+	StoredPush bool   `json:"stored_push"`
+}
+
+// ctlSelectorBroker is a fake broker whose BeginLogin accepts the selector the
+// control socket sends, records the options it received and publishes a view.
+type ctlSelectorBroker struct {
+	*taratest.FakeBroker
+	mu     sync.Mutex
+	logins []tara.LoginOptions
+}
+
+func newCtlSelectorBroker(t *testing.T, service string) *ctlSelectorBroker {
+	t.Helper()
+	return &ctlSelectorBroker{FakeBroker: taratest.NewFakeBroker(taratest.FakeService{
+		Name: service, Title: "Terviseportaal", State: tara.StateNotConnected,
+	})}
+}
+
+func (b *ctlSelectorBroker) BeginLogin(service string, opt tara.LoginOptions) (string, error) {
+	b.mu.Lock()
+	b.logins = append(b.logins, opt)
+	b.mu.Unlock()
+	const id = "attempt-1"
+	b.SetLogin(service, tara.LoginView{
+		AttemptID: id,
+		Binding:   opt.Binding,
+		Provider:  "ctl",
+		Method:    opt.Method,
+		State:     "pending",
+		Surface:   authn.SurfaceCompare,
+		Revision:  1,
+	})
+	return id, nil
+}
+
+func (b *ctlSelectorBroker) loginCalls() []tara.LoginOptions {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]tara.LoginOptions(nil), b.logins...)
+}
+
+// ctlClassicService is a bare service for the real core the socket classic
+// test drives; it makes no portal request.
+type ctlClassicService struct{}
+
+func (ctlClassicService) Name() string               { return "classic" }
+func (ctlClassicService) Title() string              { return "Classic portal" }
+func (ctlClassicService) Origin() string             { return "https://classic.test" }
+func (ctlClassicService) Endpoints() []tara.Endpoint { return nil }
+func (ctlClassicService) CompleteLogin(context.Context, tara.Client) (tara.Actor, time.Time, error) {
+	return tara.Actor{}, time.Time{}, errors.New("the classic test never completes a login")
+}
+func (ctlClassicService) Liveness(context.Context, tara.Client) (time.Time, error) {
+	return time.Time{}, tara.ErrExpired
+}
+func (ctlClassicService) Refresh(context.Context, tara.Client) (time.Time, error) {
+	return time.Time{}, tara.ErrExpired
+}
+
+// ctlClassicProvider offers stored classic and Mobile-ID pushes and reports the
+// inputs the core resolved from the store.
+type ctlClassicProvider struct {
+	inputs chan authn.Input
+}
+
+func (*ctlClassicProvider) ID() string { return "ctl-provider" }
+func (*ctlClassicProvider) Offers() []authn.Offer {
+	return []authn.Offer{
+		{
+			Binding: "native", Provider: "ctl-provider", Method: authn.MethodSmartIDCode,
+			Input: authn.InputPersonalCode, Surface: authn.SurfaceCompare, StoredPush: true,
+		},
+		{
+			Binding: "native", Provider: "ctl-provider", Method: authn.MethodMobileID,
+			Input: authn.InputPhoneAndCode, Surface: authn.SurfaceCompare, StoredPush: true,
+		},
+	}
+}
+func (p *ctlClassicProvider) Run(ctx context.Context, rt authn.Runtime, _ authn.Offer, _ authn.Start) (authn.Proof, error) {
+	if in, err := rt.Inputs(ctx); err == nil {
+		select {
+		case p.inputs <- in:
+		default:
+		}
+	}
+	<-ctx.Done()
+	return authn.Proof{}, ctx.Err()
+}
+
+// ctlClassicCore builds a started core over the classic test service with the
+// saved owner push offers.
+func ctlClassicCore(t *testing.T, st *store.Store, clock tara.Clock, logger *slog.Logger) (*tara.Core, *ctlClassicProvider) {
+	t.Helper()
+	prov := &ctlClassicProvider{inputs: make(chan authn.Input, 2)}
+	binding := authn.Binding{
+		Key:      "native",
+		Provider: prov,
+		Allowed:  []authn.Method{authn.MethodSmartIDCode, authn.MethodMobileID},
+		Prepare: func(context.Context, authn.PortalIO, authn.Offer) (authn.Start, error) {
+			return authn.Start{}, nil
+		},
+		Finalize: func(context.Context, authn.PortalIO, authn.Proof) error { return nil },
+	}
+	policy := tara.Policy{
+		Login:   tara.LoginPlan{Bindings: []authn.Binding{binding}},
+		Session: tara.SessionPolicy{Mode: tara.Passive},
+	}
+	c, err := tara.New(tara.Options{
+		Policies: map[string]tara.Policy{"classic": policy},
+		Store:    st,
+		Services: []tara.Service{ctlClassicService{}},
+		Clock:    clock,
+		Logger:   logger,
+	})
+	if err != nil {
+		t.Fatalf("tara.New for the classic socket test: %v", err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start for the classic socket test: %v", err)
+	}
+	t.Cleanup(c.Close)
+	if err := c.Enable("classic", "admin"); err != nil {
+		t.Fatalf("enabling the classic test service: %v", err)
+	}
+	return c, prov
+}
 
 // ctlSeedRegistry puts two synthetic known people in the store's registry,
 // with no audit rows, so a test can check that no control answer carries them.
@@ -164,6 +334,43 @@ func ctlDo(t *testing.T, client *http.Client, method, path, body string) (*http.
 	return resp, answer
 }
 
+// ctlOpenEvents opens an NDJSON events stream over the unix-socket client and
+// starts reading its lines.
+func ctlOpenEvents(t *testing.T, client *http.Client, path string) (<-chan string, <-chan error) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, "http://control"+path, nil)
+	if err != nil {
+		t.Fatalf("building the events request: %v", err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET %s over the control socket: %v", path, err)
+	}
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s = %d, want %d", path, resp.StatusCode, http.StatusOK)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "application/x-ndjson" {
+		t.Errorf("Content-Type = %q, want %q", ct, "application/x-ndjson")
+	}
+	lines := make(chan string, 16)
+	errc := make(chan error, 1)
+	go func() {
+		reader := bufio.NewReader(resp.Body)
+		for {
+			line, err := reader.ReadString('\n')
+			if line != "" {
+				lines <- strings.TrimSuffix(line, "\n")
+			}
+			if err != nil {
+				errc <- err
+				return
+			}
+		}
+	}()
+	return lines, errc
+}
+
 // ctlNextLine waits for one line of the events stream, advancing clock when it
 // is not nil so that the handler's poll fires.
 func ctlNextLine(t *testing.T, clock *fakeportal.FakeClock, lines <-chan string, errc <-chan error) string {
@@ -291,6 +498,16 @@ func TestControlServices(t *testing.T) {
 	b.SetStatus(tara.Status{
 		Service: "health", Title: "Terviseportaal", State: tara.StateConnected,
 		ExpiresAt: exp, LastError: tara.CodeUpstream,
+		Offers: []authn.Offer{
+			{
+				Binding: "govsso", Provider: "govsso", Method: authn.MethodSmartIDQR,
+				Input: authn.InputNone, Surface: authn.SurfaceQRLink,
+			},
+			{
+				Binding: "govsso", Provider: "govsso", Method: authn.MethodMobileID,
+				Input: authn.InputPhoneAndCode, Surface: authn.SurfaceCompare, StoredPush: true,
+			},
+		},
 	})
 	b.SetStatus(tara.Status{
 		Service: "fines", Title: "Trahvid", State: tara.StateNotConnected,
@@ -306,11 +523,12 @@ func TestControlServices(t *testing.T) {
 	}
 
 	var got []struct {
-		Service   string `json:"service"`
-		Title     string `json:"title"`
-		State     string `json:"state"`
-		ExpiresAt string `json:"expires_at"`
-		LastError string `json:"last_error"`
+		Service   string         `json:"service"`
+		Title     string         `json:"title"`
+		State     string         `json:"state"`
+		ExpiresAt string         `json:"expires_at"`
+		LastError string         `json:"last_error"`
+		Offers    []ctlOfferJSON `json:"offers"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatalf("GET /v1/services did not answer a JSON array: %v", err)
@@ -341,6 +559,27 @@ func TestControlServices(t *testing.T) {
 		if g.LastError != w.lastError {
 			t.Errorf("service %d last_error is %q, want %q", i, g.LastError, w.lastError)
 		}
+	}
+	wantOffers := []ctlOfferJSON{
+		{
+			Binding: "govsso", Provider: "govsso", Method: string(authn.MethodSmartIDQR),
+			Input: string(authn.InputNone), Surface: string(authn.SurfaceQRLink),
+		},
+		{
+			Binding: "govsso", Provider: "govsso", Method: string(authn.MethodMobileID),
+			Input: string(authn.InputPhoneAndCode), Surface: string(authn.SurfaceCompare), StoredPush: true,
+		},
+	}
+	if len(got[0].Offers) != len(wantOffers) {
+		t.Fatalf("health carries %d offers, want %d", len(got[0].Offers), len(wantOffers))
+	}
+	for i, w := range wantOffers {
+		if got[0].Offers[i] != w {
+			t.Errorf("health offer %d differs from the effective offer", i)
+		}
+	}
+	if len(got[1].Offers) != 0 {
+		t.Errorf("fines carries %d offers, want none", len(got[1].Offers))
 	}
 }
 
@@ -384,6 +623,10 @@ func TestControlNoRegistryFields(t *testing.T) {
 	}
 	allowedService := map[string]bool{
 		"service": true, "title": true, "state": true, "expires_at": true, "last_error": true,
+		"offers": true,
+	}
+	if _, ok := services[0]["offers"]; !ok {
+		t.Error("GET /v1/services does not include the effective offers")
 	}
 	for key := range services[0] {
 		if !allowedService[key] {
@@ -429,8 +672,10 @@ func TestControlNoRegistryFields(t *testing.T) {
 		t.Fatalf("the events line is not JSON: %v", err)
 	}
 	allowedEvent := map[string]bool{
-		"attempt_id": true, "method": true, "state": true,
-		"device_link": true, "control_code": true, "error": true,
+		"attempt_id": true, "binding": true, "provider": true, "method": true,
+		"state": true, "surface": true, "revision": true, "deadline": true,
+		"frame_until": true, "device_link": true, "qr_png": true,
+		"control_code": true, "code": true, "error": true,
 	}
 	for key := range event {
 		if !allowedEvent[key] {
@@ -461,20 +706,16 @@ func TestControlNoRegistryFields(t *testing.T) {
 	}
 }
 
-// TestControlLoginBeginAudited: starting a Mobile-ID login answers 202 with the
-// attempt id and writes exactly one audit row, holding nothing the owner typed.
+// TestControlLoginBeginAudited: starting a stored push by selector answers 202
+// with the attempt id and writes exactly one audit row, carrying no contact
+// value.
 func TestControlLoginBeginAudited(t *testing.T) {
-	const phone = "+3725550000"
-	const idCode = "PX9999"
 	clock := fakeportal.NewFakeClock(ctlFixedTime)
 	st := ctlOpenStore(t)
-	b := taratest.NewFakeBroker(taratest.FakeService{
-		Name: "health", Title: "Terviseportaal", State: tara.StateNotConnected,
-	})
+	b := newCtlSelectorBroker(t, "health")
 	h := ctlHandler(t, b, st, clock, nil)
 
-	body := `{"method":"mobile-id","phone":"` + phone + `","id_code":"` + idCode + `"}`
-	rec := ctlServe(t, h, http.MethodPost, "/v1/login/health", body)
+	rec := ctlServe(t, h, http.MethodPost, "/v1/login/health", `{"method":"mobile-id","binding":"govsso"}`)
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("POST /v1/login/health = %d, want %d", rec.Code, http.StatusAccepted)
 	}
@@ -490,25 +731,27 @@ func TestControlLoginBeginAudited(t *testing.T) {
 	if answer.AttemptID != "attempt-1" {
 		t.Errorf("attempt_id = %q, want %q", answer.AttemptID, "attempt-1")
 	}
-
-	begins := 0
-	for _, c := range b.Calls() {
-		if c.Method != "BeginLogin" || c.Service != "health" {
-			continue
-		}
-		begins++
-		if c.Login.Method != tara.LoginMobileID {
-			t.Errorf("BeginLogin method differs from the one posted")
-		}
-		if c.Login.Phone != phone {
-			t.Errorf("BeginLogin phone differs from the one posted")
-		}
-		if c.Login.IDCode != idCode {
-			t.Errorf("BeginLogin identity code differs from the one posted")
-		}
+	var rawAnswer map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &rawAnswer); err != nil {
+		t.Fatalf("POST /v1/login/health did not answer JSON: %v", err)
 	}
-	if begins != 1 {
-		t.Errorf("BeginLogin was called %d times, want 1", begins)
+	if len(rawAnswer) != 1 {
+		t.Errorf("POST /v1/login/health returned %d fields, want only attempt_id", len(rawAnswer))
+	}
+
+	calls := b.loginCalls()
+	if len(calls) != 1 {
+		t.Fatalf("BeginLogin was called %d times, want 1", len(calls))
+	}
+	opt := calls[0]
+	if opt.Method != tara.LoginMobileID {
+		t.Errorf("BeginLogin method = %q, want %q", opt.Method, tara.LoginMobileID)
+	}
+	if opt.Binding != "govsso" {
+		t.Errorf("BeginLogin binding = %q, want %q", opt.Binding, "govsso")
+	}
+	if opt.Phone != "" || opt.IDCode != "" {
+		t.Error("BeginLogin received contact values over the selector-only wire")
 	}
 
 	rows, err := st.AuditList(0, 10)
@@ -539,20 +782,6 @@ func TestControlLoginBeginAudited(t *testing.T) {
 	}
 	if row.RequestedActor != "" || row.VerifiedActor != "" {
 		t.Errorf("the audit row names an actor, want none")
-	}
-	fields := []struct {
-		name, value string
-	}{
-		{"kind", row.Kind}, {"agent", row.Agent}, {"service", row.Service}, {"tool", row.Tool},
-		{"requested_actor", row.RequestedActor}, {"verified_actor", row.VerifiedActor}, {"outcome", row.Outcome},
-	}
-	for _, f := range fields {
-		if strings.Contains(f.value, phone) || strings.Contains(f.value, idCode) {
-			t.Errorf("the audit row's %s column holds something the owner typed", f.name)
-		}
-	}
-	if strings.Contains(rec.Body.String(), phone) || strings.Contains(rec.Body.String(), idCode) {
-		t.Errorf("the login answer holds something the owner typed")
 	}
 }
 
@@ -762,20 +991,22 @@ func TestControlEventsNoAttempt(t *testing.T) {
 	}
 }
 
-// TestControlCancel: DELETE cancels the attempt and answers 204 with no body.
+// TestControlCancel: DELETE with the attempt id cancels that attempt and
+// answers 204 with no body.
 func TestControlCancel(t *testing.T) {
 	clock := fakeportal.NewFakeClock(ctlFixedTime)
 	st := ctlOpenStore(t)
 	b := taratest.NewFakeBroker(taratest.FakeService{
 		Name: "health", Title: "Terviseportaal", State: tara.StateNotConnected,
 	})
-	if _, err := b.BeginLogin("health", tara.LoginOptions{Method: tara.LoginSmartIDQR}); err != nil {
+	id, err := b.BeginLogin("health", tara.LoginOptions{Method: tara.LoginSmartIDQR})
+	if err != nil {
 		t.Fatalf("BeginLogin on the fake broker: %v", err)
 	}
 	b.ResetCalls()
 	h := ctlHandler(t, b, st, clock, nil)
 
-	rec := ctlServe(t, h, http.MethodDelete, "/v1/login/health", "")
+	rec := ctlServe(t, h, http.MethodDelete, "/v1/login/health?attempt_id="+id, "")
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("DELETE /v1/login/health = %d, want %d", rec.Code, http.StatusNoContent)
 	}
@@ -786,14 +1017,723 @@ func TestControlCancel(t *testing.T) {
 	if view.State != "" || view.AttemptID != "" {
 		t.Errorf("DELETE /v1/login/health left an attempt behind")
 	}
-	cancels := 0
+	cancels, legacy := 0, 0
 	for _, c := range b.Calls() {
-		if c.Method == "CancelLogin" && c.Service == "health" {
+		if c.Method == "CancelAttempt" && c.Service == "health" {
 			cancels++
+			if c.AttemptID != id {
+				t.Errorf("CancelAttempt got a different attempt id")
+			}
+		}
+		if c.Method == "CancelLogin" && c.Service == "health" {
+			legacy++
 		}
 	}
 	if cancels != 1 {
-		t.Errorf("CancelLogin was called %d times, want 1", cancels)
+		t.Errorf("CancelAttempt was called %d times, want 1", cancels)
+	}
+	if legacy != 0 {
+		t.Error("DELETE called the legacy CancelLogin, want CancelAttempt only")
+	}
+}
+
+// TestOldQRClient covers E19-T7: a legacy client reading the events without an
+// attempt id still receives every old QR field, and its stream stays bound to
+// the attempt it started with.
+func TestOldQRClient(t *testing.T) {
+	type oldEvent struct {
+		AttemptID   string `json:"attempt_id"`
+		Method      string `json:"method"`
+		State       string `json:"state"`
+		DeviceLink  string `json:"device_link"`
+		ControlCode string `json:"control_code"`
+		Error       string `json:"error"`
+	}
+	decodeOld := func(t *testing.T, line string) oldEvent {
+		t.Helper()
+		var ev oldEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("a legacy events line is not JSON")
+		}
+		return ev
+	}
+
+	t.Run("old fields", func(t *testing.T) {
+		clock := fakeportal.NewFakeClock(ctlFixedTime)
+		st := ctlOpenStore(t)
+		b := taratest.NewFakeBroker(taratest.FakeService{
+			Name: "health", Title: "Terviseportaal", State: tara.StateNotConnected, Clock: clock,
+		})
+		b.SetLogin("health", tara.LoginView{
+			AttemptID: "attempt-1", Method: tara.LoginSmartIDQR, State: "pending", DeviceLink: "LINK-A",
+		})
+		h := ctlHandler(t, b, st, clock, nil)
+		_, client := ctlStartUnixServer(t, h)
+		lines, errc := ctlOpenEvents(t, client, "/v1/login/health/events")
+
+		first := decodeOld(t, ctlNextLine(t, nil, lines, errc))
+		wantFirst := oldEvent{AttemptID: "attempt-1", Method: string(tara.LoginSmartIDQR), State: "pending", DeviceLink: "LINK-A"}
+		if first != wantFirst {
+			t.Fatal("the first legacy line did not carry the old QR fields exactly")
+		}
+
+		b.SetLogin("health", tara.LoginView{
+			AttemptID: "attempt-1", Method: tara.LoginSmartIDQR, State: "pending", DeviceLink: "LINK-B",
+		})
+		second := decodeOld(t, ctlNextLine(t, clock, lines, errc))
+		if second.AttemptID != "attempt-1" || second.DeviceLink != "LINK-B" || second.State != "pending" {
+			t.Fatal("a new device link did not follow in the old QR fields")
+		}
+
+		b.SetLogin("health", tara.LoginView{
+			AttemptID: "attempt-1", Method: tara.LoginSmartIDQR, State: "done",
+			DeviceLink: "LINK-C", ControlCode: "4321",
+		})
+		third := decodeOld(t, ctlNextLine(t, clock, lines, errc))
+		wantThird := oldEvent{AttemptID: "attempt-1", Method: string(tara.LoginSmartIDQR), State: "done"}
+		if third != wantThird {
+			t.Fatal("the done line carried old QR credentials or missed an old field")
+		}
+		select {
+		case err := <-errc:
+			if !errors.Is(err, io.EOF) {
+				t.Errorf("the legacy events stream ended with %v, want EOF", err)
+			}
+		case <-time.After(time.Second):
+			t.Error("the legacy events stream did not end after done")
+		}
+	})
+
+	t.Run("bound to the first attempt", func(t *testing.T) {
+		clock := fakeportal.NewFakeClock(ctlFixedTime)
+		st := ctlOpenStore(t)
+		b := taratest.NewFakeBroker(taratest.FakeService{
+			Name: "health", Title: "Terviseportaal", State: tara.StateNotConnected, Clock: clock,
+		})
+		b.SetLogin("health", tara.LoginView{
+			AttemptID: "attempt-1", Method: tara.LoginSmartIDQR, State: "pending", DeviceLink: "LINK-A",
+		})
+		h := ctlHandler(t, b, st, clock, nil)
+		_, client := ctlStartUnixServer(t, h)
+		lines, errc := ctlOpenEvents(t, client, "/v1/login/health/events")
+
+		first := decodeOld(t, ctlNextLine(t, nil, lines, errc))
+		if first.AttemptID != "attempt-1" || first.DeviceLink != "LINK-A" {
+			t.Fatal("the legacy stream did not start with the initial attempt")
+		}
+
+		b.SetLogin("health", tara.LoginView{
+			AttemptID: "attempt-2", Method: tara.LoginSmartIDQR, State: "pending", DeviceLink: "LINK-REPLACEMENT",
+		})
+		nextRaw := ctlNextLine(t, clock, lines, errc)
+		next := decodeOld(t, nextRaw)
+		if next.State != "" || next.AttemptID != "" || next.DeviceLink != "" {
+			t.Fatal("a legacy events stream carried a replacement attempt")
+		}
+		if strings.Contains(nextRaw, "attempt-2") || strings.Contains(nextRaw, "LINK-REPLACEMENT") {
+			t.Fatal("a legacy events stream leaked the replacement attempt's credentials")
+		}
+		select {
+		case err := <-errc:
+			if !errors.Is(err, io.EOF) {
+				t.Errorf("the bound legacy stream ended with %v, want EOF", err)
+			}
+		case <-time.After(time.Second):
+			t.Error("the legacy stream did not end when its attempt was replaced")
+		}
+	})
+}
+
+// TestSocketClassic covers E19-T7: the socket sends only the method and binding
+// selector, the core resolves the saved contact, incomplete setup is a fixed
+// error, and no saved value appears on the wire, in the audit or in the logs.
+func TestSocketClassic(t *testing.T) {
+	clock := fakeportal.NewFakeClock(ctlFixedTime)
+	st := ctlOpenStore(t)
+	logs := &ctlLogCapture{}
+	logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	c, prov := ctlClassicCore(t, st, clock, logger)
+	h := ctlHandler(t, c, st, clock, logger)
+
+	errOf := func(t *testing.T, body []byte) string {
+		t.Helper()
+		var refused struct {
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal(body, &refused); err != nil {
+			t.Fatalf("a refusal is not JSON: %v", err)
+		}
+		return refused.Error
+	}
+
+	rec := ctlServe(t, h, http.MethodPost, "/v1/login/classic", `{"method":"mobile-id","binding":"native"}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("POST /v1/login/classic without saved details = %d, want %d", rec.Code, http.StatusConflict)
+	}
+	if got := errOf(t, rec.Body.Bytes()); got != "phone number and personal code are required" {
+		t.Fatalf("the setup refusal = %q, want the fixed setup error", got)
+	}
+	refusalBody := rec.Body.String()
+	if view := c.Login("classic"); view.AttemptID != "" || view.State != "" {
+		t.Fatal("an incomplete setup started a login attempt")
+	}
+
+	ctlSeedAdmin(t, st, clock.Now())
+	ctlSaveContact(t, st, clock.Now(), ctlContactCode, ctlContactPhone)
+
+	rec = ctlServe(t, h, http.MethodPost, "/v1/login/classic", `{"binding":"native"}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("POST /v1/login/classic with an ambiguous selector = %d, want %d", rec.Code, http.StatusConflict)
+	}
+	if got := errOf(t, rec.Body.Bytes()); got != "login selection is ambiguous" {
+		t.Fatalf("the ambiguous selector refusal = %q, want the fixed selection error", got)
+	}
+	if view := c.Login("classic"); view.AttemptID != "" || view.State != "" {
+		t.Fatal("an ambiguous selector started a login attempt")
+	}
+
+	rec = ctlServe(t, h, http.MethodPost, "/v1/login/classic", `{"method":"smartid-code","binding":"native"}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST /v1/login/classic with a classic selector = %d, want %d", rec.Code, http.StatusAccepted)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Errorf("Content-Type = %q, want %q", ct, "application/json")
+	}
+	loginBody := rec.Body.String()
+	var answer struct {
+		AttemptID string `json:"attempt_id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &answer); err != nil {
+		t.Fatalf("the login answer is not JSON: %v", err)
+	}
+	if answer.AttemptID == "" {
+		t.Fatal("POST /v1/login/classic returned an empty attempt id")
+	}
+	var rawAnswer map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &rawAnswer); err != nil {
+		t.Fatalf("the login answer is not a JSON object: %v", err)
+	}
+	if len(rawAnswer) != 1 {
+		t.Errorf("the login answer has %d fields, want only attempt_id", len(rawAnswer))
+	}
+
+	select {
+	case in := <-prov.inputs:
+		if in.IDCode != ctlContactCode {
+			t.Fatal("the classic push did not receive the saved personal code")
+		}
+		if in.Phone != "" {
+			t.Fatal("the classic push received a phone number")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the classic attempt never asked for its stored inputs")
+	}
+
+	rec = ctlServe(t, h, http.MethodGet, "/v1/services", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/services = %d, want %d", rec.Code, http.StatusOK)
+	}
+	servicesBody := rec.Body.String()
+	var services []struct {
+		Service string         `json:"service"`
+		Offers  []ctlOfferJSON `json:"offers"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &services); err != nil {
+		t.Fatalf("GET /v1/services did not answer JSON: %v", err)
+	}
+	if len(services) != 1 || services[0].Service != "classic" {
+		t.Fatal("GET /v1/services did not answer the classic service alone")
+	}
+	wantOffers := []ctlOfferJSON{
+		{
+			Binding: "native", Provider: "ctl-provider", Method: string(authn.MethodSmartIDCode),
+			Input: string(authn.InputPersonalCode), Surface: string(authn.SurfaceCompare), StoredPush: true,
+		},
+		{
+			Binding: "native", Provider: "ctl-provider", Method: string(authn.MethodMobileID),
+			Input: string(authn.InputPhoneAndCode), Surface: string(authn.SurfaceCompare), StoredPush: true,
+		},
+	}
+	if len(services[0].Offers) != len(wantOffers) {
+		t.Fatalf("GET /v1/services carries %d offers, want %d", len(services[0].Offers), len(wantOffers))
+	}
+	for i, want := range wantOffers {
+		if services[0].Offers[i] != want {
+			t.Errorf("offer %d differs from the effective offer", i)
+		}
+	}
+
+	_, client := ctlStartUnixServer(t, h)
+	lines, errc := ctlOpenEvents(t, client, "/v1/login/classic/events?attempt_id="+answer.AttemptID)
+	line := ctlNextLine(t, clock, lines, errc)
+	var event map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(line), &event); err != nil {
+		t.Fatalf("the events line is not JSON: %v", err)
+	}
+	allowed := map[string]bool{
+		"attempt_id": true, "binding": true, "provider": true, "method": true,
+		"state": true, "surface": true, "revision": true, "deadline": true,
+		"frame_until": true, "device_link": true, "qr_png": true,
+		"control_code": true, "code": true, "error": true,
+	}
+	for key := range event {
+		if !allowed[key] {
+			t.Errorf("the events line includes an unexpected field %q", key)
+		}
+	}
+	stringField := func(t *testing.T, key string) string {
+		t.Helper()
+		val, ok := event[key]
+		if !ok {
+			t.Fatalf("the events line has no %s field", key)
+		}
+		var s string
+		if err := json.Unmarshal(val, &s); err != nil {
+			t.Fatalf("the events line's %s is not a string", key)
+		}
+		return s
+	}
+	wantFields := map[string]string{
+		"attempt_id": answer.AttemptID,
+		"binding":    "native",
+		"provider":   "ctl-provider",
+		"method":     string(tara.LoginSmartIDCode),
+		"state":      "pending",
+		"surface":    string(authn.SurfaceCompare),
+	}
+	for key, want := range wantFields {
+		if got := stringField(t, key); got != want {
+			t.Errorf("the events line's %s = %q, want %q", key, got, want)
+		}
+	}
+	var revision uint64
+	if raw, ok := event["revision"]; !ok {
+		t.Error("the events line has no revision field")
+	} else if err := json.Unmarshal(raw, &revision); err != nil {
+		t.Fatalf("the events line's revision is not a number: %v", err)
+	} else if revision != 1 {
+		t.Errorf("the events line's revision = %d, want 1", revision)
+	}
+	if deadline := stringField(t, "deadline"); deadline == "" {
+		t.Error("the events line carries no deadline")
+	}
+	for _, absent := range []string{"device_link", "qr_png", "control_code", "code", "error"} {
+		if _, ok := event[absent]; ok {
+			t.Errorf("the events line includes an empty %s field", absent)
+		}
+	}
+
+	checkContact := func(label, text string) {
+		t.Helper()
+		if strings.Contains(text, ctlContactCode) || strings.Contains(text, ctlContactPhone) {
+			t.Errorf("%s carries a saved contact value", label)
+		}
+	}
+	checkContact("the setup refusal", refusalBody)
+	checkContact("the login answer", loginBody)
+	checkContact("GET /v1/services", servicesBody)
+	checkContact("the events line", line)
+	checkContact("the logs", logs.String())
+	rows, err := st.AuditList(0, 50)
+	if err != nil {
+		t.Fatalf("AuditList: %v", err)
+	}
+	beginOK := false
+	for _, row := range rows {
+		values := []string{row.Kind, row.Agent, row.Service, row.Tool, row.RequestedActor, row.VerifiedActor, row.Outcome}
+		for _, value := range values {
+			if strings.Contains(value, ctlContactCode) || strings.Contains(value, ctlContactPhone) {
+				t.Error("an audit row carries a saved contact value")
+			}
+		}
+		if row.Kind == "admin" && row.Agent == "admin" && row.Service == "classic" &&
+			row.Tool == "login-begin" && row.Outcome == "ok" {
+			beginOK = true
+		}
+	}
+	if !beginOK {
+		t.Error("the successful socket login wrote no login-begin audit row")
+	}
+}
+
+// TestSocketMobileID covers the T6–T9 stored push rule in E19-T7: a saved
+// personal code with no confirmed phone is a fixed phone-only setup refusal,
+// and once the phone is confirmed the selector-only request supplies both.
+func TestSocketMobileID(t *testing.T) {
+	clock := fakeportal.NewFakeClock(ctlFixedTime)
+	st := ctlOpenStore(t)
+	logs := &ctlLogCapture{}
+	logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	c, prov := ctlClassicCore(t, st, clock, logger)
+	h := ctlHandler(t, c, st, clock, logger)
+
+	errOf := func(t *testing.T, body []byte) string {
+		t.Helper()
+		var refused struct {
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal(body, &refused); err != nil {
+			t.Fatalf("a refusal is not JSON: %v", err)
+		}
+		return refused.Error
+	}
+
+	ctlSeedAdmin(t, st, clock.Now())
+	ctlSaveContact(t, st, clock.Now(), ctlContactCode, "")
+	rec := ctlServe(t, h, http.MethodPost, "/v1/login/classic", `{"method":"mobile-id","binding":"native"}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("POST /v1/login/classic with a code but no phone = %d, want %d", rec.Code, http.StatusConflict)
+	}
+	if got := errOf(t, rec.Body.Bytes()); got != "a confirmed phone number is required" {
+		t.Fatalf("the missing-phone refusal = %q, want the fixed phone-only setup error", got)
+	}
+	missingBody := rec.Body.String()
+	if strings.Contains(missingBody, ctlContactCode) || strings.Contains(missingBody, ctlContactPhone) {
+		t.Error("the missing-phone refusal carries a saved contact value")
+	}
+	if view := c.Login("classic"); view.AttemptID != "" || view.State != "" {
+		t.Fatal("a missing confirmed phone started a login attempt")
+	}
+	select {
+	case <-prov.inputs:
+		t.Fatal("a missing confirmed phone sent stored inputs to the provider")
+	default:
+	}
+
+	ctlSaveContact(t, st, clock.Now(), ctlContactCode, ctlContactPhone)
+	rec = ctlServe(t, h, http.MethodPost, "/v1/login/classic", `{"method":"mobile-id","binding":"native"}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST /v1/login/classic with a confirmed phone = %d, want %d", rec.Code, http.StatusAccepted)
+	}
+	loginBody := rec.Body.String()
+	if strings.Contains(loginBody, ctlContactCode) || strings.Contains(loginBody, ctlContactPhone) {
+		t.Error("the Mobile-ID login answer carries a saved contact value")
+	}
+	var answer struct {
+		AttemptID string `json:"attempt_id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &answer); err != nil {
+		t.Fatalf("the Mobile-ID answer is not JSON: %v", err)
+	}
+	if answer.AttemptID == "" {
+		t.Fatal("POST /v1/login/classic returned an empty attempt id")
+	}
+	select {
+	case in := <-prov.inputs:
+		if in.IDCode != ctlContactCode {
+			t.Fatal("the Mobile-ID push did not receive the saved personal code")
+		}
+		if in.Phone != ctlContactPhone {
+			t.Fatal("the Mobile-ID push did not receive the confirmed phone")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the stored Mobile-ID attempt never asked for its inputs")
+	}
+
+	_, client := ctlStartUnixServer(t, h)
+	lines, errc := ctlOpenEvents(t, client, "/v1/login/classic/events?attempt_id="+answer.AttemptID)
+	line := ctlNextLine(t, clock, lines, errc)
+	if strings.Contains(line, ctlContactCode) || strings.Contains(line, ctlContactPhone) {
+		t.Error("the Mobile-ID events line carries a saved contact value")
+	}
+	if strings.Contains(logs.String(), ctlContactCode) || strings.Contains(logs.String(), ctlContactPhone) {
+		t.Error("the logs carry a saved contact value")
+	}
+	var event map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(line), &event); err != nil {
+		t.Fatalf("the Mobile-ID events line is not JSON: %v", err)
+	}
+	if raw, ok := event["method"]; !ok {
+		t.Error("the Mobile-ID event has no method field")
+	} else {
+		var method string
+		if err := json.Unmarshal(raw, &method); err != nil || method != string(tara.LoginMobileID) {
+			t.Errorf("the Mobile-ID event's method = %q, want %q", method, tara.LoginMobileID)
+		}
+	}
+	if raw, ok := event["surface"]; !ok {
+		t.Error("the Mobile-ID event has no surface field")
+	} else {
+		var surface string
+		if err := json.Unmarshal(raw, &surface); err != nil || surface != string(authn.SurfaceCompare) {
+			t.Errorf("the Mobile-ID event's surface = %q, want %q", surface, authn.SurfaceCompare)
+		}
+	}
+	if _, ok := event["qr_png"]; ok {
+		t.Error("the compare event carries a qr_png")
+	}
+}
+
+// TestSocketRefusesRawInputs covers E19-T7: the removed phone and id_code
+// fields are refused even when empty, before any login starts or is audited.
+func TestSocketRefusesRawInputs(t *testing.T) {
+	clock := fakeportal.NewFakeClock(ctlFixedTime)
+	st := ctlOpenStore(t)
+	b := taratest.NewFakeBroker(taratest.FakeService{
+		Name: "health", Title: "Terviseportaal", State: tara.StateNotConnected,
+	})
+	h := ctlHandler(t, b, st, clock, nil)
+
+	bodies := []string{
+		`{"method":"mobile-id","phone":"+37250000001","id_code":"60001019906"}`,
+		`{"method":"mobile-id","phone":"","id_code":""}`,
+		`{"method":"mobile-id","phone":"+37250000001"}`,
+		`{"method":"mobile-id","id_code":"60001019906"}`,
+		`{"method":"smartid-qr","phone":""}`,
+		`{"method":"smartid-qr","id_code":""}`,
+	}
+	for i, body := range bodies {
+		rec := ctlServe(t, h, http.MethodPost, "/v1/login/health", body)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("raw input case %d = %d, want %d", i, rec.Code, http.StatusBadRequest)
+		}
+		var refused struct {
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &refused); err != nil {
+			t.Errorf("raw input case %d did not answer JSON", i)
+		} else if refused.Error == "" {
+			t.Errorf("raw input case %d answered no fixed error", i)
+		}
+		if strings.Contains(rec.Body.String(), "+37250000001") || strings.Contains(rec.Body.String(), "60001019906") {
+			t.Errorf("raw input case %d echoed a contact value", i)
+		}
+	}
+	for _, c := range b.Calls() {
+		if c.Method == "BeginLogin" {
+			t.Fatal("a raw input request reached BeginLogin")
+		}
+	}
+	rows, err := st.AuditList(0, 10)
+	if err != nil {
+		t.Fatalf("AuditList: %v", err)
+	}
+	if len(rows) != 0 {
+		t.Errorf("the audit holds %d rows after raw input refusals, want 0", len(rows))
+	}
+}
+
+// TestImageEvent covers E19-T7: the events stream carries a PNG frame with the
+// new additive fields, and every line stays within the 256 KiB bound.
+func TestImageEvent(t *testing.T) {
+	const maxLine = 256 << 10
+	decodeEvent := func(t *testing.T, line string) map[string]json.RawMessage {
+		t.Helper()
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(line), &raw); err != nil {
+			t.Fatalf("an events line is not a JSON object: %v", err)
+		}
+		return raw
+	}
+	stringField := func(t *testing.T, raw map[string]json.RawMessage, key string) string {
+		t.Helper()
+		val, ok := raw[key]
+		if !ok {
+			t.Fatalf("the events line has no %s field", key)
+		}
+		var s string
+		if err := json.Unmarshal(val, &s); err != nil {
+			t.Fatalf("the events line's %s is not a string", key)
+		}
+		return s
+	}
+
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, image.NewRGBA(image.Rect(0, 0, 1, 1))); err != nil {
+		t.Fatalf("encoding the synthetic PNG: %v", err)
+	}
+	pngBase64 := base64.StdEncoding.EncodeToString(pngBuf.Bytes())
+
+	t.Run("png frame", func(t *testing.T) {
+		clock := fakeportal.NewFakeClock(ctlFixedTime)
+		st := ctlOpenStore(t)
+		b := taratest.NewFakeBroker(taratest.FakeService{
+			Name: "health", Title: "Terviseportaal", State: tara.StateNotConnected, Clock: clock,
+		})
+		deadline := ctlFixedTime.Add(5 * time.Minute)
+		frameUntil := ctlFixedTime.Add(90 * time.Second)
+		b.SetLogin("health", tara.LoginView{
+			AttemptID:  "attempt-img",
+			Binding:    "native",
+			Provider:   "direct",
+			Method:     tara.LoginSmartIDQR,
+			State:      "pending",
+			Surface:    authn.SurfaceQRPNG,
+			Revision:   2,
+			Deadline:   deadline,
+			FrameUntil: frameUntil,
+			QRPNG:      pngBase64,
+		})
+		h := ctlHandler(t, b, st, clock, nil)
+		_, client := ctlStartUnixServer(t, h)
+		lines, errc := ctlOpenEvents(t, client, "/v1/login/health/events?attempt_id=attempt-img")
+		line := ctlNextLine(t, clock, lines, errc)
+		if len(line)+1 > maxLine {
+			t.Errorf("the image event line is %d bytes, want at most %d", len(line)+1, maxLine)
+		}
+		raw := decodeEvent(t, line)
+		checks := map[string]string{
+			"attempt_id":  "attempt-img",
+			"binding":     "native",
+			"provider":    "direct",
+			"method":      string(tara.LoginSmartIDQR),
+			"state":       "pending",
+			"surface":     string(authn.SurfaceQRPNG),
+			"deadline":    deadline.UTC().Format(time.RFC3339),
+			"frame_until": frameUntil.UTC().Format(time.RFC3339),
+		}
+		for key, want := range checks {
+			if got := stringField(t, raw, key); got != want {
+				t.Errorf("the image event's %s = %q, want %q", key, got, want)
+			}
+		}
+		gotPNG := stringField(t, raw, "qr_png")
+		if gotPNG != pngBase64 {
+			t.Error("the image event's qr_png is not the standard Base64 PNG fixture")
+		}
+		decoded, err := base64.StdEncoding.DecodeString(gotPNG)
+		if err != nil {
+			t.Error("the image event's qr_png is not standard Base64")
+		} else if !bytes.HasPrefix(decoded, []byte("\x89PNG\r\n\x1a\n")) {
+			t.Error("the image event's qr_png is not a PNG")
+		}
+		var rev uint64
+		if rawRev, ok := raw["revision"]; !ok {
+			t.Error("the image event has no revision field")
+		} else if err := json.Unmarshal(rawRev, &rev); err != nil {
+			t.Fatalf("the image event's revision is not a number: %v", err)
+		} else if rev != 2 {
+			t.Errorf("the image event's revision = %d, want 2", rev)
+		}
+		for _, absent := range []string{"device_link", "control_code", "code", "error"} {
+			if _, ok := raw[absent]; ok {
+				t.Errorf("the image event includes an empty %s field", absent)
+			}
+		}
+	})
+
+	t.Run("oversized frame stays bounded", func(t *testing.T) {
+		clock := fakeportal.NewFakeClock(ctlFixedTime)
+		st := ctlOpenStore(t)
+		b := taratest.NewFakeBroker(taratest.FakeService{
+			Name: "health", Title: "Terviseportaal", State: tara.StateNotConnected, Clock: clock,
+		})
+		b.SetLogin("health", tara.LoginView{
+			AttemptID: "attempt-big",
+			Binding:   "native",
+			Method:    tara.LoginSmartIDQR,
+			State:     "pending",
+			Surface:   authn.SurfaceQRPNG,
+			Revision:  1,
+			QRPNG:     strings.Repeat("A", maxLine),
+		})
+		h := ctlHandler(t, b, st, clock, nil)
+		_, client := ctlStartUnixServer(t, h)
+		lines, errc := ctlOpenEvents(t, client, "/v1/login/health/events?attempt_id=attempt-big")
+		line := ctlNextLine(t, clock, lines, errc)
+		if len(line)+1 > maxLine {
+			t.Errorf("an oversized prompt produced a %d byte line, want at most %d", len(line)+1, maxLine)
+		}
+		raw := decodeEvent(t, line)
+		if _, ok := raw["qr_png"]; ok {
+			t.Error("an oversized prompt payload was streamed instead of bounded")
+		}
+		if got := stringField(t, raw, "state"); got != "pending" {
+			t.Errorf("the bounded event's state = %q, want %q", got, "pending")
+		}
+		if got := stringField(t, raw, "attempt_id"); got != "attempt-big" {
+			t.Errorf("the bounded event's attempt_id = %q, want %q", got, "attempt-big")
+		}
+		if got := stringField(t, raw, "surface"); got != string(authn.SurfaceQRPNG) {
+			t.Errorf("the bounded event's surface = %q, want %q", got, string(authn.SurfaceQRPNG))
+		}
+		if got := stringField(t, raw, "binding"); got != "native" {
+			t.Errorf("the bounded event's binding = %q, want %q", got, "native")
+		}
+	})
+}
+
+// TestStaleDelete covers E19-T7: DELETE requires an attempt id and a stale id
+// leaves a replacement attempt intact.
+func TestStaleDelete(t *testing.T) {
+	clock := fakeportal.NewFakeClock(ctlFixedTime)
+	st := ctlOpenStore(t)
+	b := taratest.NewFakeBroker(taratest.FakeService{
+		Name: "health", Title: "Terviseportaal", State: tara.StateNotConnected, Clock: clock,
+	})
+	h := ctlHandler(t, b, st, clock, nil)
+
+	first, err := b.BeginLogin("health", tara.LoginOptions{Method: tara.LoginSmartIDQR})
+	if err != nil {
+		t.Fatalf("the first BeginLogin failed: %v", err)
+	}
+	second, err := b.BeginLogin("health", tara.LoginOptions{Method: tara.LoginSmartIDQR})
+	if err != nil {
+		t.Fatalf("the second BeginLogin failed: %v", err)
+	}
+	if first == second {
+		t.Fatal("the fake broker returned the same id for two attempts")
+	}
+	b.ResetCalls()
+
+	rec := ctlServe(t, h, http.MethodDelete, "/v1/login/health", "")
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("DELETE without attempt_id = %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+	var refused struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &refused); err != nil {
+		t.Errorf("the refused DELETE did not answer JSON: %v", err)
+	} else if refused.Error != "attempt_id is required" {
+		t.Errorf("the refused DELETE's error = %q, want %q", refused.Error, "attempt_id is required")
+	}
+	rec = ctlServe(t, h, http.MethodDelete, "/v1/login/health?attempt_id=", "")
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("DELETE with an empty attempt_id = %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+	if view := b.Login("health"); view.AttemptID != second || view.State != "pending" {
+		t.Fatal("a DELETE without attempt_id changed the current attempt")
+	}
+
+	rec = ctlServe(t, h, http.MethodDelete, "/v1/login/health?attempt_id="+first, "")
+	if rec.Code != http.StatusNoContent {
+		t.Errorf("DELETE with a stale attempt_id = %d, want %d", rec.Code, http.StatusNoContent)
+	}
+	if rec.Body.Len() != 0 {
+		t.Errorf("DELETE with a stale attempt_id answered %d bytes, want none", rec.Body.Len())
+	}
+	if view := b.Login("health"); view.AttemptID != second || view.State != "pending" {
+		t.Fatal("a stale DELETE cancelled or changed the new attempt")
+	}
+	cancels, legacy := 0, 0
+	for _, c := range b.Calls() {
+		if c.Method == "CancelLogin" {
+			legacy++
+		}
+		if c.Method == "CancelAttempt" {
+			cancels++
+			if c.Service != "health" {
+				t.Errorf("CancelAttempt got the wrong service")
+			}
+			if c.AttemptID != first {
+				t.Errorf("CancelAttempt got the wrong attempt id")
+			}
+		}
+	}
+	if cancels != 1 {
+		t.Errorf("CancelAttempt was called %d times, want 1", cancels)
+	}
+	if legacy != 0 {
+		t.Error("DELETE called the legacy CancelLogin, want CancelAttempt only")
+	}
+
+	rec = ctlServe(t, h, http.MethodDelete, "/v1/login/health?attempt_id="+second, "")
+	if rec.Code != http.StatusNoContent {
+		t.Errorf("DELETE with the current attempt_id = %d, want %d", rec.Code, http.StatusNoContent)
+	}
+	if view := b.Login("health"); view.AttemptID != "" || view.State != "" {
+		t.Fatal("DELETE with the current attempt_id left the attempt behind")
 	}
 }
 
