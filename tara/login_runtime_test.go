@@ -11,6 +11,7 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -1690,4 +1691,155 @@ func TestLaterHop403NotRetried(t *testing.T) {
 	if got := len(tr.recorded()); got != 2 {
 		t.Fatalf("a later-hop 403 HTML answer sent %d request(s), want 2", got)
 	}
+}
+
+// TestLoginBlockedOversizedChallenge checks that the attempt runtime checks
+// cf-mitigated immediately and classifies the bounded decoded body prefix
+// before returning a body-limit or image validation error.
+func TestLoginBlockedOversizedChallenge(t *testing.T) {
+	t.Run("portal json header before body limit", func(t *testing.T) {
+		clock := fakeportal.NewFakeClock(runtimeBaseTime)
+		h := http.Header{}
+		h.Set("Cf-Mitigated", "challenge")
+		h.Set("Cf-Ray", "ray-runtime-json-header")
+		tr := &scriptedTransport{handle: func(r *http.Request) (*http.Response, error) {
+			return runtimeReply(http.StatusTooManyRequests, "application/json",
+				bytes.Repeat([]byte("j"), loginSmallJSONBodyLimit+1), h), nil
+		}}
+		rt := newRuntimeForTest(t, clock, tr,
+			[]authn.Route{{Key: "big", Method: http.MethodGet, Path: "/portal/big"}}, nil)
+		var out map[string]any
+		err := rt.JSON(context.Background(), "big", nil, &out)
+		if !errors.Is(err, errLoginRuntimeBlocked) {
+			t.Fatalf("an oversized cf-mitigated JSON answer returned %v, want the blocked error", err)
+		}
+	})
+
+	t.Run("portal json oversized page", func(t *testing.T) {
+		clock := fakeportal.NewFakeClock(runtimeBaseTime)
+		body := append([]byte(blockChallengePage), bytes.Repeat([]byte("j"), loginSmallJSONBodyLimit)...)
+		tr := &scriptedTransport{handle: func(r *http.Request) (*http.Response, error) {
+			return runtimeReply(http.StatusTooManyRequests, "text/html; charset=utf-8", body, nil), nil
+		}}
+		rt := newRuntimeForTest(t, clock, tr,
+			[]authn.Route{{Key: "big", Method: http.MethodGet, Path: "/portal/big"}}, nil)
+		var out map[string]any
+		err := rt.JSON(context.Background(), "big", nil, &out)
+		if !errors.Is(err, errLoginRuntimeBlocked) {
+			t.Fatalf("an oversized challenge JSON answer returned %v, want the blocked error", err)
+		}
+	})
+
+	t.Run("auth oversized page before html limit", func(t *testing.T) {
+		clock := fakeportal.NewFakeClock(runtimeBaseTime)
+		body := append([]byte(blockChallengePage), bytes.Repeat([]byte("h"), loginHTMLBodyLimit)...)
+		tr := &scriptedTransport{handle: func(r *http.Request) (*http.Response, error) {
+			return runtimeReply(http.StatusTooManyRequests, "text/html; charset=utf-8", body, nil), nil
+		}}
+		rt := newRuntimeForTest(t, clock, tr, nil,
+			taraRule(authn.Route{Key: "big", Method: http.MethodGet, Path: "/auth/big"}))
+		_, err := rt.Request(context.Background(), authn.Request{Route: "big", URL: "https://tara.test/auth/big"})
+		if !errors.Is(err, errLoginRuntimeBlocked) {
+			t.Fatalf("an oversized auth challenge page returned %v, want the blocked error", err)
+		}
+	})
+
+	t.Run("auth header before image validation", func(t *testing.T) {
+		clock := fakeportal.NewFakeClock(runtimeBaseTime)
+		h := http.Header{}
+		h.Set("Cf-Mitigated", "challenge")
+		h.Set("Cf-Ray", "ray-runtime-image-header")
+		tr := &scriptedTransport{handle: func(r *http.Request) (*http.Response, error) {
+			return runtimeReply(http.StatusForbidden, "image/svg+xml", []byte("<svg/>"), h), nil
+		}}
+		rt := newRuntimeForTest(t, clock, tr, nil,
+			taraRule(authn.Route{Key: "svg", Method: http.MethodGet, Path: "/auth/svg"}))
+		_, err := rt.Request(context.Background(), authn.Request{Route: "svg", URL: "https://tara.test/auth/svg"})
+		if !errors.Is(err, errLoginRuntimeBlocked) {
+			t.Fatalf("a cf-mitigated image answer returned %v, want the blocked error", err)
+		}
+	})
+}
+
+// TestFirstHopGzipBlockLoggedOnce checks that the first-hop retry scans the
+// bounded decoded prefix of a gzip-encoded challenge page without
+// cf-mitigated, still retries once, and logs that block exactly once.
+func TestFirstHopGzipBlockLoggedOnce(t *testing.T) {
+	clock := fakeportal.NewFakeClock(runtimeBaseTime)
+	sink := &logSink{}
+	gzipPage := gzipped(t, []byte(blockChallengePage))
+	var starts atomic.Int32
+	tr := &scriptedTransport{handle: func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/start":
+			if starts.Add(1) == 1 {
+				h := http.Header{}
+				h.Set("Content-Encoding", "gzip")
+				h.Set("Cf-Ray", "ray-gzip-first")
+				return runtimeReply(http.StatusForbidden, "text/html; charset=utf-8", gzipPage, h), nil
+			}
+			return runtimeReply(http.StatusFound, "text/html", nil,
+				http.Header{"Location": []string{"/landed"}}), nil
+		case "/landed":
+			return runtimeReply(http.StatusOK, "text/html", []byte("<html>ok</html>"), nil), nil
+		default:
+			return nil, errors.New("scriptedTransport: unexpected path")
+		}
+	}}
+	rt, err := newLoginRuntime(context.Background(), loginRuntimeConfig{
+		Clock:        clock,
+		Logger:       slog.New(sink),
+		Service:      "test",
+		Jar:          NewJar(clock.Now, false),
+		Transport:    tr,
+		PortalOrigin: "https://portal.test",
+	})
+	if err != nil {
+		t.Fatalf("newLoginRuntime returned an error: %v", err)
+	}
+	t.Cleanup(rt.Close)
+	if err := rt.approveStart("https://portal.test/start"); err != nil {
+		t.Fatalf("approveStart returned an error: %v", err)
+	}
+
+	type answer struct {
+		reply authn.Reply
+		err   error
+	}
+	done := make(chan answer, 1)
+	go func() {
+		reply, err := rt.Request(context.Background(), authn.Request{
+			URL:    "https://portal.test/start",
+			Follow: true,
+		})
+		done <- answer{reply: reply, err: err}
+	}()
+	select {
+	case res := <-done:
+		t.Fatalf("the first-hop gzip challenge was not retried: status %d, error %v", res.reply.Status, res.err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	clock.WaitWaiters(t, 2)
+	clock.Advance(time.Second)
+
+	var res answer
+	select {
+	case res = <-done:
+	case <-time.After(time.Second):
+		t.Fatal("the retried request did not finish after the clock advanced")
+	}
+	if res.err != nil {
+		t.Fatalf("a first-hop gzip challenge whose retry succeeded failed: %v", res.err)
+	}
+	if res.reply.Status != http.StatusOK {
+		t.Fatalf("the retried chain ended with status %d, want %d", res.reply.Status, http.StatusOK)
+	}
+	if got := starts.Load(); got != 2 {
+		t.Fatalf("the first hop was sent %d time(s), want the retry once", got)
+	}
+	recs := sink.withMessage(wantBlockLogMessage)
+	if len(recs) != 1 {
+		t.Fatalf("the gzip challenge was logged %d time(s), want exactly 1", len(recs))
+	}
+	assertBlockLogRecord(t, recs[0], "test", "portal.test", "/redacted", http.StatusForbidden, "ray-gzip-first")
 }

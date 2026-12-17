@@ -1,8 +1,11 @@
 package tara
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -416,4 +419,312 @@ func TestClientValidatesArguments(t *testing.T) {
 	if n := len(p.Requests()); n != 0 {
 		t.Fatalf("the fake received %d requests from unusable clients, want none", n)
 	}
+}
+
+// The fixed strings the Cloudflare-block tests assert. None of them contains
+// portal text.
+const (
+	wantBlockedMsg      = "the portal's firewall refused the request; retry later"
+	wantBlockedErrText  = "blocked: " + wantBlockedMsg
+	wantLoginBlockedMsg = "the portal's firewall refused the login; try again in a minute"
+	wantBlockLogMessage = "portal firewall blocked a request"
+)
+
+// Two synthetic Cloudflare block pages, one for each body marker.
+const (
+	blockChallengePage = `<html><head><title>Just a moment...</title></head><body><script src="/cdn-cgi/challenge-platform/h/b/orchestrate"></script></body></html>`
+	blockErrorPage     = `<html><body><div id="cf-error-details">blocked</div></body></html>`
+)
+
+// roundTripFunc lets a test build a small scripted transport inline.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// cloudflareReplyTransport answers the matching requests with one scripted
+// status, header and body; every other request reaches base.
+type cloudflareReplyTransport struct {
+	base   http.RoundTripper
+	match  func(*http.Request) bool
+	status int
+	header http.Header
+	body   []byte
+	hits   atomic.Int32
+}
+
+func (t *cloudflareReplyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if t.match == nil || !t.match(r) {
+		if t.base == nil {
+			return nil, errors.New("cloudflareReplyTransport: unexpected request")
+		}
+		return t.base.RoundTrip(r)
+	}
+	t.hits.Add(1)
+	h := t.header.Clone()
+	if h == nil {
+		h = make(http.Header)
+	}
+	body := append([]byte(nil), t.body...)
+	return &http.Response{
+		StatusCode:    t.status,
+		Header:        h,
+		Body:          io.NopCloser(bytes.NewReader(body)),
+		ContentLength: int64(len(body)),
+	}, nil
+}
+
+// newBlockTestClient builds a client on a session whose HTTP transport is tr.
+func newBlockTestClient(t *testing.T, tr http.RoundTripper) *client {
+	t.Helper()
+	p := fakeportal.New(t)
+	sess := newSession(9, DefaultUserAgent, nil, tr, p.Clock.Now, false)
+	if sess == nil {
+		t.Fatalf("newSession returned no session")
+	}
+	return &client{sess: sess, def: newTestService(p), agent: true, closed: &atomic.Bool{}}
+}
+
+// newBlockLogCore builds a connected core whose transport is tr and whose
+// logger records every line.
+func newBlockLogCore(t *testing.T, p *fakeportal.Portal, tr http.RoundTripper) (*Core, *logSink) {
+	t.Helper()
+	sink := &logSink{}
+	opts := testCoreOptions(testStore(t), p, newTestService(p))
+	opts.Transport = tr
+	opts.Logger = slog.New(sink)
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	connectSession(t, c, p)
+	p.ResetRequests()
+	return c, sink
+}
+
+// assertBlocked checks that a block was answered with our fixed blocked error
+// and no response.
+func assertBlocked(t *testing.T, resp *Response, err error) {
+	t.Helper()
+	if resp != nil {
+		t.Fatalf("a Cloudflare block returned a response with status %d, want none", resp.Status)
+	}
+	if code := CodeOf(err); code != CodeBlocked {
+		t.Fatalf("code = %q, want %q", code, CodeBlocked)
+	}
+	got := ""
+	if err != nil {
+		got = err.Error()
+	}
+	if got != wantBlockedErrText {
+		t.Fatalf("blocked error text = %q, want %q", got, wantBlockedErrText)
+	}
+	if errors.Is(err, ErrExpired) || errors.Is(err, ErrMaybeExpired) {
+		t.Fatalf("the blocked error matches an expiry sentinel")
+	}
+}
+
+// TestCloudflareBlockByHeader checks that 403, 429 and 503 with the
+// cf-mitigated header are blocks whatever the content type, and that another
+// status carrying the header is not one.
+func TestCloudflareBlockByHeader(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			p := fakeportal.New(t)
+			h := http.Header{}
+			h.Set("Cf-Mitigated", "challenge")
+			h.Set("Cf-Ray", "ray-header-test")
+			h.Set("Content-Type", "application/json")
+			tr := &cloudflareReplyTransport{
+				base:   p.Transport(),
+				match:  func(r *http.Request) bool { return r.URL.Hostname() == "portal.test" && r.URL.Path == "/api/data" },
+				status: status,
+				header: h,
+				body:   []byte(`{"error":"blocked by firewall"}`),
+			}
+			cl := newBlockTestClient(t, tr)
+			resp, err := do(t, cl, dataRequest())
+			assertBlocked(t, resp, err)
+		})
+	}
+
+	t.Run("other status is not a block", func(t *testing.T) {
+		p := fakeportal.New(t)
+		h := http.Header{}
+		h.Set("Cf-Mitigated", "challenge")
+		h.Set("Content-Type", "text/html")
+		tr := &cloudflareReplyTransport{
+			base:   p.Transport(),
+			match:  func(r *http.Request) bool { return r.URL.Hostname() == "portal.test" && r.URL.Path == "/api/data" },
+			status: http.StatusOK,
+			header: h,
+			body:   []byte(blockChallengePage),
+		}
+		cl := newBlockTestClient(t, tr)
+		resp, err := do(t, cl, dataRequest())
+		if err != nil {
+			t.Fatalf("a non-block status returned an error with code %q", CodeOf(err))
+		}
+		if resp.Status != http.StatusOK {
+			t.Fatalf("status = %d, want %d", resp.Status, http.StatusOK)
+		}
+	})
+}
+
+// TestCloudflareBlockByPage checks that a 403, 429 or 503 text/html page
+// carrying either marker is a block, and that a marker past the first 64 KiB
+// or outside text/html is not.
+func TestCloudflareBlockByPage(t *testing.T) {
+	blocked := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "challenge-platform", status: http.StatusForbidden, body: blockChallengePage},
+		{name: "cf-error-details", status: http.StatusServiceUnavailable, body: blockErrorPage},
+	}
+	for _, tc := range blocked {
+		t.Run(tc.name, func(t *testing.T) {
+			p := fakeportal.New(t)
+			h := http.Header{}
+			h.Set("Content-Type", "text/html; charset=utf-8")
+			tr := &cloudflareReplyTransport{
+				base:   p.Transport(),
+				match:  func(r *http.Request) bool { return r.URL.Hostname() == "portal.test" && r.URL.Path == "/api/data" },
+				status: tc.status,
+				header: h,
+				body:   []byte(tc.body),
+			}
+			cl := newBlockTestClient(t, tr)
+			resp, err := do(t, cl, dataRequest())
+			assertBlocked(t, resp, err)
+		})
+	}
+
+	t.Run("marker after 64 KiB is not a block", func(t *testing.T) {
+		p := fakeportal.New(t)
+		h := http.Header{}
+		h.Set("Content-Type", "text/html; charset=utf-8")
+		late := append(bytes.Repeat([]byte("a"), 64<<10), []byte("challenge-platform")...)
+		tr := &cloudflareReplyTransport{
+			base:   p.Transport(),
+			match:  func(r *http.Request) bool { return r.URL.Hostname() == "portal.test" && r.URL.Path == "/api/data" },
+			status: http.StatusForbidden,
+			header: h,
+			body:   late,
+		}
+		cl := newBlockTestClient(t, tr)
+		resp, err := do(t, cl, dataRequest())
+		if err != nil {
+			t.Fatalf("a portal 403 with the marker past 64 KiB returned an error with code %q", CodeOf(err))
+		}
+		if resp.Status != http.StatusForbidden {
+			t.Fatalf("status = %d, want %d", resp.Status, http.StatusForbidden)
+		}
+		if len(resp.Body) != len(late) {
+			t.Fatalf("body holds %d bytes, want %d", len(resp.Body), len(late))
+		}
+	})
+
+	t.Run("not html is not a block", func(t *testing.T) {
+		p := fakeportal.New(t)
+		h := http.Header{}
+		h.Set("Content-Type", "text/plain")
+		tr := &cloudflareReplyTransport{
+			base:   p.Transport(),
+			match:  func(r *http.Request) bool { return r.URL.Hostname() == "portal.test" && r.URL.Path == "/api/data" },
+			status: http.StatusForbidden,
+			header: h,
+			body:   []byte(blockChallengePage),
+		}
+		cl := newBlockTestClient(t, tr)
+		resp, err := do(t, cl, dataRequest())
+		if err != nil {
+			t.Fatalf("a portal 403 of another content type returned an error with code %q", CodeOf(err))
+		}
+		if resp.Status != http.StatusForbidden {
+			t.Fatalf("status = %d, want %d", resp.Status, http.StatusForbidden)
+		}
+	})
+}
+
+// TestPortal403NotABlock checks that a portal's own 403 stays the plugin's: a
+// JSON answer and an HTML page without the markers both arrive as a response.
+func TestPortal403NotABlock(t *testing.T) {
+	cases := []struct {
+		name        string
+		contentType string
+		body        string
+	}{
+		{name: "json", contentType: "application/json", body: `{"error":"forbidden","note":"challenge-platform"}`},
+		{name: "html without markers", contentType: "text/html; charset=utf-8", body: `<html><body>denied</body></html>`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := fakeportal.New(t)
+			h := http.Header{}
+			h.Set("Content-Type", tc.contentType)
+			tr := &cloudflareReplyTransport{
+				base:   p.Transport(),
+				match:  func(r *http.Request) bool { return r.URL.Hostname() == "portal.test" && r.URL.Path == "/api/data" },
+				status: http.StatusForbidden,
+				header: h,
+				body:   []byte(tc.body),
+			}
+			cl := newBlockTestClient(t, tr)
+			resp, err := do(t, cl, dataRequest())
+			if err != nil {
+				t.Fatalf("a portal 403 returned an error with code %q", CodeOf(err))
+			}
+			if resp.Status != http.StatusForbidden {
+				t.Fatalf("status = %d, want %d", resp.Status, http.StatusForbidden)
+			}
+			if string(resp.Body) != tc.body {
+				t.Fatalf("body holds %d bytes, want the portal's %d bytes", len(resp.Body), len(tc.body))
+			}
+		})
+	}
+}
+
+// TestCloudflareBlockOversizedChallenge checks that a block is classified
+// before the response body limit: an oversized challenge page or a block
+// carrying cf-mitigated is blocked, not an upstream body error.
+func TestCloudflareBlockOversizedChallenge(t *testing.T) {
+	t.Run("header", func(t *testing.T) {
+		p := fakeportal.New(t)
+		h := http.Header{}
+		h.Set("Cf-Mitigated", "challenge")
+		h.Set("Content-Type", "application/json")
+		h.Set("Cf-Ray", "ray-oversized-header")
+		tr := &cloudflareReplyTransport{
+			base:   p.Transport(),
+			match:  func(r *http.Request) bool { return r.URL.Hostname() == "portal.test" && r.URL.Path == "/api/data" },
+			status: http.StatusForbidden,
+			header: h,
+			body:   bytes.Repeat([]byte("a"), maxResponseBody+1),
+		}
+		cl := newBlockTestClient(t, tr)
+		resp, err := do(t, cl, dataRequest())
+		assertBlocked(t, resp, err)
+	})
+
+	t.Run("page", func(t *testing.T) {
+		p := fakeportal.New(t)
+		h := http.Header{}
+		h.Set("Content-Type", "text/html; charset=utf-8")
+		body := append([]byte(blockChallengePage), bytes.Repeat([]byte("a"), maxResponseBody)...)
+		tr := &cloudflareReplyTransport{
+			base:   p.Transport(),
+			match:  func(r *http.Request) bool { return r.URL.Hostname() == "portal.test" && r.URL.Path == "/api/data" },
+			status: http.StatusForbidden,
+			header: h,
+			body:   body,
+		}
+		cl := newBlockTestClient(t, tr)
+		resp, err := do(t, cl, dataRequest())
+		assertBlocked(t, resp, err)
+	})
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"mime"
 	"net"
 	"net/http"
@@ -49,6 +50,7 @@ var (
 	errLoginRuntimeEncoding  = errors.New("login runtime: unsupported content encoding")
 	errLoginRuntimeImage     = errors.New("login runtime: unsupported image type")
 	errLoginRuntimeStatus    = errors.New("login runtime: unexpected answer status")
+	errLoginRuntimeBlocked   = errors.New("login runtime: the portal's firewall refused the request")
 	errLoginRuntimeDecode    = errors.New("login runtime: could not read the answer")
 	errLoginRuntimeRequest   = errors.New("login runtime: could not build the request")
 	errLoginRuntimeTransport = errors.New("login runtime: the request failed")
@@ -66,6 +68,8 @@ var (
 // replies are QR frames and therefore carry the 256 KiB frame allowance.
 type loginRuntimeConfig struct {
 	Clock          Clock
+	Logger         *slog.Logger // receives the one block warning line; nil discards it
+	Service        string       // service name for the block warning line
 	Jar            *Jar
 	Transport      http.RoundTripper
 	AllowInsecure  bool
@@ -119,6 +123,8 @@ type authorizedTarget struct {
 // cancels the runtime context and joins the injected-clock deadline watcher.
 type loginRuntime struct {
 	clock            Clock
+	logger           *slog.Logger
+	service          string
 	jar              *Jar
 	transport        http.RoundTripper
 	allowInsecure    bool
@@ -195,6 +201,8 @@ func newLoginRuntime(parent context.Context, cfg loginRuntimeConfig) (*loginRunt
 	}
 	rt := &loginRuntime{
 		clock:            cfg.Clock,
+		logger:           cfg.Logger,
+		service:          cfg.Service,
 		jar:              cfg.Jar,
 		transport:        cfg.Transport,
 		allowInsecure:    cfg.AllowInsecure,
@@ -914,11 +922,17 @@ func (rt *loginRuntime) JSON(ctx context.Context, key string, in, out any) error
 		return err
 	}
 	defer resp.Body.Close()
+	if berr := rt.blockIfMatched(target, resp, nil); berr != nil {
+		return berr
+	}
 	limit := int64(loginSmallJSONBodyLimit)
 	if rt.frame[key] {
 		limit = loginFrameJSONBodyLimit
 	}
-	answer, err := readRuntimeBody(resp, limit)
+	answer, prefix, err := readRuntimeBody(resp, limit)
+	if berr := rt.blockIfMatched(target, resp, prefix); berr != nil {
+		return berr
+	}
 	if err != nil {
 		return err
 	}
@@ -1021,13 +1035,20 @@ func (rt *loginRuntime) Request(ctx context.Context, q authn.Request) (authn.Rep
 		if err != nil {
 			return authn.Reply{}, err
 		}
+		if berr := rt.blockIfMatched(current, resp, nil); berr != nil {
+			resp.Body.Close()
+			return authn.Reply{}, berr
+		}
 		limit, err := requestBodyLimit(op, resp.Header.Get("Content-Type"))
 		if err != nil {
 			resp.Body.Close()
 			return authn.Reply{}, err
 		}
-		body, err := readRuntimeBody(resp, limit)
+		body, prefix, err := readRuntimeBody(resp, limit)
 		resp.Body.Close()
+		if berr := rt.blockIfMatched(current, resp, prefix); berr != nil {
+			return authn.Reply{}, berr
+		}
 		if err != nil {
 			return authn.Reply{}, err
 		}
@@ -1090,6 +1111,11 @@ func (rt *loginRuntime) doOnce(opCtx context.Context, method string, target *url
 		return nil, err
 	}
 	if first && loginFirstHopDenied(resp) {
+		// The retry still applies to a first-hop block page: classify the
+		// bounded decoded prefix and log the block once, then repeat the
+		// request once as HF9-T2 allows.
+		preview := readRuntimePrefix(resp, cloudflareBlockBodyLimit)
+		_ = rt.blockIfMatched(target, resp, preview)
 		resp.Body.Close()
 		if err := rt.Wait(opCtx, loginFirstHopRetryWait); err != nil {
 			return nil, err
@@ -1098,6 +1124,24 @@ func (rt *loginRuntime) doOnce(opCtx context.Context, method string, target *url
 		return rt.sendOnce(opCtx, method, target, header, body)
 	}
 	return resp, nil
+}
+
+// blockIfMatched reports a Cloudflare block answer: it logs the one WARN line
+// and returns the fixed blocked runtime error, or nil when the answer is not a
+// block.
+func (rt *loginRuntime) blockIfMatched(target *url.URL, resp *http.Response, body []byte) error {
+	if rt == nil || resp == nil || !isCloudflareBlock(resp.StatusCode, resp.Header, body) {
+		return nil
+	}
+	host, path := "", ""
+	if target != nil {
+		host = target.Host
+		rt.mu.Lock()
+		path = rt.safePathLocked(target)
+		rt.mu.Unlock()
+	}
+	logPortalBlock(rt.logger, rt.service, host, path, resp.StatusCode, headerValue(resp.Header, "cf-ray"))
+	return errLoginRuntimeBlocked
 }
 
 // noteRequest records the loggable host and path of the request about to go
@@ -1145,12 +1189,22 @@ func (rt *loginRuntime) safeStepLocked(target *url.URL) string {
 	if target == nil {
 		return ""
 	}
+	return target.Host + rt.safePathLocked(target)
+}
+
+// safePathLocked builds the loggable path of target with every non-literal
+// segment replaced by the fixed word "redacted". Call it with rt.mu held, or
+// during construction.
+func (rt *loginRuntime) safePathLocked(target *url.URL) string {
+	if target == nil {
+		return ""
+	}
 	path := target.EscapedPath()
 	if path == "" {
 		path = "/"
 	}
 	if rt.safePaths[path] {
-		return target.Host + path
+		return path
 	}
 	parts := strings.Split(path, "/")
 	for i, part := range parts {
@@ -1159,7 +1213,7 @@ func (rt *loginRuntime) safeStepLocked(target *url.URL) string {
 		}
 		parts[i] = "redacted"
 	}
-	return target.Host + strings.Join(parts, "/")
+	return strings.Join(parts, "/")
 }
 
 // recordAnswer records the HTTP status of the last request.
@@ -1257,35 +1311,71 @@ func (rt *loginRuntime) sendOnce(opCtx context.Context, method string, target *u
 	return resp, nil
 }
 
-// readRuntimeBody reads a response body with its decoded size bounded by
-// limit: a gzip-encoded answer is decompressed first and bounded after
-// decompression, so a small compressed body cannot expand past the limit. Any
-// other content encoding is refused.
-func readRuntimeBody(resp *http.Response, limit int64) ([]byte, error) {
+// runtimeBodyReader returns the decoded reader of resp and its close function.
+// Only identity and gzip encodings are accepted.
+func runtimeBodyReader(resp *http.Response) (io.Reader, func(), error) {
 	encoding := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
-	reader := io.Reader(resp.Body)
 	switch encoding {
 	case "", "identity":
+		return resp.Body, func() {}, nil
 	case "gzip":
 		zr, err := gzip.NewReader(resp.Body)
 		if err != nil {
-			return nil, errLoginRuntimeEncoding
+			return nil, nil, errLoginRuntimeEncoding
 		}
-		defer zr.Close()
-		reader = zr
+		return zr, func() { zr.Close() }, nil
 	default:
-		return nil, errLoginRuntimeEncoding
+		return nil, nil, errLoginRuntimeEncoding
 	}
+}
+
+// cloudflareBlockPrefix returns the bounded decoded prefix scanned for the
+// Cloudflare page markers.
+func cloudflareBlockPrefix(body []byte) []byte {
+	if len(body) > cloudflareBlockBodyLimit {
+		return body[:cloudflareBlockBodyLimit]
+	}
+	return body
+}
+
+// readRuntimePrefix reads at most limit decoded bytes of resp without
+// consuming the response beyond that prefix.
+func readRuntimePrefix(resp *http.Response, limit int64) []byte {
+	if resp == nil || resp.Body == nil {
+		return nil
+	}
+	reader, closeReader, err := runtimeBodyReader(resp)
+	if err != nil {
+		return nil
+	}
+	defer closeReader()
+	prefix, _ := io.ReadAll(io.LimitReader(reader, limit))
+	return prefix
+}
+
+// readRuntimeBody reads a response body with its decoded size bounded by
+// limit: a gzip-encoded answer is decompressed first and bounded after
+// decompression, so a small compressed body cannot expand past the limit. Any
+// other content encoding is refused. prefix always holds the bounded decoded
+// prefix read, even when the full body is past the limit, so that a Cloudflare
+// challenge page is classified before the limit error.
+func readRuntimeBody(resp *http.Response, limit int64) (body, prefix []byte, err error) {
+	reader, closeReader, rerr := runtimeBodyReader(resp)
+	if rerr != nil {
+		return nil, nil, rerr
+	}
+	defer closeReader()
 	// One byte past the limit tells us the body does not fit, without reading
 	// the rest of it.
-	body, err := io.ReadAll(io.LimitReader(reader, limit+1))
-	if err != nil {
-		return nil, errLoginRuntimeTransport
+	data, rerr := io.ReadAll(io.LimitReader(reader, limit+1))
+	if rerr != nil {
+		return nil, nil, errLoginRuntimeTransport
 	}
-	if int64(len(body)) > limit {
-		return nil, errLoginRuntimeBody
+	prefix = cloudflareBlockPrefix(data)
+	if int64(len(data)) > limit {
+		return nil, prefix, errLoginRuntimeBody
 	}
-	return body, nil
+	return data, prefix, nil
 }
 
 // runtimeOperation is what kind of reply an attempt operation expects: an

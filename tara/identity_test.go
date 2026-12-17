@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -927,4 +928,138 @@ func TestRegistryStorageFailureStopsHandler(t *testing.T) {
 	if code := CodeOf(runErr); code != CodeStorage {
 		t.Fatalf("the operation gave code %q, want %q", code, CodeStorage)
 	}
+}
+
+// newIdentityTestWithTransport builds a connected identity test core whose
+// transport is wrap(p.Transport()), with the actor cache seeded.
+func newIdentityTestWithTransport(t *testing.T, wrap func(http.RoundTripper) http.RoundTripper) *execTest {
+	t.Helper()
+	p := fakeportal.New(t)
+	st := testStore(t)
+	opts := testCoreOptions(st, p, newTestService(p))
+	opts.Transport = wrap(p.Transport())
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	connectSession(t, c, p)
+	seedIdentityCache(t, st, p)
+	p.ResetRequests()
+	return &execTest{c: c, p: p, st: st, s: testSvc(t, c), now: p.Clock.Now()}
+}
+
+// TestBlockedIdentityCheckKeepsCode checks that a Cloudflare block during an
+// identity check, switch or read-back keeps the blocked code, while an
+// ambiguous switch still flags the session and gives the incomplete error.
+func TestBlockedIdentityCheckKeepsCode(t *testing.T) {
+	blockedReply := func(r *http.Request) (*http.Response, error) {
+		h := http.Header{}
+		h.Set("Cf-Mitigated", "challenge")
+		h.Set("Cf-Ray", "ray-identity-test")
+		return runtimeReply(http.StatusForbidden, "application/json", []byte(`{}`), h), nil
+	}
+
+	t.Run("current", func(t *testing.T) {
+		f := newIdentityTestWithTransport(t, func(base http.RoundTripper) http.RoundTripper {
+			return roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Hostname() == "portal.test" && r.URL.Path == "/api/auth/current-user" {
+					return blockedReply(r)
+				}
+				return base.RoundTrip(r)
+			})
+		})
+		run := runAsIdentity(t, f, "", true)
+		if CodeOf(run.err) != CodeBlocked {
+			t.Fatalf("a blocked identity check gave code %q, want %q", CodeOf(run.err), CodeBlocked)
+		}
+		got := ""
+		if run.err != nil {
+			got = run.err.Error()
+		}
+		if got != wantBlockedErrText {
+			t.Fatalf("a blocked identity check error text = %q, want %q", got, wantBlockedErrText)
+		}
+		if run.fnRan {
+			t.Fatalf("the handler ran although the identity check was blocked")
+		}
+	})
+
+	t.Run("read-back", func(t *testing.T) {
+		var gets atomic.Int32
+		f := newIdentityTestWithTransport(t, func(base http.RoundTripper) http.RoundTripper {
+			return roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodGet && r.URL.Hostname() == "portal.test" &&
+					r.URL.Path == "/api/auth/current-user" && gets.Add(1) == 2 {
+					return blockedReply(r)
+				}
+				return base.RoundTrip(r)
+			})
+		})
+		f.p.AddPerson(identityChildA, "Jaan Maasikas")
+		f.p.AddChild(testPrincipalID, identityChildA)
+		run := runAsIdentity(t, f, identityChildA, false)
+		if CodeOf(run.err) != CodeBlocked {
+			t.Fatalf("a blocked read-back gave code %q, want %q", CodeOf(run.err), CodeBlocked)
+		}
+		got := ""
+		if run.err != nil {
+			got = run.err.Error()
+		}
+		if got != wantBlockedErrText {
+			t.Fatalf("a blocked read-back error text = %q, want %q", got, wantBlockedErrText)
+		}
+		if run.fnRan {
+			t.Fatalf("the handler ran although the read-back was blocked")
+		}
+	})
+
+	t.Run("non-ambiguous switch", func(t *testing.T) {
+		f, scripted := newScriptedExecTest(t)
+		scripted.scriptSwitch(switchStep{
+			target: identityChildA,
+			res:    SwitchProtocol,
+			err:    Errf(CodeBlocked, "%s", wantBlockedMsg),
+		})
+		run := runAsIdentity(t, f, identityChildA, false)
+		if CodeOf(run.err) != CodeBlocked {
+			t.Fatalf("a blocked switch answer gave code %q, want %q", CodeOf(run.err), CodeBlocked)
+		}
+		got := ""
+		if run.err != nil {
+			got = run.err.Error()
+		}
+		if got != wantBlockedErrText {
+			t.Fatalf("a blocked switch answer error text = %q, want %q", got, wantBlockedErrText)
+		}
+	})
+
+	t.Run("ambiguous switch keeps blocked code and safeguard", func(t *testing.T) {
+		f, scripted := newScriptedExecTest(t)
+		scripted.scriptSwitch(switchStep{
+			target: identityChildA,
+			res:    SwitchAmbiguous,
+			err:    Errf(CodeBlocked, "%s", wantBlockedMsg),
+		})
+		run := runAsIdentity(t, f, identityChildA, false)
+		if CodeOf(run.err) != CodeBlocked {
+			t.Fatalf("an ambiguous blocked switch gave code %q, want %q", CodeOf(run.err), CodeBlocked)
+		}
+		got := ""
+		if run.err != nil {
+			got = run.err.Error()
+		}
+		if got != wantBlockedErrText {
+			t.Fatalf("an ambiguous blocked switch error text = %q, want %q", got, wantBlockedErrText)
+		}
+		if run.fnRan {
+			t.Fatalf("the handler ran although an ambiguous switch was blocked")
+		}
+		if !unsettledOf(t, f) {
+			t.Fatalf("an ambiguous blocked switch did not flag the session unsettled")
+		}
+	})
 }

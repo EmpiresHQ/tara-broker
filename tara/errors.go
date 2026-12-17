@@ -26,6 +26,7 @@ const (
 	CodeDenied         Code = "denied"          // the token may not do this
 	CodeActorRefused   Code = "actor_refused"   // the portal refuses to act as this identity
 	CodeResourceDenied Code = "resource_denied" // the portal refuses this data for this identity
+	CodeBlocked        Code = "blocked"         // the portal's firewall refused the request; retry later
 	CodeBadRequest     Code = "bad_request"     // unknown service, tool or argument
 	CodeQueueFull      Code = "queue_full"
 	CodeTimeout        Code = "timeout"
