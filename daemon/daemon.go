@@ -19,7 +19,17 @@ import (
 	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
+	"github.com/imroc/req/v3"
 )
+
+// chromeClient builds the req client whose transport the daemon uses for portal
+// traffic: Chrome's TLS and HTTP/2 fingerprint, with environment proxies kept.
+func chromeClient() *req.Client {
+	c := req.C().ImpersonateChrome()
+	c.SetProxy(http.ProxyFromEnvironment)
+	c.DisableAutoDecode()
+	return c
+}
 
 // handlerGate counts the HTTP handlers that are running and stops admitting new
 // ones when the daemon shuts down. A handler that entered after the daemon had
@@ -232,6 +242,10 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	}
 	opts := tara.Options{Store: st, Services: defs, Policies: policies, Clock: d.clock}
 	hook(&opts)
+	if opts.Transport == nil {
+		// eesti.ee sits behind Cloudflare, which reads Go's TLS and HTTP/2 fingerprint as a bot.
+		opts.Transport = chromeClient().GetTransport()
+	}
 	core, err := tara.New(opts)
 	if err != nil {
 		return err
