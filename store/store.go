@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 
 	sqlite "modernc.org/sqlite" // SQLite driver, registered as "sqlite"; isBusy needs its error type
@@ -135,7 +136,44 @@ func (s *Store) prepare() error {
 	if err := s.checkPragmas(); err != nil {
 		return err
 	}
-	return s.migrate()
+	if err := s.migrate(); err != nil {
+		return err
+	}
+	return s.prepareContactDirty()
+}
+
+// prepareContactDirty installs a connection-local change marker for the
+// owner-resolution tables: they live in the in-memory temp schema, are never
+// persisted and never change the stored schema. A write transaction clears the
+// marker first and afterwards knows from it whether it touched the owner
+// resolution at all. A table that is missing when the store opens is skipped:
+// any write that touches it fails on its own, and the remaining tables still
+// mark their writes, so an unreadable registry still fails those writes.
+func (s *Store) prepareContactDirty() error {
+	ctx := context.Background()
+	if _, err := s.conn.ExecContext(ctx,
+		`CREATE TEMP TABLE IF NOT EXISTS owner_contact_dirty (id INTEGER PRIMARY KEY CHECK (id = 1))`); err != nil {
+		return err
+	}
+	for _, table := range []string{"principals", "known_identities", "identity_sources", "owner_contact"} {
+		var n int64
+		if err := s.conn.QueryRowContext(ctx,
+			`SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&n); err != nil {
+			return err
+		}
+		if n == 0 {
+			continue
+		}
+		for _, event := range []string{"INSERT", "UPDATE", "DELETE"} {
+			stmt := fmt.Sprintf(`CREATE TEMP TRIGGER IF NOT EXISTS %s_%s_dirty AFTER %s ON %s
+				BEGIN INSERT OR IGNORE INTO owner_contact_dirty(id) VALUES(1); END`,
+				table, strings.ToLower(event), event, table)
+			if _, err := s.conn.ExecContext(ctx, stmt); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // takeLock writes a fresh random value into meta under the exclusive lock, so
@@ -347,9 +385,45 @@ func (s *Store) write(fn func(tx *sql.Tx) error) error {
 	return s.writeLocked(fn)
 }
 
-// writeLocked is write for callers that already hold mu.
+// writeLocked is write for callers that already hold mu. In the same
+// transaction it advances the owner contact revision when the write changed
+// the proven owner candidates, the effective automatic owner or the displayed
+// phone hint, unless the write bumped the revision itself. A write that
+// touched any owner-resolution table fails and rolls back when the contact
+// state cannot be read, so the automatic owner can never change without the
+// revision advancing; a write that touched none of them is unaffected.
 func (s *Store) writeLocked(fn func(tx *sql.Tx) error) error {
-	if err := s.begin(fn); err != nil {
+	if err := s.begin(func(tx *sql.Tx) error {
+		if _, err := tx.Exec(`DELETE FROM owner_contact_dirty`); err != nil {
+			return err
+		}
+		before, beforeRevision, beforeErr := readOwnerContactState(tx)
+		if err := fn(tx); err != nil {
+			return err
+		}
+		var touched int64
+		if err := tx.QueryRow(`SELECT count(*) FROM owner_contact_dirty`).Scan(&touched); err != nil {
+			return err
+		}
+		if touched == 0 {
+			return nil
+		}
+		if beforeErr != nil {
+			return beforeErr
+		}
+		after, afterRevision, err := readOwnerContactState(tx)
+		if err != nil {
+			return err
+		}
+		if afterRevision != beforeRevision || after == before {
+			return nil
+		}
+		res, err := tx.Exec(`UPDATE owner_contact SET revision = revision + 1 WHERE id = 1`)
+		if err != nil {
+			return err
+		}
+		return requireOneRow(res)
+	}); err != nil {
 		if isUserErr(err) {
 			return err
 		}
