@@ -584,7 +584,7 @@ func TestFailedDiscoveryAfterDisableIsNotConnected(t *testing.T) {
 	}
 }
 
-// TestResetRefusalsStaleGeneration checks that clearing the refusals of a
+// TestResetRefusalsStaleGeneration checks that an explicit rediscovery for a
 // session that has since been replaced changes nothing and says why.
 func TestResetRefusalsStaleGeneration(t *testing.T) {
 	f := newIdentityTest(t)
@@ -592,14 +592,26 @@ func TestResetRefusalsStaleGeneration(t *testing.T) {
 		f.p.Clock.Now().Unix()); err != nil {
 		t.Fatalf("seeding the refusal returned an error")
 	}
-	f.s.mu.Lock()
-	stale := f.s.gen
-	f.s.mu.Unlock()
+	release := f.p.Hold(http.MethodGet, "/api/auth/representatives")
+	t.Cleanup(release)
+
+	answered := make(chan error, 1)
+	go func() { answered <- f.c.Rediscover(context.Background(), runService) }()
+	f.p.WaitRequest(t, http.MethodGet, "/api/auth/representatives")
 	if err := f.c.Disable(runService, "admin"); err != nil {
 		t.Fatalf("Disable returned an error: %v", err)
 	}
+	release()
 
-	err := f.c.resetRefusals(f.s, stale, testPrincipalID)
+	var err error
+	fakeportal.Eventually(t, func() bool {
+		select {
+		case err = <-answered:
+			return true
+		default:
+			return false
+		}
+	})
 	if code := CodeOf(err); code != CodeNotConnected {
 		t.Fatalf("clearing the refusals of a replaced session gave code %q, want %q",
 			code, CodeNotConnected)
@@ -607,6 +619,26 @@ func TestResetRefusalsStaleGeneration(t *testing.T) {
 	if got := switchableOf(t, f.st, identityChildB); got != SwitchNo {
 		t.Fatalf("clearing the refusals of a replaced session changed the cache: %q, want %q",
 			got, SwitchNo)
+	}
+}
+
+// TestFailedRediscoverKeepsRefusal checks that a rediscovery the portal failed
+// for does not clear a refusal before the fresh list is accepted: the refused
+// actor stays refused and cannot regain its grant.
+func TestFailedRediscoverKeepsRefusal(t *testing.T) {
+	f := newIdentityTest(t)
+	if err := f.st.SetSwitchable(runService, testPrincipalID, identityChildB, "no",
+		f.p.Clock.Now().Unix()); err != nil {
+		t.Fatalf("seeding the refusal returned an error")
+	}
+	f.p.FailAlways(http.MethodGet, "/api/auth/current-user", http.StatusInternalServerError, "")
+
+	err := f.c.Rediscover(context.Background(), runService)
+	if code := CodeOf(err); code != CodeUpstream {
+		t.Fatalf("a failed rediscovery gave code %q, want %q", code, CodeUpstream)
+	}
+	if got := switchableOf(t, f.st, identityChildB); got != SwitchNo {
+		t.Fatalf("a failed rediscovery changed a refused identity to %q, want %q", got, SwitchNo)
 	}
 }
 

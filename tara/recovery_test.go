@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"sort"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -751,4 +752,542 @@ func TestRecoverClearsRefreshBackoff(t *testing.T) {
 	if got := stateOf(f.s); got != StateConnected {
 		t.Fatalf("a failed refresh after the recovery left the service in state %q, want %q", got, StateConnected)
 	}
+}
+
+// sortedEffective returns copies of the effective grants in a stable order for
+// comparisons. Failure messages never print personal codes or whole structs.
+func sortedEffective(grants []store.Grant) []store.Grant {
+	out := append([]store.Grant(nil), grants...)
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.Service != b.Service {
+			return a.Service < b.Service
+		}
+		if a.PrincipalID != b.PrincipalID {
+			return a.PrincipalID < b.PrincipalID
+		}
+		if a.ActorID != b.ActorID {
+			return a.ActorID < b.ActorID
+		}
+		if a.Write != b.Write {
+			return !a.Write
+		}
+		if len(a.Tools) != len(b.Tools) {
+			return len(a.Tools) < len(b.Tools)
+		}
+		for k := range a.Tools {
+			if a.Tools[k].Name != b.Tools[k].Name {
+				return a.Tools[k].Name < b.Tools[k].Name
+			}
+			if a.Tools[k].Write != b.Tools[k].Write {
+				return !a.Tools[k].Write
+			}
+		}
+		return false
+	})
+	return out
+}
+
+// expectEffectiveGrants fails unless the token's effective grants are exactly
+// the wanted exact triples. It reports only counts and field names.
+func expectEffectiveGrants(t *testing.T, st *store.Store, tokenID int64, what string, want []store.Grant) {
+	t.Helper()
+	got, err := st.EffectiveGrants(tokenID)
+	if err != nil {
+		t.Fatalf("%s: EffectiveGrants returned an error: %v", what, err)
+	}
+	g := sortedEffective(got)
+	w := sortedEffective(want)
+	if len(g) != len(w) {
+		t.Fatalf("%s: EffectiveGrants returned %d triples, want %d", what, len(g), len(w))
+	}
+	for i := range w {
+		if g[i].Service != w[i].Service {
+			t.Errorf("%s: triple %d Service differs", what, i)
+		}
+		if g[i].PrincipalID != w[i].PrincipalID {
+			t.Errorf("%s: triple %d PrincipalID differs", what, i)
+		}
+		if g[i].ActorID != w[i].ActorID {
+			t.Errorf("%s: triple %d ActorID differs", what, i)
+		}
+		if g[i].Write != w[i].Write {
+			t.Errorf("%s: triple %d Write differs", what, i)
+		}
+		if g[i].Selector != "" || g[i].PersonID != 0 || g[i].OwnerID != 0 {
+			t.Errorf("%s: triple %d still carries selector configuration", what, i)
+		}
+		if (g[i].Tools == nil) != (w[i].Tools == nil) || len(g[i].Tools) != len(w[i].Tools) {
+			t.Errorf("%s: triple %d Tools differ", what, i)
+			continue
+		}
+		for k := range w[i].Tools {
+			if g[i].Tools[k] != w[i].Tools[k] {
+				t.Errorf("%s: triple %d tool %d differs", what, i, k)
+			}
+		}
+	}
+}
+
+// TestGrantReconnect checks the tara hooks of the grant scope. After a restart
+// recovery confirms the same owner but clears represented readiness, so stale
+// actors cannot activate until a fresh discovery succeeds. Ordinary
+// disconnection keeps the confirmed scope; a new login resets readiness until
+// discovery, disable clears the scope, and a different owner never inherits the
+// previous owner's rules.
+func TestGrantReconnect(t *testing.T) {
+	t.Run("recovery", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.SetTTL(72 * time.Hour)
+		p.AddPerson(registryOwnerCode, registryOwnerName)
+		p.AddPerson(registryChildCode, registryChildName)
+		p.AddChild(registryOwnerCode, registryChildCode)
+		dir := filepath.Join(t.TempDir(), "state")
+		st := openSelfStore(t, dir)
+		now := p.Clock.Now()
+		if err := st.SetServiceEnabled(runService, true, nil); err != nil {
+			t.Fatalf("seeding the enabled flag: %v", err)
+		}
+		err := st.SaveLogin(store.Principal{ID: registryOwnerCode, Name: registryOwnerName}, store.Session{
+			Service:     runService,
+			UserAgent:   DefaultUserAgent,
+			Cookies:     []store.Cookie{{Name: "__Host-SESSION", Value: p.NewSession(registryOwnerCode), Domain: "portal.test", HostOnly: true, Path: "/", Secure: true, HTTPOnly: true, Expires: now.Add(72 * time.Hour).Unix()}},
+			ExpiresAt:   now.Add(48 * time.Hour).Unix(),
+			RefreshedAt: now.Unix(),
+			CreatedAt:   now.Unix(),
+			LoginPerson: true,
+		})
+		if err != nil {
+			t.Fatalf("seeding the verified login: %v", err)
+		}
+		hash := make([]byte, 32)
+		hash[0] = 7
+		tok, err := st.CreateToken("grant-reconnect-recovery", hash, []store.Grant{
+			{Service: runService, Selector: store.GrantSelf},
+			{Service: runService, Selector: store.GrantAllRepresented},
+		}, now.Unix(), nil)
+		if err != nil {
+			t.Fatalf("creating the token: %v", err)
+		}
+		if err := st.ReplaceActors(runService, registryOwnerCode, []store.ActorRow{
+			{ID: registryOwnerCode, Name: registryOwnerName, Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: now.Unix()},
+			{ID: registryChildCode, Name: registryChildName, Kind: "person", Relation: "CHILD1", Switchable: "unknown", CheckedAt: now.Unix()},
+		}); err != nil {
+			t.Fatalf("seeding the actor cache: %v", err)
+		}
+		self := store.Grant{Service: runService, PrincipalID: registryOwnerCode, ActorID: registryOwnerCode}
+		child := store.Grant{Service: runService, PrincipalID: registryOwnerCode, ActorID: registryChildCode}
+		expectEffectiveGrants(t, st, tok.ID, "before the restart", []store.Grant{self, child})
+
+		p.ResetRequests()
+		release := p.Hold(http.MethodGet, "/api/auth/representatives")
+		defer release()
+		c := newTestCore(t, st, p, newTestService(p))
+		fakeportal.Eventually(t, func() bool { return stateOf(testSvc(t, c)) == StateConnected })
+		// Recovery succeeded but the fresh discovery has not finished: the old
+		// roster must not activate represented grants.
+		expectEffectiveGrants(t, st, tok.ID, "after recovery before discovery", []store.Grant{self})
+		release()
+		fakeportal.Eventually(t, func() bool {
+			got, err := st.EffectiveGrants(tok.ID)
+			return err == nil && len(got) == 2
+		})
+		expectEffectiveGrants(t, st, tok.ID, "after the recovery discovery", []store.Grant{self, child})
+	})
+
+	t.Run("relogin", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.SetTTL(48 * time.Hour)
+		p.AddPerson(registryOwnerCode, registryOwnerName)
+		p.AddPerson(registryChildCode, registryChildName)
+		p.AddChild(registryOwnerCode, registryChildCode)
+		st := testStore(t)
+		c := newTestCore(t, st, p, newTestService(p))
+		if err := c.Enable(runService, "admin"); err != nil {
+			t.Fatalf("enabling the service: %v", err)
+		}
+		completeLogin(t, c, p, registryOwnerCode)
+		fakeportal.Eventually(t, func() bool {
+			actors, err := c.Actors(runService)
+			return err == nil && len(actors) == 2
+		})
+		hash := make([]byte, 32)
+		hash[0] = 8
+		tok, err := st.CreateToken("grant-reconnect-relogin", hash, []store.Grant{
+			{Service: runService, Selector: store.GrantSelf},
+			{Service: runService, Selector: store.GrantAllRepresented},
+		}, p.Clock.Now().Unix(), nil)
+		if err != nil {
+			t.Fatalf("creating the token: %v", err)
+		}
+		self := store.Grant{Service: runService, PrincipalID: registryOwnerCode, ActorID: registryOwnerCode}
+		child := store.Grant{Service: runService, PrincipalID: registryOwnerCode, ActorID: registryChildCode}
+		expectEffectiveGrants(t, st, tok.ID, "after the first login", []store.Grant{self, child})
+
+		// Ordinary disconnection keeps the last confirmed scope.
+		if err := st.DeleteSession(runService); err != nil {
+			t.Fatalf("removing the session: %v", err)
+		}
+		expectEffectiveGrants(t, st, tok.ID, "while disconnected", []store.Grant{self, child})
+
+		// A restart on the disconnected store and a new login of the same owner
+		// clear represented readiness until the fresh discovery completes.
+		c.Close()
+		c = newTestCore(t, st, p, newTestService(p))
+		release := p.Hold(http.MethodGet, "/api/auth/representatives")
+		completeLogin(t, c, p, registryOwnerCode)
+		expectEffectiveGrants(t, st, tok.ID, "after re-login before discovery", []store.Grant{self})
+		release()
+		fakeportal.Eventually(t, func() bool {
+			got, err := st.EffectiveGrants(tok.ID)
+			return err == nil && len(got) == 2
+		})
+		expectEffectiveGrants(t, st, tok.ID, "after the re-login discovery", []store.Grant{self, child})
+
+		// Disable clears the confirmed scope; enabling alone does not restore it.
+		if err := c.Disable(runService, "admin"); err != nil {
+			t.Fatalf("Disable: %v", err)
+		}
+		expectEffectiveGrants(t, st, tok.ID, "after disable", nil)
+		if err := c.Enable(runService, "admin"); err != nil {
+			t.Fatalf("Enable: %v", err)
+		}
+		expectEffectiveGrants(t, st, tok.ID, "after enable alone", nil)
+		completeLogin(t, c, p, registryOwnerCode)
+		fakeportal.Eventually(t, func() bool {
+			got, err := st.EffectiveGrants(tok.ID)
+			return err == nil && len(got) == 2
+		})
+		expectEffectiveGrants(t, st, tok.ID, "after the enabled login", []store.Grant{self, child})
+
+		// A different person with the same display name logging in to the same
+		// service never receives the previous owner's rules.
+		p.AddPerson(pinNamesakeCode, registryOwnerName)
+		if err := st.DeleteSession(runService); err != nil {
+			t.Fatalf("removing the session before the different owner login: %v", err)
+		}
+		c.Close()
+		c = newTestCore(t, st, p, newTestService(p))
+		completeLogin(t, c, p, pinNamesakeCode)
+		fakeportal.Eventually(t, func() bool {
+			actors, err := c.Actors(runService)
+			return err == nil && len(actors) == 1 && actors[0].ID == pinNamesakeCode
+		})
+		expectEffectiveGrants(t, st, tok.ID, "after a different owner login", nil)
+	})
+}
+
+// TestRecoveryClearsCachedRosterReadiness checks that entering a recovery
+// generation on startup and on a time jump clears represented readiness before
+// the service is recovering, so a blocked or failing recovery cannot keep
+// stale represented grants effective. Only a fresh successful discovery
+// restores them.
+func TestRecoveryClearsCachedRosterReadiness(t *testing.T) {
+	t.Run("startup", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.SetTTL(72 * time.Hour)
+		p.AddPerson(registryOwnerCode, registryOwnerName)
+		p.AddPerson(registryChildCode, registryChildName)
+		p.AddChild(registryOwnerCode, registryChildCode)
+		dir := filepath.Join(t.TempDir(), "state")
+		st := openSelfStore(t, dir)
+		now := p.Clock.Now()
+		if err := st.SetServiceEnabled(runService, true, nil); err != nil {
+			t.Fatalf("seeding the enabled flag: %v", err)
+		}
+		err := st.SaveLogin(store.Principal{ID: registryOwnerCode, Name: registryOwnerName}, store.Session{
+			Service:     runService,
+			UserAgent:   DefaultUserAgent,
+			Cookies:     []store.Cookie{{Name: "__Host-SESSION", Value: p.NewSession(registryOwnerCode), Domain: "portal.test", HostOnly: true, Path: "/", Secure: true, HTTPOnly: true, Expires: now.Add(72 * time.Hour).Unix()}},
+			ExpiresAt:   now.Add(48 * time.Hour).Unix(),
+			RefreshedAt: now.Unix(),
+			CreatedAt:   now.Unix(),
+			LoginPerson: true,
+		})
+		if err != nil {
+			t.Fatalf("seeding the verified login: %v", err)
+		}
+		hash := make([]byte, 32)
+		hash[0] = 9
+		tok, err := st.CreateToken("grant-recovery-startup", hash, []store.Grant{
+			{Service: runService, Selector: store.GrantSelf},
+			{Service: runService, Selector: store.GrantAllRepresented},
+		}, now.Unix(), nil)
+		if err != nil {
+			t.Fatalf("creating the token: %v", err)
+		}
+		if err := st.ReplaceActors(runService, registryOwnerCode, []store.ActorRow{
+			{ID: registryOwnerCode, Name: registryOwnerName, Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: now.Unix()},
+			{ID: registryChildCode, Name: registryChildName, Kind: "person", Relation: "CHILD1", Switchable: "unknown", CheckedAt: now.Unix()},
+		}); err != nil {
+			t.Fatalf("seeding the actor cache: %v", err)
+		}
+		self := store.Grant{Service: runService, PrincipalID: registryOwnerCode, ActorID: registryOwnerCode}
+		child := store.Grant{Service: runService, PrincipalID: registryOwnerCode, ActorID: registryChildCode}
+		expectEffectiveGrants(t, st, tok.ID, "before the restart", []store.Grant{self, child})
+
+		release := p.Hold(http.MethodGet, "/sso/token-info")
+		defer release()
+		c := newTestCore(t, st, p, newTestService(p))
+		if got := stateOf(testSvc(t, c)); got != StateRecovering {
+			t.Fatalf("a blocked startup recovery left the service in state %q, want %q", got, StateRecovering)
+		}
+		expectEffectiveGrants(t, st, tok.ID, "while startup recovery is blocked", []store.Grant{self})
+
+		release()
+		fakeportal.Eventually(t, func() bool {
+			got, err := st.EffectiveGrants(tok.ID)
+			return err == nil && len(got) == 2
+		})
+		expectEffectiveGrants(t, st, tok.ID, "after the fresh recovery discovery", []store.Grant{self, child})
+	})
+
+	t.Run("time jump", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.SetTTL(72 * time.Hour)
+		p.AddPerson(registryOwnerCode, registryOwnerName)
+		p.AddPerson(registryChildCode, registryChildName)
+		p.AddChild(registryOwnerCode, registryChildCode)
+		st := testStore(t)
+		c := newTestCore(t, st, p, newTestService(p))
+		if err := c.Enable(runService, "admin"); err != nil {
+			t.Fatalf("enabling the service: %v", err)
+		}
+		completeLogin(t, c, p, registryOwnerCode)
+		fakeportal.Eventually(t, func() bool {
+			actors, err := c.Actors(runService)
+			return err == nil && len(actors) == 2
+		})
+		hash := make([]byte, 32)
+		hash[0] = 10
+		tok, err := st.CreateToken("grant-recovery-jump", hash, []store.Grant{
+			{Service: runService, Selector: store.GrantSelf},
+			{Service: runService, Selector: store.GrantAllRepresented},
+		}, p.Clock.Now().Unix(), nil)
+		if err != nil {
+			t.Fatalf("creating the token: %v", err)
+		}
+		self := store.Grant{Service: runService, PrincipalID: registryOwnerCode, ActorID: registryOwnerCode}
+		child := store.Grant{Service: runService, PrincipalID: registryOwnerCode, ActorID: registryChildCode}
+		expectEffectiveGrants(t, st, tok.ID, "before the time jump", []store.Grant{self, child})
+
+		release := p.Hold(http.MethodGet, "/sso/token-info")
+		defer release()
+		s := testSvc(t, c)
+		s.mu.Lock()
+		gen := s.gen
+		s.mu.Unlock()
+		c.timeJump(s, gen)
+		s.signal()
+		fakeportal.Eventually(t, func() bool { return stateOf(s) == StateRecovering })
+		expectEffectiveGrants(t, st, tok.ID, "while the time-jump recovery is blocked", []store.Grant{self})
+
+		release()
+		fakeportal.Eventually(t, func() bool {
+			got, err := st.EffectiveGrants(tok.ID)
+			return err == nil && len(got) == 2
+		})
+		expectEffectiveGrants(t, st, tok.ID, "after the time-jump recovery discovery", []store.Grant{self, child})
+	})
+}
+
+// TestStartFailsWhenRosterResetFails checks that a startup recovery does not
+// begin when clearing represented readiness fails: Start returns the error and
+// sends nothing to the portal.
+func TestStartFailsWhenRosterResetFails(t *testing.T) {
+	p := fakeportal.New(t)
+	p.SetTTL(72 * time.Hour)
+	p.AddPerson(registryOwnerCode, registryOwnerName)
+	rs := openRecoveryStore(t)
+	now := p.Clock.Now()
+	if err := rs.Store.SetServiceEnabled(runService, true, nil); err != nil {
+		t.Fatalf("seeding the enabled flag: %v", err)
+	}
+	err := rs.Store.SaveLogin(store.Principal{ID: registryOwnerCode, Name: registryOwnerName}, store.Session{
+		Service:     runService,
+		UserAgent:   DefaultUserAgent,
+		Cookies:     []store.Cookie{{Name: "__Host-SESSION", Value: p.NewSession(registryOwnerCode), Domain: "portal.test", HostOnly: true, Path: "/", Secure: true, HTTPOnly: true, Expires: now.Add(72 * time.Hour).Unix()}},
+		ExpiresAt:   now.Add(48 * time.Hour).Unix(),
+		RefreshedAt: now.Unix(),
+		CreatedAt:   now.Unix(),
+		LoginPerson: true,
+	})
+	if err != nil {
+		t.Fatalf("seeding the verified login: %v", err)
+	}
+	rs.rawSQL(t, `CREATE TRIGGER block_roster_reset BEFORE UPDATE ON grant_scope
+		WHEN NEW.roster_ready = 0 BEGIN SELECT RAISE(ABORT, 'test'); END`)
+	p.ResetRequests()
+
+	c, err := New(testCoreOptions(rs.Store, p, newTestService(p)))
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	if err := c.Start(); err == nil {
+		t.Fatal("Start returned nil while clearing represented readiness failed")
+	}
+	if got := countRequests(p, http.MethodGet, "/sso/token-info"); got != 0 {
+		t.Fatalf("a failed startup reset sent %d session check request(s), want none", got)
+	}
+}
+
+// TestTimeJumpResetFailureSuppressesAndRetries checks that a time jump whose
+// roster readiness reset fails suppresses represented grants immediately and
+// retries the failed reset before accepting recovery; only a successful retry
+// followed by fresh discovery restores the matching grants.
+func TestTimeJumpResetFailureSuppressesAndRetries(t *testing.T) {
+	p := fakeportal.New(t)
+	p.SetTTL(72 * time.Hour)
+	p.AddPerson(registryOwnerCode, registryOwnerName)
+	p.AddPerson(registryChildCode, registryChildName)
+	p.AddChild(registryOwnerCode, registryChildCode)
+	rs := openRecoveryStore(t)
+	now := p.Clock.Now()
+
+	blockHash := make([]byte, 32)
+	blockHash[0] = 11
+	blockTok, err := rs.Store.CreateToken("block-roster-reset", blockHash, nil, now.Unix(), nil)
+	if err != nil {
+		t.Fatalf("creating the blocking token: %v", err)
+	}
+	rs.rawSQL(t, `CREATE TRIGGER block_roster_reset BEFORE UPDATE ON grant_scope
+		WHEN NEW.roster_ready = 0
+		  AND EXISTS(SELECT 1 FROM tokens WHERE label = 'block-roster-reset' AND revoked_at IS NULL)
+		BEGIN SELECT RAISE(ABORT, 'test'); END`)
+
+	c := newTestCore(t, rs.Store, p, newTestService(p))
+	if err := c.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service: %v", err)
+	}
+	completeLogin(t, c, p, registryOwnerCode)
+	fakeportal.Eventually(t, func() bool {
+		actors, err := c.Actors(runService)
+		return err == nil && len(actors) == 2
+	})
+	grantHash := make([]byte, 32)
+	grantHash[0] = 12
+	tok, err := rs.Store.CreateToken("grant-jump-reset-fail", grantHash, []store.Grant{
+		{Service: runService, Selector: store.GrantSelf},
+		{Service: runService, Selector: store.GrantAllRepresented},
+	}, p.Clock.Now().Unix(), nil)
+	if err != nil {
+		t.Fatalf("creating the grant token: %v", err)
+	}
+	self := store.Grant{Service: runService, PrincipalID: registryOwnerCode, ActorID: registryOwnerCode}
+	child := store.Grant{Service: runService, PrincipalID: registryOwnerCode, ActorID: registryChildCode}
+	expectEffectiveGrants(t, rs.Store, tok.ID, "before the time jump", []store.Grant{self, child})
+
+	s := testSvc(t, c)
+	s.mu.Lock()
+	gen := s.gen
+	s.mu.Unlock()
+	beforeChecks := countRequests(p, http.MethodGet, "/sso/token-info")
+	c.timeJump(s, gen)
+	s.signal()
+	fakeportal.Eventually(t, func() bool { return stateOf(s) == StateRecovering })
+	expectEffectiveGrants(t, rs.Store, tok.ID, "while the failed reset is pending", []store.Grant{self})
+
+	// The recovery must not ask the portal while the reset is still failing.
+	fakeportal.Never(t, func() bool {
+		return stateOf(s) != StateRecovering ||
+			countRequests(p, http.MethodGet, "/sso/token-info") != beforeChecks
+	})
+
+	// Once the reset can succeed, the retry clears the pending state and the
+	// recovery is accepted; a fresh discovery restores represented grants.
+	if err := rs.Store.RevokeToken(blockTok.ID, p.Clock.Now().Unix(), nil); err != nil {
+		t.Fatalf("removing the blocking token: %v", err)
+	}
+	p.Clock.AdvanceUntil(t, time.Second, func() bool { return stateOf(s) == StateConnected })
+	fakeportal.Eventually(t, func() bool {
+		got, err := rs.Store.EffectiveGrants(tok.ID)
+		return err == nil && len(got) == 2
+	})
+	expectEffectiveGrants(t, rs.Store, tok.ID, "after the recovered discovery", []store.Grant{self, child})
+}
+
+// TestBothGrantScopeWritesBlockedSuppressesRepresented checks that a time jump
+// whose readiness reset fails still suppresses represented grants even when the
+// fallback grant_scope write fails as well: the pending suppression is kept in
+// memory under the store mutex, EffectiveGrants excludes represented actors
+// while it is pending, and it is cleared only after the readiness reset commits.
+func TestBothGrantScopeWritesBlockedSuppressesRepresented(t *testing.T) {
+	p := fakeportal.New(t)
+	p.SetTTL(72 * time.Hour)
+	p.AddPerson(registryOwnerCode, registryOwnerName)
+	p.AddPerson(registryChildCode, registryChildName)
+	p.AddChild(registryOwnerCode, registryChildCode)
+	rs := openRecoveryStore(t)
+	now := p.Clock.Now()
+
+	blockHash := make([]byte, 32)
+	blockHash[0] = 13
+	// The triggers fire only while the blocking token stays valid. It is created
+	// after the initial login and discovery so those writes still succeed.
+	rs.rawSQL(t, `
+		CREATE TRIGGER block_scope_update BEFORE UPDATE ON grant_scope
+		 WHEN EXISTS(SELECT 1 FROM tokens WHERE label = 'block-all-scope' AND revoked_at IS NULL)
+		 BEGIN SELECT RAISE(ABORT, 'test'); END;
+		CREATE TRIGGER block_scope_insert BEFORE INSERT ON grant_scope
+		 WHEN EXISTS(SELECT 1 FROM tokens WHERE label = 'block-all-scope' AND revoked_at IS NULL)
+		 BEGIN SELECT RAISE(ABORT, 'test'); END;
+		CREATE TRIGGER block_scope_delete BEFORE DELETE ON grant_scope
+		 WHEN EXISTS(SELECT 1 FROM tokens WHERE label = 'block-all-scope' AND revoked_at IS NULL)
+		 BEGIN SELECT RAISE(ABORT, 'test'); END;`)
+
+	c := newTestCore(t, rs.Store, p, newTestService(p))
+	if err := c.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service: %v", err)
+	}
+	completeLogin(t, c, p, registryOwnerCode)
+	fakeportal.Eventually(t, func() bool {
+		actors, err := c.Actors(runService)
+		return err == nil && len(actors) == 2
+	})
+	grantHash := make([]byte, 32)
+	grantHash[0] = 14
+	tok, err := rs.Store.CreateToken("grant-both-writes-blocked", grantHash, []store.Grant{
+		{Service: runService, Selector: store.GrantSelf},
+		{Service: runService, Selector: store.GrantAllRepresented},
+	}, p.Clock.Now().Unix(), nil)
+	if err != nil {
+		t.Fatalf("creating the grant token: %v", err)
+	}
+	blockTok, err := rs.Store.CreateToken("block-all-scope", blockHash, nil, p.Clock.Now().Unix(), nil)
+	if err != nil {
+		t.Fatalf("creating the blocking token: %v", err)
+	}
+	_ = now
+	self := store.Grant{Service: runService, PrincipalID: registryOwnerCode, ActorID: registryOwnerCode}
+	child := store.Grant{Service: runService, PrincipalID: registryOwnerCode, ActorID: registryChildCode}
+	expectEffectiveGrants(t, rs.Store, tok.ID, "before the blocked time jump", []store.Grant{self, child})
+
+	s := testSvc(t, c)
+	s.mu.Lock()
+	gen := s.gen
+	s.mu.Unlock()
+	beforeChecks := countRequests(p, http.MethodGet, "/sso/token-info")
+	c.timeJump(s, gen)
+	s.signal()
+	fakeportal.Eventually(t, func() bool { return stateOf(s) == StateRecovering })
+	// Both grant_scope write paths are blocked: the in-memory pending
+	// suppression still excludes every represented actor.
+	expectEffectiveGrants(t, rs.Store, tok.ID, "while both grant writes are blocked", []store.Grant{self})
+	fakeportal.Never(t, func() bool {
+		return stateOf(s) != StateRecovering ||
+			countRequests(p, http.MethodGet, "/sso/token-info") != beforeChecks
+	})
+
+	// Allowing the readiness reset to commit clears the pending suppression and
+	// lets the recovery finish.
+	if err := rs.Store.RevokeToken(blockTok.ID, p.Clock.Now().Unix(), nil); err != nil {
+		t.Fatalf("removing the blocking token: %v", err)
+	}
+	p.Clock.AdvanceUntil(t, time.Second, func() bool { return stateOf(s) == StateConnected })
+	fakeportal.Eventually(t, func() bool {
+		got, err := rs.Store.EffectiveGrants(tok.ID)
+		return err == nil && len(got) == 2
+	})
+	expectEffectiveGrants(t, rs.Store, tok.ID, "after the reset committed and discovery ran", []store.Grant{self, child})
 }
