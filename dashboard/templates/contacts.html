@@ -1,14 +1,14 @@
 {{define "section"}}login-details{{end}}
 {{define "content"}}
-<section class="panel">
+<section class="panel contacts">
 <h1>Login details</h1>
 {{if .Data.Error}}<p class="failure" role="alert">{{.Data.Error}}</p>
 {{end}}<p class="meta">These details are used only for push logins the owner starts. They are never shown to agents.</p>
 <h2>Saved owner</h2>
 {{if .Data.Resolution.Set}}<p class="contact-owner">{{if .Data.Resolution.Name}}<span class="who">{{.Data.Resolution.Name}}</span> {{end}}<code>{{.Data.Resolution.Code}}</code></p>
-{{if .Data.Resolution.Sources}}<ul class="sources">
-{{range .Data.Resolution.Sources}}<li class="source"><span class="portal">{{.Service}}</span> ({{.Role}}){{if .Name}} — {{.Name}}{{end}}</li>
-{{end}}</ul>{{else}}<p class="meta">No portal has proved this personal code yet.</p>
+{{if .Data.Resolution.Sources}}<div class="svcs">
+{{range .Data.Resolution.Sources}}<span class="svc" title="{{.Role}}{{if .Name}}: {{.Name}}{{end}}">{{.Service}}{{if ne .Role "principal"}} · {{.Role}}{{end}}</span>
+{{end}}</div>{{else}}<p class="meta">No portal has proved this personal code yet.</p>
 {{end}}{{else if .Data.Cleared}}<p class="state">Cleared. No push details are stored.</p>
 {{else}}<p class="state">No owner is known yet. Choose a known owner or enter a personal code.</p>
 {{end}}{{if .Data.PhoneSuggestion}}<p class="suggestion">Portal phone suggestion for this owner: {{.Data.PhoneSuggestion}}</p>
@@ -17,20 +17,22 @@
 <input type="hidden" name="revision" value="{{.Data.Revision}}">
 <input type="hidden" name="action" value="save">
 <fieldset class="owners"><legend>Choose the owner</legend>
-{{range .Data.Candidates}}<label class="pick-owner"><input type="radio" name="person_id" value="{{.PersonID}}"{{if .Checked}} checked{{end}}><span class="who">{{.Name}}</span> <code>{{.Code}}</code>{{if .Sources}} <span class="sources">{{range .Sources}}<span class="portal">{{.Service}}</span> ({{.Role}}) {{end}}</span>{{end}}</label>
-{{end}}<label class="pick-owner"><input type="radio" name="person_id" value=""{{if .Data.ManualChecked}} checked{{end}}>Enter a personal code below</label></fieldset>
-<p><label>Personal code <input type="text" name="id_code" value="" autocomplete="off" inputmode="numeric" maxlength="11"></label></p>
+<div class="pick-list">
+{{range .Data.Candidates}}<label class="pick"><input type="radio" name="person_id" value="{{.PersonID}}"{{if .Checked}} checked{{end}}><span class="who">{{.Name}}</span> <code>{{.Code}}</code>{{if .Sources}}<span class="svcs">{{range .Sources}}<span class="svc" title="{{.Role}}">{{.Service}}</span>{{end}}</span>{{end}}</label>
+{{end}}<label class="pick"><input type="radio" name="person_id" value=""{{if .Data.ManualChecked}} checked{{end}}><span class="who">Someone else: enter a personal code below</span></label>
+</div></fieldset>
+<p class="manual-code"><label>Personal code <input type="text" name="id_code" value="" autocomplete="off" inputmode="numeric" maxlength="11"></label></p>
 <p><label>Mobile-ID phone <input type="tel" name="phone" value="{{.Data.PhoneValue}}" autocomplete="off"></label></p>
-<p class="meta">Leave blank to remove the phone.</p>
-<p><label><input type="checkbox" name="confirm_owner_phone" value="yes"> Confirm this phone for a newly chosen owner</label></p>
-{{if .Data.PhoneSuggestion}}<p><label><input type="checkbox" name="confirm_phone" value="yes"> Use the suggested phone for Mobile-ID</label></p>
+<p class="meta hint-under">Leave blank to remove the phone.</p>
+<p><label class="check"><input type="checkbox" name="confirm_owner_phone" value="yes"> Confirm this phone for a newly chosen owner</label></p>
+{{if .Data.PhoneSuggestion}}<p><label class="check"><input type="checkbox" name="confirm_phone" value="yes"> Use the suggested phone for Mobile-ID</label></p>
 {{end}}<p><button type="submit">{{.Data.SaveButton}}</button></p>
 </form>
 <form method="post" action="/login-details" class="contact-clear">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <input type="hidden" name="revision" value="{{.Data.Revision}}">
 <input type="hidden" name="action" value="clear">
-<p><button type="submit">Clear login details</button></p>
+<p><button type="submit" class="secondary danger">Clear login details</button></p>
 </form>
 </section>
 {{end}}

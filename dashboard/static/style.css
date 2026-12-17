@@ -233,8 +233,8 @@ tr:has(.revoked) { opacity: .55; }
 	text-decoration: none;
 }
 .tokens td { vertical-align: top; }
-input[type=checkbox] { width: 19px; height: 19px; accent-color: #897afa; flex: none; margin: 0; }
-input:not([type=checkbox]) {
+input[type=checkbox], input[type=radio] { width: 19px; height: 19px; accent-color: #897afa; flex: none; margin: 0; }
+input:not([type=checkbox]):not([type=radio]) {
 	display: block;
 	width: 100%;
 	border: 1px solid #ffffff36;
@@ -255,6 +255,21 @@ input:not([type=checkbox]) {
 .panel p:last-child { margin-bottom: 0; }
 .panel label { display: block; text-align: left; }
 .panel button, .create-token > form > button { width: 100%; }
+.contacts { text-align: left; }
+.contacts h1 { text-align: center; }
+.contacts h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 24px 0 8px; }
+.contact-owner { margin: 0 0 8px; font-weight: 600; }
+.contacts code { font: 13px ui-monospace, monospace; color: var(--muted); }
+.contacts .pick { display: flex; flex-wrap: wrap; justify-content: flex-start; gap: 6px 10px; padding: 11px 14px; cursor: pointer; }
+.contacts .pick .svcs { flex-basis: 100%; padding-left: 29px; }
+.contacts .pick:has(input:checked) { background: #897afa14; }
+.contacts .pick:first-child { border-radius: 12px 12px 0 0; }
+.contacts .pick:last-child { border-radius: 0 0 12px 12px; }
+.contacts .hint-under { margin-top: -6px; }
+.contacts form:has(.pick input[value=""]:not(:checked)) .manual-code { display: none; }
+.panel label.check { display: flex; align-items: center; gap: 10px; color: var(--muted); cursor: pointer; }
+.panel button.secondary { background: #ffffff08; border-color: var(--line); color: #e2e7fb; }
+.panel button.secondary.danger { color: var(--danger); }
 .divider { border-top: 1px solid var(--line); padding-top: 20px; margin-top: 24px; font-size: 17px; }
 .qr { display: block; margin: auto; width: min(320px, 100%); height: auto; border-radius: 12px; }
 .qr:not([src]) { visibility: hidden; aspect-ratio: 1; }
