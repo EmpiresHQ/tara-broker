@@ -100,6 +100,7 @@ func handleProfile(ctx context.Context, op *tara.Op, args json.RawMessage) (any,
 			endpoint: "practitioner",
 			paths:    practitionerPaths,
 			shape:    shapeObject,
+			observe:  observePractitioner,
 		},
 		portalCall{
 			endpoint: "contact-details",

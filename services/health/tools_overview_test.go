@@ -487,6 +487,46 @@ func TestOverviewUnreadableAnswer(t *testing.T) {
 	}
 }
 
+// TestOverviewReportsOnce checks that overview reports one verified
+// practitioner observation while preserving its six calls and projection.
+func TestOverviewReportsOnce(t *testing.T) {
+	fc := newToolClient(t)
+	overviewOKBodies(fc)
+	rec := &careRecorder{Client: fc}
+	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+	op.Now = time.Date(2026, time.March, 15, 12, 0, 0, 0, time.UTC)
+	op.Client = rec
+
+	got, err := callTool(t, op, "overview", "")
+	if err != nil {
+		t.Fatalf("overview returned an error (code %q)", tara.CodeOf(err))
+	}
+	requireJSON(t, "overview", got, overviewWant)
+
+	reqs := fc.Requests()
+	if len(reqs) != len(overviewEndpoints) {
+		t.Fatalf("overview made %d request(s), want %d", len(reqs), len(overviewEndpoints))
+	}
+	for i, endpoint := range overviewEndpoints {
+		if reqs[i].Endpoint != endpoint {
+			t.Errorf("overview request %d asked for %q, want %q", i, reqs[i].Endpoint, endpoint)
+		}
+	}
+	if len(rec.reports) != 1 {
+		t.Fatalf("overview reported %d care observation(s), want 1", len(rec.reports))
+	}
+	requireCareFields(t, "overview care report", rec.reports[0], tara.CareData{
+		GPCode:       "P66607",
+		GPName:       "MARI MAASIKAS",
+		GPList:       "Q8244",
+		PracticeReg:  "92402380",
+		PracticeName: "Clinic",
+		PlatformCode: "WA139",
+		PlatformName: "Platform",
+		PlatformHost: "clinic.example",
+	})
+}
+
 // TestOverviewHasPlatform checks that overview as a represented child keeps the
 // practitioner platform and the practice codes through the real core.
 func TestOverviewHasPlatform(t *testing.T) {

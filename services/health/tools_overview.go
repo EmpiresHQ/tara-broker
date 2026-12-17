@@ -126,6 +126,7 @@ func handleOverview(ctx context.Context, op *tara.Op, args json.RawMessage) (any
 			endpoint: "practitioner",
 			paths:    overviewPractitionerPaths,
 			shape:    shapeObject,
+			observe:  observePractitioner,
 		},
 		portalCall{
 			endpoint: "dental-benefit",
