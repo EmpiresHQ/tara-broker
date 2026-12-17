@@ -82,10 +82,11 @@ func (d *Dashboard) postSetup(w http.ResponseWriter, r *http.Request) {
 		d.render(w, r, http.StatusBadRequest, "setup", setupPage{Error: mismatchText})
 		return
 	}
-	hash, err := HashPassword(password)
+	hash, err := hashPassword(password, d.passwordIterations)
 	if err != nil {
-		// HashPassword refuses only a password that is too short; the message
-		// is ours and the password is not in it.
+		// hashPassword refuses only a password that is too short here; New
+		// already validated the iteration count. The message is ours and the
+		// password is not in it.
 		d.render(w, r, http.StatusBadRequest, "setup", setupPage{Error: passwordShortText})
 		return
 	}
@@ -179,7 +180,7 @@ func (d *Dashboard) postPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	hash, err := HashPassword(password)
+	hash, err := hashPassword(password, d.passwordIterations)
 	if err != nil {
 		d.logger.Error("dashboard: cannot hash the admin password")
 		writeText(w, http.StatusServiceUnavailable, storageFailureText)

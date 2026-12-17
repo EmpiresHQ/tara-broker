@@ -44,10 +44,11 @@ func newServicesFixtureOver(t *testing.T, broker tara.Broker, fake *taratest.Fak
 	}
 	clock := fakeportal.NewFakeClock(testStart)
 	d, err := New(Options{
-		Broker: broker,
-		Store:  s,
-		Clock:  clock,
-		Hosts:  []string{testHost},
+		Broker:             broker,
+		Store:              s,
+		Clock:              clock,
+		Hosts:              []string{testHost},
+		PasswordIterations: testPasswordIterations,
 	})
 	if err != nil {
 		t.Fatalf("New returned an error: %v", err)
@@ -1014,11 +1015,12 @@ func newUpdateFixture(t *testing.T, status *UpdateStatus, services ...taratest.F
 	}
 	clock := fakeportal.NewFakeClock(testStart)
 	d, err := New(Options{
-		Broker: fake,
-		Store:  s,
-		Clock:  clock,
-		Hosts:  []string{testHost},
-		Update: func() UpdateStatus { return *status },
+		Broker:             fake,
+		Store:              s,
+		Clock:              clock,
+		Hosts:              []string{testHost},
+		Update:             func() UpdateStatus { return *status },
+		PasswordIterations: testPasswordIterations,
 	})
 	if err != nil {
 		t.Fatalf("New returned an error: %v", err)

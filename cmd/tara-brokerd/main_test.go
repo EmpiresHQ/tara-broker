@@ -7,6 +7,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -40,8 +41,13 @@ func testMain(m *testing.M) int {
 	}
 	defer os.RemoveAll(dir)
 
+	overlayPath, err := cheapPasswordOverlay(dir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "cannot prepare the test build overlay:", err)
+		return 1
+	}
 	bin := filepath.Join(dir, "tara-brokerd")
-	build := exec.Command("go", "build", "-o", bin, ".")
+	build := exec.Command("go", "build", "-overlay="+overlayPath, "-o", bin, ".")
 	build.Env = append(os.Environ(), "GOPROXY=off")
 	if out, err := build.CombinedOutput(); err != nil {
 		fmt.Fprintf(os.Stderr, "cannot build tara-brokerd: %v\n%s\n", err, out)
@@ -49,6 +55,42 @@ func testMain(m *testing.M) int {
 	}
 	binaryPath = bin
 	return m.Run()
+}
+
+// cheapPasswordOverlay writes a temporary overlay that lowers the dashboard's
+// PBKDF2 iteration count to 1000 for the test binary only. The production
+// build is not changed.
+func cheapPasswordOverlay(dir string) (string, error) {
+	src, err := filepath.Abs(filepath.Join("..", "..", "dashboard", "password.go"))
+	if err != nil {
+		return "", err
+	}
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return "", err
+	}
+	const production = "passwordIterations    = 600000"
+	const cheap = "passwordIterations    = 1000"
+	if strings.Count(string(data), production) != 1 {
+		return "", errors.New("dashboard/password.go does not contain the production passwordIterations constant")
+	}
+	patchedPath := filepath.Join(dir, "password.go")
+	patched := strings.Replace(string(data), production, cheap, 1)
+	if err := os.WriteFile(patchedPath, []byte(patched), 0o600); err != nil {
+		return "", err
+	}
+	overlay := struct {
+		Replace map[string]string
+	}{Replace: map[string]string{src: patchedPath}}
+	out, err := json.Marshal(overlay)
+	if err != nil {
+		return "", err
+	}
+	overlayPath := filepath.Join(dir, "overlay.json")
+	if err := os.WriteFile(overlayPath, out, 0o600); err != nil {
+		return "", err
+	}
+	return overlayPath, nil
 }
 
 // result is what one run of the binary left behind.
@@ -62,6 +104,20 @@ type result struct {
 // path: it only turns a command that fails to exit into a test failure instead
 // of a hung suite.
 const runTimeout = 30 * time.Second
+
+// requireCheapHashIterations checks that the test binary produced the cheap
+// 1000-iteration admin hash instead of the production 600000-iteration one. It
+// never prints the hash.
+func requireCheapHashIterations(t *testing.T, hash string) {
+	t.Helper()
+	prefix := ""
+	if parts := strings.Split(hash, "$"); len(parts) == 4 {
+		prefix = parts[0] + "$" + parts[1] + "$"
+	}
+	if prefix != "pbkdf2-sha256$1000$" {
+		t.Fatalf("stored hash prefix %q, want pbkdf2-sha256$1000$", prefix)
+	}
+}
 
 // runBin runs the binary with args, feeding stdin, and reports what it did.
 func runBin(t *testing.T, stdin string, args ...string) result {
@@ -150,6 +206,7 @@ func TestSetPasswordFromStdin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AdminHash: %v", err)
 	}
+	requireCheapHashIterations(t, hash)
 	if !dashboard.CheckPassword(hash, password) {
 		t.Errorf("the stored hash does not accept the password that was set")
 	}
@@ -197,6 +254,7 @@ func TestSetPasswordStateDirFromEnv(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AdminHash in the environment's state directory: %v", err)
 	}
+	requireCheapHashIterations(t, hash)
 	if !dashboard.CheckPassword(hash, password) {
 		t.Errorf("the stored hash does not accept the password that was set")
 	}

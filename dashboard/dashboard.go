@@ -64,6 +64,11 @@ type Options struct {
 	MCPURL   string   // the address agents connect to, as daemon.Info reports it; "" is allowed
 	Logger   *slog.Logger
 	Update   func() UpdateStatus // nil: no update status to show
+
+	// PasswordIterations is the PBKDF2 iteration count the setup and
+	// password-change handlers use. Zero means the production count. Tests
+	// pass 1000; values below 1000 are refused by New.
+	PasswordIterations int
 }
 
 // UpdateStatus is the update state the dashboard shows, ready to print: the
@@ -84,13 +89,14 @@ type UpdateStatus struct {
 // Dashboard is the owner's web interface. Every value it shows comes from the
 // broker or the store; it never talks to a portal.
 type Dashboard struct {
-	broker tara.Broker
-	store  *store.Store
-	clock  tara.Clock
-	hosts  []string // lower case, for the host check
-	mcpURL string   // the address agents connect to, as the daemon reports it
-	logger *slog.Logger
-	update func() UpdateStatus // nil: no update status to show
+	broker             tara.Broker
+	store              *store.Store
+	clock              tara.Clock
+	passwordIterations int
+	hosts              []string // lower case, for the host check
+	mcpURL             string   // the address agents connect to, as the daemon reports it
+	logger             *slog.Logger
+	update             func() UpdateStatus // nil: no update status to show
 
 	// services holds the providers by Name(), so a grant form can offer the
 	// tools of the service of each identity. A service without a provider
@@ -140,6 +146,13 @@ func New(opt Options) (*Dashboard, error) {
 		}
 		hosts = append(hosts, strings.ToLower(host))
 	}
+	iterations := opt.PasswordIterations
+	if iterations == 0 {
+		iterations = passwordIterations
+	}
+	if iterations < passwordMinIterations {
+		return nil, fmt.Errorf("dashboard: PasswordIterations %d must be 0 or at least %d", opt.PasswordIterations, passwordMinIterations)
+	}
 
 	pages, err := parsePages(templateFS)
 	if err != nil {
@@ -171,19 +184,20 @@ func New(opt Options) (*Dashboard, error) {
 	}
 
 	d := &Dashboard{
-		broker:        opt.Broker,
-		store:         opt.Store,
-		clock:         opt.Clock,
-		hosts:         hosts,
-		mcpURL:        opt.MCPURL,
-		logger:        logger,
-		update:        opt.Update,
-		services:      services,
-		pages:         pages,
-		static:        static,
-		auth:          newAdminAuth(opt.Clock),
-		flash:         make(map[string]tara.Code),
-		apiPrincipals: make(map[string]map[string]string),
+		broker:             opt.Broker,
+		store:              opt.Store,
+		clock:              opt.Clock,
+		passwordIterations: iterations,
+		hosts:              hosts,
+		mcpURL:             opt.MCPURL,
+		logger:             logger,
+		update:             opt.Update,
+		services:           services,
+		pages:              pages,
+		static:             static,
+		auth:               newAdminAuth(opt.Clock),
+		flash:              make(map[string]tara.Code),
+		apiPrincipals:      make(map[string]map[string]string),
 	}
 	d.mux = http.NewServeMux()
 	d.routes()
