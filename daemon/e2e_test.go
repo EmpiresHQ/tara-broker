@@ -380,7 +380,9 @@ func TestEndToEnd(t *testing.T) {
 	}
 
 	// The QR code appears after the first polls of the attempt, which wait on
-	// the injected clock.
+	// the injected clock. Wait until the login reached the QR init so the
+	// attempt's deadline timer and poll wait are registered before moving time.
+	p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
 	p.Clock.AdvanceUntil(t, tara.LoginPoll, func() bool {
 		return d.loginStatus().QR != ""
 	})
@@ -603,6 +605,7 @@ func TestRestartKeepsSession(t *testing.T) {
 	}); status != http.StatusSeeOther {
 		t.Fatalf("POST the login form = %d, want %d", status, http.StatusSeeOther)
 	}
+	p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
 	p.Clock.AdvanceUntil(t, tara.LoginPoll, func() bool { return dh.loginStatus().QR != "" })
 	p.LoginAs(e2ePrincipalID)
 	p.Confirm()
