@@ -121,19 +121,7 @@ func (c *Core) discover(s *svc, sess *session, gen uint64, principal Actor, rese
 	ctx, cancel := context.WithTimeout(c.workCtx, remaining)
 	defer cancel()
 
-	if reset {
-		if err := c.resetRefusals(s, gen, principal.ID); err != nil {
-			c.persist(s, sess, gen)
-			// A reset whose session was replaced is kept as it is: the caller has
-			// no session left to be told about a stale list. Anything else is the
-			// store's failure.
-			if CodeOf(err) == CodeNotConnected {
-				return err
-			}
-			return Errf(CodeStorage, "could not read the actor list")
-		}
-	}
-	err = c.readActors(ctx, s, sess, gen, principal)
+	err = c.readActors(ctx, s, sess, gen, principal, reset)
 	// Every piece of work on a session leaves what it changed in the store, so
 	// the discovery writes its expiry, cookies and flag like an operation does.
 	c.persist(s, sess, gen)
@@ -144,7 +132,7 @@ func (c *Core) discover(s *svc, sess *session, gen uint64, principal Actor, rese
 // The portal is asked only while the session resolves to the principal, because
 // that is the identity the list belongs to; a list read as a child would hold
 // that child's parents.
-func (c *Core) readActors(ctx context.Context, s *svc, sess *session, gen uint64, principal Actor) error {
+func (c *Core) readActors(ctx context.Context, s *svc, sess *session, gen uint64, principal Actor, reset bool) error {
 	name := s.def.Name()
 
 	// A session whose identity is in doubt may move while the list is read: only
@@ -181,8 +169,14 @@ func (c *Core) readActors(ctx context.Context, s *svc, sess *session, gen uint64
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := c.opts.Store.ReplaceActors(name, principal.ID, rows); err != nil {
-			return err
+		var replaceErr error
+		if reset {
+			replaceErr = c.opts.Store.ReplaceActorsResettingRefusals(name, principal.ID, rows)
+		} else {
+			replaceErr = c.opts.Store.ReplaceActors(name, principal.ID, rows)
+		}
+		if replaceErr != nil {
+			return replaceErr
 		}
 		// What the portal says about the principal itself is the freshest word
 		// on its kind and relation; the id and the name stay as they are.
@@ -251,34 +245,6 @@ func (c *Core) discoveryFailed(ctx context.Context, s *svc, sess *session, gen u
 		// The session was replaced while the failure was being decided. A verdict
 		// that the session is gone is kept as it is; anything else gives way to
 		// the loss of the session.
-		return Errf(CodeNotConnected, "session changed")
-	}
-	return err
-}
-
-// resetRefusals marks every identity the portal has refused as unknown again, so
-// that a caller of Rediscover gets the fresh look it asked for. It runs through
-// publish: work started for a session that has since been replaced resets
-// nothing, and says so.
-func (c *Core) resetRefusals(s *svc, gen uint64, principalID string) error {
-	name := s.def.Name()
-	ran, err := s.publish(gen, func() error {
-		rows, err := c.opts.Store.ListActors(name, principalID)
-		if err != nil {
-			return err
-		}
-		at := c.clock.Now().Unix()
-		for _, row := range rows {
-			if row.Switchable != string(SwitchNo) {
-				continue
-			}
-			if err := c.opts.Store.SetSwitchable(name, principalID, row.ID, string(SwitchUnknown), at); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	if !ran {
 		return Errf(CodeNotConnected, "session changed")
 	}
 	return err

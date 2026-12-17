@@ -604,3 +604,617 @@ func TestRuleEditNoRepin(t *testing.T) {
 		t.Error("GrantsOf returned ErrNotFound for a token that exists")
 	}
 }
+
+// expectEffectiveGrants fails unless EffectiveGrants returns exactly want.
+func expectEffectiveGrants(t *testing.T, s *Store, tokenID int64, what string, want []Grant) {
+	t.Helper()
+	got, err := s.EffectiveGrants(tokenID)
+	if err != nil {
+		t.Fatalf("%s: EffectiveGrants: %v", what, err)
+	}
+	if diff := grantRowDiff(got, want); len(diff) > 0 {
+		t.Errorf("%s: EffectiveGrants returned grants that differ in %s", what, strings.Join(diff, ", "))
+	}
+}
+
+// expectGrantScope checks the single confirmed scope row of one service. It
+// never prints a person reference.
+func expectGrantScope(t *testing.T, s *Store, what, service string, ownerID int64, ready bool) {
+	t.Helper()
+	if n := rowCount(t, s, `SELECT count(*) FROM grant_scope WHERE service = ?`, service); n != 1 {
+		t.Fatalf("%s: grant_scope holds %d rows for the service, want 1", what, n)
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM grant_scope WHERE service = ? AND owner_id = ?`,
+		service, ownerID); n != 1 {
+		t.Errorf("%s: grant_scope owner does not match the verified owner", what)
+	}
+	want := int64(0)
+	if ready {
+		want = 1
+	}
+	if n := rowCount(t, s,
+		`SELECT count(*) FROM grant_scope WHERE service = ? AND roster_ready = ?`, service, want); n != 1 {
+		t.Errorf("%s: grant_scope roster_ready is not %d", what, want)
+	}
+}
+
+// TestDormantGrantBindsByPersonalCode checks that rules saved before any owner
+// enrollment stay inert, pin to the first verified human enrollment, and that a
+// named-person rule matches the exact target actor code and registry identity:
+// an equal name with another code never matches, and an equal code with another
+// spelling does.
+func TestDormantGrantBindsByPersonalCode(t *testing.T) {
+	s := openTest(t)
+	const service = "health"
+	if err := s.SetServiceEnabled(service, true, nil); err != nil {
+		t.Fatalf("SetServiceEnabled: %v", err)
+	}
+
+	// Two represented people known before any owner exists: the child the rule
+	// targets and a namesake with the same display name and another code.
+	mergeObs(t, s, service, roleRepresented, identityChildCode, "Jaan Maasikas", 90)
+	childID := grantPersonID(t, s, identityChildCode)
+	mergeObs(t, s, service, roleRepresented, identityOtherCode, "Jaan Maasikas", 90)
+	namesakeID := grantPersonID(t, s, identityOtherCode)
+
+	rules := []Grant{
+		{Service: service, Selector: GrantPerson, PersonID: childID, Tools: []ToolAccess{{Name: "laps"}}},
+		{Service: service, Selector: GrantSelf},
+		{Service: "fines", PrincipalID: identityOwnerCode, ActorID: identityOwnerCode,
+			Tools: []ToolAccess{{Name: "vana"}}},
+	}
+	tok, err := s.CreateToken(tokenTestLabel, testTokenHash(140), rules, tokenTestAt, nil)
+	if err != nil {
+		t.Fatalf("CreateToken with dormant rules: %v", err)
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM grant_rules WHERE token_id = ? AND owner_id IS NULL`, tok.ID); n != 2 {
+		t.Fatalf("grant_rules holds %d unpinned rules before any enrollment, want 2", n)
+	}
+	legacy := Grant{
+		Service: "fines", PrincipalID: identityOwnerCode, ActorID: identityOwnerCode,
+		Tools: []ToolAccess{{Name: "vana"}},
+	}
+	expectEffectiveGrants(t, s, tok.ID, "before any enrollment", []Grant{legacy})
+
+	// The first verified human enrollment pins the dormant rules and confirms
+	// the service scope with represented readiness cleared.
+	seedPrincipal(t, s, service, identityOwnerCode, "Mari Maasikas", 100, "")
+	ownerID := grantPersonID(t, s, identityOwnerCode)
+	if n := rowCount(t, s, `SELECT count(*) FROM grant_rules WHERE token_id = ? AND owner_id = ?`,
+		tok.ID, ownerID); n != 2 {
+		t.Errorf("grant_rules holds %d rules pinned to the first verified owner, want 2", n)
+	}
+	expectGrantScope(t, s, "after the first enrollment", service, ownerID, false)
+	selfTriple := Grant{Service: service, PrincipalID: identityOwnerCode, ActorID: identityOwnerCode}
+	expectEffectiveGrants(t, s, tok.ID, "after the login before discovery", []Grant{selfTriple, legacy})
+
+	// The discovery brings a namesake (same name, different code) and the
+	// targeted child under another spelling (same code).
+	rows := []ActorRow{
+		{ID: identityOwnerCode, Name: "Mari Maasikas", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: 110},
+		{ID: identityOtherCode, Name: "Jaan Maasikas", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: 110},
+		{ID: identityChildCode, Name: "Jaan Tamm", Kind: "person", Relation: "CHILD1", Switchable: "unknown", CheckedAt: 110},
+	}
+	if err := s.ReplaceActors(service, identityOwnerCode, rows); err != nil {
+		t.Fatalf("ReplaceActors: %v", err)
+	}
+	expectGrantScope(t, s, "after discovery", service, ownerID, true)
+	childTriple := Grant{
+		Service: service, PrincipalID: identityOwnerCode, ActorID: identityChildCode,
+		Tools: []ToolAccess{{Name: "laps"}},
+	}
+	expectEffectiveGrants(t, s, tok.ID, "after discovery", []Grant{selfTriple, childTriple, legacy})
+
+	// The expansion lives only in memory: the saved configuration is unchanged.
+	if n := rowCount(t, s, `SELECT count(*) FROM grants WHERE token_id = ?`, tok.ID); n != 1 {
+		t.Errorf("grants holds %d exact rows for the token, want the one legacy row", n)
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM grant_rules WHERE token_id = ?`, tok.ID); n != 2 {
+		t.Errorf("grant_rules holds %d configuration rows, want 2", n)
+	}
+
+	// A rule naming the namesake binds to that exact other code, never to the
+	// child with the same name.
+	namesakeRule := []Grant{{Service: service, Selector: GrantPerson, PersonID: namesakeID}}
+	namesakeTok, err := s.CreateToken("agent-tablet", testTokenHash(141), namesakeRule, tokenTestAt, nil)
+	if err != nil {
+		t.Fatalf("CreateToken for the namesake rule: %v", err)
+	}
+	expectEffectiveGrants(t, s, namesakeTok.ID, "namesake rule", []Grant{
+		{Service: service, PrincipalID: identityOwnerCode, ActorID: identityOtherCode},
+	})
+
+	if _, err := s.EffectiveGrants(0); err == nil {
+		t.Error("EffectiveGrants accepted a non-positive token id")
+	}
+}
+
+// TestAllRepresentedGrant checks that an all_represented rule dynamically
+// covers each currently accepted represented person of the principal, includes
+// a child discovered later and removes departed or refused actors immediately,
+// while excluding the principal itself, companies, opaque keys and refused
+// actors.
+func TestAllRepresentedGrant(t *testing.T) {
+	s := openTest(t)
+	const service = "health"
+	if err := s.SetServiceEnabled(service, true, nil); err != nil {
+		t.Fatalf("SetServiceEnabled: %v", err)
+	}
+	seedPrincipal(t, s, service, identityOwnerCode, "Mari Maasikas", 100, "")
+	ownerID := grantPersonID(t, s, identityOwnerCode)
+
+	tools := []ToolAccess{{Name: "list"}, {Name: "send", Write: true}}
+	tok, err := s.CreateToken(tokenTestLabel, testTokenHash(142), []Grant{
+		{Service: service, Selector: GrantAllRepresented, Write: true, Tools: tools},
+	}, tokenTestAt, nil)
+	if err != nil {
+		t.Fatalf("CreateToken with all_represented: %v", err)
+	}
+	expectEffectiveGrants(t, s, tok.ID, "before discovery", nil)
+
+	rows := []ActorRow{
+		{ID: identityOwnerCode, Name: "Mari Maasikas", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: 110},
+		{ID: identityChildCode, Name: "Jaan Maasikas", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: 110},
+		{ID: identityOtherCode, Name: "Kadi Maasikas", Kind: "person", Relation: "CHILD2", Switchable: "unknown", CheckedAt: 110},
+		{ID: identityRelationCode, Name: "Refused Child", Kind: "person", Relation: "CHILD1", Switchable: "no", CheckedAt: 110},
+		{ID: "12345678", Name: "Example OÜ", Kind: "company", Relation: "OWNER", Switchable: "yes", CheckedAt: 110},
+		{ID: "LOCAL-42", Name: "Local Child", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: 110},
+	}
+	if err := s.ReplaceActors(service, identityOwnerCode, rows); err != nil {
+		t.Fatalf("first ReplaceActors: %v", err)
+	}
+	triple := func(actorID string) Grant {
+		return Grant{
+			Service: service, PrincipalID: identityOwnerCode, ActorID: actorID,
+			Write: true, Tools: []ToolAccess{{Name: "list"}, {Name: "send", Write: true}},
+		}
+	}
+	expectEffectiveGrants(t, s, tok.ID, "first discovery", []Grant{
+		triple(identityChildCode), triple(identityOtherCode),
+	})
+
+	// A child discovered later joins the dynamic coverage.
+	later := append(append([]ActorRow(nil), rows...),
+		ActorRow{ID: identityRoleCode, Name: "Later Child", Kind: "person", Relation: "CHILD1", Switchable: "unknown", CheckedAt: 120})
+	if err := s.ReplaceActors(service, identityOwnerCode, later); err != nil {
+		t.Fatalf("second ReplaceActors: %v", err)
+	}
+	expectEffectiveGrants(t, s, tok.ID, "a later child joins", []Grant{
+		triple(identityChildCode), triple(identityOtherCode), triple(identityRoleCode),
+	})
+
+	// A departed actor stops matching immediately.
+	departed := []ActorRow{
+		{ID: identityOwnerCode, Name: "Mari Maasikas", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: 130},
+		{ID: identityChildCode, Name: "Jaan Maasikas", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: 130},
+		{ID: identityRoleCode, Name: "Later Child", Kind: "person", Relation: "CHILD1", Switchable: "unknown", CheckedAt: 130},
+	}
+	if err := s.ReplaceActors(service, identityOwnerCode, departed); err != nil {
+		t.Fatalf("third ReplaceActors: %v", err)
+	}
+	expectEffectiveGrants(t, s, tok.ID, "a departed actor", []Grant{
+		triple(identityChildCode), triple(identityRoleCode),
+	})
+
+	// A refusal removes the actor from the coverage and a later acceptance
+	// brings it back; the rule itself is untouched.
+	if err := s.SetSwitchable(service, identityOwnerCode, identityChildCode, "no", 140); err != nil {
+		t.Fatalf("SetSwitchable no: %v", err)
+	}
+	expectEffectiveGrants(t, s, tok.ID, "a refused actor", []Grant{triple(identityRoleCode)})
+	if err := s.SetSwitchable(service, identityOwnerCode, identityChildCode, "yes", 150); err != nil {
+		t.Fatalf("SetSwitchable yes: %v", err)
+	}
+	expectEffectiveGrants(t, s, tok.ID, "an accepted actor", []Grant{
+		triple(identityChildCode), triple(identityRoleCode),
+	})
+
+	// A roster with no eligible represented person authorizes nothing.
+	onlySelf := []ActorRow{{
+		ID: identityOwnerCode, Name: "Mari Maasikas", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: 160,
+	}}
+	if err := s.ReplaceActors(service, identityOwnerCode, onlySelf); err != nil {
+		t.Fatalf("fourth ReplaceActors: %v", err)
+	}
+	expectEffectiveGrants(t, s, tok.ID, "an empty represented set", nil)
+
+	if n := rowCount(t, s, `SELECT count(*) FROM grants WHERE token_id = ?`, tok.ID); n != 0 {
+		t.Errorf("grants holds %d materialized rows for an all_represented rule, want 0", n)
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM grant_rules WHERE token_id = ? AND selector = ?`,
+		tok.ID, GrantAllRepresented); n != 1 {
+		t.Errorf("grant_rules holds %d all_represented rows, want 1", n)
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM grant_rules WHERE token_id = ? AND owner_id = ?`,
+		tok.ID, ownerID); n != 1 {
+		t.Errorf("the all_represented rule is not pinned to the verified owner")
+	}
+}
+
+// TestNewOwnerNoTransfer checks that unbound rules pin once to the first
+// successful human enrollment, and that a later owner on the same or another
+// service never receives them: the original pin is kept and the rules stay
+// inert for the new owner.
+func TestNewOwnerNoTransfer(t *testing.T) {
+	s := openTest(t)
+	for _, service := range []string{"health", "eesti"} {
+		if err := s.SetServiceEnabled(service, true, nil); err != nil {
+			t.Fatalf("SetServiceEnabled %q: %v", service, err)
+		}
+	}
+	// No verified owner yet: both rules are stored explicitly unbound.
+	tok, err := s.CreateToken(tokenTestLabel, testTokenHash(143), []Grant{
+		{Service: "health", Selector: GrantSelf},
+		{Service: "eesti", Selector: GrantAllRepresented},
+	}, tokenTestAt, nil)
+	if err != nil {
+		t.Fatalf("CreateToken without a verified owner: %v", err)
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM grant_rules WHERE token_id = ? AND owner_id IS NULL`, tok.ID); n != 2 {
+		t.Fatalf("grant_rules holds %d unpinned rules, want 2", n)
+	}
+	expectEffectiveGrants(t, s, tok.ID, "before any enrollment", nil)
+
+	// The first human enrollment is owner A on health.
+	seedPrincipal(t, s, "health", identityOwnerCode, "Owner A", 100, "")
+	ownerA := grantPersonID(t, s, identityOwnerCode)
+	if n := rowCount(t, s, `SELECT count(*) FROM grant_rules WHERE token_id = ? AND owner_id = ?`,
+		tok.ID, ownerA); n != 2 {
+		t.Fatalf("grant_rules holds %d rules pinned to the first owner, want 2", n)
+	}
+	expectGrantScope(t, s, "after the first owner enrollment", "health", ownerA, false)
+	if err := s.ReplaceActors("health", identityOwnerCode, []ActorRow{{
+		ID: identityOwnerCode, Name: "Owner A", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: 110,
+	}}); err != nil {
+		t.Fatalf("ReplaceActors health: %v", err)
+	}
+	expectGrantScope(t, s, "after health discovery", "health", ownerA, true)
+	expectEffectiveGrants(t, s, tok.ID, "owner A on health", []Grant{
+		{Service: "health", PrincipalID: identityOwnerCode, ActorID: identityOwnerCode},
+	})
+
+	// A second human owner B enrolls on another service. The all_represented
+	// rule stays pinned to A and does not activate for B.
+	seedPrincipal(t, s, "eesti", "EE"+identityFinesCode, "Owner B", 200, "")
+	ownerB := grantPersonID(t, s, identityFinesCode)
+	if ownerB == ownerA {
+		t.Fatal("the two owners resolved to the same registry reference")
+	}
+	expectGrantScope(t, s, "after the second service enrollment", "eesti", ownerB, false)
+	if err := s.ReplaceActors("eesti", "EE"+identityFinesCode, []ActorRow{
+		{ID: "EE" + identityFinesCode, Name: "Owner B", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: 210},
+		{ID: "EE" + identityChildCode, Name: "Child", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: 210},
+	}); err != nil {
+		t.Fatalf("ReplaceActors eesti: %v", err)
+	}
+	expectGrantScope(t, s, "after eesti discovery", "eesti", ownerB, true)
+	expectEffectiveGrants(t, s, tok.ID, "owner B on eesti", []Grant{
+		{Service: "health", PrincipalID: identityOwnerCode, ActorID: identityOwnerCode},
+	})
+
+	// A principal change on health to owner B confirms the new scope but the
+	// old A-pinned self rule is never transferred to B.
+	seedPrincipal(t, s, "health", identityFinesCode, "Owner B", 300, "")
+	expectGrantScope(t, s, "after the health principal change", "health", ownerB, false)
+	if err := s.ReplaceActors("health", identityFinesCode, []ActorRow{
+		{ID: identityFinesCode, Name: "Owner B", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: 310},
+		{ID: identityChildCode, Name: "Child", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: 310},
+	}); err != nil {
+		t.Fatalf("ReplaceActors health for owner B: %v", err)
+	}
+	expectGrantScope(t, s, "after the new owner discovery", "health", ownerB, true)
+	expectEffectiveGrants(t, s, tok.ID, "after the owner change", nil)
+	if n := rowCount(t, s, `SELECT count(*) FROM grant_rules WHERE token_id = ? AND owner_id = ?`,
+		tok.ID, ownerA); n != 2 {
+		t.Errorf("grant_rules holds %d rows pinned to the original owner after the change, want 2", n)
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM grant_rules WHERE token_id = ? AND owner_id = ?`,
+		tok.ID, ownerB); n != 0 {
+		t.Errorf("grant_rules holds %d rows repinned to the new owner, want 0", n)
+	}
+}
+
+// TestStaleRosterCannotActivate checks that a new login generation clears
+// represented readiness, that a stale or foreign roster callback cannot
+// activate grants, that disabled services keep selectors inert, and that a
+// fresh principal-scoped discovery re-evaluates them.
+func TestStaleRosterCannotActivate(t *testing.T) {
+	s := openTest(t)
+	const service = "health"
+	if err := s.SetServiceEnabled(service, true, nil); err != nil {
+		t.Fatalf("SetServiceEnabled: %v", err)
+	}
+	seedPrincipal(t, s, service, identityOwnerCode, "Mari Maasikas", 100, "")
+	ownerID := grantPersonID(t, s, identityOwnerCode)
+	mergeObs(t, s, service, roleRepresented, identityChildCode, "Jaan Maasikas", 90)
+	childID := grantPersonID(t, s, identityChildCode)
+
+	tok, err := s.CreateToken(tokenTestLabel, testTokenHash(144), []Grant{
+		{Service: service, Selector: GrantSelf},
+		{Service: service, Selector: GrantPerson, PersonID: childID},
+		{Service: service, Selector: GrantAllRepresented},
+	}, tokenTestAt, nil)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+	rows := []ActorRow{
+		{ID: identityOwnerCode, Name: "Mari Maasikas", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: 110},
+		{ID: identityChildCode, Name: "Jaan Maasikas", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: 110},
+	}
+	if err := s.ReplaceActors(service, identityOwnerCode, rows); err != nil {
+		t.Fatalf("first ReplaceActors: %v", err)
+	}
+	expectGrantScope(t, s, "after the first discovery", service, ownerID, true)
+	selfTriple := Grant{Service: service, PrincipalID: identityOwnerCode, ActorID: identityOwnerCode}
+	childTriple := Grant{Service: service, PrincipalID: identityOwnerCode, ActorID: identityChildCode}
+	expectEffectiveGrants(t, s, tok.ID, "after the first discovery", []Grant{selfTriple, childTriple, childTriple})
+
+	// A new login generation clears readiness while the cached roster rows
+	// remain in the table. Only the trusted self login matches.
+	seedPrincipal(t, s, service, identityOwnerCode, "Mari Maasikas", 120, "")
+	if n := rowCount(t, s, `SELECT count(*) FROM actors WHERE service = ? AND principal_id = ?`,
+		service, identityOwnerCode); n != 2 {
+		t.Fatalf("the cached roster holds %d rows before the fresh discovery, want the 2 stale rows", n)
+	}
+	expectGrantScope(t, s, "after a new login", service, ownerID, false)
+	expectEffectiveGrants(t, s, tok.ID, "after a new login before discovery", []Grant{selfTriple})
+
+	// A roster replacement for a foreign principal is ignored: it neither marks
+	// readiness nor expands the current grants.
+	if err := s.ReplaceActors(service, identityOtherCode, []ActorRow{{
+		ID: identityOtherCode, Name: "Other", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: 125,
+	}}); err != nil {
+		t.Fatalf("ReplaceActors for a foreign principal: %v", err)
+	}
+	expectGrantScope(t, s, "after a foreign roster", service, ownerID, false)
+	expectEffectiveGrants(t, s, tok.ID, "after a foreign roster", []Grant{selfTriple})
+
+	// A fresh principal-scoped discovery marks readiness and re-evaluates the
+	// rules; an explicit rediscovery that drops the child removes its grants.
+	if err := s.ReplaceActors(service, identityOwnerCode, rows); err != nil {
+		t.Fatalf("second ReplaceActors: %v", err)
+	}
+	expectGrantScope(t, s, "after the fresh discovery", service, ownerID, true)
+	expectEffectiveGrants(t, s, tok.ID, "after the fresh discovery", []Grant{selfTriple, childTriple, childTriple})
+
+	// Disable clears the confirmed scope; re-enabling alone cannot reactivate
+	// the selectors from cached rows.
+	if err := s.DisableService(service, nil); err != nil {
+		t.Fatalf("DisableService: %v", err)
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM grant_scope WHERE service = ?`, service); n != 0 {
+		t.Fatalf("grant_scope holds %d rows after disable, want 0", n)
+	}
+	expectEffectiveGrants(t, s, tok.ID, "after disable", nil)
+	if err := s.ConfirmGrantScope(service, identityOwnerCode); err != nil {
+		t.Fatalf("ConfirmGrantScope on a disabled service: %v", err)
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM grant_scope WHERE service = ?`, service); n != 0 {
+		t.Fatalf("a disabled service established %d scope rows, want 0", n)
+	}
+	if err := s.SetServiceEnabled(service, true, nil); err != nil {
+		t.Fatalf("SetServiceEnabled after disable: %v", err)
+	}
+	if err := s.ReplaceActors(service, identityOwnerCode, rows); err != nil {
+		t.Fatalf("ReplaceActors after re-enable: %v", err)
+	}
+	expectEffectiveGrants(t, s, tok.ID, "after re-enable alone", nil)
+
+	// A verified login re-confirms the scope and a fresh discovery restores the
+	// matching triples.
+	if err := s.ConfirmGrantScope(service, identityOwnerCode); err != nil {
+		t.Fatalf("ConfirmGrantScope: %v", err)
+	}
+	expectGrantScope(t, s, "after a verified confirmation", service, ownerID, false)
+	expectEffectiveGrants(t, s, tok.ID, "after a verified confirmation", []Grant{selfTriple})
+	if err := s.ReplaceActors(service, identityOwnerCode, rows); err != nil {
+		t.Fatalf("third ReplaceActors: %v", err)
+	}
+	expectEffectiveGrants(t, s, tok.ID, "after the restored discovery", []Grant{selfTriple, childTriple, childTriple})
+
+	// A principal change replaces the scope owner. The old rules stay inert
+	// and a stale roster callback for the previous principal leaves the new
+	// confirmed scope untouched.
+	seedPrincipal(t, s, service, identityFinesCode, "Teine Omanik", 140, "")
+	otherOwner := grantPersonID(t, s, identityFinesCode)
+	expectGrantScope(t, s, "after a principal change", service, otherOwner, false)
+	if err := s.ReplaceActors(service, identityFinesCode, []ActorRow{
+		{ID: identityFinesCode, Name: "Teine Omanik", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: 150},
+	}); err != nil {
+		t.Fatalf("ReplaceActors for the new principal: %v", err)
+	}
+	expectGrantScope(t, s, "after the new principal discovery", service, otherOwner, true)
+	expectEffectiveGrants(t, s, tok.ID, "after the principal change", nil)
+	if err := s.ReplaceActors(service, identityOwnerCode, rows); err != nil {
+		t.Fatalf("stale ReplaceActors for the old principal: %v", err)
+	}
+	expectGrantScope(t, s, "after a stale roster callback", service, otherOwner, true)
+	expectEffectiveGrants(t, s, tok.ID, "after a stale roster callback", nil)
+
+	// A confirmation for a principal that is no longer current is ignored.
+	if err := s.ConfirmGrantScope(service, identityOwnerCode); err != nil {
+		t.Fatalf("stale ConfirmGrantScope: %v", err)
+	}
+	expectGrantScope(t, s, "after a stale confirmation", service, otherOwner, true)
+
+	// Invalid arguments are refused without touching the scope.
+	if err := s.ConfirmGrantScope("", identityOwnerCode); err == nil {
+		t.Error("ConfirmGrantScope accepted an empty service")
+	}
+	if err := s.ConfirmGrantScope(service, ""); err == nil {
+		t.Error("ConfirmGrantScope accepted an empty principal")
+	}
+	expectGrantScope(t, s, "after ignored invalid calls", service, otherOwner, true)
+}
+
+// TestDuplicateConfirmKeepsConfirmedRoster checks that a repeated
+// ConfirmGrantScope for the same current principal and owner is idempotent and
+// keeps an already confirmed roster, while ClearRosterReady clears represented
+// availability for a new recovery generation until a fresh discovery marks it
+// ready again.
+func TestDuplicateConfirmKeepsConfirmedRoster(t *testing.T) {
+	s := openTest(t)
+	const service = "health"
+	if err := s.SetServiceEnabled(service, true, nil); err != nil {
+		t.Fatalf("SetServiceEnabled: %v", err)
+	}
+	seedPrincipal(t, s, service, identityOwnerCode, "Mari Maasikas", 100, "")
+	ownerID := grantPersonID(t, s, identityOwnerCode)
+	mergeObs(t, s, service, roleRepresented, identityChildCode, "Jaan Maasikas", 90)
+	tok, err := s.CreateToken(tokenTestLabel, testTokenHash(145), []Grant{
+		{Service: service, Selector: GrantAllRepresented},
+	}, tokenTestAt, nil)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+	rows := []ActorRow{
+		{ID: identityOwnerCode, Name: "Mari Maasikas", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: 110},
+		{ID: identityChildCode, Name: "Jaan Maasikas", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: 110},
+	}
+	if err := s.ReplaceActors(service, identityOwnerCode, rows); err != nil {
+		t.Fatalf("ReplaceActors: %v", err)
+	}
+	expectGrantScope(t, s, "after discovery", service, ownerID, true)
+	childTriple := Grant{Service: service, PrincipalID: identityOwnerCode, ActorID: identityChildCode}
+	expectEffectiveGrants(t, s, tok.ID, "after discovery", []Grant{childTriple})
+
+	// A duplicate confirmation for the same current owner must not withdraw the
+	// already confirmed roster.
+	if err := s.ConfirmGrantScope(service, identityOwnerCode); err != nil {
+		t.Fatalf("duplicate ConfirmGrantScope: %v", err)
+	}
+	expectGrantScope(t, s, "after duplicate confirmation", service, ownerID, true)
+	expectEffectiveGrants(t, s, tok.ID, "after duplicate confirmation", []Grant{childTriple})
+
+	// A new recovery generation clears represented readiness while keeping the
+	// owner pin, so represented grants are inert until a fresh discovery.
+	if err := s.ClearRosterReady(service); err != nil {
+		t.Fatalf("ClearRosterReady: %v", err)
+	}
+	expectGrantScope(t, s, "after clearing readiness", service, ownerID, false)
+	expectEffectiveGrants(t, s, tok.ID, "after clearing readiness", nil)
+
+	// Confirming the same owner again stays idempotent and keeps readiness
+	// cleared rather than restoring stale actors.
+	if err := s.ConfirmGrantScope(service, identityOwnerCode); err != nil {
+		t.Fatalf("ConfirmGrantScope after clear: %v", err)
+	}
+	expectGrantScope(t, s, "after confirmation while cleared", service, ownerID, false)
+	expectEffectiveGrants(t, s, tok.ID, "after confirmation while cleared", nil)
+
+	if err := s.ReplaceActors(service, identityOwnerCode, rows); err != nil {
+		t.Fatalf("fresh ReplaceActors: %v", err)
+	}
+	expectGrantScope(t, s, "after fresh discovery", service, ownerID, true)
+	expectEffectiveGrants(t, s, tok.ID, "after fresh discovery", []Grant{childTriple})
+
+	if err := s.ClearRosterReady(""); err == nil {
+		t.Error("ClearRosterReady accepted an empty service")
+	}
+	expectGrantScope(t, s, "after invalid clear", service, ownerID, true)
+}
+
+// TestSuppressionInMemorySurvivesReadOnlyStore checks that pending roster
+// suppression is kept in Go memory under the store mutex, independent of
+// SQLite writes: it must succeed and hide represented selector expansions even
+// while the database refuses every write, and clearing it only happens after a
+// successful reset transaction.
+func TestSuppressionInMemorySurvivesReadOnlyStore(t *testing.T) {
+	s := openTest(t)
+	const service = "health"
+	if err := s.SetServiceEnabled(service, true, nil); err != nil {
+		t.Fatalf("SetServiceEnabled: %v", err)
+	}
+	seedPrincipal(t, s, service, identityOwnerCode, "Mari Maasikas", 100, "")
+	mergeObs(t, s, service, roleRepresented, identityChildCode, "Jaan Maasikas", 90)
+	tok, err := s.CreateToken(tokenTestLabel, testTokenHash(146), []Grant{
+		{Service: service, Selector: GrantSelf},
+		{Service: service, Selector: GrantAllRepresented},
+	}, tokenTestAt, nil)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+	if err := s.ReplaceActors(service, identityOwnerCode, []ActorRow{
+		{ID: identityOwnerCode, Name: "Mari Maasikas", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: 110},
+		{ID: identityChildCode, Name: "Jaan Maasikas", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: 110},
+	}); err != nil {
+		t.Fatalf("ReplaceActors: %v", err)
+	}
+	self := Grant{Service: service, PrincipalID: identityOwnerCode, ActorID: identityOwnerCode}
+	child := Grant{Service: service, PrincipalID: identityOwnerCode, ActorID: identityChildCode}
+	expectEffectiveGrants(t, s, tok.ID, "before suppression", []Grant{self, child})
+
+	if err := execRaw(s, `PRAGMA query_only = ON`); err != nil {
+		t.Fatalf("switching the store read-only: %v", err)
+	}
+	queryOnly := true
+	defer func() {
+		if queryOnly {
+			_ = execRaw(s, `PRAGMA query_only = OFF`)
+		}
+	}()
+
+	if err := s.SuppressRoster(service); err != nil {
+		t.Fatalf("SuppressRoster on a read-only store: %v", err)
+	}
+	expectEffectiveGrants(t, s, tok.ID, "while suppressed on a read-only store", []Grant{self})
+
+	// A reset that cannot commit leaves the in-memory suppression in place.
+	if err := s.ClearRosterReady(service); err == nil {
+		t.Fatal("ClearRosterReady returned nil while the store was read-only")
+	}
+	expectEffectiveGrants(t, s, tok.ID, "after a failed reset", []Grant{self})
+
+	if err := execRaw(s, `PRAGMA query_only = OFF`); err != nil {
+		t.Fatalf("switching the store writable again: %v", err)
+	}
+	queryOnly = false
+	if err := s.ClearRosterReady(service); err != nil {
+		t.Fatalf("ClearRosterReady after the store became writable: %v", err)
+	}
+	expectEffectiveGrants(t, s, tok.ID, "after the committed reset", []Grant{self})
+	if err := s.ReplaceActors(service, identityOwnerCode, []ActorRow{
+		{ID: identityOwnerCode, Name: "Mari Maasikas", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: 110},
+		{ID: identityChildCode, Name: "Jaan Maasikas", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: 110},
+	}); err != nil {
+		t.Fatalf("ReplaceActors after the reset: %v", err)
+	}
+	expectEffectiveGrants(t, s, tok.ID, "after fresh discovery", []Grant{self, child})
+}
+
+// TestSuppressionKeepsLegacyExactGrants checks that pending suppression applies
+// only to selector expansion: legacy exact grants are returned unchanged, as
+// contracts section 9 requires.
+func TestSuppressionKeepsLegacyExactGrants(t *testing.T) {
+	s := openTest(t)
+	const service = "health"
+	if err := s.SetServiceEnabled(service, true, nil); err != nil {
+		t.Fatalf("SetServiceEnabled: %v", err)
+	}
+	seedPrincipal(t, s, service, identityOwnerCode, "Mari Maasikas", 100, "")
+	mergeObs(t, s, service, roleRepresented, identityChildCode, "Jaan Maasikas", 90)
+	legacy := Grant{
+		Service: service, PrincipalID: identityOtherCode, ActorID: identityChildCode,
+		Tools: []ToolAccess{{Name: "legacy"}},
+	}
+	tok, err := s.CreateToken(tokenTestLabel, testTokenHash(147), []Grant{
+		legacy,
+		{Service: service, Selector: GrantAllRepresented},
+	}, tokenTestAt, nil)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+	if err := s.ReplaceActors(service, identityOwnerCode, []ActorRow{
+		{ID: identityOwnerCode, Name: "Mari Maasikas", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: 110},
+		{ID: identityChildCode, Name: "Jaan Maasikas", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: 110},
+	}); err != nil {
+		t.Fatalf("ReplaceActors: %v", err)
+	}
+	selectorChild := Grant{Service: service, PrincipalID: identityOwnerCode, ActorID: identityChildCode}
+	expectEffectiveGrants(t, s, tok.ID, "before suppression", []Grant{legacy, selectorChild})
+
+	if err := s.SuppressRoster(service); err != nil {
+		t.Fatalf("SuppressRoster: %v", err)
+	}
+	expectEffectiveGrants(t, s, tok.ID, "while suppressed", []Grant{legacy})
+}

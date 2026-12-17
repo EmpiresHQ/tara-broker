@@ -375,3 +375,64 @@ func TestActorDiscoveryAtomic(t *testing.T) {
 		t.Errorf("a rejected replace changed the child last_seen to %d, want 500", child.LastSeen)
 	}
 }
+
+// TestReplaceActorsResetsRefusalsAtomically checks that an explicit
+// rediscovery resets previously refused actors only inside the successful cache
+// replacement transaction: a refused replacement leaves every refusal in
+// place, while a valid one clears the refusal and keeps other known verdicts.
+func TestReplaceActorsResetsRefusalsAtomically(t *testing.T) {
+	s := openTest(t)
+	service := "health"
+	principalID := identityOwnerCode
+	initial := []ActorRow{
+		{ID: identityOwnerCode, Name: "Mari Maasikas", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: 100},
+		{ID: identityChildCode, Name: "Jaan Maasikas", Kind: "person", Relation: "CHILD1", Switchable: "no", CheckedAt: 100},
+		{ID: identityOtherCode, Name: "Kadi Maasikas", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: 100},
+	}
+	if err := s.ReplaceActors(service, principalID, initial); err != nil {
+		t.Fatalf("first ReplaceActors: %v", err)
+	}
+
+	// A refused replacement leaves the refusal and every other row untouched.
+	bad := []ActorRow{
+		{ID: identityChildCode, Name: "Jaan Maasikas", Kind: "person", Relation: "CHILD1", Switchable: "unknown", CheckedAt: 200},
+		{ID: identityChildCode, Name: "Jaan Maasikas", Kind: "person", Relation: "CHILD1", Switchable: "unknown", CheckedAt: 200},
+	}
+	if err := s.ReplaceActorsResettingRefusals(service, principalID, bad); err == nil {
+		t.Fatal("ReplaceActorsResettingRefusals accepted a duplicate actor id")
+	}
+	rows, err := s.ListActors(service, principalID)
+	if err != nil {
+		t.Fatalf("ListActors after the refused replacement: %v", err)
+	}
+	if got := actorByID(t, rows, identityChildCode).Switchable; got != "no" {
+		t.Errorf("a refused reset changed the refusal to %q, want %q", got, "no")
+	}
+
+	// A successful resetting replacement turns the old refusal to unknown with
+	// the incoming check time, while a previously accepted actor keeps "yes".
+	incoming := []ActorRow{
+		{ID: identityOwnerCode, Name: "Mari Maasikas", Kind: "person", Relation: "SELF", Switchable: "unknown", CheckedAt: 300},
+		{ID: identityChildCode, Name: "Jaan Maasikas", Kind: "person", Relation: "CHILD1", Switchable: "unknown", CheckedAt: 300},
+		{ID: identityOtherCode, Name: "Kadi Maasikas", Kind: "person", Relation: "CHILD1", Switchable: "unknown", CheckedAt: 300},
+	}
+	if err := s.ReplaceActorsResettingRefusals(service, principalID, incoming); err != nil {
+		t.Fatalf("ReplaceActorsResettingRefusals: %v", err)
+	}
+	rows, err = s.ListActors(service, principalID)
+	if err != nil {
+		t.Fatalf("ListActors after the resetting replacement: %v", err)
+	}
+	child := actorByID(t, rows, identityChildCode)
+	if child.Switchable != "unknown" || child.CheckedAt != 300 {
+		t.Errorf("the reset refusal is %q at %d, want %q at 300", child.Switchable, child.CheckedAt, "unknown")
+	}
+	other := actorByID(t, rows, identityOtherCode)
+	if other.Switchable != "yes" || other.CheckedAt != 100 {
+		t.Errorf("the previously accepted actor is %q at %d, want %q at 100", other.Switchable, other.CheckedAt, "yes")
+	}
+	owner := actorByID(t, rows, identityOwnerCode)
+	if owner.Switchable != "yes" || owner.CheckedAt != 100 {
+		t.Errorf("the principal is %q at %d, want %q at 100", owner.Switchable, owner.CheckedAt, "yes")
+	}
+}

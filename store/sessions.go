@@ -59,18 +59,22 @@ func (s *Store) ServiceEnabled(name string) (bool, error) {
 // SetServiceEnabled records the enabled flag of a service, with its audit row
 // when one is given.
 func (s *Store) SetServiceEnabled(name string, enabled bool, audit *AuditRow) error {
-	return s.write(func(tx *sql.Tx) error {
+	fn := func(tx *sql.Tx) error {
 		if err := upsertService(tx, name, enabled); err != nil {
 			return err
 		}
 		return insertAudit(tx, audit)
-	})
+	}
+	if !enabled {
+		return s.writeClearingRoster(name, fn)
+	}
+	return s.write(fn)
 }
 
 // DisableService clears the enabled flag and deletes the session row (not the
 // principal) in one transaction, with its audit row when one is given.
 func (s *Store) DisableService(name string, audit *AuditRow) error {
-	return s.write(func(tx *sql.Tx) error {
+	return s.writeClearingRoster(name, func(tx *sql.Tx) error {
 		if err := upsertService(tx, name, false); err != nil {
 			return err
 		}
@@ -81,16 +85,25 @@ func (s *Store) DisableService(name string, audit *AuditRow) error {
 	})
 }
 
-// upsertService writes the enabled flag of one service.
+// upsertService writes the enabled flag of one service. Disabling a service
+// clears its confirmed grant scope in the same transaction, so re-enabling it
+// alone cannot reactivate selector rules from cached rows.
 func upsertService(tx *sql.Tx, name string, enabled bool) error {
 	flag := 0
 	if enabled {
 		flag = 1
 	}
-	_, err := tx.Exec(
+	if _, err := tx.Exec(
 		`INSERT INTO services(name, enabled) VALUES(?, ?)
-		 ON CONFLICT(name) DO UPDATE SET enabled = excluded.enabled`, name, flag)
-	return err
+		 ON CONFLICT(name) DO UPDATE SET enabled = excluded.enabled`, name, flag); err != nil {
+		return err
+	}
+	if !enabled {
+		if _, err := tx.Exec(`DELETE FROM grant_scope WHERE service = ?`, name); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // SaveOwnerLogin stores a principal and session together, only while the
@@ -110,7 +123,7 @@ func (s *Store) SaveOwnerLogin(p Principal, sess Session, contactRevision int64)
 	if sess.PhoneHint != "" && !validPhone(sess.PhoneHint) {
 		return userError(errors.New("owner login has an invalid phone suggestion"))
 	}
-	return s.write(func(tx *sql.Tx) error {
+	return s.writeClearingRoster(sess.Service, func(tx *sql.Tx) error {
 		contact, _, _, err := resolvedContacts(tx)
 		if err != nil {
 			return err
@@ -129,7 +142,7 @@ func (s *Store) SaveOwnerLogin(p Principal, sess Session, contactRevision int64)
 // SaveLogin stores the principal and the session in one transaction. The
 // principal's updated_at is the session's creation time.
 func (s *Store) SaveLogin(p Principal, sess Session) error {
-	return s.write(func(tx *sql.Tx) error {
+	return s.writeClearingRoster(sess.Service, func(tx *sql.Tx) error {
 		return saveLoginTx(tx, p, sess)
 	})
 }
@@ -199,6 +212,7 @@ func saveLoginTx(tx *sql.Tx, p Principal, sess Session) error {
 		sess.Service, p.ID, p.Name, sess.CreatedAt); err != nil {
 		return err
 	}
+	var scopePersonID int64
 	if sess.LoginPerson {
 		if code, ok := canonicalPersonCode(sess.Service, p.ID); ok {
 			personID, err := mergePerson(tx, sess.Service, rolePrincipal, code, p.Name, sess.CreatedAt)
@@ -213,7 +227,11 @@ func saveLoginTx(tx *sql.Tx, p Principal, sess Session) error {
 					return err
 				}
 			}
+			scopePersonID = personID
 		}
+	}
+	if err := confirmLoginScopeTx(tx, sess.Service, scopePersonID); err != nil {
+		return err
 	}
 	_, err = tx.Exec(
 		`INSERT INTO sessions(service, user_agent, cookies, expires_at, refreshed_at, unsettled_since, created_at)

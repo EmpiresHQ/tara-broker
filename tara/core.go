@@ -26,6 +26,11 @@ type Core struct {
 	closeOnce     sync.Once
 	switchTimeout time.Duration // SwitchTimeout; tests shorten it
 	shutdownGrace time.Duration // ShutdownGrace; tests shorten it
+
+	// rosterMu guards rosterPending: services whose time-jump readiness reset
+	// failed and whose recovery must retry that reset before being accepted.
+	rosterMu      sync.Mutex
+	rosterPending map[string]bool
 }
 
 // A *Core is what the router and the dashboard take.
@@ -44,6 +49,7 @@ func New(opts Options) (*Core, error) {
 		opts:          opts,
 		clock:         opts.Clock,
 		svcs:          make(map[string]*svc, len(opts.Services)),
+		rosterPending: make(map[string]bool),
 		switchTimeout: SwitchTimeout,
 		shutdownGrace: ShutdownGrace,
 	}
@@ -185,6 +191,15 @@ func (c *Core) Start() error {
 			// the next restart does not find it either. It is not a read: a store
 			// that cannot take the delete does not keep the daemon from starting.
 			dropErr = c.opts.Store.DeleteSession(name)
+		}
+		if got.session.row != nil {
+			// A new recovery generation starts with represented readiness cleared,
+			// so cached actors of an earlier run cannot keep represented grants
+			// effective while recovery is blocked or failing. A store that cannot
+			// take the reset does not begin recovery at all.
+			if err := c.opts.Store.ClearRosterReady(name); err != nil {
+				return err
+			}
 		}
 		s.mu.Lock()
 		s.principal = got.principal
@@ -389,6 +404,7 @@ func (c *Core) Disable(service, by string) error {
 	s.needRecover = false
 	s.needDiscover = false
 	s.clearWorkLocked()
+	c.clearRosterRetry(service)
 	s.failPending(disabled)
 	waiters := s.discoverWaiters
 	s.discoverWaiters = nil
