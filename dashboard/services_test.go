@@ -1747,3 +1747,30 @@ func TestCatalogHidesFilteredSibling(t *testing.T) {
 		}
 	}
 }
+
+// TestServiceActorBlankNameFromRegistry resolves blank actor and principal
+// names on the services page from the shared registry.
+func TestServiceActorBlankNameFromRegistry(t *testing.T) {
+	fx := newServicesFixture(t, healthService(tara.StateConnected))
+	if err := fx.store.ReplaceActors("eesti", "actor-parent", []store.ActorRow{
+		{ID: "EE" + grantFormOwnerCode, Name: "Mari Tamm", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: testStart.Unix()},
+		{ID: "EE" + grantFormChildCode, Name: "Jaan Tamm", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: testStart.Unix()},
+	}); err != nil {
+		t.Fatalf("ReplaceActors: %v", err)
+	}
+	fx.setHealthStatus(tara.StateConnected, func(st *tara.Status) {
+		st.Principal = &tara.Actor{ID: grantFormOwnerCode, Name: "", Kind: "person", Relation: "SELF"}
+		st.ExpiresAt = testStart.Add(time.Hour)
+	})
+	fx.broker.SetActors("health", []tara.KnownActor{
+		{Actor: tara.Actor{ID: grantFormOwnerCode, Name: "", Kind: "person", Relation: "SELF"}, Switchable: tara.SwitchYes},
+		{Actor: tara.Actor{ID: grantFormChildCode, Name: "", Kind: "person", Relation: "CHILD1"}, Switchable: tara.SwitchYes},
+	})
+
+	page := fx.getServicesPage(t)
+	for _, want := range []string{"Mari Tamm", "Jaan Tamm"} {
+		if !strings.Contains(page, want) {
+			t.Error("the services page does not resolve a blank actor name from the registry")
+		}
+	}
+}

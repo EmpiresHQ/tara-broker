@@ -267,10 +267,18 @@ func (d *Dashboard) servicesPage() servicesPage {
 	now := d.clock.Now()
 	page := servicesPage{Update: d.updateBox()}
 	views := make(map[string]serviceView, len(statuses))
+	people := d.registryPeople()
 	var enabledEntries, disabledEntries []catalogEntry
 	connected := false
 	for i, st := range statuses {
 		view := newServiceView(st, now)
+		if strings.TrimSpace(view.PrincipalName) == "" && st.Principal != nil {
+			name, _ := resolveActorIdentity(st.Service, st.Principal.ID, st.Principal.Kind, st.Principal.Name, people)
+			if name == "" {
+				name = st.Principal.ID
+			}
+			view.PrincipalName = name
+		}
 		meta := d.portalMeta(st.Service)
 		view.Icon = meta.Icon
 		view.IconText = catalogIconText(view.Title, view.Name)
@@ -280,7 +288,7 @@ func (d *Dashboard) servicesPage() servicesPage {
 			view.Actors = nil
 			view.ActorsError = ""
 		} else {
-			view.Actors, view.ActorsError = d.serviceActors(st)
+			view.Actors, view.ActorsError = d.serviceActors(st, people)
 		}
 		if st.State == tara.StateConnected {
 			connected = true
@@ -562,7 +570,7 @@ func (d *Dashboard) confirmedActors(service string, offlineActors bool) identiti
 // services page. A service that is not connected is still accepted: the page
 // shows whatever identities its broker read returns for the principal the
 // status list named.
-func (d *Dashboard) serviceActors(st tara.Status) ([]actorView, tara.Code) {
+func (d *Dashboard) serviceActors(st tara.Status, people map[string]store.KnownIdentity) ([]actorView, tara.Code) {
 	res := d.confirmedActors(st.Service, true)
 	switch res.Outcome {
 	case identitiesFailed:
@@ -575,7 +583,7 @@ func (d *Dashboard) serviceActors(st tara.Status) ([]actorView, tara.Code) {
 	if res.Principal != st.PrincipalID() {
 		return nil, ""
 	}
-	return actorViews(res.Actors), ""
+	return actorViews(st.Service, res.Actors, people), ""
 }
 
 // newServiceView turns a status into what one block of the page shows. A
@@ -617,14 +625,16 @@ func newServiceView(st tara.Status, now time.Time) serviceView {
 }
 
 // actorViews turns the identities of a service into the rows of its table.
-func actorViews(actors []tara.KnownActor) []actorView {
+// A blank local name of a verified person is resolved from the shared registry.
+func actorViews(service string, actors []tara.KnownActor, people map[string]store.KnownIdentity) []actorView {
 	if len(actors) == 0 {
 		return nil
 	}
 	views := make([]actorView, 0, len(actors))
 	for _, a := range actors {
+		name, _ := resolveActorIdentity(service, a.ID, a.Kind, a.Name, people)
 		views = append(views, actorView{
-			Name:       a.Name,
+			Name:       name,
 			Relation:   a.Relation,
 			Switchable: string(a.Switchable),
 		})

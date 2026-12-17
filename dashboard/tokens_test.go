@@ -3457,3 +3457,355 @@ func TestDormantGrantPreserved(t *testing.T) {
 	page = fx.editPage(t, tok.ID)
 	checkGrouped(page, dormantServiceNotConnected, dormantServiceDisabled)
 }
+
+// openPersonTokensFixture opens a logged-in tokens fixture over broker with no
+// service providers, for the grant displays that read only the store and the
+// broker statuses.
+func openPersonTokensFixture(t *testing.T, broker *taratest.FakeBroker) *servicesFixture {
+	t.Helper()
+	return openTokensFixtureWithServices(t, filepath.Join(t.TempDir(), "state"), broker, nil)
+}
+
+// seedCachedActors writes the cached actors of one service for the tests of
+// the grouped token view.
+func seedCachedActors(t *testing.T, s *store.Store, service, principalID string, rows []store.ActorRow) {
+	t.Helper()
+	if err := s.ReplaceActors(service, principalID, rows); err != nil {
+		t.Fatalf("ReplaceActors for %s: %v", service, err)
+	}
+}
+
+// TestNamesakesSeparate keeps two children with the same displayed name and
+// relation in separate person groups when their verified person references
+// differ.
+func TestNamesakesSeparate(t *testing.T) {
+	broker := taratest.NewFakeBroker(taratest.FakeService{
+		Name: "health", Title: "Terviseportaal", State: tara.StateConnected,
+		Principal: &tara.Actor{ID: grantFormOwnerCode, Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
+	})
+	fx := openPersonTokensFixture(t, broker)
+	seedCachedActors(t, fx.store, "health", grantFormOwnerCode, []store.ActorRow{
+		{ID: grantFormOwnerCode, Name: "Mari Tamm", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: testStart.Unix()},
+		{ID: grantFormChildCode, Name: "Jaan Tamm", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: testStart.Unix()},
+		{ID: grantFormOtherCode, Name: "Jaan Tamm", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: testStart.Unix()},
+	})
+	seedToken(t, fx.store, "namesakes",
+		store.Grant{Service: "health", PrincipalID: grantFormOwnerCode, ActorID: grantFormChildCode},
+		store.Grant{Service: "health", PrincipalID: grantFormOwnerCode, ActorID: grantFormOtherCode, Write: true},
+	)
+
+	row := tokenRow(t, fx.getTokens(t), "namesakes")
+	if got := strings.Count(row, `<li class="person">`); got != 2 {
+		t.Errorf("the two namesake children are shown in %d person groups, want 2", got)
+	}
+	if !strings.Contains(row, `<span class="svc">health</span>`) {
+		t.Error("the read grant of one namesake is missing its service")
+	}
+	if !strings.Contains(row, `<span class="svc write">health · write</span>`) {
+		t.Error("the write grant of the other namesake is missing its service")
+	}
+}
+
+// TestChildAcrossPortals groups one verified child seen with different
+// spellings and CHILD1/CHILD2 labels into one person while keeping both
+// independent grants of the token.
+func TestChildAcrossPortals(t *testing.T) {
+	broker := taratest.NewFakeBroker(
+		taratest.FakeService{
+			Name: "health", Title: "Terviseportaal", State: tara.StateConnected,
+			Principal: &tara.Actor{ID: grantFormOwnerCode, Name: "MARI TAMM", Kind: "person", Relation: "SELF"},
+		},
+		taratest.FakeService{
+			Name: "eesti", Title: "eesti.ee", State: tara.StateConnected,
+			Principal: &tara.Actor{ID: "EE" + grantFormOwnerCode, Name: "MARI TAMM", Kind: "person", Relation: "SELF"},
+		},
+	)
+	fx := openPersonTokensFixture(t, broker)
+	seedCachedActors(t, fx.store, "health", grantFormOwnerCode, []store.ActorRow{
+		{ID: grantFormOwnerCode, Name: "MARI TAMM", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: testStart.Unix()},
+		{ID: grantFormChildCode, Name: "Jaan Tamm", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: testStart.Unix()},
+	})
+	seedCachedActors(t, fx.store, "eesti", "EE"+grantFormOwnerCode, []store.ActorRow{
+		{ID: "EE" + grantFormOwnerCode, Name: "MARI TAMM", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: testStart.Unix()},
+		{ID: "EE" + grantFormChildCode, Name: "JAAN TAMM", Kind: "person", Relation: "CHILD2", Switchable: "yes", CheckedAt: testStart.Unix()},
+	})
+
+	child, err := fx.store.KnownIdentity(grantFormChildCode)
+	if err != nil {
+		t.Fatalf("KnownIdentity for the child: %v", err)
+	}
+	if len(child.Sources) != 2 {
+		t.Errorf("the shared child has %d registry sources, want 2", len(child.Sources))
+	}
+
+	tok, _ := seedToken(t, fx.store, "across",
+		store.Grant{Service: "health", PrincipalID: grantFormOwnerCode, ActorID: grantFormChildCode},
+		store.Grant{Service: "eesti", PrincipalID: "EE" + grantFormOwnerCode, ActorID: "EE" + grantFormChildCode, Write: true},
+	)
+	row := tokenRow(t, fx.getTokens(t), "across")
+	if got := strings.Count(row, `<li class="person">`); got != 1 {
+		t.Errorf("the child seen on two portals is shown in %d person groups, want 1", got)
+	}
+	if !strings.Contains(row, `<span class="svc">health`) || !strings.Contains(row, `<span class="svc write">eesti`) {
+		t.Error("the grouped child does not show both per-service grants and permissions")
+	}
+	if got := strings.Count(row, `<span class="svc-rel">child</span>`); got != 2 {
+		t.Errorf("the differing child relations are labelled %d times, want 2 beside their services", got)
+	}
+	wantGrants(t, fx.store, tok.ID, []store.Grant{
+		{Service: "eesti", PrincipalID: "EE" + grantFormOwnerCode, ActorID: "EE" + grantFormChildCode, Write: true},
+		{Service: "health", PrincipalID: grantFormOwnerCode, ActorID: grantFormChildCode},
+	})
+}
+
+// TestLocalPatientIDsStaySeparate keeps equal opaque local patient IDs from
+// two portals as separate people because neither is a verified registry
+// person.
+func TestLocalPatientIDsStaySeparate(t *testing.T) {
+	broker := taratest.NewFakeBroker(
+		taratest.FakeService{
+			Name: "health", Title: "Terviseportaal", State: tara.StateConnected,
+			Principal: &tara.Actor{ID: "actor-mari", Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
+		},
+		taratest.FakeService{
+			Name: "eesti", Title: "eesti.ee", State: tara.StateConnected,
+			Principal: &tara.Actor{ID: "actor-mari", Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
+		},
+	)
+	fx := openPersonTokensFixture(t, broker)
+	rows := []store.ActorRow{
+		{ID: "actor-mari", Name: "Mari Tamm", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: testStart.Unix()},
+		{ID: "patient-7", Name: "Jaan Tamm", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: testStart.Unix()},
+	}
+	seedCachedActors(t, fx.store, "health", "actor-mari", rows)
+	seedCachedActors(t, fx.store, "eesti", "actor-mari", rows)
+	seedToken(t, fx.store, "local-ids",
+		store.Grant{Service: "health", PrincipalID: "actor-mari", ActorID: "patient-7"},
+		store.Grant{Service: "eesti", PrincipalID: "actor-mari", ActorID: "patient-7"},
+	)
+
+	row := tokenRow(t, fx.getTokens(t), "local-ids")
+	if got := strings.Count(row, `<li class="person">`); got != 2 {
+		t.Errorf("equal local patient ids are shown in %d person groups, want 2", got)
+	}
+}
+
+// TestDormantRegistryMatchNoRights groups a dormant named rule by its saved
+// registry reference but invents no local actor, no exact grant and no portal
+// traffic for the disabled service.
+func TestDormantRegistryMatchNoRights(t *testing.T) {
+	broker := taratest.NewFakeBroker(
+		taratest.FakeService{
+			Name: "health", Title: "Terviseportaal", State: tara.StateConnected,
+			Principal: &tara.Actor{ID: "actor-parent", Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
+		},
+		taratest.FakeService{Name: "fines", Title: "Trahvid", State: tara.StateDisabled},
+	)
+	fx := openPersonTokensFixture(t, broker)
+	seedCachedActors(t, fx.store, "health", "actor-parent", []store.ActorRow{
+		{ID: "actor-parent", Name: "Mari Tamm", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: testStart.Unix()},
+		{ID: grantFormChildCode, Name: "Jaan Tamm", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: testStart.Unix()},
+	})
+	child, err := fx.store.KnownIdentity(grantFormChildCode)
+	if err != nil {
+		t.Fatalf("KnownIdentity for the child: %v", err)
+	}
+	tok, _ := seedToken(t, fx.store, "dormant", store.Grant{
+		Service: "fines", Selector: store.GrantPerson, PersonID: child.PersonID,
+	})
+
+	fx.broker.ResetCalls()
+	page := fx.getTokens(t)
+	row := tokenRow(t, page, "dormant")
+	wantGroup := `data-rule-group="person:` + strconv.FormatInt(child.PersonID, 10) + `"`
+	if !strings.Contains(row, wantGroup) {
+		t.Error("the dormant named rule is not grouped by its saved registry reference")
+	}
+	if got := strings.Count(row, `data-rule-group=`); got != 1 {
+		t.Errorf("the dormant named rule is rendered in %d rule groups, want 1", got)
+	}
+	if !strings.Contains(row, "Dormant: ") {
+		t.Error("the dormant named rule does not show its dormant state")
+	}
+
+	views, err := fx.d.tokenViews()
+	if err != nil {
+		t.Fatalf("tokenViews: %v", err)
+	}
+	if len(views) != 1 {
+		t.Fatalf("tokenViews returned %d views, want 1", len(views))
+	}
+	if len(views[0].Grants) != 0 {
+		t.Error("the dormant named rule invented a selectable exact actor grant")
+	}
+	if len(views[0].Rules) != 1 {
+		t.Error("the dormant named rule was dropped from the saved rules")
+	}
+	if values, err := fx.store.GrantsOf(tok.ID); err != nil {
+		t.Fatalf("GrantsOf: %v", err)
+	} else if len(values) != 1 {
+		t.Errorf("the store holds %d grants after rendering the page, want 1", len(values))
+	}
+	for _, call := range fx.broker.Calls() {
+		if call.Service != "fines" {
+			continue
+		}
+		switch call.Method {
+		case "Status", "Actors", "Rediscover", "BeginLogin":
+			t.Errorf("rendering the page called %s on the dormant service", call.Method)
+		}
+	}
+	if strings.Contains(page, `value="`+grantValue("fines", "actor-parent", grantFormChildCode)+`"`) {
+		t.Error("the page offers an exact actor checkbox value for the dormant named rule")
+	}
+}
+
+// TestBlankGrantNameFromRegistry resolves a blank local actor name of a known
+// person from the shared registry on the token page.
+func TestBlankGrantNameFromRegistry(t *testing.T) {
+	broker := taratest.NewFakeBroker(
+		taratest.FakeService{
+			Name: "health", Title: "Terviseportaal", State: tara.StateConnected,
+			Principal: &tara.Actor{ID: "actor-parent", Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
+		},
+		taratest.FakeService{Name: "eesti", Title: "eesti.ee", State: tara.StateNotConnected},
+	)
+	fx := openPersonTokensFixture(t, broker)
+	seedCachedActors(t, fx.store, "eesti", "actor-other", []store.ActorRow{
+		{ID: "EE" + grantFormChildCode, Name: "Jaan Tamm", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: testStart.Unix()},
+	})
+	seedCachedActors(t, fx.store, "health", "actor-parent", []store.ActorRow{
+		{ID: grantFormChildCode, Name: "", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: testStart.Unix()},
+	})
+	seedToken(t, fx.store, "blank-name", store.Grant{
+		Service: "health", PrincipalID: "actor-parent", ActorID: grantFormChildCode,
+	})
+
+	row := tokenRow(t, fx.getTokens(t), "blank-name")
+	if !strings.Contains(row, `Jaan Tamm`) {
+		t.Error("the token row does not resolve the blank actor name from the registry")
+	}
+}
+
+// TestGroupedRelationsBesideServices shows each portal's own relation beside
+// its service when one known person has different relations on two portals.
+func TestGroupedRelationsBesideServices(t *testing.T) {
+	broker := taratest.NewFakeBroker(
+		taratest.FakeService{
+			Name: "health", Title: "Terviseportaal", State: tara.StateConnected,
+			Principal: &tara.Actor{ID: grantFormOwnerCode, Name: "MARI TAMM", Kind: "person", Relation: "SELF"},
+		},
+		taratest.FakeService{
+			Name: "eesti", Title: "eesti.ee", State: tara.StateConnected,
+			Principal: &tara.Actor{ID: "EE" + grantFormChildCode, Name: "Jaan Tamm", Kind: "person", Relation: "SELF"},
+		},
+	)
+	fx := openPersonTokensFixture(t, broker)
+	seedCachedActors(t, fx.store, "health", grantFormOwnerCode, []store.ActorRow{
+		{ID: grantFormOwnerCode, Name: "MARI TAMM", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: testStart.Unix()},
+		{ID: grantFormChildCode, Name: "Jaan Tamm", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: testStart.Unix()},
+	})
+	seedCachedActors(t, fx.store, "eesti", "EE"+grantFormChildCode, []store.ActorRow{
+		{ID: "EE" + grantFormChildCode, Name: "Jaan Tamm", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: testStart.Unix()},
+	})
+	seedToken(t, fx.store, "relations",
+		store.Grant{Service: "health", PrincipalID: grantFormOwnerCode, ActorID: grantFormChildCode},
+		store.Grant{Service: "eesti", PrincipalID: "EE" + grantFormChildCode, ActorID: "EE" + grantFormChildCode},
+	)
+
+	row := tokenRow(t, fx.getTokens(t), "relations")
+	if got := strings.Count(row, `<li class="person">`); got != 1 {
+		t.Errorf("the same known person with two relations is shown in %d person groups, want 1", got)
+	}
+	if !strings.Contains(row, `<span class="svc">health <span class="svc-rel">child</span></span>`) {
+		t.Error("the child relation is not shown beside the health service")
+	}
+	if !strings.Contains(row, `<span class="svc">eesti <span class="svc-rel">you</span></span>`) {
+		t.Error("the self relation is not shown beside the eesti service")
+	}
+}
+
+// TestActiveNamedRuleRelations resolves each active named selector rule's own
+// relation from its verified local principal and actor, while a dormant named
+// rule with a matching local actor keeps no inferred relation.
+func TestActiveNamedRuleRelations(t *testing.T) {
+	broker := taratest.NewFakeBroker(
+		taratest.FakeService{
+			Name: "health", Title: "Terviseportaal", State: tara.StateConnected,
+			Principal: &tara.Actor{ID: grantFormOwnerCode, Name: "MARI TAMM", Kind: "person", Relation: "SELF"},
+		},
+		taratest.FakeService{
+			Name: "eesti", Title: "eesti.ee", State: tara.StateConnected,
+			Principal: &tara.Actor{ID: grantFormOwnerCode, Name: "MARI TAMM", Kind: "person", Relation: "SELF"},
+		},
+	)
+	fx := openPersonTokensFixture(t, broker)
+	ownerID := seedGrantOwner(t, fx.store, "health", grantFormOwnerCode, "MARI TAMM", testStart.Unix())
+	seedGrantOwner(t, fx.store, "eesti", grantFormOwnerCode, "MARI TAMM", testStart.Unix())
+	otherOwnerID := seedGrantOwner(t, fx.store, "emta", grantFormOtherCode, "Matti Mets", testStart.Unix())
+	seedCachedActors(t, fx.store, "health", grantFormOwnerCode, []store.ActorRow{
+		{ID: grantFormOwnerCode, Name: "MARI TAMM", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: testStart.Unix()},
+		{ID: grantFormChildCode, Name: "Jaan Tamm", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: testStart.Unix()},
+	})
+	seedCachedActors(t, fx.store, "eesti", grantFormOwnerCode, []store.ActorRow{
+		{ID: grantFormOwnerCode, Name: "MARI TAMM", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: testStart.Unix()},
+		{ID: grantFormChildCode, Name: "Jaan Tamm", Kind: "person", Relation: "WARD", Switchable: "yes", CheckedAt: testStart.Unix()},
+	})
+	child, err := fx.store.KnownIdentity(grantFormChildCode)
+	if err != nil {
+		t.Fatalf("KnownIdentity for the child: %v", err)
+	}
+
+	seedToken(t, fx.store, "active-relations",
+		store.Grant{Service: "health", Selector: store.GrantPerson, PersonID: child.PersonID, OwnerID: ownerID},
+		store.Grant{Service: "eesti", Selector: store.GrantPerson, PersonID: child.PersonID, OwnerID: ownerID},
+	)
+	row := tokenRow(t, fx.getTokens(t), "active-relations")
+	if got := strings.Count(row, `class="rule-state active"`); got != 2 {
+		t.Errorf("the two named rules show %d active states, want 2", got)
+	}
+	if !strings.Contains(row, `<span class="svc">health <span class="svc-rel">child</span></span>`) {
+		t.Error("the active named health rule does not show its own child relation beside the service")
+	}
+	if !strings.Contains(row, `<span class="svc">eesti <span class="svc-rel">ward</span></span>`) {
+		t.Error("the active named eesti rule does not show its own ward relation beside the service")
+	}
+
+	seedToken(t, fx.store, "dormant-relation", store.Grant{
+		Service: "health", Selector: store.GrantPerson, PersonID: child.PersonID, OwnerID: otherOwnerID,
+	})
+	dormantRow := tokenRow(t, fx.getTokens(t), "dormant-relation")
+	if strings.Contains(dormantRow, `svc-rel`) {
+		t.Error("a dormant named rule shows an inferred relation despite having no accepted actor match")
+	}
+}
+
+// TestActiveNamedOwnerRuleRelation shows the SELF relation of an active named
+// rule that names the verified owner on a self-only service whose actor cache
+// is empty.
+func TestActiveNamedOwnerRuleRelation(t *testing.T) {
+	broker := taratest.NewFakeBroker(taratest.FakeService{
+		Name: "fines", Title: "Trahvid", State: tara.StateConnected,
+		Principal: &tara.Actor{ID: grantFormOwnerCode, Name: "MARI TAMM", Kind: "person", Relation: "SELF"},
+	})
+	fx := openPersonTokensFixture(t, broker)
+	ownerID := seedGrantOwner(t, fx.store, "fines", grantFormOwnerCode, "MARI TAMM", testStart.Unix())
+	rows, err := fx.store.ListActors("fines", grantFormOwnerCode)
+	if err != nil {
+		t.Fatalf("ListActors: %v", err)
+	}
+	if len(rows) != 0 {
+		t.Fatal("the self-only service fixture was expected to have an empty actor cache")
+	}
+	seedToken(t, fx.store, "owner-relation", store.Grant{
+		Service: "fines", Selector: store.GrantPerson, PersonID: ownerID, OwnerID: ownerID,
+	})
+
+	row := tokenRow(t, fx.getTokens(t), "owner-relation")
+	if got := strings.Count(row, `class="rule-state active"`); got != 1 {
+		t.Errorf("the active named-owner rule shows %d active states, want 1", got)
+	}
+	if !strings.Contains(row, `<span class="svc">fines <span class="svc-rel">you</span></span>`) {
+		t.Error("the active named-owner rule on the self-only service does not show its SELF relation beside the service")
+	}
+}
