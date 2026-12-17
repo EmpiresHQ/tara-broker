@@ -905,3 +905,160 @@ func TestDiscoveryRefusalLogsNothing(t *testing.T) {
 		t.Fatalf("a refused discovery left the service in state %q, want %q", got, StateConnected)
 	}
 }
+
+// TestCorePlatformIndex checks that New derives the same immutable platform
+// index from Options.Policies, keeps it after the caller mutates its slices,
+// and initializes an empty index for the bare test fixture.
+func TestCorePlatformIndex(t *testing.T) {
+	p := fakeportal.New(t)
+	st := testStore(t)
+	alpha := namedService{testService: newTestService(p), name: "alpha"}
+	beta := namedService{testService: newTestService(p), name: "beta"}
+
+	pa := goodPolicy()
+	pa.Platforms = PlatformClaims{
+		Hosts:            []string{"alpha.example"},
+		Codes:            []string{"ALPHA-1"},
+		PracticeRegCodes: []string{"00010001"},
+	}
+	pb := goodPolicy()
+	pb.Platforms = PlatformClaims{
+		Hosts:            []string{"beta.example"},
+		Codes:            []string{"BETA-1"},
+		PracticeRegCodes: []string{"00020002"},
+	}
+	opts := testCoreOptions(st, p, alpha, beta)
+	opts.Policies = map[string]Policy{"alpha": pa, "beta": pb}
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	defer c.Close()
+	if c.platforms == nil {
+		t.Fatal("New did not initialize the core platform index")
+	}
+	wantPlatformMatch(t, c.platforms, "alpha.example", "", "alpha", "host")
+	wantPlatformMatch(t, c.platforms, "beta.example", "", "beta", "host")
+	wantPlatformMatch(t, c.platforms, "unknown.example", "00010001", "alpha", "organization_reg_code")
+	wantPlatformMatch(t, c.platforms, "unknown.example", "00020002", "beta", "organization_reg_code")
+
+	// The index and the core's copied policy must not borrow the caller's
+	// slices.
+	pa.Platforms.Hosts[0] = "stolen.example"
+	pa.Platforms.Codes[0] = "STOLEN"
+	pa.Platforms.PracticeRegCodes[0] = "99999999"
+	wantPlatformMatch(t, c.platforms, "alpha.example", "", "alpha", "host")
+	wantPlatformMatch(t, c.platforms, "stolen.example", "", "", "none")
+	wantPlatformMatch(t, c.platforms, "", "00010001", "alpha", "organization_reg_code")
+	wantPlatformMatch(t, c.platforms, "", "99999999", "", "none")
+
+	bare, err := New(testCoreOptions(st, p, newTestService(p)))
+	if err != nil {
+		t.Fatalf("New of a bare fixture returned an error: %v", err)
+	}
+	defer bare.Close()
+	if bare.platforms == nil {
+		t.Fatal("New of a bare fixture did not initialize an empty platform index")
+	}
+	wantPlatformMatch(t, bare.platforms, "alpha.example", "", "", "none")
+}
+
+// TestClaimCollision checks that New refuses duplicate platform claims within
+// and across services, even though services start disabled, and that the three
+// claim namespaces remain separate.
+func TestClaimCollision(t *testing.T) {
+	p := fakeportal.New(t)
+	st := testStore(t)
+	alpha := namedService{testService: newTestService(p), name: "alpha"}
+	beta := namedService{testService: newTestService(p), name: "beta"}
+
+	cases := []struct {
+		name  string
+		alpha PlatformClaims
+		beta  PlatformClaims
+		want  string
+	}{
+		{
+			"duplicate host inside one service",
+			PlatformClaims{Hosts: []string{"dup.example", "dup.example"}},
+			PlatformClaims{},
+			`bad_request: policy for service "alpha" is invalid`,
+		},
+		{
+			"duplicate host across services",
+			PlatformClaims{Hosts: []string{"same.example"}},
+			PlatformClaims{Hosts: []string{"same.example"}},
+			`bad_request: duplicate platform host`,
+		},
+		{
+			"duplicate code inside one service",
+			PlatformClaims{Codes: []string{"C1", "C1"}},
+			PlatformClaims{},
+			`bad_request: policy for service "alpha" is invalid`,
+		},
+		{
+			"duplicate code across services",
+			PlatformClaims{Codes: []string{"C1"}},
+			PlatformClaims{Codes: []string{"C1"}},
+			`bad_request: duplicate platform code`,
+		},
+		{
+			"duplicate practice inside one service",
+			PlatformClaims{PracticeRegCodes: []string{"00012345", "00012345"}},
+			PlatformClaims{},
+			`bad_request: policy for service "alpha" is invalid`,
+		},
+		{
+			"duplicate practice across services",
+			PlatformClaims{PracticeRegCodes: []string{"00012345"}},
+			PlatformClaims{PracticeRegCodes: []string{"00012345"}},
+			`bad_request: duplicate practice registration`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pa := goodPolicy()
+			pa.Platforms = tc.alpha
+			pb := goodPolicy()
+			pb.Platforms = tc.beta
+			opts := testCoreOptions(st, p, alpha, beta)
+			opts.Policies = map[string]Policy{"alpha": pa, "beta": pb}
+			c, err := New(opts)
+			if c != nil {
+				c.Close()
+				t.Fatal("New returned a core together with a duplicate-claim error")
+			}
+			if err == nil || err.Error() != tc.want {
+				t.Fatalf("New error = %v, want %q", err, tc.want)
+			}
+			if CodeOf(err) != CodeBadRequest {
+				t.Fatalf("error code = %q, want %q", CodeOf(err), CodeBadRequest)
+			}
+		})
+	}
+
+	// One string may appear in different namespaces: hosts, optional codes
+	// and practice registrations do not collide with one another.
+	pa := goodPolicy()
+	pa.Platforms = PlatformClaims{
+		Hosts: []string{"clinic.example"},
+		Codes: []string{"12345678"},
+	}
+	pb := goodPolicy()
+	pb.Platforms = PlatformClaims{
+		Codes:            []string{"clinic.example"},
+		PracticeRegCodes: []string{"12345678"},
+	}
+	opts := testCoreOptions(st, p, alpha, beta)
+	opts.Policies = map[string]Policy{"alpha": pa, "beta": pb}
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New refused separate claim namespaces: %v", err)
+	}
+	defer c.Close()
+	if c.platforms == nil {
+		t.Fatal("New did not initialize the platform index")
+	}
+	wantPlatformMatch(t, c.platforms, "clinic.example", "", "alpha", "host")
+	wantPlatformMatch(t, c.platforms, "", "12345678", "beta", "organization_reg_code")
+}

@@ -20,7 +20,8 @@ type Core struct {
 	svcs          map[string]*svc
 	order         []string                 // service names in Options.Services order
 	offers        map[string][]authn.Offer // immutable offer snapshot per service
-	workCtx       context.Context          // cancelled when the shutdown grace is over
+	platforms     *PlatformIndex
+	workCtx       context.Context // cancelled when the shutdown grace is over
 	cancelWork    context.CancelFunc
 	wg            sync.WaitGroup // workers and login goroutines
 	closeOnce     sync.Once
@@ -98,6 +99,17 @@ func New(opts Options) (*Core, error) {
 			return nil, err
 		}
 	}
+	claims := make(map[string]PlatformClaims, len(c.order))
+	for _, name := range c.order {
+		if s := c.svcs[name]; s.policy != nil {
+			claims[name] = s.policy.Platforms
+		}
+	}
+	platforms, err := NewPlatformIndex(claims)
+	if err != nil {
+		return nil, err
+	}
+	c.platforms = platforms
 	// Provider offers are immutable declarations: read them once before any
 	// worker exists, so selection and status never call provider methods
 	// while another goroutine may hold a service mutex.
@@ -136,6 +148,7 @@ func (c *Core) bindPolicies(policies map[string]Policy) error {
 			return Errf(CodeBadRequest, "policy for service %q is invalid", name)
 		}
 		stored := copiedPolicy(policy)
+		stored.Platforms = copyPlatformClaims(policy.Platforms)
 		s.policy = &stored
 	}
 	return nil

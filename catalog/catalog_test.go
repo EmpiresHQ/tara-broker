@@ -142,3 +142,37 @@ func hasSubsequence(have, want []string) bool {
 	}
 	return i == len(want)
 }
+
+// TestCatalogPlatformClaims checks the compiled catalog as a whole: every
+// built-in portal (including one the owner may have disabled in the store)
+// compiles, and no host alias, optional platform code or practice registration
+// is declared twice across the catalog.
+func TestCatalogPlatformClaims(t *testing.T) {
+	policies, err := service.Compile(Providers())
+	if err != nil {
+		t.Fatalf("service.Compile of the catalog returned an error: %v", err)
+	}
+	hosts := make(map[string]string, len(policies))
+	codes := make(map[string]string, len(policies))
+	regs := make(map[string]string, len(policies))
+	for name, pol := range policies {
+		for _, host := range pol.Platforms.Hosts {
+			if prev, dup := hosts[host]; dup {
+				t.Errorf("host %q declared by both %s and %s", host, prev, name)
+			}
+			hosts[host] = name
+		}
+		for _, code := range pol.Platforms.Codes {
+			if prev, dup := codes[code]; dup {
+				t.Errorf("platform code %q declared by both %s and %s", code, prev, name)
+			}
+			codes[code] = name
+		}
+		for _, reg := range pol.Platforms.PracticeRegCodes {
+			if prev, dup := regs[reg]; dup {
+				t.Errorf("practice registration %q declared by both %s and %s", reg, prev, name)
+			}
+			regs[reg] = name
+		}
+	}
+}

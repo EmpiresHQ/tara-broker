@@ -427,3 +427,150 @@ func TestCompileRejectsBadManifest(t *testing.T) {
 		t.Fatalf("Compile of a zero-order plugin returned an error: %v", err)
 	}
 }
+
+// TestCompileRejectsClaimCollision checks that Compile validates the claims
+// of the whole provider set, including duplicates inside one manifest and
+// across two providers.
+func TestCompileRejectsClaimCollision(t *testing.T) {
+	withClaims := func(name, origin string, claims tara.PlatformClaims) *fakePlugin {
+		p := validPlugin(name)
+		p.origin = origin
+		p.manifest.Policy.Platforms = claims
+		return p
+	}
+	cases := []struct {
+		name      string
+		providers []Provider
+		want      string
+	}{
+		{
+			"host inside one plugin",
+			[]Provider{withClaims("a", testOrigin, tara.PlatformClaims{
+				Hosts: []string{"portal.example", "portal.example"},
+			})},
+			"host",
+		},
+		{
+			"host across plugins",
+			[]Provider{
+				withClaims("a", testOrigin, tara.PlatformClaims{Hosts: []string{"portal.example"}}),
+				withClaims("b", "https://other.example", tara.PlatformClaims{Hosts: []string{"portal.example"}}),
+			},
+			"host",
+		},
+		{
+			"host is not normalized",
+			[]Provider{withClaims("a", testOrigin, tara.PlatformClaims{
+				Hosts: []string{"https://portal.example/path"},
+			})},
+			"host",
+		},
+		{
+			"code inside one plugin",
+			[]Provider{withClaims("a", testOrigin, tara.PlatformClaims{
+				Codes: []string{"P1", "P1"},
+			})},
+			"code",
+		},
+		{
+			"code across plugins",
+			[]Provider{
+				withClaims("a", testOrigin, tara.PlatformClaims{Codes: []string{"P1"}}),
+				withClaims("b", "https://other.example", tara.PlatformClaims{Codes: []string{"P1"}}),
+			},
+			"code",
+		},
+		{
+			"empty code",
+			[]Provider{withClaims("a", testOrigin, tara.PlatformClaims{
+				Codes: []string{""},
+			})},
+			"code",
+		},
+		{
+			"practice inside one plugin",
+			[]Provider{withClaims("a", testOrigin, tara.PlatformClaims{
+				PracticeRegCodes: []string{"00012345", "00012345"},
+			})},
+			"practice",
+		},
+		{
+			"practice across plugins",
+			[]Provider{
+				withClaims("a", testOrigin, tara.PlatformClaims{PracticeRegCodes: []string{"00012345"}}),
+				withClaims("b", "https://other.example", tara.PlatformClaims{PracticeRegCodes: []string{"00012345"}}),
+			},
+			"practice",
+		},
+		{
+			"malformed practice",
+			[]Provider{withClaims("a", testOrigin, tara.PlatformClaims{
+				PracticeRegCodes: []string{"1234567"},
+			})},
+			"practice",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			wantCompileFails(t, c.providers, c.want)
+		})
+	}
+}
+
+// TestClaimsFrozen checks that Compile copies every platform claim slice and
+// that mutating the manifest after compilation cannot move the compiled policy.
+func TestClaimsFrozen(t *testing.T) {
+	hosts := []string{"portal.example"}
+	codes := []string{"P1"}
+	regs := []string{"00012345"}
+	p := validPlugin("a")
+	p.manifest.Policy.Platforms = tara.PlatformClaims{
+		Hosts:            hosts,
+		Codes:            codes,
+		PracticeRegCodes: regs,
+	}
+	got, err := Compile([]Provider{p})
+	if err != nil {
+		t.Fatalf("Compile returned an error: %v", err)
+	}
+	compiled := got["a"]
+	if len(compiled.Platforms.Hosts) != 1 || compiled.Platforms.Hosts[0] != "portal.example" {
+		t.Fatalf("compiled hosts = %v, want [portal.example]", compiled.Platforms.Hosts)
+	}
+	if len(compiled.Platforms.Codes) != 1 || compiled.Platforms.Codes[0] != "P1" {
+		t.Fatalf("compiled codes = %v, want [P1]", compiled.Platforms.Codes)
+	}
+	if len(compiled.Platforms.PracticeRegCodes) != 1 || compiled.Platforms.PracticeRegCodes[0] != "00012345" {
+		t.Fatalf("compiled practice registrations = %v, want [00012345]", compiled.Platforms.PracticeRegCodes)
+	}
+
+	hosts[0] = "stolen.example"
+	codes[0] = "STOLEN"
+	regs[0] = "99999999"
+	if compiled.Platforms.Hosts[0] != "portal.example" {
+		t.Fatalf("compiled host changed to %q after the manifest was mutated", compiled.Platforms.Hosts[0])
+	}
+	if compiled.Platforms.Codes[0] != "P1" {
+		t.Fatalf("compiled code changed to %q after the manifest was mutated", compiled.Platforms.Codes[0])
+	}
+	if compiled.Platforms.PracticeRegCodes[0] != "00012345" {
+		t.Fatalf("compiled practice registration changed to %q after the manifest was mutated",
+			compiled.Platforms.PracticeRegCodes[0])
+	}
+
+	idx, err := tara.NewPlatformIndex(map[string]tara.PlatformClaims{"a": compiled.Platforms})
+	if err != nil {
+		t.Fatalf("NewPlatformIndex of the compiled claims returned an error: %v", err)
+	}
+	wantPlatformMatch(t, idx, "portal.example", "", "a", "host")
+	wantPlatformMatch(t, idx, "stolen.example", "", "", "none")
+}
+
+// wantPlatformMatch is the service-side check of one platform lookup.
+func wantPlatformMatch(t *testing.T, idx *tara.PlatformIndex, host, reg, service, kind string) {
+	t.Helper()
+	gotService, gotKind := idx.Match(host, reg)
+	if gotService != service || gotKind != kind {
+		t.Fatalf("Match returned (%q, %q), want (%q, %q)", gotService, gotKind, service, kind)
+	}
+}
