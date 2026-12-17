@@ -369,6 +369,7 @@ func TestLayoutRenders(t *testing.T) {
 		`href="/"`,
 		`href="/tokens"`,
 		`href="/audit"`,
+		`href="/login-details"`,
 		`method="post"`,
 		`action="/logout"`,
 		`<input type="hidden" name="csrf"`,
