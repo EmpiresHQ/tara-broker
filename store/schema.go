@@ -96,3 +96,122 @@ CREATE TABLE grant_tools (
 );
 ALTER TABLE grants ADD COLUMN limited INTEGER NOT NULL DEFAULT 0 CHECK (limited IN (0, 1));
 `
+
+// schemaV4 adds the shared person registry, the owner contact singleton, the
+// care tables, dormant selectors and owner scope, as the whole step from
+// version 3 to version 4.
+const schemaV4 = `
+CREATE TABLE known_identities (
+    person_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    personal_code TEXT NOT NULL UNIQUE
+        CHECK(length(personal_code)=11 AND personal_code NOT GLOB '*[^0-9]*'),
+    name TEXT NOT NULL DEFAULT '',
+    first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL CHECK(last_seen >= first_seen)
+);
+CREATE TABLE identity_sources (
+    person_id INTEGER NOT NULL REFERENCES known_identities(person_id),
+    service TEXT NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('principal','represented')),
+    name TEXT NOT NULL DEFAULT '',
+    name_at INTEGER NOT NULL DEFAULT 0,
+    first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL CHECK(last_seen >= first_seen),
+    PRIMARY KEY (person_id,service,role)
+);
+CREATE TABLE owner_contact (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    mode TEXT NOT NULL DEFAULT 'auto' CHECK(mode IN ('auto','selected','cleared')),
+    person_id INTEGER REFERENCES known_identities(person_id),
+    manual_code TEXT NOT NULL DEFAULT '',
+    phone TEXT NOT NULL DEFAULT '',
+    hint_person_id INTEGER REFERENCES known_identities(person_id),
+    phone_hint TEXT NOT NULL DEFAULT '',
+    revision INTEGER NOT NULL DEFAULT 1 CHECK(revision > 0),
+    CHECK((mode='selected' AND ((person_id IS NOT NULL AND manual_code='') OR
+          (person_id IS NULL AND length(manual_code)=11 AND manual_code NOT GLOB '*[^0-9]*')))
+          OR (mode<>'selected' AND person_id IS NULL AND manual_code='' AND phone='')),
+    CHECK((hint_person_id IS NULL AND phone_hint='') OR
+          (hint_person_id IS NOT NULL AND phone_hint<>'' AND mode<>'cleared'))
+);
+INSERT INTO owner_contact(id) VALUES(1);
+CREATE TABLE care_assignments (
+    assignment_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    person_id INTEGER NOT NULL REFERENCES known_identities(person_id),
+    source TEXT NOT NULL,
+    gp_code TEXT NOT NULL CHECK(gp_code <> ''),
+    gp_name TEXT NOT NULL,
+    gp_list TEXT NOT NULL,
+    valid_from INTEGER NOT NULL,
+    valid_to INTEGER,
+    last_checked_at INTEGER NOT NULL,
+    changed_at INTEGER,
+    check_seq INTEGER NOT NULL DEFAULT 1,
+    CHECK(last_checked_at >= valid_from),
+    CHECK(valid_to IS NULL OR valid_to = last_checked_at)
+);
+CREATE UNIQUE INDEX one_current_gp ON care_assignments(person_id,source) WHERE valid_to IS NULL;
+CREATE INDEX care_by_person ON care_assignments(person_id,source,assignment_id);
+CREATE TABLE care_routes (
+    route_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    assignment_id INTEGER NOT NULL REFERENCES care_assignments(assignment_id),
+    practice_reg TEXT NOT NULL CHECK(length(practice_reg)=8 AND practice_reg NOT GLOB '*[^0-9]*'),
+    practice_name TEXT NOT NULL,
+    platform_code TEXT NOT NULL DEFAULT '',
+    platform_name TEXT NOT NULL DEFAULT '',
+    platform_host TEXT NOT NULL DEFAULT '',
+    first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL CHECK(last_seen >= first_seen),
+    stale_hint INTEGER NOT NULL DEFAULT 0 CHECK(stale_hint IN (0,1))
+);
+CREATE INDEX routes_by_assignment ON care_routes(assignment_id,route_id);
+CREATE TABLE care_targets (
+    route_id INTEGER NOT NULL REFERENCES care_routes(route_id),
+    service TEXT NOT NULL,
+    local_practice TEXT NOT NULL,
+    local_gp TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (route_id,service)
+);
+CREATE TABLE grant_rules (
+    rule_id INTEGER PRIMARY KEY,
+    token_id INTEGER NOT NULL REFERENCES tokens(id) ON DELETE CASCADE,
+    service TEXT NOT NULL,
+    selector TEXT NOT NULL CHECK(selector IN ('self','person','all_represented')),
+    person_id INTEGER REFERENCES known_identities(person_id),
+    owner_id INTEGER REFERENCES known_identities(person_id),
+    write INTEGER NOT NULL DEFAULT 0 CHECK(write IN (0,1)),
+    limited INTEGER NOT NULL DEFAULT 0 CHECK(limited IN (0,1)),
+    CHECK((selector='person') = (person_id IS NOT NULL))
+);
+CREATE UNIQUE INDEX one_grant_rule ON grant_rules(token_id,service,selector,coalesce(person_id,0));
+CREATE TABLE grant_rule_tools (
+    rule_id INTEGER NOT NULL REFERENCES grant_rules(rule_id) ON DELETE CASCADE,
+    tool TEXT NOT NULL,
+    write INTEGER NOT NULL DEFAULT 0 CHECK(write IN (0,1)),
+    PRIMARY KEY (rule_id,tool)
+);
+CREATE TABLE grant_scope (
+    service TEXT PRIMARY KEY,
+    owner_id INTEGER NOT NULL REFERENCES known_identities(person_id),
+    roster_ready INTEGER NOT NULL DEFAULT 0 CHECK(roster_ready IN (0,1))
+);
+CREATE TABLE owner_care (
+    revision INTEGER PRIMARY KEY AUTOINCREMENT,
+    person_id INTEGER NOT NULL REFERENCES known_identities(person_id),
+    owner_id INTEGER NOT NULL REFERENCES known_identities(person_id),
+    recorded_at INTEGER NOT NULL,
+    gp_name TEXT NOT NULL DEFAULT '',
+    practice_name TEXT NOT NULL DEFAULT '',
+    platform_host TEXT NOT NULL DEFAULT '',
+    cleared INTEGER NOT NULL DEFAULT 0 CHECK(cleared IN (0,1)),
+    CHECK((cleared=1 AND gp_name='' AND practice_name='' AND platform_host='')
+       OR (cleared=0 AND gp_name<>''))
+);
+CREATE INDEX owner_care_history ON owner_care(owner_id,person_id,revision);
+CREATE TABLE practitioner_refusals (
+    owner_id INTEGER NOT NULL REFERENCES known_identities(person_id),
+    person_id INTEGER NOT NULL REFERENCES known_identities(person_id),
+    refused_at INTEGER NOT NULL,
+    PRIMARY KEY (owner_id,person_id)
+);
+`
