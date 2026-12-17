@@ -781,3 +781,8 @@ E18-T4 put the ported accept boundary in `providers/govsso/accept.go` (`acceptHo
 ## Additions (senior, 2026-12-17): E19-T8b may hold pending suppression in the store
 
 - Add `store/store.go` to E19-T8b's files, only for the in-memory set of actors whose grants are suppressed while a recovery reset is pending (guarded by the store mutex, cleared only after the reset transaction commits).
+
+
+## Additions (senior, 2026-12-17): E19-T8e may update the daemon dashboard test
+
+- Add `daemon/daemon_test.go` to E19-T8e's files, only to move `TestDaemonPassesProvidersToDashboard` to the selector-form values (`<service>|self`, `<service>|self|<tool>`) while keeping its purpose: the daemon hands the dashboard the same providers it compiles.
