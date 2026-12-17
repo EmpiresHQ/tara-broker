@@ -193,6 +193,17 @@ func copiedBinding(b authn.Binding) authn.Binding {
 	return out
 }
 
+// careLive reports whether gen and sess still name the service's live
+// connected session and whether that session is flagged unsettled. It takes
+// the state mutex and changes nothing.
+func (s *svc) careLive(gen uint64, sess *session) (live, unsettled bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	live = s.gen == gen && s.sess == sess && s.state == StateConnected && !s.closing
+	unsettled = sess != nil && !sess.unsettledSince.IsZero()
+	return live, unsettled
+}
+
 // signal wakes the worker. It never blocks.
 func (s *svc) signal() {
 	select {
