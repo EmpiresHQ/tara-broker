@@ -453,3 +453,106 @@ func TestSeedOwnerAndChild(t *testing.T) {
 		expectSource(t, child, 0, "health", "represented", "Earlier Child", 95, 95)
 	})
 }
+
+// TestLoginRegistryAtomic checks that a verified login records its principal in
+// the registry in the same transaction as the principal and session rows: a
+// failed session write leaves no observation behind, and a save without the
+// verified-login marker records nothing. Failure messages never print codes.
+func TestLoginRegistryAtomic(t *testing.T) {
+	s := openTest(t)
+
+	if err := execRaw(s, `CREATE TEMP TRIGGER sessions_fail BEFORE INSERT ON sessions
+		BEGIN SELECT RAISE(ABORT, 'test'); END`); err != nil {
+		t.Fatalf("installing the failing session trigger: %v", err)
+	}
+	p := Principal{ID: identityOwnerCode, Name: "Mari Maasikas"}
+	sess := Session{
+		Service:     "health",
+		UserAgent:   "agent",
+		Cookies:     testCookies(),
+		ExpiresAt:   200,
+		RefreshedAt: 190,
+		CreatedAt:   100,
+		LoginPerson: true,
+	}
+	if err := s.SaveLogin(p, sess); err == nil {
+		t.Fatal("SaveLogin returned nil while the session write failed")
+	}
+	if got := identitiesByCode(t, s); len(got) != 0 {
+		t.Errorf("a failed login write left %d identity observation(s), want none", len(got))
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM principals`); n != 0 {
+		t.Errorf("a failed login write left %d principal row(s), want none", n)
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM sessions`); n != 0 {
+		t.Errorf("a failed login write left %d session row(s), want none", n)
+	}
+
+	if err := execRaw(s, `DROP TRIGGER sessions_fail`); err != nil {
+		t.Fatalf("dropping the failing session trigger: %v", err)
+	}
+
+	// The other direction: a registry write that fails must roll the principal
+	// and the session back with it, which only holds in one transaction.
+	if err := execRaw(s, `CREATE TEMP TRIGGER identity_sources_fail BEFORE INSERT ON identity_sources
+		BEGIN SELECT RAISE(ABORT, 'test'); END`); err != nil {
+		t.Fatalf("installing the failing registry trigger: %v", err)
+	}
+	if err := s.SaveLogin(p, sess); err == nil {
+		t.Fatal("SaveLogin returned nil while the registry write failed")
+	}
+	if got := identitiesByCode(t, s); len(got) != 0 {
+		t.Errorf("a failed registry write left %d identity row(s), want none", len(got))
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM principals`); n != 0 {
+		t.Errorf("a failed registry write left %d principal row(s), want none", n)
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM sessions`); n != 0 {
+		t.Errorf("a failed registry write left %d session row(s), want none", n)
+	}
+	if err := execRaw(s, `DROP TRIGGER identity_sources_fail`); err != nil {
+		t.Fatalf("dropping the failing registry trigger: %v", err)
+	}
+
+	if err := s.SaveLogin(p, sess); err != nil {
+		t.Fatalf("SaveLogin after the triggers were dropped: %v", err)
+	}
+	byCode := identitiesByCode(t, s)
+	if len(byCode) != 1 {
+		t.Fatalf("a successful login recorded %d identities, want 1", len(byCode))
+	}
+	owner, ok := byCode[identityOwnerCode]
+	if !ok {
+		t.Fatal("the successful login recorded no identity for its principal")
+	}
+	if owner.Name != p.Name {
+		t.Error("the login identity name does not match the principal's name")
+	}
+	if owner.FirstSeen != 100 || owner.LastSeen != 100 {
+		t.Errorf("the login identity first/last seen are %d/%d, want 100/100", owner.FirstSeen, owner.LastSeen)
+	}
+	if len(owner.Sources) != 1 {
+		t.Fatalf("the login identity has %d sources, want 1", len(owner.Sources))
+	}
+	expectSource(t, owner, 0, "health", "principal", p.Name, 100, 100)
+
+	// A plain save (no verified-login marker) stores the session but teaches the
+	// registry nothing.
+	if err := s.SaveLogin(Principal{ID: identityOtherCode, Name: "Other Person"}, Session{
+		Service:     "health",
+		UserAgent:   "agent",
+		Cookies:     testCookies(),
+		ExpiresAt:   200,
+		RefreshedAt: 190,
+		CreatedAt:   150,
+	}); err != nil {
+		t.Fatalf("SaveLogin without the verified-login marker: %v", err)
+	}
+	after := identitiesByCode(t, s)
+	if len(after) != 1 {
+		t.Fatalf("a save without the verified-login marker left %d identities, want 1", len(after))
+	}
+	if _, ok := after[identityOtherCode]; ok {
+		t.Error("a save without the verified-login marker observed its principal")
+	}
+}

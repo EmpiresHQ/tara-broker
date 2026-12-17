@@ -234,6 +234,10 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 				RefreshedAt:    now.Unix(),
 				CreatedAt:      now.Unix(),
 				UnsettledSince: 0,
+				// CompleteLogin proved this principal: carry the typed person
+				// observation into the same publication transaction. Only a person
+				// is a registry observation, never a company.
+				LoginPerson: principal.Kind == "person",
 			}); err != nil {
 			a.view.State = loginStateFailed
 			a.view.Error = loginMsgNotSaved

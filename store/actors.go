@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 )
 
@@ -14,8 +15,18 @@ type ActorRow struct {
 
 // ReplaceActors makes the cached list for (service, principalID) equal to rows,
 // except that an existing row's Switchable and CheckedAt are kept when the
-// incoming Switchable is "unknown".
+// incoming Switchable is "unknown". In the same transaction it merges every
+// validated person row into the shared identity registry, using the incoming
+// check time before that restore and deriving the role from the pinned
+// principal and the exact personal code.
 func (s *Store) ReplaceActors(service, principalID string, rows []ActorRow) error {
+	if service == "" {
+		return userError(errors.New("actor list has no service"))
+	}
+	if principalID == "" {
+		return userError(errors.New("actor list has no principal"))
+	}
+	principalCode, _ := canonicalPersonCode(service, principalID)
 	return s.write(func(tx *sql.Tx) error {
 		if err := validateActorRows(rows); err != nil {
 			return userError(err)
@@ -29,6 +40,7 @@ func (s *Store) ReplaceActors(service, principalID string, rows []ActorRow) erro
 			return err
 		}
 		for _, row := range rows {
+			incomingAt := row.CheckedAt
 			if row.Switchable == "unknown" {
 				if prev, ok := old[row.ID]; ok {
 					row.Switchable = prev.Switchable
@@ -39,6 +51,20 @@ func (s *Store) ReplaceActors(service, principalID string, rows []ActorRow) erro
 				`INSERT INTO actors(service, principal_id, id, name, kind, relation, switchable, checked_at)
 				 VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
 				service, principalID, row.ID, row.Name, row.Kind, row.Relation, row.Switchable, row.CheckedAt); err != nil {
+				return err
+			}
+			if row.Kind != "person" || incomingAt < 0 {
+				continue
+			}
+			code, ok := canonicalPersonCode(service, row.ID)
+			if !ok {
+				continue
+			}
+			role := roleRepresented
+			if principalCode != "" && code == principalCode {
+				role = rolePrincipal
+			}
+			if _, err := mergePerson(tx, service, role, code, row.Name, incomingAt); err != nil {
 				return err
 			}
 		}

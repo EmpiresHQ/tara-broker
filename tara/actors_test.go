@@ -609,3 +609,72 @@ func TestResetRefusalsStaleGeneration(t *testing.T) {
 			got, SwitchNo)
 	}
 }
+
+// TestCacheReadNoNewEvidence checks that reading the cached principal of a
+// service without an identity interface is not a fresh sighting: the registry
+// last_seen stays where the verified observation left it, and no request is
+// sent. Failure messages never print personal codes.
+func TestCacheReadNoNewEvidence(t *testing.T) {
+	p := fakeportal.New(t)
+	p.AddPerson(registryOwnerCode, registryOwnerName)
+	st := testStore(t)
+	c := newTestCore(t, st, p, &plainService{inner: newTestService(p)})
+	if err := c.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service: %v", err)
+	}
+	now := p.Clock.Now()
+	expires := now.Add(24 * time.Hour)
+	cookies := []store.Cookie{{
+		Name: "__Host-SESSION", Value: p.NewSession(registryOwnerCode),
+		Domain: "portal.test", HostOnly: true, Path: "/", Secure: true, HTTPOnly: true,
+		Expires: expires.Unix(),
+	}}
+	if err := c.adoptSession(runService, Actor{ID: registryOwnerCode, Name: registryOwnerName, Kind: "person", Relation: "SELF"}, store.Session{
+		Service: runService, UserAgent: DefaultUserAgent, Cookies: cookies,
+		ExpiresAt: expires.Unix(), RefreshedAt: now.Unix(), CreatedAt: now.Unix(),
+	}); err != nil {
+		t.Fatalf("adopting a session: %v", err)
+	}
+	seedAt := now.Unix() - 500
+	if err := st.ObservePerson(runService, registryOwnerCode, store.ActorRow{
+		ID: registryOwnerCode, Name: registryOwnerName, Kind: "person", Relation: "SELF",
+		Switchable: "unknown", CheckedAt: seedAt,
+	}, ""); err != nil {
+		t.Fatalf("seeding the identity registry: %v", err)
+	}
+	p.Clock.Advance(time.Hour)
+	p.ResetRequests()
+
+	actors, err := c.Actors(runService)
+	if err != nil {
+		t.Fatalf("Actors returned an error: %v", err)
+	}
+	if len(actors) != 1 || actors[0].ID != registryOwnerCode {
+		t.Fatalf("Actors returned %d identities, want only the cached principal", len(actors))
+	}
+	_, subject, err := c.Run(context.Background(), runService, "", RunHooks{},
+		func(context.Context, *Op) (any, error) { return "ok", nil })
+	if err != nil {
+		t.Fatalf("an operation as the cached principal returned an error: %v", err)
+	}
+	if subject.ID != registryOwnerCode {
+		t.Fatal("the operation did not act as the cached principal")
+	}
+	if got := len(p.Requests()); got != 0 {
+		t.Fatalf("reading the cache sent %d portal request(s), want none", got)
+	}
+	owner, ok := registryIdentity(t, st, registryOwnerCode)
+	if !ok {
+		t.Fatal("the seeded principal identity is missing from the registry")
+	}
+	if owner.FirstSeen != seedAt || owner.LastSeen != seedAt {
+		t.Errorf("reading the cache changed the identity first/last seen to %d/%d, want %d/%d",
+			owner.FirstSeen, owner.LastSeen, seedAt, seedAt)
+	}
+	if len(owner.Sources) != 1 {
+		t.Fatalf("the identity has %d sources, want 1", len(owner.Sources))
+	}
+	if src := owner.Sources[0]; src.LastSeen != seedAt {
+		t.Errorf("reading the cache advanced the source last_seen to %d, want %d", src.LastSeen, seedAt)
+	}
+}
