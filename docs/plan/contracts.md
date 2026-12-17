@@ -279,7 +279,17 @@ var ErrExpired = errors.New("session expired")
 // to a request other than the liveness check. The core then asks Liveness
 // whether the session is really dead; if not, the caller gets CodeResourceDenied.
 var ErrMaybeExpired = errors.New("unauthorized")
+```
 
+A session check that gives no verdict (anything other than a live expiry or
+`ErrExpired`) leaves the session connected, but the core counts such checks per
+session: any settled check resets the count. On the third unsettled check in a
+row within 10 minutes the core expires the session exactly as `ErrExpired`
+does, with reason `unsettled`, logs one WARN line `session check could not be
+settled three times; treating the session as expired service=<name>`, and the
+operation that triggered it answers `not_connected`.
+
+```go
 // IdentityService is optional. A service that does not implement it can only
 // act as the principal.
 type IdentityService interface {

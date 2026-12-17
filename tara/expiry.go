@@ -113,6 +113,8 @@ func (c *Core) confirmExpiry(ctx context.Context, s *svc, sess *session, gen uin
 				}
 			}
 			sess.setExpiry(exp, now)
+			sess.unsettledCheckPrev = time.Time{}
+			sess.unsettledCheckLast = time.Time{}
 			s.expiryDirty = true
 			return nil
 		})
@@ -121,8 +123,59 @@ func (c *Core) confirmExpiry(ctx context.Context, s *svc, sess *session, gen uin
 		}
 		return false, nil
 	default:
+		if c.noteUnsettledCheck(s, sess, gen, c.clock.Now()) {
+			if c.expire(s, gen, "unsettled") {
+				c.logUnsettledExpired(name)
+			}
+			return true, nil
+		}
 		return false, Errf(CodeUpstream, "could not check the session")
 	}
+}
+
+// unsettledCheckWindow is how long a run of session checks that gave no
+// verdict may last before the session is treated as expired.
+const unsettledCheckWindow = 10 * time.Minute
+
+// noteUnsettledCheck records one session check that gave no verdict, per
+// session, and reports whether it was the third within unsettledCheckWindow.
+// It keeps the latest two such checks: a new check ends the session when it
+// and those two all lie within the window. The timestamps are kept under the
+// state mutex through publish, so a check on a session that has since been
+// replaced counts nothing.
+func (c *Core) noteUnsettledCheck(s *svc, sess *session, gen uint64, now time.Time) bool {
+	if s == nil || sess == nil {
+		return false
+	}
+	third := false
+	ran, _ := s.publish(gen, func() error {
+		if s.sess != sess {
+			return nil
+		}
+		switch {
+		case sess.unsettledCheckPrev.IsZero():
+			sess.unsettledCheckPrev = now
+		case sess.unsettledCheckLast.IsZero():
+			sess.unsettledCheckLast = now
+		case now.Sub(sess.unsettledCheckPrev) <= unsettledCheckWindow:
+			third = true
+		default:
+			sess.unsettledCheckPrev = sess.unsettledCheckLast
+			sess.unsettledCheckLast = now
+		}
+		return nil
+	})
+	return ran && third
+}
+
+// logUnsettledExpired writes the one warning line for a session ended because
+// its checks kept giving no verdict: the fixed message and the service name.
+func (c *Core) logUnsettledExpired(service string) {
+	if c == nil || c.opts.Logger == nil {
+		return
+	}
+	c.opts.Logger.Warn("session check could not be settled three times; treating the session as expired",
+		"service", service)
 }
 
 // sessionCheck calls the plugin's own session check with a panic of the plugin
