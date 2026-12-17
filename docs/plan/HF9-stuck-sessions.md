@@ -8,7 +8,7 @@ Source, live on the owner's MacBook (v0.3.2), 2026-12-17:
 
 ## HF9-T1. An unsettled session check stops being green
 
-**Files:** `tara/expiry.go`, `tara/*_test.go`, `docs/plan/contracts.md` (one paragraph)
+**Files:** `tara/expiry.go`, `tara/svc.go`, `tara/recovery.go`, `tara/*_test.go`, `docs/plan/contracts.md` (one paragraph)
 
 **Do:**
 1. Count, per session, consecutive session checks that end in the default branch of `confirmExpiry` (no verdict). Any settled check (alive, or `ErrExpired`) resets the count.

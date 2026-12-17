@@ -621,3 +621,249 @@ func TestRefusalLogKeepsRefusalAfterLaterRequest(t *testing.T) {
 		t.Errorf("the refusal log status = %v, want %d", status.Any(), http.StatusForbidden)
 	}
 }
+
+// newUnsettledTest builds a connected core whose logger records every line.
+// The session has an hour left, so a test can move the fake clock past ten
+// minutes without the worker refreshing it.
+func newUnsettledTest(t *testing.T) (*execTest, *logSink) {
+	t.Helper()
+	p := fakeportal.New(t)
+	st := testStore(t)
+	sink := &logSink{}
+	opts := testCoreOptions(st, p, newTestService(p))
+	opts.Logger = slog.New(sink)
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error")
+	}
+	t.Cleanup(c.Close)
+	connectSession(t, c, p)
+	p.ResetRequests()
+	return &execTest{c: c, p: p, st: st, s: testSvc(t, c), now: p.Clock.Now()}, sink
+}
+
+// refusalRun runs one operation as the principal whose data route the portal
+// refuses, so that the core asks the portal's own session check to settle it.
+func refusalRun(t *testing.T, f *execTest) error {
+	t.Helper()
+	result, _, err := f.c.Run(context.Background(), runService, "", RunHooks{},
+		func(ctx context.Context, op *Op) (any, error) { return readDataOrDenied(ctx, op) })
+	if result != nil {
+		t.Fatalf("a refused operation returned a result")
+	}
+	return err
+}
+
+// TestUnsettledChecksExpire checks that three session checks in a row that
+// give no verdict end the session exactly as a dead verdict does, and log one
+// warning line with only the service name.
+func TestUnsettledChecksExpire(t *testing.T) {
+	const warn = "session check could not be settled three times; treating the session as expired"
+	f, sink := newUnsettledTest(t)
+	f.p.FailAlways(http.MethodGet, "/api/data", http.StatusForbidden, "")
+	f.p.FailAlways(http.MethodGet, "/sso/token-info", http.StatusForbidden, "")
+
+	for i := 1; i <= 2; i++ {
+		err := refusalRun(t, f)
+		if CodeOf(err) != CodeUpstream {
+			t.Fatalf("unsettled check %d gave code %q, want %q", i, CodeOf(err), CodeUpstream)
+		}
+		if err == nil || err.Error() != "upstream_failure: could not check the session" {
+			t.Fatalf("unsettled check %d did not give the failed session check error", i)
+		}
+		if got := stateOf(f.s); got != StateConnected {
+			t.Fatalf("after unsettled check %d the service is in state %q, want %q", i, got, StateConnected)
+		}
+		if _, lerr := f.st.LoadSession(runService); lerr != nil {
+			t.Fatalf("after unsettled check %d the session row is missing", i)
+		}
+	}
+	if recs := sink.withMessage(warn); len(recs) != 0 {
+		t.Fatalf("the unsettled-expiry warning was logged after fewer than three checks")
+	}
+
+	err := refusalRun(t, f)
+	if CodeOf(err) != CodeNotConnected {
+		t.Fatalf("the third unsettled check gave code %q, want %q", CodeOf(err), CodeNotConnected)
+	}
+	if err == nil || err.Error() != "not_connected: session expired" {
+		t.Fatalf("the third unsettled check did not give the expired-session error")
+	}
+	if got := livenessCount(f.p); got != 3 {
+		t.Fatalf("the core checked the session %d time(s), want 3", got)
+	}
+	if got := stateOf(f.s); got != StateNotConnected {
+		t.Fatalf("the third unsettled check left the service in state %q, want %q", got, StateNotConnected)
+	}
+	status, serr := f.c.Status(runService)
+	if serr != nil {
+		t.Fatalf("Status returned an error")
+	}
+	if status.Reason != "unsettled" {
+		t.Fatalf("the third unsettled check left reason %q, want %q", status.Reason, "unsettled")
+	}
+	if _, lerr := f.st.LoadSession(runService); !errors.Is(lerr, store.ErrNotFound) {
+		t.Fatalf("the third unsettled check left a session row in the store")
+	}
+	recs := sink.withMessage(warn)
+	if len(recs) != 1 {
+		t.Fatalf("the unsettled-expiry warning was logged %d time(s), want once", len(recs))
+	}
+	if recs[0].Level != slog.LevelWarn {
+		t.Fatalf("the unsettled-expiry log level is %v, want WARN", recs[0].Level)
+	}
+	if got := stringAttr(t, recs[0], "service"); got != runService {
+		t.Fatalf("the unsettled-expiry log service is %q, want %q", got, runService)
+	}
+	if len(recs[0].Attrs) != 1 {
+		t.Fatalf("the unsettled-expiry log line has %d attribute(s), want 1", len(recs[0].Attrs))
+	}
+	if strings.Contains(sink.allText(), testPrincipalID) {
+		t.Fatalf("the log repeats the test principal's id")
+	}
+}
+
+// TestSettledCheckResetsCount checks that a session check that does give a
+// verdict starts the count again: two unsettled, one alive and two unsettled
+// leave the session connected, and only the next unsettled check ends it.
+func TestSettledCheckResetsCount(t *testing.T) {
+	f, _ := newUnsettledTest(t)
+	f.p.FailAlways(http.MethodGet, "/api/data", http.StatusForbidden, "")
+
+	unsettled := func(i int) {
+		t.Helper()
+		f.p.FailNext(http.MethodGet, "/sso/token-info", http.StatusForbidden, "")
+		err := refusalRun(t, f)
+		if CodeOf(err) != CodeUpstream {
+			t.Fatalf("unsettled check %d gave code %q, want %q", i, CodeOf(err), CodeUpstream)
+		}
+		if got := stateOf(f.s); got != StateConnected {
+			t.Fatalf("after unsettled check %d the service is in state %q, want %q", i, got, StateConnected)
+		}
+	}
+	for i := 1; i <= 2; i++ {
+		unsettled(i)
+	}
+
+	if err := refusalRun(t, f); CodeOf(err) != CodeResourceDenied {
+		t.Fatalf("an alive session check gave code %q, want %q", CodeOf(err), CodeResourceDenied)
+	}
+	if got := stateOf(f.s); got != StateConnected {
+		t.Fatalf("an alive session check left the service in state %q, want %q", got, StateConnected)
+	}
+
+	for i := 3; i <= 4; i++ {
+		unsettled(i)
+	}
+	if _, err := f.st.LoadSession(runService); err != nil {
+		t.Fatalf("the session row is missing before the third unsettled check of the new run")
+	}
+
+	f.p.FailNext(http.MethodGet, "/sso/token-info", http.StatusForbidden, "")
+	err := refusalRun(t, f)
+	if CodeOf(err) != CodeNotConnected {
+		t.Fatalf("the third unsettled check of the new run gave code %q, want %q", CodeOf(err), CodeNotConnected)
+	}
+	if err == nil || err.Error() != "not_connected: session expired" {
+		t.Fatalf("the third unsettled check of the new run did not give the expired-session error")
+	}
+	if got := livenessCount(f.p); got != 6 {
+		t.Fatalf("the core checked the session %d time(s), want 6", got)
+	}
+	if got := stateOf(f.s); got != StateNotConnected {
+		t.Fatalf("the third unsettled check of the new run left the service in state %q, want %q", got, StateNotConnected)
+	}
+}
+
+// TestUnsettledWindow checks that the latest two unsettled checks count with
+// the new one: checks at minutes 0, 5 and 11 leave the session connected
+// because the oldest is more than ten minutes back, and the check at minute 12
+// ends it because the checks at minutes 5, 11 and 12 all lie within seven
+// minutes.
+func TestUnsettledWindow(t *testing.T) {
+	f, _ := newUnsettledTest(t)
+	f.p.FailAlways(http.MethodGet, "/api/data", http.StatusForbidden, "")
+	f.p.FailAlways(http.MethodGet, "/sso/token-info", http.StatusForbidden, "")
+
+	for i, advance := range []time.Duration{0, 5 * time.Minute, 6 * time.Minute} {
+		if advance > 0 {
+			f.p.Clock.Advance(advance)
+		}
+		err := refusalRun(t, f)
+		if CodeOf(err) != CodeUpstream {
+			t.Fatalf("spread unsettled check %d gave code %q, want %q", i+1, CodeOf(err), CodeUpstream)
+		}
+		if got := stateOf(f.s); got != StateConnected {
+			t.Fatalf("after spread unsettled check %d the service is in state %q, want %q", i+1, got, StateConnected)
+		}
+	}
+	if _, err := f.st.LoadSession(runService); err != nil {
+		t.Fatalf("three unsettled checks spread over more than ten minutes lost the session row")
+	}
+
+	f.p.Clock.Advance(time.Minute)
+	err := refusalRun(t, f)
+	if CodeOf(err) != CodeNotConnected {
+		t.Fatalf("the fourth check, within ten minutes of the previous two, gave code %q, want %q", CodeOf(err), CodeNotConnected)
+	}
+	if err == nil || err.Error() != "not_connected: session expired" {
+		t.Fatalf("the fourth check, within ten minutes of the previous two, did not give the expired-session error")
+	}
+	if got := livenessCount(f.p); got != 4 {
+		t.Fatalf("the core checked the session %d time(s), want 4", got)
+	}
+	if got := stateOf(f.s); got != StateNotConnected {
+		t.Fatalf("the fourth check left the service in state %q, want %q", got, StateNotConnected)
+	}
+}
+
+// TestRecoveryResetsUnsettledCount checks that a recovery that accepts a live
+// verdict starts the unsettled run over: two unsettled checks, a successful
+// recovery and one more unsettled check leave the session connected.
+func TestRecoveryResetsUnsettledCount(t *testing.T) {
+	f, _ := newUnsettledTest(t)
+	f.p.FailAlways(http.MethodGet, "/api/data", http.StatusForbidden, "")
+	f.p.FailAlways(http.MethodGet, "/sso/token-info", http.StatusForbidden, "")
+
+	for i := 1; i <= 2; i++ {
+		err := refusalRun(t, f)
+		if CodeOf(err) != CodeUpstream {
+			t.Fatalf("unsettled check %d gave code %q, want %q", i, CodeOf(err), CodeUpstream)
+		}
+		if got := stateOf(f.s); got != StateConnected {
+			t.Fatalf("after unsettled check %d the service is in state %q, want %q", i, got, StateConnected)
+		}
+	}
+
+	// The portal's session check recovers the session: an alive verdict.
+	f.p.ClearFailures()
+	f.p.FailAlways(http.MethodGet, "/api/data", http.StatusForbidden, "")
+	f.s.mu.Lock()
+	gen := f.s.gen
+	f.s.mu.Unlock()
+	f.c.timeJump(f.s, gen)
+	f.s.signal()
+	fakeportal.Eventually(t, func() bool { return stateOf(f.s) == StateConnected })
+	if got := livenessCount(f.p); got != 3 {
+		t.Fatalf("the recovery asked the session check %d time(s) in total, want 3", got)
+	}
+
+	// One unsettled check after the recovery must not end the session.
+	f.p.FailAlways(http.MethodGet, "/sso/token-info", http.StatusForbidden, "")
+	err := refusalRun(t, f)
+	if CodeOf(err) != CodeUpstream {
+		t.Fatalf("the check after recovery gave code %q, want %q", CodeOf(err), CodeUpstream)
+	}
+	if got := stateOf(f.s); got != StateConnected {
+		t.Fatalf("one unsettled check after recovery left the service in state %q, want %q", got, StateConnected)
+	}
+	if _, lerr := f.st.LoadSession(runService); lerr != nil {
+		t.Fatalf("one unsettled check after recovery lost the session row")
+	}
+	if got := livenessCount(f.p); got != 4 {
+		t.Fatalf("the core checked the session %d time(s), want 4", got)
+	}
+}

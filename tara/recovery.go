@@ -149,6 +149,8 @@ func (c *Core) recover(s *svc, sess *session, gen uint64) {
 				}
 			}
 			sess.setExpiry(exp, now)
+			sess.unsettledCheckPrev = time.Time{}
+			sess.unsettledCheckLast = time.Time{}
 			s.expiryDirty = true
 			s.state = StateConnected
 			s.reason = ""
