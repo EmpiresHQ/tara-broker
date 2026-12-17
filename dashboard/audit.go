@@ -110,11 +110,17 @@ func olderBefore(rows []store.AuditRow) int64 {
 	return rows[len(rows)-1].ID
 }
 
+// auditPeople is the one registry snapshot of a page, keyed by internal
+// person id. A nil or empty map leaves every reference unavailable.
+type auditPeople map[int64]store.KnownIdentity
+
 // auditRows turns the rows of one page into what the table shows. The
-// identities of each service are read once for the whole page. Opaque person
+// identities of each service are read once for the whole page, and the
+// registry snapshot is read at most once for the whole page. Opaque person
 // references resolve only above the persisted historical id cutoff.
 func (d *Dashboard) auditRows(rows []store.AuditRow, cutoff int64, cutoffRecorded bool) []auditRowView {
 	names := make(map[string]map[string]string)
+	people := d.auditPeople(rows, cutoff, cutoffRecorded)
 	views := make([]auditRowView, 0, len(rows))
 	for _, row := range rows {
 		view := auditRowView{
@@ -134,12 +140,12 @@ func (d *Dashboard) auditRows(rows []store.AuditRow, cutoff int64, cutoffRecorde
 		// it happens to look like a reference. Administrative token labels and
 		// other historic plaintext also stay literal.
 		if auditRefsPersons(row, cutoff, cutoffRecorded, true, row.RequestedActor) {
-			view.RequestedActor = d.personActorName(row.RequestedActor)
+			view.RequestedActor = personActorName(row.RequestedActor, people)
 		} else if row.Service != "" {
 			view.RequestedActor = d.actorName(row.Service, row.RequestedActor, names)
 		}
 		if auditRefsPersons(row, cutoff, cutoffRecorded, false, row.VerifiedActor) {
-			view.VerifiedActor = d.personActorName(row.VerifiedActor)
+			view.VerifiedActor = personActorName(row.VerifiedActor, people)
 		} else if row.Service != "" {
 			view.VerifiedActor = d.actorName(row.Service, row.VerifiedActor, names)
 		}
@@ -184,10 +190,39 @@ func (d *Dashboard) serviceActorNames(service string) map[string]string {
 	return known
 }
 
-// personActorName resolves one opaque registry reference to the person's
-// current display name and code. A reference that does not parse or has no
-// registry row gets the fixed unavailable label.
-func (d *Dashboard) personActorName(ref string) string {
+// auditPeople reads the registry once for the whole page. A page without any
+// opaque person reference needs no registry read. A failed read leaves the
+// snapshot empty and logs one fixed sentence: the store's own error may quote
+// the database and must not reach the log or the page.
+func (d *Dashboard) auditPeople(rows []store.AuditRow, cutoff int64, cutoffRecorded bool) auditPeople {
+	needsRegistry := false
+	for _, row := range rows {
+		if auditRefsPersons(row, cutoff, cutoffRecorded, true, row.RequestedActor) ||
+			auditRefsPersons(row, cutoff, cutoffRecorded, false, row.VerifiedActor) {
+			needsRegistry = true
+			break
+		}
+	}
+	if !needsRegistry {
+		return nil
+	}
+	identities, err := d.store.KnownIdentities()
+	if err != nil {
+		d.logger.Error("dashboard: cannot read the known identities")
+		return nil
+	}
+	people := make(auditPeople, len(identities))
+	for _, identity := range identities {
+		people[identity.PersonID] = identity
+	}
+	return people
+}
+
+// personActorName resolves one opaque registry reference against the page's
+// registry snapshot to the person's current display name and code. A reference
+// that does not parse or has no row in the snapshot gets the fixed unavailable
+// label.
+func personActorName(ref string, people auditPeople) string {
 	rest, ok := strings.CutPrefix(ref, personRefPrefix)
 	if !ok || rest == "" {
 		return actorUnavailableText
@@ -201,21 +236,14 @@ func (d *Dashboard) personActorName(ref string) string {
 	if err != nil || id <= 0 {
 		return actorUnavailableText
 	}
-	identities, err := d.store.KnownIdentities()
-	if err != nil {
-		d.logger.Error("dashboard: cannot read the known identities")
+	identity, ok := people[id]
+	if !ok {
 		return actorUnavailableText
 	}
-	for _, identity := range identities {
-		if identity.PersonID != id {
-			continue
-		}
-		if identity.Name != "" {
-			return identity.Name + " (" + identity.IDCode + ")"
-		}
-		return identity.IDCode
+	if identity.Name != "" {
+		return identity.Name + " (" + identity.IDCode + ")"
 	}
-	return actorUnavailableText
+	return identity.IDCode
 }
 
 // auditRefsPersons reports whether a cell is an opaque person reference that
@@ -227,7 +255,7 @@ func auditRefsPersons(row store.AuditRow, cutoff int64, cutoffRecorded, requeste
 	if !cutoffRecorded || row.ID <= cutoff {
 		return false
 	}
-	if !strings.HasPrefix(value, personRefPrefix) {
+	if value != "unresolved" && !strings.HasPrefix(value, personRefPrefix) {
 		return false
 	}
 	switch row.Kind {

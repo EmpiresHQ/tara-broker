@@ -1,8 +1,10 @@
 package dashboard
 
 import (
+	"bytes"
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"path/filepath"
 	"regexp"
@@ -45,11 +47,15 @@ type auditHistoricRow struct {
 }
 
 // newAuditFixture is a dashboard with a logged-in owner over a connected health
-// service. The login itself writes one audit row, so every page of this file
-// holds the "login" row of kind "admin" last.
+// service, with two synthetic people in its registry. The login itself writes
+// one audit row, so every page of this file holds the "login" row of kind
+// "admin" last.
 func newAuditFixture(t *testing.T) *servicesFixture {
 	t.Helper()
-	fx, _ := newAuditSeededFixture(t, nil, nil)
+	fx, _ := newAuditSeededFixture(t, []auditPersonSeed{
+		{Code: auditActorCode, Name: "Mari Tamm"},
+		{Code: auditChildCode, Name: "Jaan Tamm"},
+	}, nil)
 	return fx
 }
 
@@ -58,6 +64,16 @@ func newAuditFixture(t *testing.T) *servicesFixture {
 // audit rows inserted directly in SQL. It returns the internal person ids of
 // the seeded people in the same order.
 func newAuditSeededFixture(t *testing.T, people []auditPersonSeed, historic []auditHistoricRow) (*servicesFixture, []int64) {
+	t.Helper()
+	return newAuditFixtureWithHooks(t, people, historic, nil, nil)
+}
+
+// newAuditFixtureWithHooks is newAuditSeededFixture with two optional pauses:
+// beforeClose runs while the seeded store is still open, and beforeOpen runs on
+// the same state directory after the store has been closed and the historical
+// rows have been inserted directly in SQL.
+func newAuditFixtureWithHooks(t *testing.T, people []auditPersonSeed, historic []auditHistoricRow,
+	beforeClose func(*testing.T, *store.Store), beforeOpen func(*testing.T, string)) (*servicesFixture, []int64) {
 	t.Helper()
 	stateDir := filepath.Join(t.TempDir(), "state")
 	s, err := store.Open(stateDir)
@@ -98,6 +114,9 @@ func newAuditSeededFixture(t *testing.T, people []auditPersonSeed, historic []au
 			t.Fatal("a seeded synthetic person is missing from the registry")
 		}
 	}
+	if beforeClose != nil {
+		beforeClose(t, s)
+	}
 	if err := s.Close(); err != nil {
 		t.Fatalf("closing the store before historic fixtures: %v", err)
 	}
@@ -118,6 +137,9 @@ func newAuditSeededFixture(t *testing.T, people []auditPersonSeed, historic []au
 		if err := raw.Close(); err != nil {
 			t.Fatalf("closing the raw database: %v", err)
 		}
+	}
+	if beforeOpen != nil {
+		beforeOpen(t, stateDir)
 	}
 	s, err = store.Open(stateDir)
 	if err != nil {
@@ -510,4 +532,285 @@ func TestAuditHistoricalForgedRefLiteral(t *testing.T) {
 		{localTimeText(testStart.Add(-1 * time.Hour)), "denied", "phone", "health", "documents",
 			"person:1", "person:1", "denied"},
 	})
+}
+
+// auditRenamingBroker mutates the registry while one page is being rendered:
+// its Actors call observes a newer display name for one seeded person. A page
+// resolves every reference from the one registry snapshot it read, so every
+// row of that page keeps the old name.
+type auditRenamingBroker struct {
+	*taratest.FakeBroker
+	store   *store.Store
+	code    string
+	name    string
+	at      int64
+	mutated bool
+	err     error
+}
+
+func (b *auditRenamingBroker) Actors(service string) ([]tara.KnownActor, error) {
+	if !b.mutated && service == "health" {
+		b.mutated = true
+		sess := store.Session{
+			Service:     "health",
+			UserAgent:   "audit-test",
+			ExpiresAt:   b.at + 3600,
+			RefreshedAt: b.at,
+			CreatedAt:   b.at,
+			LoginPerson: true,
+		}
+		b.err = b.store.SaveLogin(store.Principal{ID: b.code, Name: b.name}, sess)
+	}
+	return b.FakeBroker.Actors(service)
+}
+
+func TestAuditKnownReference(t *testing.T) {
+	const oldName = "Mari Tamm"
+	const newName = "Mari Uus"
+
+	fx, _ := newAuditFixtureWithHooks(t,
+		[]auditPersonSeed{
+			{Code: auditActorCode, Name: oldName},
+			{Code: auditChildCode, Name: oldName},
+		},
+		nil,
+		func(t *testing.T, s *store.Store) {
+			// Record the historical cutoff before inserting forged reference rows
+			// directly in SQL, so that those rows are above the cutoff.
+			if err := s.AuditEvent(store.AuditRow{
+				At: testStart.Add(-4 * time.Hour).Unix(), Kind: "call", Agent: "laptop",
+				Service: "health", Tool: "anchor", Outcome: "ok",
+			}); err != nil {
+				t.Fatalf("AuditEvent: %v", err)
+			}
+		},
+		func(t *testing.T, stateDir string) {
+			raw, err := sql.Open("sqlite", filepath.Join(stateDir, "broker.db"))
+			if err != nil {
+				t.Fatalf("opening the database for a forged row: %v", err)
+			}
+			defer raw.Close()
+			at := testStart.Add(-3 * time.Hour).Unix()
+			if _, err := raw.Exec(
+				`INSERT INTO audit(at, kind, agent, service, tool, requested_actor, verified_actor, outcome, finished_at)
+				 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				at, "call", "laptop", "health", "forged", "person:999999", "person:x", "ok", at); err != nil {
+				t.Fatalf("inserting a forged reference row directly: %v", err)
+			}
+		})
+
+	fx.broker.SetActors("health", []tara.KnownActor{
+		{Actor: tara.Actor{ID: "actor-legacy", Name: "Legacy Actor", Kind: "person", Relation: "SELF"},
+			Switchable: tara.SwitchYes},
+		{Actor: tara.Actor{ID: "unresolved", Name: "Ghost Actor", Kind: "person", Relation: "SELF"},
+			Switchable: tara.SwitchYes},
+	})
+
+	// The child row is inserted first so that it is processed last. The admin
+	// token label between the two reference rows runs through the legacy
+	// service lookup and changes the registry during the page.
+	fx.auditRow(t, store.AuditRow{
+		At: testStart.Add(time.Minute).Unix(), Kind: "call", Agent: "laptop", Service: "health",
+		Tool: "referrals", RequestedActor: auditChildCode, VerifiedActor: auditChildCode,
+		Outcome: "ok",
+	})
+	fx.auditRow(t, store.AuditRow{
+		At: testStart.Add(2 * time.Minute).Unix(), Kind: "admin", Agent: "admin", Service: "health",
+		Tool: "token-create", RequestedActor: "actor-legacy", VerifiedActor: auditChildCode,
+		Outcome: "ok",
+	})
+	fx.auditRow(t, store.AuditRow{
+		At: testStart.Add(3 * time.Minute).Unix(), Kind: "call", Agent: "laptop", Service: "health",
+		Tool: "prescriptions", RequestedActor: auditActorCode, VerifiedActor: auditActorCode,
+		Outcome: "ok",
+	})
+	fx.auditRow(t, store.AuditRow{
+		At: testStart.Add(4 * time.Minute).Unix(), Kind: "denied", Agent: "phone", Service: "health",
+		Tool: "documents", RequestedActor: "actor-ghost", Outcome: "denied",
+	})
+
+	renaming := &auditRenamingBroker{
+		FakeBroker: fx.broker,
+		store:      fx.store,
+		code:       auditChildCode,
+		name:       newName,
+		at:         testStart.Add(10 * time.Minute).Unix(),
+	}
+	fx.d.broker = renaming
+
+	page := fx.getAuditPage(t, "/audit")
+	if renaming.err != nil {
+		t.Fatalf("registry update during the page: %v", renaming.err)
+	}
+	if !renaming.mutated {
+		t.Fatal("the service row did not read the identities of the service")
+	}
+
+	actorOne := oldName + " (" + auditActorCode + ")"
+	actorTwo := oldName + " (" + auditChildCode + ")"
+	checkAuditPageRows(t, page, [][]string{
+		{localTimeText(testStart.Add(4 * time.Minute)), "denied", "phone", "health", "documents",
+			actorUnavailableText, "", "denied"},
+		{localTimeText(testStart.Add(3 * time.Minute)), "call", "laptop", "health", "prescriptions",
+			actorOne, actorOne, "ok"},
+		{localTimeText(testStart.Add(2 * time.Minute)), "admin", "admin", "health", "token-create",
+			"Legacy Actor (actor-legacy)", actorTwo, "ok"},
+		{localTimeText(testStart.Add(time.Minute)), "call", "laptop", "health", "referrals",
+			actorTwo, actorTwo, "ok"},
+		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "ok"},
+		{localTimeText(testStart.Add(-3 * time.Hour)), "call", "laptop", "health", "forged",
+			actorUnavailableText, actorUnavailableText, "ok"},
+		{localTimeText(testStart.Add(-4 * time.Hour)), "call", "laptop", "health", "anchor",
+			"", "", "ok"},
+	})
+}
+
+func TestAuditLegacyRowsStillReadable(t *testing.T) {
+	fx, _ := newAuditSeededFixture(t,
+		[]auditPersonSeed{
+			{Code: auditActorCode, Name: "Mari Tamm"},
+			{Code: auditChildCode, Name: "Jaan Tamm"},
+		},
+		[]auditHistoricRow{
+			{
+				At: testStart.Add(-3 * time.Hour).Unix(), Kind: "call", Agent: "laptop", Service: "health",
+				Tool: "old-call", RequestedActor: auditActorCode, VerifiedActor: "actor-legacy", Outcome: "ok",
+			},
+			{
+				At: testStart.Add(-2 * time.Hour).Unix(), Kind: "admin", Agent: "admin", Service: "",
+				Tool: "token-create", RequestedActor: "laptop", Outcome: "ok",
+			},
+			{
+				At: testStart.Add(-1 * time.Hour).Unix(), Kind: "denied", Agent: "phone", Service: "health",
+				Tool: "documents", RequestedActor: "actor-ghost", Outcome: "denied",
+			},
+		})
+	fx.broker.SetActors("health", []tara.KnownActor{
+		{Actor: tara.Actor{ID: "actor-legacy", Name: "Legacy Actor", Kind: "person", Relation: "SELF"},
+			Switchable: tara.SwitchYes},
+	})
+
+	fx.auditRow(t, store.AuditRow{
+		At: testStart.Add(time.Minute).Unix(), Kind: "admin", Agent: "admin",
+		Tool: "token-create", RequestedActor: "claude", VerifiedActor: auditActorCode, Outcome: "ok",
+	})
+	fx.auditRow(t, store.AuditRow{
+		At: testStart.Add(2 * time.Minute).Unix(), Kind: "admin", Agent: "admin",
+		Tool: "token-revoke", RequestedActor: "tablet", VerifiedActor: auditChildCode, Outcome: "ok",
+	})
+	fx.auditRow(t, store.AuditRow{
+		At: testStart.Add(3 * time.Minute).Unix(), Kind: "admin", Agent: "admin",
+		Tool: "edit-token", RequestedActor: "work-laptop", VerifiedActor: auditActorCode, Outcome: "ok",
+	})
+	fx.auditRow(t, store.AuditRow{
+		At: testStart.Add(4 * time.Minute).Unix(), Kind: "admin", Agent: "admin",
+		Tool: "login-details-save", RequestedActor: auditActorCode, VerifiedActor: auditChildCode, Outcome: "ok",
+	})
+
+	before, err := fx.store.AuditList(0, 20)
+	if err != nil {
+		t.Fatalf("AuditList before the page: %v", err)
+	}
+	page := fx.getAuditPage(t, "/audit")
+	after, err := fx.store.AuditList(0, 20)
+	if err != nil {
+		t.Fatalf("AuditList after the page: %v", err)
+	}
+	if len(after) != len(before) {
+		t.Fatal("rendering the audit page changed the stored audit rows")
+	}
+	for i := range before {
+		if before[i] != after[i] {
+			t.Fatalf("rendering the audit page rewrote stored row %d", i)
+		}
+	}
+
+	mari := "Mari Tamm (" + auditActorCode + ")"
+	jaan := "Jaan Tamm (" + auditChildCode + ")"
+	checkAuditPageRows(t, page, [][]string{
+		{localTimeText(testStart.Add(4 * time.Minute)), "admin", "admin", "", "login-details-save",
+			mari, jaan, "ok"},
+		{localTimeText(testStart.Add(3 * time.Minute)), "admin", "admin", "", "edit-token",
+			"work-laptop", mari, "ok"},
+		{localTimeText(testStart.Add(2 * time.Minute)), "admin", "admin", "", "token-revoke",
+			"tablet", jaan, "ok"},
+		{localTimeText(testStart.Add(time.Minute)), "admin", "admin", "", "token-create",
+			"claude", mari, "ok"},
+		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "ok"},
+		{localTimeText(testStart.Add(-1 * time.Hour)), "denied", "phone", "health", "documents",
+			"actor-ghost", "", "denied"},
+		{localTimeText(testStart.Add(-2 * time.Hour)), "admin", "admin", "", "token-create",
+			"laptop", "", "ok"},
+		{localTimeText(testStart.Add(-3 * time.Hour)), "call", "laptop", "health", "old-call",
+			auditActorCode, "Legacy Actor (actor-legacy)", "ok"},
+	})
+}
+
+func TestAuditLookupFailureSafe(t *testing.T) {
+	fx, _ := newAuditFixtureWithHooks(t,
+		[]auditPersonSeed{
+			{Code: auditActorCode, Name: "Mari Tamm"},
+			{Code: auditChildCode, Name: "Jaan Tamm"},
+		},
+		nil,
+		func(t *testing.T, s *store.Store) {
+			for i, ev := range []store.AuditRow{
+				{
+					At: testStart.Add(time.Minute).Unix(), Kind: "call", Agent: "laptop", Service: "health",
+					Tool: "first", RequestedActor: auditActorCode, VerifiedActor: auditChildCode, Outcome: "ok",
+				},
+				{
+					At: testStart.Add(2 * time.Minute).Unix(), Kind: "call", Agent: "laptop", Service: "health",
+					Tool: "second", RequestedActor: auditChildCode, VerifiedActor: auditActorCode, Outcome: "ok",
+				},
+			} {
+				if err := s.AuditEvent(ev); err != nil {
+					t.Fatalf("AuditEvent %d: %v", i, err)
+				}
+			}
+		},
+		func(t *testing.T, stateDir string) {
+			raw, err := sql.Open("sqlite", filepath.Join(stateDir, "broker.db"))
+			if err != nil {
+				t.Fatalf("opening the database to make the registry unreadable: %v", err)
+			}
+			defer raw.Close()
+			if _, err := raw.Exec(`ALTER TABLE known_identities RENAME TO known_identities_away`); err != nil {
+				t.Fatalf("making the registry unreadable: %v", err)
+			}
+		})
+
+	var logs bytes.Buffer
+	fx.d.logger = slog.New(slog.NewTextHandler(&logs, nil))
+
+	const failureText = "dashboard: cannot read the known identities"
+	page := fx.getAuditPage(t, "/audit")
+
+	checkAuditPageRows(t, page, [][]string{
+		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "ok"},
+		{localTimeText(testStart.Add(2 * time.Minute)), "call", "laptop", "health", "second",
+			actorUnavailableText, actorUnavailableText, "ok"},
+		{localTimeText(testStart.Add(time.Minute)), "call", "laptop", "health", "first",
+			actorUnavailableText, actorUnavailableText, "ok"},
+	})
+
+	if n := strings.Count(logs.String(), failureText); n != 1 {
+		t.Errorf("the page logged the registry read failure %d times, want once", n)
+	}
+	for _, raw := range []string{auditActorCode, auditChildCode, "Mari Tamm", "Jaan Tamm", "known_identities", "no such table"} {
+		if strings.Contains(logs.String(), raw) {
+			t.Error("the log contains registry metadata or raw database error text")
+		}
+		if strings.Contains(page, raw) {
+			t.Error("the page contains registry metadata or raw database error text")
+		}
+	}
+
+	secondPage := fx.getAuditPage(t, "/audit")
+	if strings.Count(secondPage, actorUnavailableText) != 4 {
+		t.Error("a second page after the registry failure does not show the fixed unavailable labels")
+	}
+	if n := strings.Count(logs.String(), failureText); n != 2 {
+		t.Errorf("two pages logged the registry read failure %d times, want two", n)
+	}
 }

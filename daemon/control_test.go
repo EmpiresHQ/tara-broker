@@ -28,6 +28,35 @@ import (
 // ctlFixedTime is the instant the control tests' fake clock reads.
 var ctlFixedTime = time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
 
+// The synthetic personal codes seeded into the registry by the control tests.
+// They are never printed in a failure message.
+const (
+	ctlRegistryCodeOne = "60001019906"
+	ctlRegistryCodeTwo = "51203011234"
+)
+
+// ctlSeedRegistry puts two synthetic known people in the store's registry,
+// with no audit rows, so a test can check that no control answer carries them.
+func ctlSeedRegistry(t *testing.T, st *store.Store) {
+	t.Helper()
+	for i, person := range []struct{ code, name string }{
+		{ctlRegistryCodeOne, "Mari Tamm"},
+		{ctlRegistryCodeTwo, "Jaan Tamm"},
+	} {
+		sess := store.Session{
+			Service:     "health",
+			UserAgent:   "control-test",
+			ExpiresAt:   ctlFixedTime.Unix() + 3600,
+			RefreshedAt: ctlFixedTime.Unix(),
+			CreatedAt:   ctlFixedTime.Unix(),
+			LoginPerson: true,
+		}
+		if err := st.SaveLogin(store.Principal{ID: person.code, Name: person.name}, sess); err != nil {
+			t.Fatalf("seeding synthetic registry person %d: %v", i, err)
+		}
+	}
+}
+
 // ctlOpenStore opens a store on a fresh state directory for a handler test.
 func ctlOpenStore(t *testing.T) *store.Store {
 	t.Helper()
@@ -312,6 +341,123 @@ func TestControlServices(t *testing.T) {
 		if g.LastError != w.lastError {
 			t.Errorf("service %d last_error is %q, want %q", i, g.LastError, w.lastError)
 		}
+	}
+}
+
+// TestControlNoRegistryFields: control answers in JSON and NDJSON carry no
+// registry metadata even when the store knows people and the broker status
+// names one of them.
+func TestControlNoRegistryFields(t *testing.T) {
+	clock := fakeportal.NewFakeClock(ctlFixedTime)
+	st := ctlOpenStore(t)
+	ctlSeedRegistry(t, st)
+	b := taratest.NewFakeBroker(taratest.FakeService{
+		Name: "health", Title: "Terviseportaal", State: tara.StateNotConnected,
+	})
+	b.SetStatus(tara.Status{
+		Service: "health", Title: "Terviseportaal", State: tara.StateNotConnected,
+		Principal: &tara.Actor{ID: ctlRegistryCodeOne, Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
+	})
+	h := ctlHandler(t, b, st, clock, nil)
+
+	forbidden := []string{ctlRegistryCodeOne, ctlRegistryCodeTwo, "Mari Tamm", "Jaan Tamm", "person:"}
+	checkClean := func(name, body string) {
+		t.Helper()
+		for _, raw := range forbidden {
+			if strings.Contains(body, raw) {
+				t.Errorf("%s carries registry metadata", name)
+			}
+		}
+	}
+
+	// JSON: the service list.
+	rec := ctlServe(t, h, http.MethodGet, "/v1/services", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/services = %d, want %d", rec.Code, http.StatusOK)
+	}
+	var services []map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &services); err != nil {
+		t.Fatalf("GET /v1/services did not answer JSON: %v", err)
+	}
+	if len(services) != 1 {
+		t.Fatalf("GET /v1/services returned %d services, want 1", len(services))
+	}
+	allowedService := map[string]bool{
+		"service": true, "title": true, "state": true, "expires_at": true, "last_error": true,
+	}
+	for key := range services[0] {
+		if !allowedService[key] {
+			t.Errorf("GET /v1/services includes an unexpected field %q", key)
+		}
+	}
+	checkClean("GET /v1/services", rec.Body.String())
+
+	// JSON: beginning a login.
+	rec = ctlServe(t, h, http.MethodPost, "/v1/login/health", `{"method":"smartid-qr"}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST /v1/login/health = %d, want %d", rec.Code, http.StatusAccepted)
+	}
+	var begin map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &begin); err != nil {
+		t.Fatalf("POST /v1/login/health did not answer JSON: %v", err)
+	}
+	if len(begin) != 1 {
+		t.Errorf("POST /v1/login/health returned %d fields, want only attempt_id", len(begin))
+	}
+	if _, ok := begin["attempt_id"]; !ok {
+		t.Error("POST /v1/login/health does not answer attempt_id")
+	}
+	checkClean("POST /v1/login/health", rec.Body.String())
+
+	// NDJSON: the events stream.
+	b.SetLogin("health", tara.LoginView{
+		AttemptID: "attempt-1", Method: tara.LoginSmartIDQR, State: "done",
+	})
+	rec = ctlServe(t, h, http.MethodGet, "/v1/login/health/events", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/login/health/events = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/x-ndjson" {
+		t.Errorf("Content-Type = %q, want %q", ct, "application/x-ndjson")
+	}
+	rawEvents := rec.Body.String()
+	if !strings.HasSuffix(rawEvents, "\n") || strings.Count(rawEvents, "\n") != 1 {
+		t.Fatal("the events stream is not one NDJSON line")
+	}
+	var event map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(strings.TrimSuffix(rawEvents, "\n")), &event); err != nil {
+		t.Fatalf("the events line is not JSON: %v", err)
+	}
+	allowedEvent := map[string]bool{
+		"attempt_id": true, "method": true, "state": true,
+		"device_link": true, "control_code": true, "error": true,
+	}
+	for key := range event {
+		if !allowedEvent[key] {
+			t.Errorf("the events line includes an unexpected field %q", key)
+		}
+	}
+	if _, ok := event["state"]; !ok {
+		t.Error("the events line has no state field")
+	}
+	checkClean("GET /v1/login/health/events", rawEvents)
+
+	// The control login-begin audit row also names no identity.
+	rows, err := st.AuditList(0, 10)
+	if err != nil {
+		t.Fatalf("AuditList: %v", err)
+	}
+	foundBegin := false
+	for _, row := range rows {
+		if row.Kind == "admin" && row.Tool == "login-begin" {
+			foundBegin = true
+			if row.RequestedActor != "" || row.VerifiedActor != "" {
+				t.Error("the control login-begin audit row names an actor")
+			}
+		}
+	}
+	if !foundBegin {
+		t.Fatal("the control login-begin audit row is missing")
 	}
 }
 
