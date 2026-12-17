@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"strings"
@@ -984,6 +988,488 @@ func TestWatcherRegistration(t *testing.T) {
 			got.rt.Close()
 		case <-time.After(2 * time.Second):
 			t.Fatal("newLoginRuntime with the real clock did not return promptly")
+		}
+	})
+}
+
+// testFrameImage builds one tiny synthetic PNG with dark and light pixels,
+// returning its strict data URI and its standard Base64 payload. No failing
+// assertion prints it.
+func testFrameImage(t *testing.T, invert bool) (dataURI, base64PNG string) {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, 2, 2))
+	dark := color.NRGBA{R: 0, G: 0, B: 0, A: 255}
+	light := color.NRGBA{R: 255, G: 255, B: 255, A: 255}
+	for y := 0; y < 2; y++ {
+		for x := 0; x < 2; x++ {
+			if ((x+y)%2 == 0) != invert {
+				img.SetNRGBA(x, y, dark)
+			} else {
+				img.SetNRGBA(x, y, light)
+			}
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode returned an error: %v", err)
+	}
+	base64PNG = base64.StdEncoding.EncodeToString(buf.Bytes())
+	return "data:image/png;base64," + base64PNG, base64PNG
+}
+
+// assertFramePixels checks that a stored Base64 PNG is standard Base64 (never
+// a data URI) and still carries the dark and light 2x2 pattern testFrameImage
+// built. No failing assertion prints the picture.
+func assertFramePixels(t *testing.T, base64PNG string, invert bool) {
+	t.Helper()
+	if base64PNG == "" {
+		t.Fatal("no Base64 PNG was delivered")
+	}
+	if strings.HasPrefix(base64PNG, "data:") {
+		t.Fatal("a data URI was delivered, want standard Base64")
+	}
+	raw, err := base64.StdEncoding.DecodeString(base64PNG)
+	if err != nil {
+		t.Fatalf("the delivered image is not standard Base64: %v", err)
+	}
+	img, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("the delivered Base64 is not a PNG image: %v", err)
+	}
+	b := img.Bounds()
+	if b.Dx() != 2 || b.Dy() != 2 {
+		t.Fatalf("the delivered PNG is %dx%d, want 2x2", b.Dx(), b.Dy())
+	}
+	for y := 0; y < 2; y++ {
+		for x := 0; x < 2; x++ {
+			r, g, bl, a := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
+			if a != 0xffff {
+				t.Fatalf("pixel (%d,%d) became transparent", x, y)
+			}
+			want := uint32(0)
+			if ((x+y)%2 == 0) == invert {
+				want = 0xffff
+			}
+			if r != want || g != want || bl != want {
+				t.Fatalf("pixel (%d,%d) changed between dark and light", x, y)
+			}
+		}
+	}
+}
+
+// promptRecorder is a runtime Show sink that records every prompt delivered
+// to the core.
+type promptRecorder struct {
+	mu      sync.Mutex
+	prompts []authn.Prompt
+}
+
+func (r *promptRecorder) show(p authn.Prompt) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.prompts = append(r.prompts, p)
+	return nil
+}
+
+func (r *promptRecorder) snapshot() []authn.Prompt {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]authn.Prompt(nil), r.prompts...)
+}
+
+func (r *promptRecorder) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.prompts)
+}
+
+// frameRegistrationClock moves the fake clock forward once, inside the first
+// short After registration (the frame watcher's timer, not the five-minute
+// deadline watcher), so a test can reproduce a clock advance that slips
+// between the watcher's Now read and its timer registration.
+type frameRegistrationClock struct {
+	*fakeportal.FakeClock
+	mu      sync.Mutex
+	step    time.Duration
+	applied chan struct{}
+	once    sync.Once
+}
+
+func newFrameRegistrationClock(step time.Duration) *frameRegistrationClock {
+	return &frameRegistrationClock{
+		FakeClock: fakeportal.NewFakeClock(runtimeBaseTime),
+		step:      step,
+		applied:   make(chan struct{}),
+	}
+}
+
+func (c *frameRegistrationClock) After(d time.Duration) <-chan time.Time {
+	c.mu.Lock()
+	advance := c.step > 0 && d < time.Minute
+	step := c.step
+	if advance {
+		c.step = 0
+		c.FakeClock.Advance(step)
+	}
+	c.mu.Unlock()
+	ch := c.FakeClock.After(d)
+	if advance {
+		c.once.Do(func() { close(c.applied) })
+	}
+	return ch
+}
+
+// newShowRuntime builds an attempt runtime with the given Show sink.
+func newShowRuntime(t *testing.T, clock Clock, tr http.RoundTripper, show func(authn.Prompt) error) *loginRuntime {
+	t.Helper()
+	if tr == nil {
+		tr = &scriptedTransport{}
+	}
+	rt, err := newLoginRuntime(context.Background(), loginRuntimeConfig{
+		Clock:        clock,
+		Jar:          NewJar(clock.Now, false),
+		Transport:    tr,
+		PortalOrigin: "https://portal.test",
+		Show:         show,
+	})
+	if err != nil {
+		t.Fatalf("newLoginRuntime returned an error: %v", err)
+	}
+	t.Cleanup(rt.Close)
+	return rt
+}
+
+// storedLoginView reads a copy of the attempt view the core keeps, bypassing
+// the snapshot expiry of Core.Login, under the service mutex.
+func storedLoginView(t *testing.T, c *Core) LoginView {
+	t.Helper()
+	s := testSvc(t, c)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.login == nil {
+		return LoginView{}
+	}
+	return s.login.view
+}
+
+// frameScriptProvider runs one scripted prompt sequence and then waits for
+// cancellation.
+type frameScriptProvider struct {
+	offers []authn.Offer
+	script func(context.Context, authn.Runtime) error
+}
+
+func (p frameScriptProvider) ID() string            { return "frame" }
+func (p frameScriptProvider) Offers() []authn.Offer { return p.offers }
+func (p frameScriptProvider) Run(ctx context.Context, rt authn.Runtime, offer authn.Offer, start authn.Start) (authn.Proof, error) {
+	if p.script != nil {
+		if err := p.script(ctx, rt); err != nil {
+			return authn.Proof{}, err
+		}
+	}
+	<-ctx.Done()
+	return authn.Proof{}, ctx.Err()
+}
+
+// frameLoginBinding builds the one explicit binding the frame tests declare.
+func frameLoginBinding(prov frameScriptProvider, rules []authn.OriginRule) authn.Binding {
+	return authn.Binding{
+		Key:            "govsso",
+		Provider:       prov,
+		Allowed:        []authn.Method{authn.MethodSmartIDQR},
+		ProviderRoutes: rules,
+		Prepare: func(context.Context, authn.PortalIO, authn.Offer) (authn.Start, error) {
+			return authn.Start{}, nil
+		},
+		Finalize: func(context.Context, authn.PortalIO, authn.Proof) error { return nil },
+	}
+}
+
+// newFrameCore starts an enabled core whose service carries the given frame
+// binding on the supplied transport.
+func newFrameCore(t *testing.T, p *fakeportal.Portal, def Service, binding authn.Binding, tr http.RoundTripper) *Core {
+	t.Helper()
+	opts := testCoreOptions(testStore(t), p, def)
+	if tr != nil {
+		opts.Transport = tr
+	}
+	opts.Policies = map[string]Policy{def.Name(): testLoginPolicy(binding)}
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	if err := c.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service: %v", err)
+	}
+	return c
+}
+
+// refreshBlockTransport lets every ordinary fake-portal request through but
+// holds a refresh.test request until it is released or cancelled.
+type refreshBlockTransport struct {
+	base    http.RoundTripper
+	blocked chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (t *refreshBlockTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Hostname() == "refresh.test" {
+		t.once.Do(func() { close(t.blocked) })
+		select {
+		case <-t.release:
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		}
+	}
+	return t.base.RoundTrip(r)
+}
+
+// TestStaleFrame covers E19-T5a: a frame is stored as standard Base64 and
+// cleared on the runtime clock when its FrameUntil expires, even while the
+// provider is blocked waiting for the next portal response; a stale timer
+// cannot clear a newer frame; a missing first image leaves the attempt
+// pending; and a terminal state clears the image and cannot revive it.
+func TestStaleFrame(t *testing.T) {
+	t.Run("expired image is cleared while the next response is blocked", func(t *testing.T) {
+		p := fakeportal.New(t)
+		def := newTestService(p)
+		dataURI, _ := testFrameImage(t, false)
+		blocked := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseNow := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseNow()
+		tr := &refreshBlockTransport{base: p.Transport(), blocked: blocked, release: release}
+
+		shown := make(chan error, 1)
+		prov := frameScriptProvider{
+			offers: []authn.Offer{{
+				Binding: "govsso", Provider: "frame",
+				Method: authn.MethodSmartIDQR, Input: authn.InputNone, Surface: authn.SurfaceQRPNG,
+			}},
+			script: func(ctx context.Context, rt authn.Runtime) error {
+				err := rt.Show(authn.Prompt{
+					Surface:    authn.SurfaceQRPNG,
+					PNGDataURI: dataURI,
+					FrameUntil: rt.Now().Add(2 * time.Second),
+				})
+				shown <- err
+				if err != nil {
+					return err
+				}
+				_, rerr := rt.Request(ctx, authn.Request{Route: "refresh", URL: "https://refresh.test/refresh"})
+				return rerr
+			},
+		}
+		rule := []authn.OriginRule{{
+			Origin:           "https://refresh.test",
+			Routes:           []authn.Route{{Key: "refresh", Method: http.MethodGet, Path: "/refresh"}},
+			AllowRedirectGET: true,
+		}}
+		c := newFrameCore(t, p, def, frameLoginBinding(prov, rule), tr)
+		if _, err := c.BeginLogin(runService, qrLogin); err != nil {
+			t.Fatalf("BeginLogin returned an error: %v", err)
+		}
+		select {
+		case err := <-shown:
+			if err != nil {
+				t.Fatalf("Show refused a valid PNG frame: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("the provider never showed its first frame")
+		}
+		view := storedLoginView(t, c)
+		if view.State != loginStatePending || view.Revision != 1 {
+			t.Fatalf("the first frame left state %q revision %d, want pending revision 1",
+				view.State, view.Revision)
+		}
+		assertFramePixels(t, view.QRPNG, false)
+		select {
+		case <-blocked:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the refresh request never reached the blocked transport")
+		}
+
+		p.Clock.Advance(3 * time.Second)
+		fakeportal.Eventually(t, func() bool { return storedLoginView(t, c).QRPNG == "" })
+		view = storedLoginView(t, c)
+		if view.State != loginStatePending || view.Error != "" {
+			t.Fatalf("clearing an expired frame changed the attempt to state %q", view.State)
+		}
+		if view.Revision != 1 {
+			t.Fatalf("clearing an expired frame advanced the stage revision to %d, want 1", view.Revision)
+		}
+		if got := loginOf(c).QRPNG; got != "" {
+			t.Fatal("the login view still returned the expired image")
+		}
+		releaseNow()
+	})
+
+	t.Run("a stale fire does not clear a newer frame", func(t *testing.T) {
+		clock := fakeportal.NewFakeClock(runtimeBaseTime)
+		rec := &promptRecorder{}
+		rt := newShowRuntime(t, clock, nil, rec.show)
+		data1, _ := testFrameImage(t, false)
+		data2, _ := testFrameImage(t, true)
+		if err := rt.Show(authn.Prompt{
+			Surface:    authn.SurfaceQRPNG,
+			PNGDataURI: data1,
+			FrameUntil: clock.Now().Add(2 * time.Second),
+		}); err != nil {
+			t.Fatalf("Show refused the first PNG frame: %v", err)
+		}
+		prompts := rec.snapshot()
+		if len(prompts) != 1 {
+			t.Fatal("the first frame was not delivered")
+		}
+		assertFramePixels(t, prompts[0].PNGDataURI, false)
+		clock.Advance(time.Second)
+		if err := rt.Show(authn.Prompt{
+			Surface:    authn.SurfaceQRPNG,
+			PNGDataURI: data2,
+			FrameUntil: clock.Now().Add(4 * time.Second),
+		}); err != nil {
+			t.Fatalf("Show refused the second PNG frame: %v", err)
+		}
+		prompts = rec.snapshot()
+		if len(prompts) != 2 {
+			t.Fatal("the second frame was not delivered")
+		}
+		assertFramePixels(t, prompts[1].PNGDataURI, true)
+		// The first frame's FrameUntil (2s) passes while the second frame
+		// (5s) is still fresh: its stale timer must do nothing.
+		clock.Advance(2 * time.Second)
+		fakeportal.Never(t, func() bool { return rec.count() > 2 })
+		// Passing the second FrameUntil clears it exactly once.
+		clock.Advance(3 * time.Second)
+		fakeportal.Eventually(t, func() bool { return rec.count() == 3 })
+		cleared := rec.snapshot()[2]
+		if cleared.Surface != authn.SurfaceQRPNG || cleared.PNGDataURI != "" ||
+			cleared.DeviceLink != "" || cleared.ControlCode != "" {
+			t.Fatal("the expired frame was not retired by a clearing prompt")
+		}
+	})
+
+	t.Run("a missing first image remains pending", func(t *testing.T) {
+		p := fakeportal.New(t)
+		def := newTestService(p)
+		shown := make(chan error, 1)
+		prov := frameScriptProvider{
+			offers: []authn.Offer{{
+				Binding: "govsso", Provider: "frame",
+				Method: authn.MethodSmartIDQR, Input: authn.InputNone, Surface: authn.SurfaceQRPNG,
+			}},
+			script: func(ctx context.Context, rt authn.Runtime) error {
+				err := rt.Show(authn.Prompt{Surface: authn.SurfaceQRPNG})
+				shown <- err
+				return err
+			},
+		}
+		c := newFrameCore(t, p, def, frameLoginBinding(prov, nil), nil)
+		if _, err := c.BeginLogin(runService, qrLogin); err != nil {
+			t.Fatalf("BeginLogin returned an error: %v", err)
+		}
+		select {
+		case err := <-shown:
+			if err != nil {
+				t.Fatalf("Show refused a missing first image: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("the provider never reported its missing first image")
+		}
+		view := storedLoginView(t, c)
+		if view.State != loginStatePending || view.Error != "" || view.QRPNG != "" {
+			t.Fatalf("a missing first image left state %q error %q, want pending with no image",
+				view.State, view.Error)
+		}
+		if view.Revision != 1 {
+			t.Fatalf("a missing first image moved the attempt to revision %d, want 1", view.Revision)
+		}
+	})
+
+	t.Run("terminal state clears the frame", func(t *testing.T) {
+		clock := fakeportal.NewFakeClock(runtimeBaseTime)
+		rec := &promptRecorder{}
+		rt := newShowRuntime(t, clock, nil, rec.show)
+		data, _ := testFrameImage(t, false)
+		if err := rt.Show(authn.Prompt{
+			Surface:    authn.SurfaceQRPNG,
+			PNGDataURI: data,
+			FrameUntil: clock.Now().Add(2 * time.Minute),
+		}); err != nil {
+			t.Fatalf("Show refused a valid PNG frame: %v", err)
+		}
+		prompts := rec.snapshot()
+		if len(prompts) != 1 {
+			t.Fatal("the frame was not delivered")
+		}
+		assertFramePixels(t, prompts[0].PNGDataURI, false)
+		rt.Close()
+		prompts = rec.snapshot()
+		if len(prompts) != 2 {
+			t.Fatalf("closing the runtime delivered %d prompt(s), want the frame and its clearing", len(prompts))
+		}
+		if prompts[1].PNGDataURI != "" || prompts[1].DeviceLink != "" || prompts[1].ControlCode != "" {
+			t.Fatal("closing the runtime did not clear the frame")
+		}
+		if err := rt.Show(authn.Prompt{
+			Surface:    authn.SurfaceQRPNG,
+			PNGDataURI: data,
+			FrameUntil: clock.Now().Add(time.Minute),
+		}); !errors.Is(err, errLoginRuntimeOver) {
+			t.Fatalf("Show after close returned %v, want %v", err, errLoginRuntimeOver)
+		}
+		if rec.count() != 2 {
+			t.Fatal("a prompt after close revived the image")
+		}
+	})
+
+	t.Run("an advance during timer registration does not postpone expiry", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			advance time.Duration
+			later   time.Duration
+		}{
+			{"immediate expiry", 2 * time.Second, 0},
+			{"partial advance", time.Second, time.Second},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				clock := newFrameRegistrationClock(tc.advance)
+				rec := &promptRecorder{}
+				rt := newShowRuntime(t, clock, nil, rec.show)
+				data, _ := testFrameImage(t, false)
+				if err := rt.Show(authn.Prompt{
+					Surface:    authn.SurfaceQRPNG,
+					PNGDataURI: data,
+					FrameUntil: clock.Now().Add(2 * time.Second),
+				}); err != nil {
+					t.Fatalf("Show refused a valid PNG frame: %v", err)
+				}
+				select {
+				case <-clock.applied:
+				case <-time.After(time.Second):
+					t.Fatal("the frame watcher never registered its timer")
+				}
+				if tc.later > 0 {
+					clock.Advance(tc.later)
+				}
+				fakeportal.Eventually(t, func() bool { return rec.count() >= 2 })
+				prompts := rec.snapshot()
+				if len(prompts) != 2 {
+					t.Fatalf("delivered %d prompt(s), want the frame and its clearing", len(prompts))
+				}
+				assertFramePixels(t, prompts[0].PNGDataURI, false)
+				cleared := prompts[1]
+				if cleared.PNGDataURI != "" || cleared.DeviceLink != "" || cleared.ControlCode != "" {
+					t.Fatal("the expired frame was not cleared")
+				}
+			})
 		}
 	})
 }
