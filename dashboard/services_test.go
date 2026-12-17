@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
@@ -144,6 +146,278 @@ func (b *principalSwapBroker) Actors(service string) ([]tara.KnownActor, error) 
 // healthService is the one service most tests of this file use.
 func healthService(state tara.State) taratest.FakeService {
 	return taratest.FakeService{Name: "health", Title: "Terviseportaal", State: state}
+}
+
+// catalogProvider is a test portal with a manifest, used by the grouping tests.
+type catalogProvider struct {
+	tokensToolProvider
+	title    string
+	manifest service.Manifest
+}
+
+func (p catalogProvider) Title() string {
+	if p.title != "" {
+		return p.title
+	}
+	return p.tokensToolProvider.Title()
+}
+
+func (p catalogProvider) Manifest() service.Manifest { return p.manifest }
+
+// newCatalogServicesFixture builds a logged-in dashboard over a fake broker
+// with the given statuses and the given manifest-bearing providers.
+func newCatalogServicesFixture(t *testing.T, providers []service.Provider, statuses []tara.Status, update *UpdateStatus) *servicesFixture {
+	t.Helper()
+	fakeServices := make([]taratest.FakeService, 0, len(statuses))
+	for _, st := range statuses {
+		fakeServices = append(fakeServices, taratest.FakeService{
+			Name: st.Service, Title: st.Title, State: st.State, Principal: st.Principal,
+		})
+	}
+	fake := taratest.NewFakeBroker(fakeServices...)
+	for _, st := range statuses {
+		fake.SetStatus(st)
+	}
+	s := openStore(t)
+	if err := s.SetAdminHash(testAdminHash, testStart.Unix(), nil); err != nil {
+		t.Fatalf("SetAdminHash returned an error: %v", err)
+	}
+	clock := fakeportal.NewFakeClock(testStart)
+	opt := Options{
+		Broker:   fake,
+		Store:    s,
+		Services: providers,
+		Clock:    clock,
+		Hosts:    []string{testHost},
+	}
+	if update != nil {
+		opt.Update = func() UpdateStatus { return *update }
+	}
+	d, err := New(opt)
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	d.SetPasswordCheck(func(hash, password string) bool { return password == testPassword })
+	fx := &servicesFixture{d: d, store: s, clock: clock, broker: fake}
+	fx.cookie = fx.login(t)
+	return fx
+}
+
+// TestFiftyPortals covers E19-T9: enabled services stay first with their
+// update, pending and expiry details, while disabled portals live in one
+// searchable Add a portal area grouped by category and stable order with safe
+// local icons, text fallbacks and escaped titles.
+func TestFiftyPortals(t *testing.T) {
+	type portalSpec struct {
+		name, title, category, icon string
+		order                       int
+		state                       tara.State
+		reason                      string
+		principal                   *tara.Actor
+		expiresAt                   time.Time
+	}
+	enabled := []portalSpec{
+		{name: "beta", title: "Beta Portal", category: "state", icon: "cross", order: 10,
+			state: tara.StateConnected, principal: &tara.Actor{ID: "p", Name: "Mari Tamm"},
+			expiresAt: testStart.Add(-time.Minute)},
+		{name: "alpha", title: "Alpha Portal", category: "state", icon: "car", order: 20,
+			state: tara.StateLoggingIn},
+		{name: "gamma", title: "Gamma Portal", category: "state", icon: "flag", order: 0,
+			state: tara.StateNotConnected, reason: "expired"},
+	}
+	var disabled []portalSpec
+	for i := 0; i < 15; i++ {
+		spec := portalSpec{
+			name: fmt.Sprintf("lab%02d", i), title: fmt.Sprintf("Lab %02d", i),
+			category: "health/labs", icon: "cross", order: 100 + i, state: tara.StateDisabled,
+		}
+		switch i {
+		case 0:
+			spec.icon = "cross"
+		case 1:
+			spec.title, spec.icon = "Fallback Lab", "mystery"
+		case 2:
+			spec.title, spec.icon = "Zeta Fallback", "bad<icon>"
+		}
+		disabled = append(disabled, spec)
+	}
+	for i := 0; i < 15; i++ {
+		disabled = append(disabled, portalSpec{
+			name: fmt.Sprintf("prov%02d", i), title: fmt.Sprintf("Provider %02d", i),
+			category: "health/providers", icon: "flag", order: 200 + i, state: tara.StateDisabled,
+		})
+	}
+	for i := 0; i < 17; i++ {
+		spec := portalSpec{
+			name: fmt.Sprintf("state%02d", i), title: fmt.Sprintf("State %02d", i),
+			category: "state", icon: "car", order: 300 + i, state: tara.StateDisabled,
+		}
+		if i == 5 {
+			spec.title = "State <script>alert(1)</script>"
+		}
+		disabled = append(disabled, spec)
+	}
+
+	var providers []service.Provider
+	var statuses []tara.Status
+	// Add enabled portals in a deliberately scrambled order: the page has to
+	// show them in stable catalog order.
+	for _, spec := range []portalSpec{enabled[2], enabled[1], enabled[0]} {
+		providers = append(providers, catalogProvider{
+			tokensToolProvider: tokensToolProvider{name: spec.name},
+			title:              spec.title,
+			manifest:           service.Manifest{Category: spec.category, Icon: spec.icon, Order: spec.order},
+		})
+		statuses = append(statuses, tara.Status{
+			Service: spec.name, Title: spec.title, State: spec.state, Reason: spec.reason,
+			Principal: spec.principal, ExpiresAt: spec.expiresAt,
+		})
+	}
+	// Add disabled portals in reverse order too.
+	for i := len(disabled) - 1; i >= 0; i-- {
+		spec := disabled[i]
+		providers = append(providers, catalogProvider{
+			tokensToolProvider: tokensToolProvider{name: spec.name},
+			title:              spec.title,
+			manifest:           service.Manifest{Category: spec.category, Icon: spec.icon, Order: spec.order},
+		})
+		statuses = append(statuses, tara.Status{
+			Service: spec.name, Title: spec.title, State: spec.state,
+		})
+	}
+
+	update := &UpdateStatus{Current: "v1.2.3", Error: "the last check failed"}
+	fx := newCatalogServicesFixture(t, providers, statuses, update)
+	fx.broker.ResetCalls()
+	page := fx.getServicesPage(t)
+
+	for _, want := range []string{
+		`id="catalog-search"`,
+		`type="search"`,
+		`data-catalog-search`,
+		`<script src="/static/catalog.js" defer></script>`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the services page does not contain the catalog search markup %q", want)
+		}
+	}
+	if got := strings.Count(page, `/static/catalog.js`); got != 1 {
+		t.Errorf("the services page loads catalog.js %d times, want once", got)
+	}
+	script := fx.send(t, http.MethodGet, "/static/catalog.js", nil)
+	if script.Code != http.StatusOK {
+		t.Fatalf("GET /static/catalog.js: status %d, want 200", script.Code)
+	}
+	scriptBody := body(t, script)
+	for _, want := range []string{"data-catalog-search", "data-catalog-entry"} {
+		if !strings.Contains(scriptBody, want) {
+			t.Errorf("catalog.js does not handle %q", want)
+		}
+	}
+
+	if !strings.Contains(page, "The last update check failed: the last check failed") {
+		t.Error("the services page lost the update warning")
+	}
+	if !strings.Contains(page, `data-state="expired"`) || !strings.Contains(page, ">Expired<") {
+		t.Error("the services page lost the expired service detail")
+	}
+	if !strings.Contains(page, "Login in progress") {
+		t.Error("the services page lost the pending login detail")
+	}
+
+	at := func(what, needle string) int {
+		t.Helper()
+		i := strings.Index(page, needle)
+		if i < 0 {
+			t.Fatalf("%s: the page does not contain %q", what, needle)
+		}
+		return i
+	}
+	addPortal := at("catalog", "Add a portal")
+	if at("update warning", "The last update check failed") > addPortal {
+		t.Error("the update warning is not above the Add a portal area")
+	}
+	beta := at("beta", `action="/services/beta/disable"`)
+	alpha := at("alpha", `action="/services/alpha/disable"`)
+	gamma := at("gamma", `action="/services/gamma/disable"`)
+	if !(beta < alpha && alpha < gamma && gamma < addPortal) {
+		t.Error("the enabled services are not first and in stable catalog order")
+	}
+	for _, name := range []string{"beta", "alpha", "gamma"} {
+		if strings.Contains(page[addPortal:], `action="/services/`+name+`/enable"`) {
+			t.Errorf("the enabled service %q also appears in the Add a portal area", name)
+		}
+	}
+
+	if got := strings.Count(page, "data-catalog-entry"); got != len(disabled) {
+		t.Errorf("the catalog lists %d entries, want %d", got, len(disabled))
+	}
+	labsHeading := at("labs heading", "<h3>Health / Labs</h3>")
+	providersHeading := at("providers heading", "<h3>Health / Providers</h3>")
+	stateHeading := at("state heading", "<h3>State</h3>")
+	if !(addPortal < labsHeading && labsHeading < providersHeading && providersHeading < stateHeading) {
+		t.Error("the Add a portal groups are not in stable category order")
+	}
+	for _, spec := range disabled {
+		action := `action="/services/` + spec.name + `/enable"`
+		if got := strings.Count(page, action); got != 1 {
+			t.Errorf("the disabled service %q has %d enable controls, want 1", spec.name, got)
+		}
+	}
+	prev := labsHeading
+	for i := 0; i < 15; i++ {
+		idx := at("labs order", fmt.Sprintf(`action="/services/lab%02d/enable"`, i))
+		if idx <= prev {
+			t.Errorf("the labs group is not in ascending catalog order at entry %d", i)
+		}
+		prev = idx
+	}
+	if prev >= providersHeading {
+		t.Error("a labs entry is outside its category group")
+	}
+	prev = providersHeading
+	for i := 0; i < 15; i++ {
+		idx := at("providers order", fmt.Sprintf(`action="/services/prov%02d/enable"`, i))
+		if idx <= prev {
+			t.Errorf("the providers group is not in ascending catalog order at entry %d", i)
+		}
+		prev = idx
+	}
+	if prev >= stateHeading {
+		t.Error("a providers entry is outside its category group")
+	}
+	prev = stateHeading
+	for i := 0; i < 17; i++ {
+		idx := at("state order", fmt.Sprintf(`action="/services/state%02d/enable"`, i))
+		if idx <= prev {
+			t.Errorf("the state group is not in ascending catalog order at entry %d", i)
+		}
+		prev = idx
+	}
+
+	if !strings.Contains(page, "State &lt;script&gt;alert(1)&lt;/script&gt;") {
+		t.Error("the catalog does not escape a service title")
+	}
+	if strings.Contains(page, "State <script>alert(1)</script>") {
+		t.Error("the catalog contains a service title as raw markup")
+	}
+	if strings.Contains(page, "mystery") || strings.Contains(page, "<img") {
+		t.Error("the catalog renders an unknown or unsafe icon key")
+	}
+	if !strings.Contains(page, `class="service-icon"`) {
+		t.Error("a known local icon is not rendered")
+	}
+	if !strings.Contains(page, `class="icon-text"`) || !strings.Contains(page, ">Z</span>") {
+		t.Error("an unknown icon does not fall back to text")
+	}
+
+	for _, call := range fx.broker.Calls() {
+		if call.Service == "" || !strings.HasPrefix(call.Service, "lab") &&
+			!strings.HasPrefix(call.Service, "prov") && !strings.HasPrefix(call.Service, "state") {
+			continue
+		}
+		t.Errorf("rendering the services page called %s on the disabled service %q", call.Method, call.Service)
+	}
 }
 
 // setHealthStatus replaces the status of the fixture's health service.
@@ -1401,6 +1675,75 @@ func TestServicePastExpiryNotGreen(t *testing.T) {
 	} {
 		if strings.Contains(page, notWant) {
 			t.Errorf("the page of a service past its expiry contains %q", notWant)
+		}
+	}
+}
+
+// TestCatalogHidesFilteredSibling covers the REWORK regression: two disabled
+// portals in the same category are separate filterable entries with distinct
+// search text, and the stylesheet has a rule strong enough to hide a filtered
+// entry despite the .service grid display rule.
+func TestCatalogHidesFilteredSibling(t *testing.T) {
+	providers := []service.Provider{
+		catalogProvider{
+			tokensToolProvider: tokensToolProvider{name: "fines"},
+			title:              "Trahvid",
+			manifest:           service.Manifest{Category: "state", Icon: "car", Order: 10},
+		},
+		catalogProvider{
+			tokensToolProvider: tokensToolProvider{name: "eesti"},
+			title:              "eesti.ee",
+			manifest:           service.Manifest{Category: "state", Icon: "flag", Order: 20},
+		},
+	}
+	statuses := []tara.Status{
+		{Service: "fines", Title: "Trahvid", State: tara.StateDisabled},
+		{Service: "eesti", Title: "eesti.ee", State: tara.StateDisabled},
+	}
+	fx := newCatalogServicesFixture(t, providers, statuses, nil)
+	page := fx.getServicesPage(t)
+
+	if got := strings.Count(page, "<h3>State</h3>"); got != 1 {
+		t.Errorf("the page has %d State category headings, want 1", got)
+	}
+	if got := strings.Count(page, "data-catalog-entry"); got != 2 {
+		t.Errorf("the catalog lists %d entries in the same category, want 2", got)
+	}
+	for _, want := range []string{
+		`data-search="Trahvid fines State"`,
+		`data-search="eesti.ee eesti State"`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the same-category catalog entries lack their own search text %q", want)
+		}
+	}
+
+	rec := fx.send(t, http.MethodGet, "/static/style.css", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /static/style.css: status %d, want 200", rec.Code)
+	}
+	css := body(t, rec)
+	serviceRule := strings.Index(css, ".service {")
+	hiddenRule := strings.Index(css, ".catalog .service[hidden]")
+	if hiddenRule < 0 {
+		t.Fatal("the stylesheet has no .catalog .service[hidden] rule to hide a filtered entry")
+	}
+	if serviceRule < 0 || hiddenRule < serviceRule {
+		t.Error("the .catalog .service[hidden] rule does not come after .service to win the cascade")
+	}
+	end := strings.Index(css[hiddenRule:], "}")
+	if end < 0 || !strings.Contains(css[hiddenRule:hiddenRule+end], "display: none") {
+		t.Error("the .catalog .service[hidden] rule does not set display: none")
+	}
+
+	script := fx.send(t, http.MethodGet, "/static/catalog.js", nil)
+	if script.Code != http.StatusOK {
+		t.Fatalf("GET /static/catalog.js: status %d, want 200", script.Code)
+	}
+	js := body(t, script)
+	for _, want := range []string{"entries[i].hidden = !match;", "groups[g].hidden = !any;"} {
+		if !strings.Contains(js, want) {
+			t.Errorf("catalog.js does not filter individual entries and empty groups: missing %q", want)
 		}
 	}
 }

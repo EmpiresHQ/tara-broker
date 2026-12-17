@@ -3080,3 +3080,380 @@ func TestRuleListPerToolAccess(t *testing.T) {
 		t.Errorf("the edit summary does not show each limited tool's permission as %q", want)
 	}
 }
+
+// TestRegistryChoicesAcrossCatalog covers E19-T9: the grant forms group every
+// catalog service by category in the same stable order as the services page,
+// keep disabled and disconnected portals grantable on create and edit, avoid
+// duplicate controls and cross-portal tool collisions, and send no discovery
+// traffic to disabled services.
+func TestRegistryChoicesAcrossCatalog(t *testing.T) {
+	broker := taratest.NewFakeBroker(
+		taratest.FakeService{Name: "emta", Title: "e-MTA", State: tara.StateDisabled},
+		taratest.FakeService{Name: "fines", Title: "Trahvid", State: tara.StateDisabled},
+		taratest.FakeService{Name: "eesti", Title: "eesti.ee", State: tara.StateNotConnected},
+		taratest.FakeService{
+			Name: "health", Title: "Terviseportaal", State: tara.StateConnected,
+			Principal: &tara.Actor{ID: tokenPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
+		},
+	)
+	providers := []service.Provider{
+		catalogProvider{
+			tokensToolProvider: tokensToolProvider{name: "emta", tools: []service.Tool{
+				{Name: "declaration", Description: "Reads a declaration."},
+			}},
+			title:    "e-MTA",
+			manifest: service.Manifest{Category: "health/labs", Icon: "mystery", Order: 30},
+		},
+		catalogProvider{
+			tokensToolProvider: tokensToolProvider{name: "health", tools: []service.Tool{
+				{Name: "profile", Description: "Reads the profile."},
+				{Name: "pay", Description: "Pays a bill.", Write: true},
+			}},
+			title:    "Terviseportaal",
+			manifest: service.Manifest{Category: "state", Icon: "cross", Order: 20},
+		},
+		catalogProvider{
+			tokensToolProvider: tokensToolProvider{name: "eesti", tools: []service.Tool{
+				{Name: "overview", Description: "Reads the overview."},
+				{Name: "profile", Description: "Reads the profile."},
+			}},
+			title:    "eesti.ee",
+			manifest: service.Manifest{Category: "health/providers", Icon: "flag", Order: 5},
+		},
+		catalogProvider{
+			tokensToolProvider: tokensToolProvider{name: "fines", tools: []service.Tool{
+				{Name: "fine", Description: "Reads one fine."},
+			}},
+			title:    "Trahvid",
+			manifest: service.Manifest{Category: "state", Icon: "car", Order: 10},
+		},
+	}
+	fx := openTokensFixtureWithServices(t, filepath.Join(t.TempDir(), "state"), broker, providers)
+
+	assertNoDisabledCalls := func(what string) {
+		t.Helper()
+		for _, call := range fx.broker.Calls() {
+			if call.Service != "fines" && call.Service != "emta" {
+				continue
+			}
+			switch call.Method {
+			case "Status", "Actors", "Rediscover", "BeginLogin":
+				t.Errorf("%s called %s on the disabled service %q", what, call.Method, call.Service)
+			}
+		}
+	}
+
+	fx.broker.ResetCalls()
+	page := fx.getTokens(t)
+	assertNoDisabledCalls("rendering the tokens page")
+
+	at := func(what, needle string) int {
+		t.Helper()
+		i := strings.Index(page, needle)
+		if i < 0 {
+			t.Fatalf("%s: the page does not contain %q", what, needle)
+		}
+		return i
+	}
+	providersHeading := at("providers group", "<h3>Health / Providers</h3>")
+	stateHeading := at("state group", "<h3>State</h3>")
+	labsHeading := at("labs group", "<h3>Health / Labs</h3>")
+	if !(providersHeading < stateHeading && stateHeading < labsHeading) {
+		t.Error("the grant form groups are not in the same stable category order")
+	}
+
+	var last = providersHeading
+	for _, svc := range []string{"eesti", "fines", "health", "emta"} {
+		value := ruleValue(svc, store.GrantSelf)
+		idx := at("service order", `name="grant" value="`+value+`"`)
+		if idx <= last {
+			t.Errorf("the service %q is not in stable catalog order in the grant form", svc)
+		}
+		last = idx
+		for _, selector := range []string{store.GrantSelf, store.GrantAllRepresented} {
+			value := ruleValue(svc, selector)
+			if got := strings.Count(page, `name="grant" value="`+value+`"`); got != 1 {
+				t.Errorf("the service %q has %d controls for %q, want 1", svc, got, selector)
+			}
+		}
+	}
+	if strings.Contains(page, "Connect this service first") {
+		t.Error("the grouped grant form tells the owner to connect a service first")
+	}
+	for _, pair := range []struct{ service, tool string }{
+		{"eesti", "profile"},
+		{"health", "profile"},
+	} {
+		rule := ruleValue(pair.service, store.GrantSelf)
+		value := toolRuleValue(rule, pair.tool)
+		if got := strings.Count(page, `value="`+value+`"`); got != 1 {
+			t.Errorf("the tool %q of %q has %d controls, want 1", pair.tool, pair.service, got)
+		}
+	}
+
+	// A disabled, never-used portal can still be granted on creation.
+	emtaRule := ruleValue("emta", store.GrantSelf)
+	form := url.Values{
+		"csrf":  {csrfOfPage(t, page)},
+		"shown": {shownField(t, page)},
+		"label": {"catalog-token"},
+		"grant": {emtaRule},
+		"tool":  {toolRuleValue(emtaRule, "declaration")},
+	}
+	fx.broker.ResetCalls()
+	rec := fx.send(t, http.MethodPost, "/tokens", form)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /tokens for a disabled never-used portal: status %d, want 200", rec.Code)
+	}
+	assertNoDisabledCalls("creating a token for a disabled portal")
+	tok, err := fx.store.FindToken(tara.HashAgentToken(tokenFromPage(t, body(t, rec))))
+	if err != nil {
+		t.Fatalf("FindToken: %v", err)
+	}
+	grants, err := fx.store.GrantsOf(tok.ID)
+	if err != nil {
+		t.Fatalf("GrantsOf: %v", err)
+	}
+	if len(grants) != 1 {
+		t.Fatalf("the created token has %d rules, want 1", len(grants))
+	}
+	g := grants[0]
+	if g.Service != "emta" || g.Selector != store.GrantSelf || g.PersonID != 0 || g.OwnerID != 0 ||
+		g.PrincipalID != "" || g.ActorID != "" || g.Write ||
+		!sameTools(g.Tools, []store.ToolAccess{{Name: "declaration"}}) {
+		t.Error("the created rule does not carry the disabled portal's exact selector and tool limit")
+	}
+
+	// The edit form groups the same way and keeps the saved controls once.
+	edit := fx.editPage(t, tok.ID)
+	for _, heading := range []string{"<h3>Health / Providers</h3>", "<h3>State</h3>", "<h3>Health / Labs</h3>"} {
+		if !strings.Contains(edit, heading) {
+			t.Errorf("the edit form does not carry the group heading %q", heading)
+		}
+	}
+	if found, checked := checkboxIn(t, edit, "grant", emtaRule); !found || !checked {
+		t.Error("the edit form lost the saved rule of the disabled portal")
+	}
+	if found, checked := checkboxIn(t, edit, "tool", toolRuleValue(emtaRule, "declaration")); !found || !checked {
+		t.Error("the edit form lost the saved tool limit of the disabled portal")
+	}
+	if got := strings.Count(edit, `name="grant" value="`+emtaRule+`"`); got != 1 {
+		t.Errorf("the edit form offers %d controls for the saved rule, want 1", got)
+	}
+}
+
+// TestGroupedDormantRules covers E19-T9: a saved selection inside a grouped
+// grant form stays selected when the service's state changes, its dormant
+// reason follows the new state, and rendering the form sends no discovery
+// traffic to the disabled or disconnected service.
+func TestGroupedDormantRules(t *testing.T) {
+	broker := taratest.NewFakeBroker(
+		taratest.FakeService{
+			Name: "health", Title: "Terviseportaal", State: tara.StateConnected,
+			Principal: &tara.Actor{ID: tokenPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
+		},
+		taratest.FakeService{Name: "fines", Title: "Trahvid", State: tara.StateDisabled},
+	)
+	providers := []service.Provider{
+		catalogProvider{
+			tokensToolProvider: tokensToolProvider{name: "health", tools: []service.Tool{
+				{Name: "profile", Description: "Reads the profile."},
+			}},
+			title:    "Terviseportaal",
+			manifest: service.Manifest{Category: "state", Icon: "cross", Order: 20},
+		},
+		catalogProvider{
+			tokensToolProvider: tokensToolProvider{name: "fines", tools: []service.Tool{
+				{Name: "fine", Description: "Reads one fine."},
+				{Name: "confirm", Description: "Confirms one fine.", Write: true},
+			}},
+			title:    "Trahvid",
+			manifest: service.Manifest{Category: "state", Icon: "car", Order: 10},
+		},
+	}
+	fx := openTokensFixtureWithServices(t, filepath.Join(t.TempDir(), "state"), broker, providers)
+	if err := fx.store.SetServiceEnabled("fines", true, nil); err != nil {
+		t.Fatalf("SetServiceEnabled fines: %v", err)
+	}
+	ownerID := seedGrantOwner(t, fx.store, "health", grantFormOwnerCode, "MARI TAMM", testStart.Unix())
+	finesValue := grantRuleValue("fines", store.GrantAllRepresented, 0)
+	tok, _ := seedToken(t, fx.store, tokenLabel, store.Grant{
+		Service: "fines", Selector: store.GrantAllRepresented, OwnerID: ownerID,
+		Tools: []store.ToolAccess{{Name: "fine"}},
+	})
+
+	checkPage := func(wantReason string) {
+		t.Helper()
+		fx.broker.ResetCalls()
+		page := fx.editPage(t, tok.ID)
+		if !strings.Contains(page, "<h3>State</h3>") {
+			t.Error("the edit page does not group the state portals")
+		}
+		if !strings.Contains(page, "Dormant: "+wantReason) {
+			t.Errorf("the edit page does not show the dormant reason %q", wantReason)
+		}
+		if got := strings.Count(page, `name="grant" value="`+finesValue+`"`); got != 1 {
+			t.Errorf("the edit page has %d controls for the saved selection, want 1", got)
+		}
+		if found, checked := checkboxIn(t, page, "grant", finesValue); !found || !checked {
+			t.Error("the service state change lost the saved selection")
+		}
+		if found, checked := checkboxIn(t, page, "tool", toolRuleValue(finesValue, "fine")); !found || !checked {
+			t.Error("the service state change lost the saved tool limit")
+		}
+		for _, call := range fx.broker.Calls() {
+			if call.Service != "fines" {
+				continue
+			}
+			switch call.Method {
+			case "Status", "Actors", "Rediscover", "BeginLogin":
+				t.Errorf("rendering the edit page called %s on the dormant service", call.Method)
+			}
+		}
+	}
+
+	checkPage(dormantServiceDisabled)
+	fx.broker.SetStatus(tara.Status{Service: "fines", Title: "Trahvid", State: tara.StateNotConnected, Reason: "never"})
+	checkPage(dormantServiceNotConnected)
+	fx.broker.SetStatus(tara.Status{Service: "fines", Title: "Trahvid", State: tara.StateDisabled})
+	checkPage(dormantServiceDisabled)
+}
+
+// TestDormantGrantPreserved covers E19-T9: grouped edit forms keep every
+// dormant selector choice and its exact per-tool read and write limits across
+// service state changes and a resubmission.
+func TestDormantGrantPreserved(t *testing.T) {
+	broker := taratest.NewFakeBroker(
+		taratest.FakeService{Name: "fines", Title: "Trahvid", State: tara.StateDisabled},
+		taratest.FakeService{Name: "lab", Title: "Labor", State: tara.StateNotConnected},
+	)
+	providers := []service.Provider{
+		catalogProvider{
+			tokensToolProvider: tokensToolProvider{name: "fines", tools: []service.Tool{
+				{Name: "fine", Description: "Reads one fine."},
+				{Name: "confirm", Description: "Confirms one fine.", Write: true},
+			}},
+			title:    "Trahvid",
+			manifest: service.Manifest{Category: "state", Icon: "car", Order: 10},
+		},
+		catalogProvider{
+			tokensToolProvider: tokensToolProvider{name: "lab", tools: []service.Tool{
+				{Name: "result", Description: "Reads one result."},
+				{Name: "send", Description: "Sends a request.", Write: true},
+			}},
+			title:    "Labor",
+			manifest: service.Manifest{Category: "health/labs", Icon: "mystery", Order: 5},
+		},
+	}
+	fx := openTokensFixtureWithServices(t, filepath.Join(t.TempDir(), "state"), broker, providers)
+	for _, name := range []string{"fines", "lab"} {
+		if err := fx.store.SetServiceEnabled(name, true, nil); err != nil {
+			t.Fatalf("SetServiceEnabled %q: %v", name, err)
+		}
+	}
+	ownerID := seedGrantOwner(t, fx.store, "eesti-seed", grantFormOwnerCode, "MARI TAMM", testStart.Unix())
+	finesValue := grantRuleValue("fines", store.GrantSelf, 0)
+	labValue := grantRuleValue("lab", store.GrantAllRepresented, 0)
+	tok, _ := seedToken(t, fx.store, tokenLabel,
+		store.Grant{Service: "fines", Selector: store.GrantSelf, OwnerID: ownerID,
+			Tools: []store.ToolAccess{{Name: "fine"}, {Name: "confirm", Write: true}}},
+		store.Grant{Service: "lab", Selector: store.GrantAllRepresented, OwnerID: ownerID,
+			Tools: []store.ToolAccess{{Name: "result"}}},
+	)
+
+	checkGrouped := func(page, finesReason, labReason string) {
+		t.Helper()
+		labs := strings.Index(page, "<h3>Health / Labs</h3>")
+		state := strings.Index(page, "<h3>State</h3>")
+		if labs < 0 || state < 0 || labs > state {
+			t.Error("the grouped edit form does not keep the category order")
+		}
+		if got := strings.Count(page, `name="grant" value="`+finesValue+`"`); got != 1 {
+			t.Errorf("the edit form has %d controls for the fines rule, want 1", got)
+		}
+		if got := strings.Count(page, `name="grant" value="`+labValue+`"`); got != 1 {
+			t.Errorf("the edit form has %d controls for the lab rule, want 1", got)
+		}
+		for _, want := range []struct {
+			field, value string
+			checked      bool
+		}{
+			{"grant", finesValue, true},
+			{"alltools", finesValue, false},
+			{"tool", toolRuleValue(finesValue, "fine"), true},
+			{"tool", toolRuleValue(finesValue, "confirm"), true},
+			{"toolwrite", toolRuleValue(finesValue, "confirm"), true},
+			{"grant", labValue, true},
+			{"alltools", labValue, false},
+			{"tool", toolRuleValue(labValue, "result"), true},
+		} {
+			found, checked := checkboxIn(t, page, want.field, want.value)
+			if !found || checked != want.checked {
+				t.Errorf("the grouped edit form checkbox %s for %q is found=%v checked=%v, want checked=%v",
+					want.field, want.value, found, checked, want.checked)
+			}
+		}
+		if found, _ := checkboxIn(t, page, "toolwrite", toolRuleValue(finesValue, "fine")); found {
+			t.Error("the grouped edit form offers a write box for a read-only tool")
+		}
+		if _, checked := checkboxIn(t, page, "toolwrite", toolRuleValue(labValue, "send")); checked {
+			t.Error("the grouped edit form ticks a write box for a tool that is not chosen")
+		}
+		if !strings.Contains(page, "Dormant: "+finesReason) {
+			t.Errorf("the edit form does not show the fines dormant reason %q", finesReason)
+		}
+		if !strings.Contains(page, "Dormant: "+labReason) {
+			t.Errorf("the edit form does not show the lab dormant reason %q", labReason)
+		}
+	}
+
+	page := fx.editPage(t, tok.ID)
+	checkGrouped(page, dormantServiceDisabled, dormantServiceNotConnected)
+
+	// The states swap: the saved rules and their limits stay exactly as saved.
+	fx.broker.SetStatus(tara.Status{Service: "fines", Title: "Trahvid", State: tara.StateNotConnected, Reason: "never"})
+	fx.broker.SetStatus(tara.Status{Service: "lab", Title: "Labor", State: tara.StateDisabled})
+	page = fx.editPage(t, tok.ID)
+	checkGrouped(page, dormantServiceNotConnected, dormantServiceDisabled)
+
+	form := url.Values{
+		"csrf":  {csrfOfPage(t, page)},
+		"shown": {shownField(t, page)},
+		"grant": {finesValue, labValue},
+		"tool": {
+			toolRuleValue(finesValue, "fine"),
+			toolRuleValue(finesValue, "confirm"),
+			toolRuleValue(labValue, "result"),
+		},
+		"toolwrite": {toolRuleValue(finesValue, "confirm")},
+	}
+	if rec := fx.postEdit(t, tok.ID, form); rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /tokens/%d/edit of the grouped dormant rules: status %d, want 303", tok.ID, rec.Code)
+	}
+	got, err := fx.store.GrantsOf(tok.ID)
+	if err != nil {
+		t.Fatalf("GrantsOf: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("the token has %d rules after the grouped edit, want 2", len(got))
+	}
+	for _, g := range got {
+		switch g.Service {
+		case "fines":
+			if g.Selector != store.GrantSelf || g.OwnerID != ownerID || !g.Write ||
+				!sameTools(g.Tools, []store.ToolAccess{{Name: "confirm", Write: true}, {Name: "fine"}}) {
+				t.Error("the grouped edit did not preserve the fines selector, owner pin and tool limits")
+			}
+		case "lab":
+			if g.Selector != store.GrantAllRepresented || g.OwnerID != ownerID || g.Write ||
+				!sameTools(g.Tools, []store.ToolAccess{{Name: "result"}}) {
+				t.Error("the grouped edit did not preserve the lab selector, owner pin and tool limits")
+			}
+		default:
+			t.Errorf("the grouped edit produced a rule for the unexpected service %q", g.Service)
+		}
+	}
+
+	page = fx.editPage(t, tok.ID)
+	checkGrouped(page, dormantServiceNotConnected, dormantServiceDisabled)
+}

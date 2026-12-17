@@ -332,3 +332,42 @@ input:not([type=checkbox]):not([type=radio]) {
 	.tokens td:first-child { font-weight: 650; font-size: 16px; }
 	.tokens td.row-actions { text-align: left; }
 }
+.catalog { margin-top: 28px; }
+.catalog h2 { margin-bottom: 6px; }
+.catalog-search { display: block; margin-top: 14px; font-size: 13px; color: var(--muted); }
+.catalog-group { margin-top: 20px; }
+.catalog-group h3, .grant-category h3 {
+	font-size: 13px;
+	text-transform: uppercase;
+	letter-spacing: .06em;
+	color: var(--muted);
+	margin: 0 0 10px;
+}
+.catalog-list { display: grid; gap: 12px; }
+.catalog .service { margin-bottom: 0; }
+.catalog .service[hidden] { display: none; }
+.grant-category { margin-top: 18px; }
+.grant-category:first-of-type { margin-top: 0; }
+.service-icon { flex: none; }
+.icon-text {
+	flex: none;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 48px;
+	height: 48px;
+	padding: 11px;
+	border-radius: 14px;
+	color: var(--state, #7ecfff);
+	background: color-mix(in srgb, currentColor 11%, transparent);
+	font-weight: 700;
+	font-size: 20px;
+}
+.grant-category legend .service-icon, .grant-category legend .icon-text {
+	width: 20px;
+	height: 20px;
+	padding: 2px;
+	border-radius: 6px;
+	font-size: 12px;
+	vertical-align: middle;
+}

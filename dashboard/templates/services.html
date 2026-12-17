@@ -20,9 +20,7 @@
 {{end}}{{range .Data.Services}}
 <section class="service" data-state="{{if .Degraded}}degraded{{else if .Expired}}expired{{else if .Connected}}connected{{else if .Disabled}}disabled{{else if .NotConnected}}offline{{else}}pending{{end}}">
 <div class="summary">
-<svg aria-hidden="true" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round">
-<path d="m12 3 10 5v1H2V8ZM5 12v5m5-5v5m4-5v5m5-5v5M3 20h18"/>
-</svg>
+{{template "catalog-icon" .}}
 <div>
 <h2>{{.Title}} <code>{{.Name}}</code></h2>
 <p class="state">{{.StateText}}{{if .ReasonText}}: {{.ReasonText}}{{end}}</p>
@@ -50,6 +48,33 @@
 {{end}}{{if .Connected}}<form method="post" action="/services/{{.Name}}/rediscover"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Rediscover identities</button></form>
 {{end}}</div>
 </section>
-{{else}}<p class="empty">No services available.</p>
-{{end}}
-{{end}}
+{{end}}{{if not .Data.Services}}{{if not .Data.Catalog.Show}}<p class="empty">No services available.</p>
+{{end}}{{end}}{{if .Data.Catalog.Show}}
+<div class="catalog" id="add-portal">
+<h2>Add a portal</h2>
+<p class="meta">Search the portals that are not enabled yet and enable the one you need.</p>
+<label class="catalog-search" for="catalog-search">Search portals</label>
+<input id="catalog-search" type="search" data-catalog-search placeholder="Search portals" autocomplete="off">
+<p class="meta" id="catalog-status" data-catalog-status role="status" hidden></p>
+{{range .Data.Catalog.Groups}}{{$group := .}}
+<div class="catalog-group" data-catalog-group data-category="{{.Key}}">
+<h3>{{.Label}}</h3>
+<div class="catalog-list">
+{{range .Services}}
+<section class="service" data-state="disabled" data-catalog-entry data-search="{{.Title}} {{.Name}} {{$group.Label}}">
+<div class="summary">
+{{template "catalog-icon" .}}
+<div>
+<h2>{{.Title}} <code>{{.Name}}</code></h2>
+<p class="state">{{.StateText}}</p>
+</div></div>
+<div class="actions">
+<form method="post" action="/services/{{.Name}}/enable"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Enable</button></form>
+</div>
+</section>
+{{end}}</div>
+</div>
+{{end}}</div>
+<script src="/static/catalog.js" defer></script>
+{{end}}{{end}}
+{{define "catalog-icon"}}{{if eq .Icon "cross"}}<svg class="service-icon" aria-hidden="true" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><path d="M9 3h6v6h6v6h-6v6H9v-6H3V9h6Z"/></svg>{{else if eq .Icon "car"}}<svg class="service-icon" aria-hidden="true" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><path d="M3 13l2-5h14l2 5v5h-3m-12 0H3v-5m4 5a2 2 0 1 0 4 0 2 2 0 1 0-4 0m8 0a2 2 0 1 0 4 0 2 2 0 1 0-4 0"/></svg>{{else if eq .Icon "flag"}}<svg class="service-icon" aria-hidden="true" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><path d="M6 21V4m0 0h11l-2 4 2 4H6"/></svg>{{else}}<span class="icon-text" aria-hidden="true">{{.IconText}}</span>{{end}}{{end}}
