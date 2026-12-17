@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 )
 
 // Token is one agent token as the store knows it: the label, the hash and the
@@ -32,6 +33,16 @@ type Grant struct {
 	ActorID     string
 	Write       bool
 	Tools       []ToolAccess // nil: every tool
+
+	// Selector is empty for a legacy exact triple. Otherwise it is one of
+	// GrantSelf, GrantPerson or GrantAllRepresented and the rule lives in
+	// grant_rules instead of grants.
+	Selector string
+	// PersonID is the registry reference of a GrantPerson rule only.
+	PersonID int64
+	// OwnerID is the registry reference pinning the verified owner. It is zero
+	// only until the first human owner enrollment binds it.
+	OwnerID int64
 }
 
 // ReplaceGrants replaces every grant of a token with grants and writes the
@@ -47,10 +58,17 @@ func (s *Store) ReplaceGrants(tokenID int64, grants []Grant, at int64, audit *Au
 		if n == 0 {
 			return userError(ErrNotFound)
 		}
+		pins, err := readRulePins(tx, tokenID)
+		if err != nil {
+			return err
+		}
 		if _, err := tx.Exec(`DELETE FROM grants WHERE token_id = ?`, tokenID); err != nil {
 			return err
 		}
-		if err := insertGrants(tx, tokenID, grants); err != nil {
+		if _, err := tx.Exec(`DELETE FROM grant_rules WHERE token_id = ?`, tokenID); err != nil {
+			return err
+		}
+		if err := insertGrants(tx, tokenID, grants, pins); err != nil {
 			return err
 		}
 		return insertAudit(tx, audit)
@@ -75,7 +93,7 @@ func (s *Store) CreateToken(label string, hash []byte, grants []Grant, at int64,
 			return err
 		}
 		token.ID = id
-		if err := insertGrants(tx, id, grants); err != nil {
+		if err := insertGrants(tx, id, grants, nil); err != nil {
 			return err
 		}
 		return insertAudit(tx, audit)
@@ -130,24 +148,67 @@ func insertToken(tx *sql.Tx, label string, hash []byte, at int64) (int64, error)
 // maxToolNameLen is the longest tool name a grant may be limited to.
 const maxToolNameLen = 80
 
-// insertGrants writes the grants of one token and their tool lists. A repeated
-// triple would collide on the primary key and read as a storage failure, so it
-// and a malformed tool list are rejected as the caller's fault before anything
-// is written.
-func insertGrants(tx *sql.Tx, tokenID int64, grants []Grant) error {
-	type triple struct{ service, principalID, actorID string }
-	seen := make(map[triple]bool, len(grants))
-	for _, g := range grants {
-		key := triple{g.Service, g.PrincipalID, g.ActorID}
-		if seen[key] {
-			return userError(errors.New("the grant list contains the same service, principal and actor twice"))
-		}
-		seen[key] = true
-		if err := validateGrantTools(g.Tools); err != nil {
+// insertGrants writes the legacy exact triples and the selector rules of one
+// token with their tool lists. previous holds the owner pins of the token's
+// rules before an edit (nil on create), so that a bound owner is preserved.
+// A repeated triple or rule key would collide on a primary key and read as a
+// storage failure, so every shape, duplicate and reference is rejected as the
+// caller's fault before anything is written.
+func insertGrants(tx *sql.Tx, tokenID int64, grants []Grant, previous map[ruleKey]int64) error {
+	rules, err := validateGrantList(tx, grants)
+	if err != nil {
+		return err
+	}
+	owners := make([]int64, len(rules))
+	for i, g := range rules {
+		owner, err := resolveRuleOwner(tx, g, previous)
+		if err != nil {
 			return err
 		}
+		owners[i] = owner
 	}
+	if err := insertExactGrants(tx, tokenID, grants); err != nil {
+		return err
+	}
+	return insertGrantRules(tx, tokenID, rules, owners)
+}
+
+// validateGrantList checks every grant of one list and returns the selector
+// rules in their original order. A repeated exact triple or rule key is a
+// caller error, not a primary-key failure.
+func validateGrantList(tx *sql.Tx, grants []Grant) ([]Grant, error) {
+	type triple struct{ service, principalID, actorID string }
+	seenLegacy := make(map[triple]bool, len(grants))
+	seenRules := make(map[ruleKey]bool, len(grants))
+	var rules []Grant
 	for _, g := range grants {
+		if err := validateGrantShape(tx, g); err != nil {
+			return nil, err
+		}
+		if g.Selector == "" {
+			key := triple{g.Service, g.PrincipalID, g.ActorID}
+			if seenLegacy[key] {
+				return nil, userError(errors.New("the grant list contains the same service, principal and actor twice"))
+			}
+			seenLegacy[key] = true
+			continue
+		}
+		key := ruleKeyFor(g)
+		if seenRules[key] {
+			return nil, userError(errors.New("the grant list contains the same rule twice"))
+		}
+		seenRules[key] = true
+		rules = append(rules, g)
+	}
+	return rules, nil
+}
+
+// insertExactGrants writes the legacy exact triples of a validated list.
+func insertExactGrants(tx *sql.Tx, tokenID int64, grants []Grant) error {
+	for _, g := range grants {
+		if g.Selector != "" {
+			continue
+		}
 		write := 0
 		if grantWrites(g) {
 			write = 1
@@ -256,10 +317,27 @@ func (s *Store) GrantsOf(tokenID int64) ([]Grant, error) {
 	return grants, nil
 }
 
-// scanGrants reads the grants of one token and their tool lists in one query.
-// A grant with no tool list has Tools nil (every tool); a limited grant has a
-// non-nil list sorted by tool name.
+// scanGrants reads the exact triples and selector rules of one token with
+// their tool lists. A grant with no tool list has Tools nil (every tool); a
+// limited grant has a non-nil list sorted by tool name. Selector rules are
+// returned as stored, without expansion.
 func scanGrants(tx *sql.Tx, tokenID int64) ([]Grant, error) {
+	grants, err := scanExactGrants(tx, tokenID)
+	if err != nil {
+		return nil, err
+	}
+	rules, err := scanGrantRules(tx, tokenID)
+	if err != nil {
+		return nil, err
+	}
+	grants = append(grants, rules...)
+	sort.SliceStable(grants, func(i, j int) bool { return grantLess(grants[i], grants[j]) })
+	return grants, nil
+}
+
+// scanExactGrants reads the legacy exact triples of one token and their tool
+// lists in one query.
+func scanExactGrants(tx *sql.Tx, tokenID int64) ([]Grant, error) {
 	rows, err := tx.Query(
 		`SELECT g.service, g.principal_id, g.actor_id, g.write, g.limited, t.tool, t.write
 		 FROM grants g
@@ -301,6 +379,27 @@ func scanGrants(tx *sql.Tx, tokenID int64) ([]Grant, error) {
 		return nil, err
 	}
 	return grants, nil
+}
+
+// grantLess orders grants as GrantsOf returns them: by service, then principal
+// and actor (empty for selector rules), then selector, person and owner.
+func grantLess(a, b Grant) bool {
+	if a.Service != b.Service {
+		return a.Service < b.Service
+	}
+	if a.PrincipalID != b.PrincipalID {
+		return a.PrincipalID < b.PrincipalID
+	}
+	if a.ActorID != b.ActorID {
+		return a.ActorID < b.ActorID
+	}
+	if a.Selector != b.Selector {
+		return a.Selector < b.Selector
+	}
+	if a.PersonID != b.PersonID {
+		return a.PersonID < b.PersonID
+	}
+	return a.OwnerID < b.OwnerID
 }
 
 // sameGrant reports whether a grant row belongs to g.
