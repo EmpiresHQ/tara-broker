@@ -31,7 +31,7 @@ func isCloudflareBlockHeader(status int, header http.Header) bool {
 	default:
 		return false
 	}
-	return headerCarries(header, "cf-mitigated")
+	return len(header.Values("cf-mitigated")) > 0
 }
 
 // isCloudflareBlockPage reports whether an answer is a Cloudflare block by
@@ -43,9 +43,10 @@ func isCloudflareBlockPage(status int, header http.Header, body []byte) bool {
 	default:
 		return false
 	}
-	media, _, err := mime.ParseMediaType(headerValue(header, "content-type"))
+	contentType := strings.TrimSpace(header.Get("content-type"))
+	media, _, err := mime.ParseMediaType(contentType)
 	if err != nil {
-		media = strings.TrimSpace(headerValue(header, "content-type"))
+		media = contentType
 	}
 	if !strings.EqualFold(strings.TrimSpace(media), "text/html") {
 		return false
@@ -62,26 +63,6 @@ func isCloudflareBlockPage(status int, header http.Header, body []byte) bool {
 // of its two forms.
 func isCloudflareBlock(status int, header http.Header, body []byte) bool {
 	return isCloudflareBlockHeader(status, header) || isCloudflareBlockPage(status, header, body)
-}
-
-// headerCarries reports whether header has an entry for name under any case.
-func headerCarries(header http.Header, name string) bool {
-	for key := range header {
-		if strings.EqualFold(key, name) {
-			return true
-		}
-	}
-	return false
-}
-
-// headerValue returns the first value of header under name, trimmed, or "".
-func headerValue(header http.Header, name string) string {
-	for key, values := range header {
-		if strings.EqualFold(key, name) && len(values) > 0 {
-			return strings.TrimSpace(values[0])
-		}
-	}
-	return ""
 }
 
 // logPortalBlock writes the one warning line of a blocked request: only the
@@ -212,7 +193,7 @@ func (c *client) logBlocked(path string, resp *http.Response) {
 		host = u.Host
 	}
 	logPortalBlock(c.sess.logger, c.def.Name(), host, path,
-		resp.StatusCode, headerValue(resp.Header, "cf-ray"))
+		resp.StatusCode, strings.TrimSpace(resp.Header.Get("cf-ray")))
 }
 
 // recordOutcome remembers the endpoint and status of a request the portal
