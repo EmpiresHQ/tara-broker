@@ -60,6 +60,17 @@ type serviceAccess struct {
 	Tools []store.ToolAccess // nil: every tool
 }
 
+// personChoiceLabel names one known registry person on the owner's grant
+// form: the prettified name and the personal code. The form value carries only
+// the internal registry reference, never the code.
+func personChoiceLabel(id store.KnownIdentity) string {
+	name := strings.TrimSpace(personName(id.Name))
+	if name == "" {
+		return id.IDCode
+	}
+	return name + " (" + id.IDCode + ")"
+}
+
 // firstSentence is the first sentence of a tool description, for the one-line
 // note beside the tool's name. A description without a full stop is returned
 // whole.
