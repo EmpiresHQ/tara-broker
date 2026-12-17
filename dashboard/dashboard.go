@@ -204,6 +204,8 @@ func (d *Dashboard) Handler() http.Handler {
 func (d *Dashboard) handler(inner http.Handler) http.Handler {
 	var pages http.Handler = inner
 	pages = d.withCSRF(pages)
+	pages = d.withLoginDetailsFormGuard(pages)
+	pages = d.withPageFormLimit(pages)
 	pages = d.withSession(pages)
 
 	var api http.Handler = inner
@@ -237,6 +239,8 @@ func (d *Dashboard) routes() {
 	d.mux.HandleFunc("POST /setup", d.postSetup)
 	d.mux.HandleFunc("GET /password", d.getPassword)
 	d.mux.HandleFunc("POST /password", d.postPassword)
+	d.mux.HandleFunc("GET /login-details", d.getLoginDetails)
+	d.mux.HandleFunc("POST /login-details", d.postLoginDetails)
 
 	// The root page: the pattern is "/{$}" and not "/", which would match
 	// every unknown path and leave no 404.

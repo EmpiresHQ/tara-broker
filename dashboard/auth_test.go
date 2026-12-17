@@ -175,6 +175,8 @@ func TestRedirectsToLogin(t *testing.T) {
 		{method: http.MethodGet, path: "/audit"},
 		{method: http.MethodGet, path: "/no-such-page"},
 		{method: http.MethodPost, path: "/logout"},
+		{method: http.MethodGet, path: "/login-details"},
+		{method: http.MethodPost, path: "/login-details"},
 		{method: http.MethodPost, path: "/services/health/enable"},
 	} {
 		rec := fx.send(r)
