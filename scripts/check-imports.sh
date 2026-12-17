@@ -159,6 +159,7 @@ row dashboard                tara store service authn internal/loginqr internal/
 # integration exception, so they can still build a portal over the fake.
 row daemon                   tara service store router dashboard update catalog authn internal/liveqr
 row cmd/tara-brokerd         daemon store dashboard tara agents update authn internal/loginqr
+row cmd/tara-cardsign        # may import no package of this module
 row testutil/fakeportal      # may import no package of this module
 row testutil/writecheck        router service tara store   # test harness only
 row skills                   # may import no package of this module
