@@ -1,7 +1,9 @@
-This file records the upstream notice for the IDEMIA smart-card profile ported
-in idemia.go. The APDU sequences are ported from RIA's libelectronic-id at
-commit 97cb1344101ddb3d2f40752f200bde3e48e2486c
-(src/electronic-ids/pcsc/EIDIDEMIA.cpp, EIDThales.cpp, PcscElectronicID.hpp).
+This file records the upstream notice for the smart-card profiles ported in
+idemia.go and thales.go. The APDU sequences are ported from RIA's
+libelectronic-id at commit 97cb1344101ddb3d2f40752f200bde3e48e2486c
+(src/electronic-ids/pcsc/EIDIDEMIA.cpp, EIDThales.cpp, EIDThales.hpp,
+EstEIDThales.hpp, PcscElectronicID.hpp, pcsc-common.hpp, src/electronic-id.cpp,
+src/electronic-ids/TLV.hpp and lib/libpcsc-cpp).
 
 MIT License
 
