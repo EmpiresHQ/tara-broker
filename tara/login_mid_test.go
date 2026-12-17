@@ -141,51 +141,6 @@ func TestMobileIDNeedsPhoneAndCode(t *testing.T) {
 	}
 }
 
-func TestControlCodeSkipsLongerNumbers(t *testing.T) {
-	// A Mobile-ID page may name the personal code before the control code, and
-	// the word the control code follows may be part of another word. Only a
-	// four-digit number that stands alone is the code the phone shows; a longer
-	// number that happens to start with four digits is not.
-	cases := []struct {
-		name string
-		page string
-		want string
-	}{
-		{
-			name: "personal code before the control code",
-			page: `<p>Isikukood: 60001019999</p><p>Kontrollkood: 4321</p>`,
-			want: "4321",
-		},
-		{
-			name: "a long number and no control code",
-			page: `<p>Isikukood: 60001019999</p>`,
-			want: "",
-		},
-		{
-			name: "only the control code",
-			page: `<p>Kontrollkood: 4321</p>`,
-			want: "4321",
-		},
-		{
-			name: "no number at all",
-			page: `<p>nothing to compare here</p>`,
-			want: "",
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := controlCode([]byte(tc.page))
-			switch {
-			case got == tc.want:
-			case tc.want == "":
-				t.Fatalf("a page that shows no control code yielded one")
-			default:
-				t.Fatalf("the code read from the page is not the four-digit code the page shows")
-			}
-		})
-	}
-}
-
 func TestMobileIDWithoutControlCodeFails(t *testing.T) {
 	c, p := newLoginTest(t)
 	p.AddPerson(testPrincipalID, runPrincipalName)

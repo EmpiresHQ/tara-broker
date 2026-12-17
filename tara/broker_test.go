@@ -24,8 +24,22 @@ func (p snapshotProvider) ID() string { return p.id }
 
 func (p snapshotProvider) Offers() []authn.Offer { return p.offers }
 
-func (p snapshotProvider) Run(context.Context, authn.Runtime, authn.Offer, authn.Start) (authn.Proof, error) {
-	return authn.Proof{}, nil
+func (p snapshotProvider) Run(ctx context.Context, rt authn.Runtime, offer authn.Offer, start authn.Start) (authn.Proof, error) {
+	switch offer.Method {
+	case authn.MethodSmartIDQR:
+		if err := rt.Show(authn.Prompt{
+			Surface:    authn.SurfaceQRLink,
+			DeviceLink: "https://smart-id.test/?sessionToken=SNAP-MARKER",
+		}); err != nil {
+			return authn.Proof{}, err
+		}
+	case authn.MethodMobileID:
+		if err := rt.Show(authn.Prompt{Surface: authn.SurfaceCompare, ControlCode: "4321"}); err != nil {
+			return authn.Proof{}, err
+		}
+	}
+	<-ctx.Done()
+	return authn.Proof{}, ctx.Err()
 }
 
 // newSnapshotCore builds a started core whose service declares the given

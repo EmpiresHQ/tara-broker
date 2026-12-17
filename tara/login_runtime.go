@@ -47,6 +47,12 @@ var (
 	errLoginRuntimeDecode    = errors.New("login runtime: could not read the answer")
 	errLoginRuntimeRequest   = errors.New("login runtime: could not build the request")
 	errLoginRuntimeTransport = errors.New("login runtime: the request failed")
+	errLoginRuntimePrompt    = errors.New("login runtime: invalid prompt")
+	errLoginRuntimeNoCard    = errors.New("login runtime: card proof is not available")
+	// errLoginRuntimeLateLanding is the expiry seen after a portal answer
+	// arrived too late: the chain was already home, so the fixed completion
+	// failure is the one the view shows.
+	errLoginRuntimeLateLanding = errors.New("login runtime: the portal answered after the deadline")
 )
 
 // loginRuntimeConfig is what one attempt hands the runtime transport: the
@@ -71,7 +77,14 @@ type loginRuntimeConfig struct {
 	Browser *browserController
 	// BrowserOrigins are the separately approved browser integration origins.
 	BrowserOrigins []string
-	Deadline       time.Time // zero means now + LoginTimeout
+	// Show receives every accepted prompt of the attempt. It is required when
+	// a provider shows a prompt to the person.
+	Show func(authn.Prompt) error
+	// OriginAliases map a declared issuer origin to the transport origin used
+	// for it. It is the test-only base override (TARABase and GovSSOHost);
+	// production runs with no alias at all.
+	OriginAliases map[string]string
+	Deadline      time.Time // zero means now + LoginTimeout
 }
 
 // issuerRoute is one keyed operation of a provider origin rule.
@@ -116,10 +129,15 @@ type loginRuntime struct {
 	inputsSeen     atomic.Bool            // Inputs has handed personal data once
 	browser        *browserController     // one browser controller per attempt
 	browserOrigins map[string]bool        // separately approved browser integration origins
+	show           func(authn.Prompt) error
 
-	mu        sync.Mutex
-	start     string                       // the one approved start URL, "" when none
-	redirects map[string]*authorizedTarget // redirect targets the runtime approved
+	aliases        map[string]string // declared issuer origin -> transport origin
+	reverseAliases map[string]string // transport origin -> declared issuer origin
+
+	mu           sync.Mutex
+	start        string                       // the one approved start URL, "" when none
+	redirects    map[string]*authorizedTarget // redirect targets the runtime approved
+	portalLanded bool                         // a successful landing on the portal was observed
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -130,6 +148,7 @@ type loginRuntime struct {
 }
 
 var _ authn.PortalIO = (*loginRuntime)(nil)
+var _ authn.Runtime = (*loginRuntime)(nil)
 
 // newLoginRuntime builds the transport of one attempt. It validates the
 // declaration: the portal origin and every provider origin are exact origins
@@ -160,6 +179,9 @@ func newLoginRuntime(parent context.Context, cfg loginRuntimeConfig) (*loginRunt
 		frame:            make(map[string]bool),
 		redirects:        make(map[string]*authorizedTarget),
 		browserOrigins:   make(map[string]bool),
+		aliases:          make(map[string]string),
+		reverseAliases:   make(map[string]string),
+		show:             cfg.Show,
 	}
 	if rt.transport == nil {
 		rt.transport = http.DefaultTransport
@@ -225,6 +247,24 @@ func newLoginRuntime(parent context.Context, cfg loginRuntimeConfig) (*loginRunt
 			}
 		}
 		rt.frame[key] = true
+	}
+	for declaredRaw, transportRaw := range cfg.OriginAliases {
+		declared, err := declaredRuntimeOrigin(declaredRaw, cfg.AllowInsecure)
+		if err != nil {
+			return nil, errLoginRuntimeArgs
+		}
+		transport, err := declaredRuntimeOrigin(transportRaw, cfg.AllowInsecure)
+		if err != nil || transport == declared || declared == portalOrigin || transport == portalOrigin {
+			return nil, errLoginRuntimeArgs
+		}
+		if _, dup := rt.aliases[declared]; dup {
+			return nil, errLoginRuntimeArgs
+		}
+		if _, dup := rt.reverseAliases[transport]; dup {
+			return nil, errLoginRuntimeArgs
+		}
+		rt.aliases[declared] = transport
+		rt.reverseAliases[transport] = declared
 	}
 	rt.deadline = cfg.Deadline
 	if rt.deadline.IsZero() {
@@ -374,6 +414,219 @@ func (rt *loginRuntime) approveStart(raw string) error {
 	return nil
 }
 
+// Now reports the runtime's injected clock. It never reads the real time.
+func (rt *loginRuntime) Now() time.Time {
+	if rt == nil || rt.clock == nil {
+		return time.Time{}
+	}
+	return rt.clock.Now()
+}
+
+// Wait waits on the injected clock's After channel until d has passed, the
+// attempt is cancelled or the deadline expires. A wait past the deadline
+// returns the fixed expired failure.
+func (rt *loginRuntime) Wait(ctx context.Context, d time.Duration) error {
+	if rt == nil {
+		return errLoginRuntimeArgs
+	}
+	if ctx == nil {
+		return errLoginRuntimeContext
+	}
+	if d < 0 {
+		return errLoginRuntimeArgs
+	}
+	if rt.closed.Load() || rt.ctx == nil || rt.ctx.Err() != nil {
+		if rt.clock != nil && !rt.clock.Now().Before(rt.deadline) {
+			return errLoginRuntimeExpired
+		}
+		return errLoginRuntimeOver
+	}
+	if err := ctx.Err(); err != nil {
+		return errLoginRuntimeOver
+	}
+	if !rt.clock.Now().Before(rt.deadline) {
+		return errLoginRuntimeExpired
+	}
+	timer := rt.clock.After(d)
+	select {
+	case <-ctx.Done():
+		if !rt.clock.Now().Before(rt.deadline) {
+			return errLoginRuntimeExpired
+		}
+		return errLoginRuntimeOver
+	case <-rt.ctx.Done():
+		if !rt.clock.Now().Before(rt.deadline) {
+			return errLoginRuntimeExpired
+		}
+		return errLoginRuntimeOver
+	case <-timer:
+		if ctx.Err() != nil || rt.closed.Load() {
+			if !rt.clock.Now().Before(rt.deadline) {
+				return errLoginRuntimeExpired
+			}
+			return errLoginRuntimeOver
+		}
+		if !rt.clock.Now().Before(rt.deadline) || rt.ctx.Err() != nil {
+			if !rt.clock.Now().Before(rt.deadline) {
+				return errLoginRuntimeExpired
+			}
+			return errLoginRuntimeOver
+		}
+		return nil
+	}
+}
+
+// Show validates one prompt of the attempt and hands it to the core's view.
+// It refuses a prompt on a surface the broker does not draw or carrying a
+// payload of the wrong shape.
+func (rt *loginRuntime) Show(p authn.Prompt) error {
+	if rt == nil {
+		return errLoginRuntimeArgs
+	}
+	if rt.closed.Load() || rt.ctx == nil || rt.ctx.Err() != nil {
+		return errLoginRuntimeOver
+	}
+	if !rt.clock.Now().Before(rt.deadline) || rt.ctx.Err() != nil {
+		return errLoginRuntimeExpired
+	}
+	if err := validRuntimePrompt(p); err != nil {
+		return err
+	}
+	if rt.show == nil {
+		return errLoginRuntimeArgs
+	}
+	return rt.show(p)
+}
+
+// CardProof is never available on the TARA route: the card helper and its
+// selected local-card offer arrive with E17.
+func (rt *loginRuntime) CardProof(ctx context.Context, nonce string) (authn.WebEIDToken, error) {
+	if rt == nil {
+		return authn.WebEIDToken{}, errLoginRuntimeArgs
+	}
+	if ctx == nil {
+		return authn.WebEIDToken{}, errLoginRuntimeContext
+	}
+	return authn.WebEIDToken{}, errLoginRuntimeNoCard
+}
+
+// validRuntimePrompt checks the shape of one prompt: a surface the broker
+// draws, one payload for that surface and bounded values.
+func validRuntimePrompt(p authn.Prompt) error {
+	switch p.Surface {
+	case authn.SurfaceQRLink:
+		if p.DeviceLink == "" || len(p.DeviceLink) > 8<<10 || p.PNGDataURI != "" || p.ControlCode != "" {
+			return errLoginRuntimePrompt
+		}
+	case authn.SurfaceQRPNG:
+		if p.PNGDataURI == "" || len(p.PNGDataURI) > 512<<10 || p.DeviceLink != "" || p.ControlCode != "" {
+			return errLoginRuntimePrompt
+		}
+	case authn.SurfaceCompare:
+		if len(p.ControlCode) != 4 || p.DeviceLink != "" || p.PNGDataURI != "" {
+			return errLoginRuntimePrompt
+		}
+		for i := 0; i < len(p.ControlCode); i++ {
+			if p.ControlCode[i] < '0' || p.ControlCode[i] > '9' {
+				return errLoginRuntimePrompt
+			}
+		}
+	default:
+		return errLoginRuntimePrompt
+	}
+	return nil
+}
+
+// effectiveURL maps a declared-space URL to the transport origin of its alias,
+// if any. It returns a fresh copy and never changes the original.
+func (rt *loginRuntime) effectiveURL(u *url.URL) *url.URL {
+	if u == nil {
+		return nil
+	}
+	out := *u
+	origin, err := runtimeOriginOf(u, rt.allowInsecure)
+	if err != nil {
+		return &out
+	}
+	alias, ok := rt.aliases[origin]
+	if !ok {
+		return &out
+	}
+	parsed, perr := url.Parse(alias)
+	if perr != nil || parsed.Host == "" {
+		return &out
+	}
+	out.Scheme = parsed.Scheme
+	out.Host = parsed.Host
+	return &out
+}
+
+// declaredURL maps a transport-origin URL back into the declared origin space
+// of the binding, so validation and the provider see one consistent origin.
+func (rt *loginRuntime) declaredURL(u *url.URL) *url.URL {
+	if u == nil {
+		return nil
+	}
+	out := *u
+	origin, err := runtimeOriginOf(u, rt.allowInsecure)
+	if err != nil {
+		return &out
+	}
+	// An origin the binding itself declares stays in declared space: only a
+	// transport alias that is not a declared rule is rewritten back.
+	if origin == rt.portalOrigin {
+		return &out
+	}
+	if _, declaredHere := rt.rules[origin]; declaredHere {
+		return &out
+	}
+	alias, ok := rt.reverseAliases[origin]
+	if !ok {
+		return &out
+	}
+	parsed, perr := url.Parse(alias)
+	if perr != nil || parsed.Host == "" {
+		return &out
+	}
+	out.Scheme = parsed.Scheme
+	out.Host = parsed.Host
+	return &out
+}
+
+// effectiveHeaderValue rewrites a declared issuer origin inside a header value
+// to its transport alias; production has no aliases and leaves values alone.
+func (rt *loginRuntime) effectiveHeaderValue(value string) string {
+	u, err := url.Parse(value)
+	if err != nil || u.Host == "" {
+		return value
+	}
+	return rt.effectiveURL(u).String()
+}
+
+// declaredLocation rewrites one absolute Location from a transport alias back
+// to its declared origin; a relative Location stays as it is.
+func (rt *loginRuntime) declaredLocation(location string) string {
+	if strings.TrimSpace(location) == "" {
+		return location
+	}
+	u, err := url.Parse(location)
+	if err != nil || u.Host == "" {
+		return location
+	}
+	return rt.declaredURL(u).String()
+}
+
+// landedOnPortal reports whether a successful non-redirect answer on the exact
+// portal origin was observed during the attempt.
+func (rt *loginRuntime) landedOnPortal() bool {
+	if rt == nil {
+		return false
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.portalLanded
+}
+
 // JSON performs one declared portal operation of the attempt (contracts
 // section 6): key names a portal route only, nil input sends no body, and out
 // receives the decoded answer. An ordinary authentication answer is bounded by
@@ -419,6 +672,9 @@ func (rt *loginRuntime) JSON(ctx context.Context, key string, in, out any) error
 	}
 	resp, err := rt.doOnce(opCtx, route.Method, target, header, body)
 	if err != nil {
+		if errors.Is(err, errLoginRuntimeLateLanding) {
+			return errLoginRuntimeExpired
+		}
 		return err
 	}
 	defer resp.Body.Close()
@@ -540,13 +796,17 @@ func (rt *loginRuntime) Request(ctx context.Context, q authn.Request) (authn.Rep
 			return authn.Reply{}, err
 		}
 		if !rt.clock.Now().Before(rt.deadline) || rt.ctx.Err() != nil {
+			if rt.portalOriginMatches(current) {
+				return authn.Reply{}, errLoginRuntimeLateLanding
+			}
 			return authn.Reply{}, errLoginRuntimeExpired
 		}
 		reply := authn.Reply{Status: resp.StatusCode, URL: current.String(), Body: body}
 		if !runtimeRedirect(resp.StatusCode) {
+			rt.recordLanding(current, resp.StatusCode)
 			return reply, nil
 		}
-		reply.Location = resp.Header.Get("Location")
+		reply.Location = rt.declaredLocation(resp.Header.Get("Location"))
 		next, raw, rerr := rt.resolveRedirect(current, reply.Location)
 		if rerr != nil {
 			if follow {
@@ -565,6 +825,19 @@ func (rt *loginRuntime) Request(ctx context.Context, q authn.Request) (authn.Rep
 	}
 }
 
+// recordLanding notes a successful final answer on the exact portal origin.
+func (rt *loginRuntime) recordLanding(at *url.URL, status int) {
+	if at == nil || status < 200 || status >= 300 {
+		return
+	}
+	if !rt.portalOriginMatches(at) {
+		return
+	}
+	rt.mu.Lock()
+	rt.portalLanded = true
+	rt.mu.Unlock()
+}
+
 // doOnce sends one HTTP request of the attempt inside opCtx: it checks the
 // injected-clock deadline and the attempt scope before and after the transport,
 // copies only allowed headers, sets the default user agent, and refuses to
@@ -577,7 +850,8 @@ func (rt *loginRuntime) doOnce(opCtx context.Context, method string, target *url
 	if len(body) > 0 {
 		rdr = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(opCtx, method, target.String(), rdr)
+	effective := rt.effectiveURL(target)
+	req, err := http.NewRequestWithContext(opCtx, method, effective.String(), rdr)
 	if err != nil {
 		return nil, errLoginRuntimeRequest
 	}
@@ -586,16 +860,27 @@ func (rt *loginRuntime) doOnce(opCtx context.Context, method string, target *url
 			return nil, errLoginRuntimeRequest
 		}
 		for _, value := range values {
+			if strings.EqualFold(name, "Referer") || strings.EqualFold(name, "Origin") {
+				value = rt.effectiveHeaderValue(value)
+			}
 			req.Header.Add(name, value)
 		}
 	}
 	if req.Header.Get("User-Agent") == "" {
 		req.Header.Set("User-Agent", DefaultUserAgent)
 	}
+	if method != http.MethodGet && req.Header.Get("Origin") == "" {
+		if origin, oerr := runtimeOriginOf(effective, rt.allowInsecure); oerr == nil {
+			req.Header.Set("Origin", origin)
+		}
+	}
 	resp, err := rt.httpc.Do(req)
 	if err != nil {
 		switch {
 		case !rt.clock.Now().Before(rt.deadline) || rt.ctx.Err() != nil:
+			if rt.portalOriginMatches(target) {
+				return nil, errLoginRuntimeLateLanding
+			}
 			return nil, errLoginRuntimeExpired
 		case opCtx.Err() != nil:
 			return nil, errLoginRuntimeOver
@@ -604,9 +889,13 @@ func (rt *loginRuntime) doOnce(opCtx context.Context, method string, target *url
 		}
 	}
 	// An answer that arrives after the attempt ended is not the attempt's to
-	// believe.
+	// believe. A portal landing that arrived too late reports the fixed
+	// completion failure of the old chain; anything else is a timeout.
 	if !rt.clock.Now().Before(rt.deadline) || rt.ctx.Err() != nil {
 		resp.Body.Close()
+		if rt.portalOriginMatches(target) {
+			return nil, errLoginRuntimeLateLanding
+		}
 		return nil, errLoginRuntimeExpired
 	}
 	return resp, nil
@@ -723,6 +1012,27 @@ func (rt *loginRuntime) matchRoute(u *url.URL, ir issuerRoute) error {
 	return nil
 }
 
+// portalOriginMatches reports whether u sits on the portal origin. Under the
+// test override a plain http URL on the very same loopback host and port is
+// the portal too: the old insecure test override sent the landing over http.
+func (rt *loginRuntime) portalOriginMatches(u *url.URL) bool {
+	if u == nil || u.Host == "" {
+		return false
+	}
+	origin, err := runtimeOriginOf(u, rt.allowInsecure)
+	if err == nil && origin == rt.portalOrigin {
+		return true
+	}
+	if !rt.allowInsecure || !strings.EqualFold(u.Scheme, "http") || !loopbackHost(u.Hostname()) {
+		return false
+	}
+	portal, perr := url.Parse(rt.portalOrigin)
+	if perr != nil || portal.Hostname() == "" {
+		return false
+	}
+	return strings.EqualFold(u.Hostname(), portal.Hostname()) && u.Port() == portal.Port()
+}
+
 // checkApprovedTarget checks a request or redirect target: a bare URL on the
 // portal origin or on one of the declared provider origins. A redirect target
 // on a provider origin is allowed only when that origin's rule permits redirect
@@ -733,6 +1043,9 @@ func (rt *loginRuntime) checkApprovedTarget(u *url.URL, redirectTarget bool) err
 		return err
 	}
 	origin, err := runtimeOriginOf(u, rt.allowInsecure)
+	if rt.portalOriginMatches(u) {
+		return nil
+	}
 	if err != nil {
 		return errLoginRuntimeURL
 	}
@@ -787,8 +1100,9 @@ func (rt *loginRuntime) resolveRedirect(current *url.URL, location string) (*url
 	if err != nil || raw.Host == "" {
 		return nil, nil, errLoginRuntimeURL
 	}
+	raw = rt.declaredURL(raw)
 	if err := rt.checkBareURL(raw); err != nil {
-		return nil, nil, err
+		return nil, nil, errLoginRuntimeURL
 	}
 	next := *raw
 	if strings.EqualFold(raw.Scheme, "http") && !rt.allowInsecure {

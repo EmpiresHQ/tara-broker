@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/authn"
+	"github.com/EmpiresHQ/tara-broker/providers/govsso"
+	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
 
@@ -350,4 +353,74 @@ func TestNotFoundIsResourceDenied(t *testing.T) {
 			}
 		})
 	}
+}
+
+// testGovssoBinding builds one explicit GovSSO binding for a test service
+// whose concrete login start and extra hosts are the service's own hooks. The
+// allowed list narrows what the portal advertises when it is not empty.
+func testGovssoBinding(def Service, viaGovSSO bool, allowed ...authn.Method) (authn.Binding, bool) {
+	starter, ok := def.(interface{ LoginStart() string })
+	if !ok {
+		return authn.Binding{}, false
+	}
+	var extra []string
+	if hosts, ok := def.(interface{ LoginHosts() []string }); ok {
+		extra = hosts.LoginHosts()
+	}
+	binding := govsso.Bind(govsso.Config{
+		Start:      starter.LoginStart,
+		ExtraHosts: extra,
+		ViaGovSSO:  viaGovSSO,
+	})
+	if len(allowed) > 0 {
+		binding.Allowed = append([]authn.Method(nil), allowed...)
+	}
+	return binding, true
+}
+
+// testLoginPolicy builds one passive login policy around the given bindings.
+func testLoginPolicy(bindings ...authn.Binding) Policy {
+	return Policy{
+		Login:   LoginPlan{Bindings: bindings},
+		Session: SessionPolicy{Mode: Passive},
+	}
+}
+
+// testLoginPoliciesFor builds explicit passive login policies for every
+// service in defs that carries the concrete login start hook. It returns nil
+// when a service has none, leaving that core on the bare fixture.
+func testLoginPoliciesFor(defs ...Service) map[string]Policy {
+	policies := make(map[string]Policy, len(defs))
+	for _, def := range defs {
+		if def == nil {
+			return nil
+		}
+		binding, ok := testGovssoBinding(def, true)
+		if !ok {
+			return nil
+		}
+		policies[def.Name()] = testLoginPolicy(binding)
+	}
+	return policies
+}
+
+// newBindingLoginTest starts an enabled core on a fresh store and fake portal
+// with the given explicit bindings as the service's policy.
+func newBindingLoginTest(t *testing.T, p *fakeportal.Portal, def Service, bindings ...authn.Binding) (*Core, *store.Store) {
+	t.Helper()
+	st := testStore(t)
+	opts := testCoreOptions(st, p, def)
+	opts.Policies = map[string]Policy{def.Name(): testLoginPolicy(bindings...)}
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	if err := c.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service: %v", err)
+	}
+	return c, st
 }

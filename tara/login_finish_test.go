@@ -191,9 +191,11 @@ func TestLoginPassesThroughVerifying(t *testing.T) {
 	p.LoginAs(testPrincipalID)
 	beginTestLogin(t, c)
 	p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
-	release := holdAccept(t, p)
+	release := p.Hold(http.MethodGet, "/api/auth/current-user")
+	t.Cleanup(release)
 	p.Confirm()
 	p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginOf(c).State == loginStateVerifying })
+	p.WaitRequest(t, http.MethodGet, "/api/auth/current-user")
 
 	if _, ok := storedRow(t, st); ok {
 		t.Fatalf("a login that is still verifying stored a session")
@@ -303,9 +305,11 @@ func TestDisableBeforePublish(t *testing.T) {
 	p.LoginAs(testPrincipalID)
 	beginTestLogin(t, c)
 	p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
-	release := holdAccept(t, p)
+	release := p.Hold(http.MethodGet, "/api/auth/current-user")
+	t.Cleanup(release)
 	p.Confirm()
 	p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginOf(c).State == loginStateVerifying })
+	p.WaitRequest(t, http.MethodGet, "/api/auth/current-user")
 
 	if err := c.Disable(runService, "admin"); err != nil {
 		t.Fatalf("Disable returned an error: %v", err)

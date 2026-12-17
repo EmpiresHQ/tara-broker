@@ -111,7 +111,7 @@ func TestHealthManifest(t *testing.T) {
 		{Binding: "govsso", Provider: "govsso", Method: authn.MethodSmartIDQR,
 			Input: authn.InputNone, Surface: authn.SurfaceQRLink},
 		{Binding: "govsso", Provider: "govsso", Method: authn.MethodMobileID,
-			Input: authn.InputPhoneAndCode, Surface: authn.SurfaceCompare},
+			Input: authn.InputPhoneAndCode, Surface: authn.SurfaceCompare, StoredPush: true},
 	}
 	if got := b.Provider.Offers(); !reflect.DeepEqual(got, wantOffers) {
 		t.Errorf("provider Offers = %+v, want the QR and Mobile-ID forms", got)

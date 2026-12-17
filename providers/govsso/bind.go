@@ -1,12 +1,10 @@
 // Package govsso implements the GovSSO identity provider: the binding that
 // walks a portal's login chain to TARA and runs TARA's Smart-ID QR and
-// Mobile-ID exchanges behind the authn.Provider contract. Mobile-ID carries
-// its confirmed attempt the whole way back to the portal through the accept
-// boundary (E18-T4); the QR exchange still ends at the tested accept
-// boundary with its session in the attempt jar, and its chain home joins it
-// when the driver moves over (E19-T4). Production login still runs on the
-// core's own driver; this package reproduces that behavior for the new
-// protocol (docs/plan/contracts.md section 6, E18-T3 and E18-T4).
+// Mobile-ID exchanges behind the authn.Provider contract. Both exchanges
+// finish through the accept boundary and land on the exact starting portal
+// (E18-T4 and E19-T4), so every successful attempt returns a landed proof
+// that the core still proves on the portal itself (docs/plan/contracts.md
+// section 6).
 package govsso
 
 import (
@@ -107,11 +105,12 @@ func (p provider) Offers() []authn.Offer {
 		Input:    authn.InputNone,
 		Surface:  authn.SurfaceQRLink,
 	}, {
-		Binding:  p.key,
-		Provider: providerID,
-		Method:   authn.MethodMobileID,
-		Input:    authn.InputPhoneAndCode,
-		Surface:  authn.SurfaceCompare,
+		Binding:    p.key,
+		Provider:   providerID,
+		Method:     authn.MethodMobileID,
+		Input:      authn.InputPhoneAndCode,
+		Surface:    authn.SurfaceCompare,
+		StoredPush: true,
 	}}
 }
 
@@ -133,9 +132,6 @@ func (p provider) Run(ctx context.Context, rt authn.Runtime, offer authn.Offer, 
 	}
 	switch offer.Method {
 	case authn.MethodSmartIDQR:
-		// Staged at the accept boundary, as E18-T3 tested it: the chain
-		// home of E18-T4 runs below for Mobile-ID and joins the QR flow
-		// when E19-T4 ports that flow's assertions.
 		return runQR(ctx, rt, start)
 	case authn.MethodMobileID:
 		return runMobile(ctx, rt, start)

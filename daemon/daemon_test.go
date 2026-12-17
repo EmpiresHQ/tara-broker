@@ -52,6 +52,7 @@ func testDepsWith(p *fakeportal.Portal, storeSeen func(*store.Store)) deps {
 		services: func() []service.Provider {
 			return []service.Provider{health.New(health.Options{Origin: p.URL})}
 		},
+		policies: service.Compile,
 		core: func(o *tara.Options) {
 			o.Clock = p.Clock
 			o.Transport = p.Transport()
