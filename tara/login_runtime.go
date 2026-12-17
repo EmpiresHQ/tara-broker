@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/authn"
+	"github.com/EmpiresHQ/tara-broker/internal/loginqr"
 )
 
 // The decoded body bounds of one attempt (contracts section 6): HTML pages,
@@ -138,6 +139,14 @@ type loginRuntime struct {
 	start        string                       // the one approved start URL, "" when none
 	redirects    map[string]*authorizedTarget // redirect targets the runtime approved
 	portalLanded bool                         // a successful landing on the portal was observed
+
+	// frameMu serializes prompt publication and frame expiry: the revision
+	// tells a stale expiry timer that a newer frame has replaced its own.
+	frameMu    sync.Mutex
+	frameRev   uint64
+	frameUntil time.Time
+	frameLive  bool
+	frameWG    sync.WaitGroup
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -355,9 +364,15 @@ func (rt *loginRuntime) Close() {
 		if rt.cancel != nil {
 			rt.cancel()
 		}
+		// No prompt may register a frame watcher after closed is set and
+		// before Wait begins: Show checks closed under frameMu.
+		rt.frameMu.Lock()
+		rt.frameMu.Unlock()
+		rt.frameWG.Wait()
 		if rt.watchDone != nil {
 			<-rt.watchDone
 		}
+		rt.clearFrameOnClose()
 	})
 }
 
@@ -478,7 +493,12 @@ func (rt *loginRuntime) Wait(ctx context.Context, d time.Duration) error {
 
 // Show validates one prompt of the attempt and hands it to the core's view.
 // It refuses a prompt on a surface the broker does not draw or carrying a
-// payload of the wrong shape.
+// payload of the wrong shape. A PNG picture is validated and reduced to its
+// bounded standard-Base64 pixels before the view ever sees it. FrameUntil is
+// enforced on the runtime clock: an already expired frame carries no payload,
+// and a live frame is retired by a clock timer even while the provider is
+// blocked on its next request. A QR picture prompt without an image is a
+// pending prompt, not a failure.
 func (rt *loginRuntime) Show(p authn.Prompt) error {
 	if rt == nil {
 		return errLoginRuntimeArgs
@@ -495,7 +515,166 @@ func (rt *loginRuntime) Show(p authn.Prompt) error {
 	if rt.show == nil {
 		return errLoginRuntimeArgs
 	}
-	return rt.show(p)
+	prepared, err := rt.preparePrompt(p)
+	if err != nil {
+		return err
+	}
+	rt.frameMu.Lock()
+	defer rt.frameMu.Unlock()
+	if rt.closed.Load() || rt.ctx == nil || rt.ctx.Err() != nil {
+		return errLoginRuntimeOver
+	}
+	now := rt.clock.Now()
+	if !now.Before(rt.deadline) {
+		return errLoginRuntimeExpired
+	}
+	// A stale image is retired before the next prompt is applied, so a
+	// response that arrives just after FrameUntil cannot revive or overlap it.
+	if rt.frameLive && !rt.frameUntil.IsZero() && !now.Before(rt.frameUntil) {
+		if err := rt.clearFrameLocked(); err != nil {
+			return err
+		}
+	}
+	if err := rt.show(prepared); err != nil {
+		return err
+	}
+	rt.frameRev++
+	rt.frameLive = promptHasPayload(prepared)
+	rt.frameUntil = time.Time{}
+	if rt.frameLive {
+		rt.frameUntil = prepared.FrameUntil
+		if !rt.frameUntil.IsZero() {
+			rev := rt.frameRev
+			until := rt.frameUntil
+			rt.frameWG.Add(1)
+			go rt.watchFrame(rev, until)
+		}
+	}
+	return nil
+}
+
+// preparePrompt checks and normalizes one validated prompt: a PNG picture
+// goes through loginqr.ValidatePNG and becomes standard Base64, and FrameUntil
+// is bounded by the runtime clock and the attempt deadline. An expired frame
+// loses its payload and stays pending.
+func (rt *loginRuntime) preparePrompt(p authn.Prompt) (authn.Prompt, error) {
+	if p.Surface == authn.SurfaceQRPNG && p.PNGDataURI != "" {
+		base64PNG, err := loginqr.ValidatePNG(p.PNGDataURI)
+		if err != nil {
+			return authn.Prompt{}, errLoginRuntimePrompt
+		}
+		p.PNGDataURI = base64PNG
+	}
+	if !p.FrameUntil.IsZero() {
+		now := rt.clock.Now()
+		switch {
+		case !now.Before(p.FrameUntil):
+			p.DeviceLink = ""
+			p.PNGDataURI = ""
+			p.ControlCode = ""
+			p.FrameUntil = time.Time{}
+		case p.FrameUntil.After(rt.deadline):
+			p.FrameUntil = rt.deadline
+		}
+	}
+	return p, nil
+}
+
+// promptHasPayload reports whether a prompt carries something the person
+// draws or compares.
+func promptHasPayload(p authn.Prompt) bool {
+	return p.DeviceLink != "" || p.PNGDataURI != "" || p.ControlCode != ""
+}
+
+// maxFrameRegistrations bounds how often the frame watcher re-registers its
+// timer when the injected clock moves between reading it and registering the
+// wait, mirroring armDeadlineWatcher. The clock check of each loop iteration
+// guards any advance beyond the last registration.
+const maxFrameRegistrations = 4
+
+// armFrameTimer registers one timer for until on the injected clock. It
+// rechecks the clock immediately after registration: a frame already at or
+// past its FrameUntil reports expired at once, and a partial advance during
+// registration re-registers for the shorter remaining delay, at most
+// maxFrameRegistrations times. When the retries run out it keeps the last
+// timer, after one final expiry check.
+func (rt *loginRuntime) armFrameTimer(until time.Time) (<-chan time.Time, bool) {
+	var timer <-chan time.Time
+	for attempt := 0; attempt < maxFrameRegistrations; attempt++ {
+		remaining := until.Sub(rt.clock.Now())
+		if remaining <= 0 {
+			return nil, true
+		}
+		timer = rt.clock.After(remaining)
+		after := rt.clock.Now()
+		if !after.Before(until) {
+			return nil, true
+		}
+		if until.Sub(after) >= remaining {
+			return timer, false
+		}
+	}
+	if !rt.clock.Now().Before(until) {
+		return nil, true
+	}
+	return timer, false
+}
+
+// watchFrame retires the frame of one revision when its FrameUntil passes on
+// the runtime clock. A newer frame changes frameRev, so this timer then does
+// nothing.
+func (rt *loginRuntime) watchFrame(rev uint64, until time.Time) {
+	defer rt.frameWG.Done()
+	for {
+		rt.frameMu.Lock()
+		if rt.closed.Load() || rt.frameRev != rev || !rt.frameLive || rt.ctx == nil {
+			rt.frameMu.Unlock()
+			return
+		}
+		if !rt.clock.Now().Before(until) {
+			_ = rt.clearFrameLocked()
+			rt.frameMu.Unlock()
+			return
+		}
+		rt.frameMu.Unlock()
+		timer, expired := rt.armFrameTimer(until)
+		if expired {
+			rt.frameMu.Lock()
+			if !rt.closed.Load() && rt.frameRev == rev && rt.frameLive && rt.ctx != nil &&
+				!rt.clock.Now().Before(until) {
+				_ = rt.clearFrameLocked()
+			}
+			rt.frameMu.Unlock()
+			return
+		}
+		select {
+		case <-rt.ctx.Done():
+			return
+		case <-timer:
+		}
+	}
+}
+
+// clearFrameLocked retires the currently shown frame through the core's view.
+// Call it with frameMu held.
+func (rt *loginRuntime) clearFrameLocked() error {
+	if !rt.frameLive {
+		return nil
+	}
+	rt.frameLive = false
+	rt.frameUntil = time.Time{}
+	rt.frameRev++
+	if rt.show == nil {
+		return nil
+	}
+	return rt.show(authn.Prompt{Surface: authn.SurfaceQRPNG})
+}
+
+// clearFrameOnClose retires any frame still shown when the attempt ends.
+func (rt *loginRuntime) clearFrameOnClose() {
+	rt.frameMu.Lock()
+	defer rt.frameMu.Unlock()
+	_ = rt.clearFrameLocked()
 }
 
 // CardProof is never available on the TARA route: the card helper and its
@@ -519,7 +698,9 @@ func validRuntimePrompt(p authn.Prompt) error {
 			return errLoginRuntimePrompt
 		}
 	case authn.SurfaceQRPNG:
-		if p.PNGDataURI == "" || len(p.PNGDataURI) > 512<<10 || p.DeviceLink != "" || p.ControlCode != "" {
+		// A QR picture may be missing while the provider still waits for its
+		// first frame: the surface stays pending with no image.
+		if len(p.PNGDataURI) > 512<<10 || p.DeviceLink != "" || p.ControlCode != "" {
 			return errLoginRuntimePrompt
 		}
 	case authn.SurfaceCompare:
