@@ -582,3 +582,267 @@ func TestSaveOwnerLoginGuards(t *testing.T) {
 		t.Errorf("a refused owner login after a clear changed the stored session: %s", strings.Join(diff, ","))
 	}
 }
+
+// TestPinSameCodeDifferentName checks the transactional guard: a guarded save
+// for the same personal code under another spelling is accepted, keeps the
+// stable registry reference and records the newer name.
+func TestPinSameCodeDifferentName(t *testing.T) {
+	s := openTest(t)
+	seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
+	personID, err := s.LoginPerson("health", identityOwnerCode)
+	if err != nil || personID <= 0 {
+		t.Fatalf("LoginPerson did not resolve the enrolled person: id=%d err=%v", personID, err)
+	}
+	sess := Session{
+		Service:          "health",
+		UserAgent:        "agent",
+		Cookies:          testCookies(),
+		ExpiresAt:        500,
+		RefreshedAt:      400,
+		CreatedAt:        300,
+		LoginPerson:      true,
+		ExpectedPersonID: personID,
+	}
+	if err := s.SaveLogin(Principal{ID: identityOwnerCode, Name: "MARI MAASIKAS"}, sess); err != nil {
+		t.Fatalf("guarded SaveLogin with the same code and a different name: %v", err)
+	}
+	after, err := s.LoginPerson("health", identityOwnerCode)
+	if err != nil || after != personID {
+		t.Fatalf("LoginPerson after the guarded save returned %d (err %v), want %d", after, err, personID)
+	}
+	ids := identitiesByCode(t, s)
+	if len(ids) != 1 {
+		t.Fatalf("the guarded save left %d registry identities, want 1", len(ids))
+	}
+	owner, ok := ids[identityOwnerCode]
+	if !ok || owner.PersonID != personID {
+		t.Fatal("the guarded save changed the stable person reference")
+	}
+	if owner.Name != "MARI MAASIKAS" {
+		t.Fatalf("the registry display name is %q, want the newer name", owner.Name)
+	}
+	expectSource(t, owner, 0, "health", "principal", "MARI MAASIKAS", 100, 300)
+	principal, err := s.LoadPrincipal("health")
+	if err != nil {
+		t.Fatalf("LoadPrincipal after the guarded save: %v", err)
+	}
+	if principal.Name != "MARI MAASIKAS" {
+		t.Fatal("the stored principal did not take the newer name")
+	}
+}
+
+// TestPinNamesakesDiffer checks the transactional guard compares the personal
+// code and service principal, never a display name: an equal name with a
+// different code is refused and changes nothing.
+func TestPinNamesakesDiffer(t *testing.T) {
+	s := openTest(t)
+	seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
+	personID, err := s.LoginPerson("health", identityOwnerCode)
+	if err != nil || personID <= 0 {
+		t.Fatalf("LoginPerson did not resolve the enrolled person: id=%d err=%v", personID, err)
+	}
+	prior, err := s.LoadSession("health")
+	if err != nil {
+		t.Fatalf("LoadSession before the guarded save: %v", err)
+	}
+	beforeIDs := identitiesByCode(t, s)
+	sess := Session{
+		Service:          "health",
+		UserAgent:        "agent",
+		Cookies:          testCookies(),
+		ExpiresAt:        500,
+		RefreshedAt:      400,
+		CreatedAt:        300,
+		LoginPerson:      true,
+		ExpectedPersonID: personID,
+	}
+	err = s.SaveLogin(Principal{ID: identityOtherCode, Name: "Mari Maasikas"}, sess)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("guarded SaveLogin accepted a namesake with a different code: %v", err)
+	}
+	got, err := s.LoadSession("health")
+	if err != nil {
+		t.Fatalf("LoadSession after the refused save: %v", err)
+	}
+	if diff := sessionDiff(got, prior); len(diff) > 0 {
+		t.Errorf("a refused guarded save changed the stored session: %s", strings.Join(diff, ", "))
+	}
+	afterIDs := identitiesByCode(t, s)
+	if len(afterIDs) != len(beforeIDs) {
+		t.Fatalf("a refused guarded save left %d identities, want %d", len(afterIDs), len(beforeIDs))
+	}
+	if _, ok := afterIDs[identityOtherCode]; ok {
+		t.Fatal("a refused guarded save learned the namesake as a new identity")
+	}
+	principal, err := s.LoadPrincipal("health")
+	if err != nil {
+		t.Fatalf("LoadPrincipal after the refused save: %v", err)
+	}
+	if principal.ID != identityOwnerCode || principal.Name != "Mari Maasikas" {
+		t.Fatal("a refused guarded save changed the stored principal")
+	}
+	if !s.Healthy() {
+		t.Error("a refused guarded save cleared the healthy flag")
+	}
+}
+
+// TestPinChangeBeforeSave checks the guard rechecks the enrolled person and
+// the service principal inside the write transaction: a changed code or a
+// changed service principal refuses the save and leaves the prior session,
+// registry and grants unchanged.
+func TestPinChangeBeforeSave(t *testing.T) {
+	t.Run("different authenticated code", func(t *testing.T) {
+		s := openTest(t)
+		seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
+		personID, err := s.LoginPerson("health", identityOwnerCode)
+		if err != nil || personID <= 0 {
+			t.Fatalf("LoginPerson did not resolve the enrolled person: id=%d err=%v", personID, err)
+		}
+		tok, err := s.CreateToken(tokenTestLabel, testTokenHash(90), []Grant{{
+			Service: "health", PrincipalID: identityOwnerCode, ActorID: identityOwnerCode,
+		}}, tokenTestAt, nil)
+		if err != nil {
+			t.Fatalf("CreateToken: %v", err)
+		}
+		prior, err := s.LoadSession("health")
+		if err != nil {
+			t.Fatalf("LoadSession before the guarded save: %v", err)
+		}
+		beforeIDs := identitiesByCode(t, s)
+		beforeGrants, err := s.GrantsOf(tok.ID)
+		if err != nil {
+			t.Fatalf("GrantsOf before the guarded save: %v", err)
+		}
+		sess := Session{
+			Service: "health", UserAgent: "agent", Cookies: testCookies(),
+			ExpiresAt: 500, RefreshedAt: 400, CreatedAt: 300,
+			LoginPerson: true, ExpectedPersonID: personID,
+		}
+		if err := s.SaveLogin(Principal{ID: identityOtherCode, Name: "Mari Maasikas"}, sess); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("guarded SaveLogin accepted a different authenticated code: %v", err)
+		}
+		assertPinStateUnchanged(t, s, tok.ID, prior, beforeIDs, beforeGrants)
+	})
+
+	t.Run("service principal changed", func(t *testing.T) {
+		s := openTest(t)
+		seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
+		personID, err := s.LoginPerson("health", identityOwnerCode)
+		if err != nil || personID <= 0 {
+			t.Fatalf("LoginPerson did not resolve the enrolled person: id=%d err=%v", personID, err)
+		}
+		tok, err := s.CreateToken(tokenTestLabel, testTokenHash(91), []Grant{{
+			Service: "health", PrincipalID: identityOwnerCode, ActorID: identityOwnerCode,
+		}}, tokenTestAt, nil)
+		if err != nil {
+			t.Fatalf("CreateToken: %v", err)
+		}
+		prior, err := s.LoadSession("health")
+		if err != nil {
+			t.Fatalf("LoadSession before the guarded save: %v", err)
+		}
+		beforeIDs := identitiesByCode(t, s)
+		beforeGrants, err := s.GrantsOf(tok.ID)
+		if err != nil {
+			t.Fatalf("GrantsOf before the guarded save: %v", err)
+		}
+		if err := execRaw(s, `UPDATE principals SET id = ? WHERE service = 'health'`, identityOtherCode); err != nil {
+			t.Fatalf("changing the service principal: %v", err)
+		}
+		sess := Session{
+			Service: "health", UserAgent: "agent", Cookies: testCookies(),
+			ExpiresAt: 500, RefreshedAt: 400, CreatedAt: 300,
+			LoginPerson: true, ExpectedPersonID: personID,
+		}
+		if err := s.SaveLogin(Principal{ID: identityOwnerCode, Name: "Mari Maasikas"}, sess); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("guarded SaveLogin accepted a stale service principal: %v", err)
+		}
+		assertPinStateUnchanged(t, s, tok.ID, prior, beforeIDs, beforeGrants)
+	})
+}
+
+// assertPinStateUnchanged checks that a refused guarded save left the prior
+// session, registry and grants exactly as they were.
+func assertPinStateUnchanged(t *testing.T, s *Store, tokenID int64, prior Session,
+	beforeIDs map[string]KnownIdentity, beforeGrants []Grant) {
+	t.Helper()
+	got, err := s.LoadSession("health")
+	if err != nil {
+		t.Fatalf("LoadSession after the refused save: %v", err)
+	}
+	if diff := sessionDiff(got, prior); len(diff) > 0 {
+		t.Errorf("a refused guarded save changed the stored session: %s", strings.Join(diff, ", "))
+	}
+	afterIDs := identitiesByCode(t, s)
+	if len(afterIDs) != len(beforeIDs) {
+		t.Fatalf("a refused guarded save left %d identities, want %d", len(afterIDs), len(beforeIDs))
+	}
+	for code, before := range beforeIDs {
+		after, ok := afterIDs[code]
+		if !ok || after.PersonID != before.PersonID || after.Name != before.Name ||
+			after.FirstSeen != before.FirstSeen || after.LastSeen != before.LastSeen {
+			t.Fatal("a refused guarded save changed the registry")
+		}
+	}
+	afterGrants, err := s.GrantsOf(tokenID)
+	if err != nil {
+		t.Fatalf("GrantsOf after the refused save: %v", err)
+	}
+	if diff := grantDiff(afterGrants, beforeGrants); len(diff) > 0 {
+		t.Errorf("a refused guarded save changed the grants: %s", strings.Join(diff, ", "))
+	}
+	if !s.Healthy() {
+		t.Error("a refused guarded save cleared the healthy flag")
+	}
+}
+
+// TestFirstOwnerEnrollment checks that a guarded save cannot enroll a new
+// identity on a fresh service, while an explicit owner setup establishes it.
+func TestFirstOwnerEnrollment(t *testing.T) {
+	s := openTest(t)
+	sess := Session{
+		Service: "health", UserAgent: "agent", Cookies: testCookies(),
+		ExpiresAt: 500, RefreshedAt: 400, CreatedAt: 300,
+		LoginPerson: true, ExpectedPersonID: 1,
+	}
+	if err := s.SaveLogin(Principal{ID: identityOwnerCode, Name: "Mari Maasikas"}, sess); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("a guarded save enrolled a first identity: %v", err)
+	}
+	if _, err := s.LoadSession("health"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("a refused guarded first enrollment stored a session: %v", err)
+	}
+	if _, err := s.LoadPrincipal("health"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("a refused guarded first enrollment stored a principal: %v", err)
+	}
+	if ids := identitiesByCode(t, s); len(ids) != 0 {
+		t.Fatalf("a refused guarded first enrollment left %d identities, want none", len(ids))
+	}
+
+	negative := sess
+	negative.ExpectedPersonID = -1
+	if err := s.SaveLogin(Principal{ID: identityOwnerCode, Name: "Mari Maasikas"}, negative); err == nil {
+		t.Fatal("SaveLogin accepted a negative expected person reference")
+	}
+	unproven := sess
+	unproven.LoginPerson = false
+	if err := s.SaveLogin(Principal{ID: identityOwnerCode, Name: "Mari Maasikas"}, unproven); err == nil {
+		t.Fatal("a guarded save accepted a session without a verified person")
+	}
+	if ids := identitiesByCode(t, s); len(ids) != 0 {
+		t.Fatalf("refused guarded saves left %d identities, want none", len(ids))
+	}
+
+	// Explicit owner setup without a guard may establish the first identity.
+	owner := sess
+	owner.ExpectedPersonID = 0
+	if err := s.SaveLogin(Principal{ID: identityOwnerCode, Name: "Mari Maasikas"}, owner); err != nil {
+		t.Fatalf("explicit owner setup on a fresh store: %v", err)
+	}
+	personID, err := s.LoginPerson("health", identityOwnerCode)
+	if err != nil || personID <= 0 {
+		t.Fatalf("LoginPerson after owner setup returned %d (err %v), want a positive reference", personID, err)
+	}
+	if ids := identitiesByCode(t, s); len(ids) != 1 {
+		t.Fatalf("owner setup left %d identities, want 1", len(ids))
+	}
+}

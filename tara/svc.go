@@ -107,6 +107,13 @@ const (
 	actJob
 )
 
+// loginPin is the enrolled identity captured before a guarded login attempt:
+// the stable registry person reference and the exact service principal id.
+type loginPin struct {
+	personID    int64
+	principalID string
+}
+
 // loginAttempt is one login in flight. Its fields are guarded by the state
 // mutex of the service the attempt belongs to.
 type loginAttempt struct {
@@ -114,6 +121,7 @@ type loginAttempt struct {
 	gen     uint64 // svc.gen when the attempt began
 	cancel  context.CancelFunc
 	view    LoginView
+	pin     *loginPin          // expected enrolled person of a guarded attempt
 	push    *loginPushInputs   // pinned owner push inputs, nil when none
 	browser *browserController // one browser controller per attempt
 }

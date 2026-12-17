@@ -2,6 +2,7 @@ package tara
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -200,6 +201,16 @@ func (c *Core) completePortal(ctx context.Context, s *svc, a *loginAttempt, jar 
 			principal.Name = report.actor.Name
 		}
 	}
+	// The shared pre-publication comparison: a guarded attempt must still
+	// resolve to the person and exact principal pinned before it started.
+	if perr := c.checkAttemptPin(s.def.Name(), a.view.Source, a.pin, principal); perr != nil {
+		if errors.Is(perr, errLoginDifferentPerson) {
+			c.loginFail(s, a, loginMsgDifferentPerson)
+		} else {
+			c.loginFail(s, a, loginMsgNotCompleted)
+		}
+		return false
+	}
 	sess.setExpiry(exp, now)
 	sess.refreshedAt = now
 
@@ -240,9 +251,31 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 			s.state = StateNotConnected
 			return
 		}
+		if a.push != nil && (a.push.push.stored || validPushCode(a.push.push.idCode)) {
+			if !loginCodeMatches(name, principal.ID, a.push.push.idCode) {
+				a.view.State = loginStateFailed
+				a.view.Error = loginMsgDifferentPerson
+				s.state = StateNotConnected
+				return
+			}
+		}
+		if perr := c.checkAttemptPin(name, a.view.Source, a.pin, principal); perr != nil {
+			a.view.State = loginStateFailed
+			if errors.Is(perr, errLoginDifferentPerson) {
+				a.view.Error = loginMsgDifferentPerson
+			} else {
+				a.view.Error = loginMsgNotCompleted
+			}
+			s.state = StateNotConnected
+			return
+		}
 		phoneHint := ""
 		if hasReport {
 			phoneHint = report.phoneHint
+		}
+		expectedPersonID := int64(0)
+		if a.pin != nil {
+			expectedPersonID = a.pin.personID
 		}
 		row := store.Session{
 			Service:        name,
@@ -256,8 +289,9 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 			// observation and the optional self phone suggestion into the
 			// same publication transaction. Only a person is a registry
 			// observation, never a company.
-			LoginPerson: principal.Kind == "person",
-			PhoneHint:   phoneHint,
+			LoginPerson:      principal.Kind == "person",
+			ExpectedPersonID: expectedPersonID,
+			PhoneHint:        phoneHint,
 		}
 		principalRow := store.Principal{ID: principal.ID, Name: principal.Name}
 		var saveErr error
@@ -268,7 +302,11 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 		}
 		if saveErr != nil {
 			a.view.State = loginStateFailed
-			a.view.Error = loginMsgNotSaved
+			if a.pin != nil && errors.Is(saveErr, store.ErrNotFound) {
+				a.view.Error = loginMsgDifferentPerson
+			} else {
+				a.view.Error = loginMsgNotSaved
+			}
 			s.state = StateNotConnected
 			return
 		}
@@ -287,4 +325,96 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 		published = true
 	})
 	return published
+}
+
+// The fixed failures of the shared same-person guard. No failure carries a
+// personal code, a name, a token or a cookie.
+var (
+	errLoginDifferentPerson = errors.New(loginMsgDifferentPerson)
+	errLoginPinInvalid      = errors.New("login pin is invalid")
+)
+
+// guardedLoginSource reports whether an attempt source must carry a pin
+// captured from a prior enrollment before it may publish.
+func guardedLoginSource(source LoginSource) bool {
+	switch source {
+	case Agent, AutomaticCard:
+		return true
+	default:
+		return false
+	}
+}
+
+// checkAttemptPin applies the same-person guard to one attempt: agent and
+// automatic attempts require a valid pin even before the comparison, while an
+// owner enrollment may carry no pin.
+func (c *Core) checkAttemptPin(service string, source LoginSource, pin *loginPin, principal Actor) error {
+	if guardedLoginSource(source) {
+		if pin == nil || pin.personID <= 0 || pin.principalID == "" {
+			return errLoginDifferentPerson
+		}
+	}
+	return c.checkLoginPin(service, pin, principal)
+}
+
+// pinLoginPerson captures the enrolled person reference and exact service
+// principal of a guarded login before the attempt starts. Only the service's
+// current authenticated principal with principal evidence from that service
+// resolves; a represented actor or an enrollment seen only elsewhere does not.
+func (c *Core) pinLoginPerson(service, principalID string) (*loginPin, error) {
+	if c == nil || c.opts.Store == nil {
+		return nil, errLoginPinInvalid
+	}
+	if service == "" || principalID == "" {
+		return nil, errLoginPinInvalid
+	}
+	personID, err := c.opts.Store.LoginPerson(service, principalID)
+	if err != nil {
+		return nil, err
+	}
+	if personID <= 0 {
+		return nil, errLoginPinInvalid
+	}
+	return &loginPin{personID: personID, principalID: principalID}, nil
+}
+
+// checkLoginPin compares a completed or current login identity with the pin
+// captured before a guarded attempt. It uses fresh store evidence through
+// LoginPerson, so a namesake, a represented actor or an identity first observed
+// in the guarded attempt itself never satisfies the check.
+func (c *Core) checkLoginPin(service string, pin *loginPin, principal Actor) error {
+	if pin == nil {
+		return nil
+	}
+	if c == nil || c.opts.Store == nil || service == "" || pin.personID <= 0 || pin.principalID == "" {
+		return errLoginPinInvalid
+	}
+	if principal.Kind != "person" || principal.ID != pin.principalID {
+		return errLoginDifferentPerson
+	}
+	personID, err := c.opts.Store.LoginPerson(service, principal.ID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return errLoginDifferentPerson
+		}
+		return err
+	}
+	if personID != pin.personID {
+		return errLoginDifferentPerson
+	}
+	return nil
+}
+
+// loginCodeMatches reports whether the authenticated principal code is the
+// selected stored-push code. The eesti portal principal carries its documented
+// EE prefix until the shared eleven-digit code is compared.
+func loginCodeMatches(service, principalID, selected string) bool {
+	if !validPushCode(selected) {
+		return false
+	}
+	code := principalID
+	if service == "eesti" && strings.HasPrefix(code, "EE") {
+		code = strings.TrimPrefix(code, "EE")
+	}
+	return code == selected
 }

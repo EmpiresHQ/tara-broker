@@ -1167,3 +1167,69 @@ func TestOtherPrincipalHintIgnored(t *testing.T) {
 		Mode: "selected", IDCode: identityOtherCode, Phone: "", PersonID: manualProven.PersonID, Revision: 4,
 	})
 }
+
+// TestChildIsNotOwner checks that LoginPerson resolves only the service's
+// current authenticated principal with principal evidence from that service: a
+// represented child and a person enrolled only on another portal are refused
+// even when the service's current principal row names them.
+func TestChildIsNotOwner(t *testing.T) {
+	t.Run("enrolled principal", func(t *testing.T) {
+		s := openTest(t)
+		seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
+		owner, err := s.KnownIdentity(identityOwnerCode)
+		if err != nil {
+			t.Fatalf("KnownIdentity of the health principal: %v", err)
+		}
+		personID, err := s.LoginPerson("health", identityOwnerCode)
+		if err != nil {
+			t.Fatalf("LoginPerson of the health principal: %v", err)
+		}
+		if personID != owner.PersonID || personID <= 0 {
+			t.Fatalf("LoginPerson returned person reference %d, want the enrolled principal's %d", personID, owner.PersonID)
+		}
+		if _, err := s.LoginPerson("fines", identityOwnerCode); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("LoginPerson accepted a service with no current principal: %v", err)
+		}
+		if _, err := s.LoginPerson("health", identityMalformedCode); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("LoginPerson accepted a malformed personal code: %v", err)
+		}
+		if _, err := s.LoginPerson("", identityOwnerCode); err == nil {
+			t.Fatal("LoginPerson accepted an empty service")
+		}
+		if _, err := s.LoginPerson("health", ""); err == nil {
+			t.Fatal("LoginPerson accepted an empty principal")
+		}
+	})
+
+	t.Run("represented candidate as current principal", func(t *testing.T) {
+		s := openTest(t)
+		seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
+		if err := s.ReplaceActors("health", identityOwnerCode, []ActorRow{
+			{ID: identityOwnerCode, Name: "Mari Maasikas", Kind: "person", Relation: "SELF", Switchable: "no", CheckedAt: 110},
+			{ID: identityChildCode, Name: "Jaan Maasikas", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: 110},
+		}); err != nil {
+			t.Fatalf("seeding the represented child: %v", err)
+		}
+		if err := execRaw(s, `UPDATE principals SET id = ? WHERE service = 'health'`, identityChildCode); err != nil {
+			t.Fatalf("setting the represented candidate as current principal: %v", err)
+		}
+		if _, err := s.LoginPerson("health", identityChildCode); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("LoginPerson accepted a represented child as principal: %v", err)
+		}
+	})
+
+	t.Run("other service enrollment as current principal", func(t *testing.T) {
+		s := openTest(t)
+		seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
+		seedPrincipal(t, s, "eesti", "EE"+identityOtherCode, "Other Person", 120, "")
+		if err := execRaw(s, `UPDATE principals SET id = ? WHERE service = 'health'`, identityOtherCode); err != nil {
+			t.Fatalf("setting the other-service candidate as current principal: %v", err)
+		}
+		if _, err := s.LoginPerson("health", identityOtherCode); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("LoginPerson accepted a person enrolled only on another portal: %v", err)
+		}
+		if _, err := s.LoginPerson("eesti", "EE"+identityOtherCode); err != nil {
+			t.Fatalf("LoginPerson of the eesti principal: %v", err)
+		}
+	})
+}
