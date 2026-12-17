@@ -351,19 +351,21 @@ func (s *Store) ObservePerson(service, principalID string, row ActorRow, phoneHi
 
 // storePhoneHint records one valid verified self phone suggestion against its
 // verified person in the singleton owner_contact row. Cleared mode suppresses
-// hints, an unchanged hint does not advance the revision, and a changed hint
-// advances it in the same transaction.
+// hints and an unchanged hint changes nothing; in selected mode a hint is kept
+// only for the selected owner (its registry reference or exact manual code), so
+// another person's hint never replaces the selected owner's suggestion. The
+// write transaction's revision sync advances the revision when the displayed
+// hint changed.
 func storePhoneHint(tx identityTx, personID int64, phone string) error {
 	if phone == "" {
 		return nil
 	}
 	ctx := context.Background()
-	var mode, hintPhone string
-	var hintPerson sql.NullInt64
-	var revision int64
+	var mode, manualCode, hintPhone string
+	var selectedPerson, hintPerson sql.NullInt64
 	err := tx.QueryRowContext(ctx,
-		`SELECT mode, hint_person_id, phone_hint, revision FROM owner_contact WHERE id = 1`).
-		Scan(&mode, &hintPerson, &hintPhone, &revision)
+		`SELECT mode, person_id, manual_code, hint_person_id, phone_hint FROM owner_contact WHERE id = 1`).
+		Scan(&mode, &selectedPerson, &manualCode, &hintPerson, &hintPhone)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -373,12 +375,29 @@ func storePhoneHint(tx identityTx, personID int64, phone string) error {
 	if mode == "cleared" {
 		return nil
 	}
+	if mode == "selected" {
+		matches := selectedPerson.Valid && selectedPerson.Int64 == personID
+		if !selectedPerson.Valid && manualCode != "" {
+			var code string
+			err := tx.QueryRowContext(ctx,
+				`SELECT personal_code FROM known_identities WHERE person_id = ?`, personID).Scan(&code)
+			switch {
+			case err == nil:
+				matches = code == manualCode
+			case !errors.Is(err, sql.ErrNoRows):
+				return err
+			}
+		}
+		if !matches {
+			return nil
+		}
+	}
 	if hintPerson.Valid && hintPerson.Int64 == personID && hintPhone == phone {
 		return nil
 	}
 	_, err = tx.ExecContext(ctx,
-		`UPDATE owner_contact SET hint_person_id = ?, phone_hint = ?, revision = ? WHERE id = 1`,
-		personID, phone, revision+1)
+		`UPDATE owner_contact SET hint_person_id = ?, phone_hint = ? WHERE id = 1`,
+		personID, phone)
 	return err
 }
 
@@ -449,7 +468,35 @@ func mergePerson(tx identityTx, service, role, idCode, name string, at int64) (i
 	if err := refreshDisplayName(tx, personID); err != nil {
 		return 0, err
 	}
+	if role == rolePrincipal {
+		if err := confirmSelectedOwnerCode(tx, personID, idCode); err != nil {
+			return 0, err
+		}
+	}
 	return personID, nil
+}
+
+// confirmSelectedOwnerCode converts a stored manual owner code into its
+// registry reference once portal proof establishes that exact person. The
+// selection keeps its mode and its confirmed phone; a different selection or
+// any other observation is left untouched.
+func confirmSelectedOwnerCode(tx identityTx, personID int64, idCode string) error {
+	ctx := context.Background()
+	var mode, manualCode string
+	err := tx.QueryRowContext(ctx, `SELECT mode, manual_code FROM owner_contact WHERE id = 1`).
+		Scan(&mode, &manualCode)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if mode != "selected" || manualCode == "" || manualCode != idCode {
+		return nil
+	}
+	_, err = tx.ExecContext(ctx,
+		`UPDATE owner_contact SET person_id = ?, manual_code = '' WHERE id = 1`, personID)
+	return err
 }
 
 // upsertKnownPerson finds the person row of one code or creates it, widening

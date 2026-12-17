@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"path/filepath"
 	"testing"
 )
 
@@ -652,4 +653,517 @@ func TestLoginPhoneHintAtomic(t *testing.T) {
 	if gotPhone != hint {
 		t.Error("a child observation changed the owner phone hint")
 	}
+}
+
+// TestOneKnownOwner checks that one person known through two portals resolves
+// automatically in auto mode, with no owner input and no extra revision bump
+// for the second portal.
+func TestOneKnownOwner(t *testing.T) {
+	s := openTest(t)
+	seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
+	seedPrincipal(t, s, "eesti", "EE"+identityOwnerCode, "MARI MAASIKAS", 200, "")
+
+	identity, err := s.KnownIdentity(identityOwnerCode)
+	if err != nil {
+		t.Fatalf("KnownIdentity: %v", err)
+	}
+	contact, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact: %v", err)
+	}
+	expectOwnerContact(t, "one owner known through two portals", contact, OwnerContact{
+		Mode: "auto", IDCode: identityOwnerCode, PersonID: identity.PersonID, Revision: 2,
+	})
+
+	form, err := s.ContactForm()
+	if err != nil {
+		t.Fatalf("ContactForm: %v", err)
+	}
+	if len(form.Candidates) != 1 {
+		t.Fatalf("ContactForm returned %d candidates for one person on two portals, want 1", len(form.Candidates))
+	}
+	if form.Candidates[0].IDCode != identityOwnerCode || form.Candidates[0].PersonID != identity.PersonID {
+		t.Error("the candidate is not the one person both portals proved")
+	}
+	if len(form.Candidates[0].Sources) != 2 {
+		t.Errorf("the candidate has %d portal sources, want 2", len(form.Candidates[0].Sources))
+	}
+	expectOwnerContact(t, "form contact", form.Contact, contact)
+	if form.PhoneHint != "" {
+		t.Error("an owner with no portal phone has a phone hint")
+	}
+}
+
+// TestOwnerAmbiguity checks that two verified principals leave the automatic
+// mode without any silent choice and that a represented child never becomes a
+// candidate.
+func TestOwnerAmbiguity(t *testing.T) {
+	s := openTest(t)
+	seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
+	seedPrincipal(t, s, "fines", identityFinesCode, "Fines Person", 200, "")
+
+	contact, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact: %v", err)
+	}
+	expectOwnerContact(t, "two verified principals", contact, OwnerContact{Mode: "auto", Revision: 3})
+
+	form, err := s.ContactForm()
+	if err != nil {
+		t.Fatalf("ContactForm: %v", err)
+	}
+	if len(form.Candidates) != 2 {
+		t.Fatalf("ContactForm returned %d candidates for two principals, want 2", len(form.Candidates))
+	}
+	if form.Candidates[0].PersonID >= form.Candidates[1].PersonID {
+		t.Error("candidates are not sorted by registry reference")
+	}
+	seen := map[string]bool{form.Candidates[0].IDCode: true, form.Candidates[1].IDCode: true}
+	if !seen[identityOwnerCode] || !seen[identityFinesCode] {
+		t.Error("the candidates are not exactly the two proved principals")
+	}
+	expectOwnerContact(t, "ambiguous form contact", form.Contact, OwnerContact{Mode: "auto", Revision: 3})
+
+	// A represented child never becomes an owner candidate or a tie-break.
+	if err := s.ReplaceActors("health", identityOwnerCode, []ActorRow{
+		{ID: identityOwnerCode, Name: "Mari Maasikas", Kind: "person", Relation: "SELF", Switchable: "no", CheckedAt: 210},
+		{ID: identityChildCode, Name: "Jaan Maasikas", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: 210},
+	}); err != nil {
+		t.Fatalf("ReplaceActors: %v", err)
+	}
+	if err := s.ObservePerson("health", identityOwnerCode, ActorRow{
+		ID: identityChildCode, Name: "Jaan Maasikas", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: 220,
+	}, ""); err != nil {
+		t.Fatalf("ObservePerson for a child: %v", err)
+	}
+	after, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact after a represented child sighting: %v", err)
+	}
+	expectOwnerContact(t, "after a represented child sighting", after, OwnerContact{Mode: "auto", Revision: 3})
+	form, err = s.ContactForm()
+	if err != nil {
+		t.Fatalf("ContactForm after a represented child sighting: %v", err)
+	}
+	if len(form.Candidates) != 2 {
+		t.Fatalf("a represented child changed the candidate count to %d, want 2", len(form.Candidates))
+	}
+	for _, candidate := range form.Candidates {
+		if candidate.IDCode == identityChildCode {
+			t.Error("a represented child became an owner candidate")
+		}
+	}
+}
+
+// TestClearSurvivesRediscovery checks that a cleared owner contact stays off
+// across a fresh verified login, actor discovery and a restart, and that no
+// portal phone suggestion is stored any more.
+func TestClearSurvivesRediscovery(t *testing.T) {
+	const phone = "+37250000005"
+	dir := filepath.Join(t.TempDir(), "state")
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	seedAdminSetup(t, s)
+	seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, phone)
+
+	owner, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact: %v", err)
+	}
+	if owner.Mode != "auto" || owner.IDCode != identityOwnerCode || owner.PersonID <= 0 || owner.Phone != "" {
+		t.Fatal("a verified login with a phone hint did not resolve the automatic owner")
+	}
+	if err := s.SaveOwnerContact(OwnerContact{PersonID: owner.PersonID, Phone: phone, Revision: owner.Revision}, 110); err != nil {
+		t.Fatal("SaveOwnerContact rejected the confirmed phone")
+	}
+	if err := s.ClearOwnerContact(owner.Revision+1, 120); err != nil {
+		t.Fatal("ClearOwnerContact rejected the current revision")
+	}
+	cleared, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact after the clear: %v", err)
+	}
+	expectOwnerContact(t, "cleared owner", cleared, OwnerContact{Mode: "cleared", Revision: owner.Revision + 2})
+
+	// Rediscovery: a fresh verified login with a phone hint, an actor list and a
+	// principal observation must not restore any input or hint.
+	seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 300, phone)
+	if err := s.ReplaceActors("health", identityOwnerCode, []ActorRow{
+		{ID: identityOwnerCode, Name: "Mari Maasikas", Kind: "person", Relation: "SELF", Switchable: "no", CheckedAt: 310},
+		{ID: identityChildCode, Name: "Jaan Maasikas", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: 310},
+	}); err != nil {
+		t.Fatalf("ReplaceActors: %v", err)
+	}
+	if err := s.ObservePerson("health", identityOwnerCode, ActorRow{
+		ID: identityOwnerCode, Name: "Mari Maasikas", Kind: "person", Relation: "SELF", Switchable: "no", CheckedAt: 320,
+	}, phone); err != nil {
+		t.Fatalf("ObservePerson with a phone hint: %v", err)
+	}
+
+	after, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact after rediscovery: %v", err)
+	}
+	expectOwnerContact(t, "cleared owner after rediscovery", after, cleared)
+	form, err := s.ContactForm()
+	if err != nil {
+		t.Fatalf("ContactForm after rediscovery: %v", err)
+	}
+	expectOwnerContact(t, "cleared form contact after rediscovery", form.Contact, cleared)
+	if form.PhoneHint != "" {
+		t.Error("a cleared owner displays a phone hint after rediscovery")
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM owner_contact
+		WHERE phone_hint <> '' OR hint_person_id IS NOT NULL`); n != 0 {
+		t.Error("a cleared owner stored a new phone hint after rediscovery")
+	}
+
+	// Restart keeps the cleared mode and the revision.
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+	afterRestart, err := reopened.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact after the restart: %v", err)
+	}
+	expectOwnerContact(t, "cleared owner after the restart", afterRestart, cleared)
+}
+
+// TestOwnerChangeClearsPhone checks that a confirmed phone is never carried to
+// another owner and that its portal hint is not shown for the other owner.
+func TestOwnerChangeClearsPhone(t *testing.T) {
+	const phone = "+37250000006"
+	s := openTest(t)
+	seedAdminSetup(t, s)
+	seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, phone)
+	seedPrincipal(t, s, "fines", identityFinesCode, "Fines Person", 200, "")
+
+	firstID, err := s.KnownIdentity(identityOwnerCode)
+	if err != nil {
+		t.Fatalf("KnownIdentity of the health owner: %v", err)
+	}
+	secondID, err := s.KnownIdentity(identityFinesCode)
+	if err != nil {
+		t.Fatalf("KnownIdentity of the fines owner: %v", err)
+	}
+	contact, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact: %v", err)
+	}
+	expectOwnerContact(t, "two verified principals", contact, OwnerContact{Mode: "auto", Revision: 3})
+
+	form, err := s.ContactForm()
+	if err != nil {
+		t.Fatalf("ContactForm: %v", err)
+	}
+	if form.PhoneHint != "" {
+		t.Error("a phone hint was displayed while no owner is selected")
+	}
+
+	if err := s.SaveOwnerContact(OwnerContact{PersonID: firstID.PersonID, Phone: phone, Revision: contact.Revision}, 210); err != nil {
+		t.Fatal("SaveOwnerContact rejected a proven owner with its confirmed phone")
+	}
+	first, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact after selecting the first owner: %v", err)
+	}
+	expectOwnerContact(t, "first selected owner", first, OwnerContact{
+		Mode: "selected", IDCode: identityOwnerCode, Phone: phone, PersonID: firstID.PersonID, Revision: 4,
+	})
+	form, err = s.ContactForm()
+	if err != nil {
+		t.Fatalf("ContactForm for the first owner: %v", err)
+	}
+	if form.PhoneHint != phone {
+		t.Error("the portal hint of the selected owner is not offered as its suggestion")
+	}
+
+	// Switching the owner without a new phone removes the old confirmed phone.
+	if err := s.SaveOwnerContact(OwnerContact{PersonID: secondID.PersonID, Revision: first.Revision}, 220); err != nil {
+		t.Fatal("SaveOwnerContact rejected switching to the other proven owner")
+	}
+	second, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact after the owner change: %v", err)
+	}
+	expectOwnerContact(t, "changed owner", second, OwnerContact{
+		Mode: "selected", IDCode: identityFinesCode, Phone: "", PersonID: secondID.PersonID, Revision: 5,
+	})
+	form, err = s.ContactForm()
+	if err != nil {
+		t.Fatalf("ContactForm for the new owner: %v", err)
+	}
+	if form.PhoneHint != "" {
+		t.Error("the previous owner's phone hint is displayed for the new owner")
+	}
+	var storedPhone string
+	if err := queryOne(s, []any{&storedPhone}, `SELECT phone FROM owner_contact WHERE id = 1`); err != nil {
+		t.Fatalf("reading the stored phone: %v", err)
+	}
+	if storedPhone != "" {
+		t.Error("the previous confirmed phone survived the owner change")
+	}
+}
+
+// TestPhoneHintNeedsConfirmation checks that a portal phone hint is stored
+// privately, is never returned as a push input, advances the revision only
+// when it changes, and is suppressed after a clear.
+func TestPhoneHintNeedsConfirmation(t *testing.T) {
+	const hint = "+37250000007"
+	s := openTest(t)
+	seedAdminSetup(t, s)
+	seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, hint)
+
+	owner, err := s.KnownIdentity(identityOwnerCode)
+	if err != nil {
+		t.Fatalf("KnownIdentity: %v", err)
+	}
+	contact, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact: %v", err)
+	}
+	// A mere hint is never submitted: the resolved contact has no phone.
+	expectOwnerContact(t, "hint only", contact, OwnerContact{
+		Mode: "auto", IDCode: identityOwnerCode, PersonID: owner.PersonID, Phone: "", Revision: 2,
+	})
+
+	form, err := s.ContactForm()
+	if err != nil {
+		t.Fatalf("ContactForm: %v", err)
+	}
+	if form.PhoneHint != hint {
+		t.Error("the verified portal suggestion is not offered on the contact form")
+	}
+	if form.Contact.Phone != "" {
+		t.Error("a mere phone hint was filled in as the confirmed phone")
+	}
+	expectOwnerContact(t, "form contact with a hint only", form.Contact, contact)
+
+	// An unchanged sighting with the same hint does not advance the revision.
+	if err := s.ObservePerson("health", identityOwnerCode, ActorRow{
+		ID: identityOwnerCode, Name: "Mari Maasikas", Kind: "person", Relation: "SELF", Switchable: "no", CheckedAt: 200,
+	}, hint); err != nil {
+		t.Fatalf("ObservePerson with an unchanged hint: %v", err)
+	}
+	again, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact after an unchanged hint: %v", err)
+	}
+	expectOwnerContact(t, "after an unchanged hint", again, contact)
+
+	// Only an explicit save confirms the number for a push.
+	if err := s.SaveOwnerContact(OwnerContact{PersonID: owner.PersonID, Phone: hint, Revision: again.Revision}, 210); err != nil {
+		t.Fatal("SaveOwnerContact rejected confirming the suggested phone")
+	}
+	confirmed, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact after the confirmation: %v", err)
+	}
+	expectOwnerContact(t, "confirmed owner contact", confirmed, OwnerContact{
+		Mode: "selected", IDCode: identityOwnerCode, Phone: hint, PersonID: owner.PersonID, Revision: again.Revision + 1,
+	})
+
+	// A clear suppresses the hint and every later hint until the owner restores.
+	if err := s.ClearOwnerContact(confirmed.Revision, 220); err != nil {
+		t.Fatal("ClearOwnerContact rejected the current revision")
+	}
+	seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 300, hint)
+	clearedForm, err := s.ContactForm()
+	if err != nil {
+		t.Fatalf("ContactForm after the clear: %v", err)
+	}
+	if clearedForm.PhoneHint != "" {
+		t.Error("a cleared owner showed a phone hint")
+	}
+	if clearedForm.Contact.Mode != "cleared" || clearedForm.Contact.Phone != "" || clearedForm.Contact.IDCode != "" {
+		t.Error("a cleared owner offered a contact input")
+	}
+}
+
+// TestManualOwnerBecomesReference checks that portal proof of a manually
+// entered owner code converts the selection to its registry reference, clears
+// the manual code, keeps the confirmed phone and survives a restart.
+func TestManualOwnerBecomesReference(t *testing.T) {
+	const phone = "+37250000008"
+	dir := filepath.Join(t.TempDir(), "state")
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	seedAdminSetup(t, s)
+
+	if err := s.SaveOwnerContact(OwnerContact{IDCode: identityOwnerCode, Phone: phone, Revision: 1}, 10); err != nil {
+		t.Fatal("SaveOwnerContact rejected a manual personal code")
+	}
+	manual, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact after the manual save: %v", err)
+	}
+	expectOwnerContact(t, "manual owner before the proof", manual, OwnerContact{
+		Mode: "selected", IDCode: identityOwnerCode, Phone: phone, PersonID: 0, Revision: 2,
+	})
+
+	// A verified portal login proves the person with that exact code.
+	seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 20, "")
+	proven, err := s.KnownIdentity(identityOwnerCode)
+	if err != nil {
+		t.Fatalf("KnownIdentity after the proof: %v", err)
+	}
+	converted, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact after the proof: %v", err)
+	}
+	expectOwnerContact(t, "converted owner", converted, OwnerContact{
+		Mode: "selected", IDCode: identityOwnerCode, Phone: phone, PersonID: proven.PersonID, Revision: 3,
+	})
+	var personID sql.NullInt64
+	var manualCode, storedPhone string
+	if err := queryOne(s, []any{&personID, &manualCode, &storedPhone},
+		`SELECT person_id, manual_code, phone FROM owner_contact WHERE id = 1`); err != nil {
+		t.Fatalf("reading the converted owner contact row: %v", err)
+	}
+	if !personID.Valid || personID.Int64 != proven.PersonID {
+		t.Error("the proved manual owner was not converted to its registry reference")
+	}
+	if manualCode != "" {
+		t.Error("the manual owner code was not cleared after the proof")
+	}
+	if storedPhone != phone {
+		t.Error("the confirmed phone was not preserved by the conversion")
+	}
+
+	// The conversion survives a restart.
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+	afterRestart, err := reopened.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact after the restart: %v", err)
+	}
+	expectOwnerContact(t, "converted owner after the restart", afterRestart, converted)
+	var afterPerson sql.NullInt64
+	var afterManual string
+	if err := queryOne(reopened, []any{&afterPerson, &afterManual},
+		`SELECT person_id, manual_code FROM owner_contact WHERE id = 1`); err != nil {
+		t.Fatalf("reading the converted row after the restart: %v", err)
+	}
+	if !afterPerson.Valid || afterPerson.Int64 != proven.PersonID || afterManual != "" {
+		t.Error("the converted owner reverted after the restart")
+	}
+}
+
+// TestOtherPrincipalHintIgnored checks that in selected mode a phone hint is
+// stored only for the selected owner: hints of other people are ignored and the
+// selected owner's suggestion stays.
+func TestOtherPrincipalHintIgnored(t *testing.T) {
+	const (
+		ownerHint = "+37250000009"
+		otherHint = "+37250000010"
+	)
+	s := openTest(t)
+	seedAdminSetup(t, s)
+	seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
+	seedPrincipal(t, s, "fines", identityFinesCode, "Fines Person", 200, "")
+
+	ownerID, err := s.KnownIdentity(identityOwnerCode)
+	if err != nil {
+		t.Fatalf("KnownIdentity of the health owner: %v", err)
+	}
+	if _, err := s.KnownIdentity(identityFinesCode); err != nil {
+		t.Fatalf("KnownIdentity of the fines owner: %v", err)
+	}
+	contact, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact: %v", err)
+	}
+	expectOwnerContact(t, "two verified principals", contact, OwnerContact{Mode: "auto", Revision: 3})
+
+	if err := s.SaveOwnerContact(OwnerContact{PersonID: ownerID.PersonID, Revision: contact.Revision}, 210); err != nil {
+		t.Fatal("SaveOwnerContact rejected selecting the health owner")
+	}
+	// The selected owner's own observation stores its hint.
+	if err := s.ObservePerson("health", identityOwnerCode, ActorRow{
+		ID: identityOwnerCode, Name: "Mari Maasikas", Kind: "person", Relation: "SELF", Switchable: "no", CheckedAt: 220,
+	}, ownerHint); err != nil {
+		t.Fatalf("ObservePerson for the selected owner: %v", err)
+	}
+	before, err := s.ContactForm()
+	if err != nil {
+		t.Fatalf("ContactForm: %v", err)
+	}
+	if before.PhoneHint != ownerHint {
+		t.Fatal("the selected owner's own phone hint was not stored")
+	}
+	expectOwnerContact(t, "selected owner with its hint", before.Contact, OwnerContact{
+		Mode: "selected", IDCode: identityOwnerCode, PersonID: ownerID.PersonID, Revision: 5,
+	})
+
+	// Another verified principal's hint must neither replace nor hide it.
+	seedPrincipal(t, s, "fines", identityFinesCode, "Fines Person", 300, otherHint)
+	after, err := s.ContactForm()
+	if err != nil {
+		t.Fatalf("ContactForm after the other principal's login: %v", err)
+	}
+	if after.PhoneHint != ownerHint {
+		t.Error("another principal's phone hint replaced the selected owner's suggestion")
+	}
+	expectOwnerContact(t, "selected owner after another principal's hint", after.Contact, before.Contact)
+	var hintPerson sql.NullInt64
+	var storedHint string
+	if err := queryOne(s, []any{&hintPerson, &storedHint},
+		`SELECT hint_person_id, phone_hint FROM owner_contact WHERE id = 1`); err != nil {
+		t.Fatalf("reading the stored hint: %v", err)
+	}
+	if !hintPerson.Valid || hintPerson.Int64 != ownerID.PersonID || storedHint != ownerHint {
+		t.Error("another principal's observation overwrote the stored hint")
+	}
+
+	// A manual selection ignores hints of other people and keeps the exact
+	// entered code's own hint when its portal proof arrives.
+	m := openTest(t)
+	seedAdminSetup(t, m)
+	if err := m.SaveOwnerContact(OwnerContact{IDCode: identityOtherCode, Revision: 1}, 10); err != nil {
+		t.Fatal("SaveOwnerContact rejected a manual personal code")
+	}
+	seedPrincipal(t, m, "health", identityOwnerCode, "Mari Maasikas", 20, ownerHint)
+	form, err := m.ContactForm()
+	if err != nil {
+		t.Fatalf("ContactForm after another person's hint: %v", err)
+	}
+	if form.PhoneHint != "" {
+		t.Error("a hint of a person other than the manually entered code was displayed")
+	}
+	if n := rowCount(t, m, `SELECT count(*) FROM owner_contact
+		WHERE phone_hint <> '' OR hint_person_id IS NOT NULL`); n != 0 {
+		t.Error("a hint of a person other than the manually entered code was stored")
+	}
+	seedPrincipal(t, m, "fines", identityOtherCode, "Other Person", 30, otherHint)
+	form, err = m.ContactForm()
+	if err != nil {
+		t.Fatalf("ContactForm after the manual owner's proof: %v", err)
+	}
+	if form.PhoneHint != otherHint {
+		t.Error("the proved manual owner's hint was not stored")
+	}
+	manualProven, err := m.KnownIdentity(identityOtherCode)
+	if err != nil {
+		t.Fatalf("KnownIdentity of the manual owner: %v", err)
+	}
+	expectOwnerContact(t, "manual owner after its proof", form.Contact, OwnerContact{
+		Mode: "selected", IDCode: identityOtherCode, Phone: "", PersonID: manualProven.PersonID, Revision: 4,
+	})
 }
