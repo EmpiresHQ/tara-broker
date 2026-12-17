@@ -11,15 +11,23 @@ import (
 )
 
 // completePortal proves the session the attempt's jar holds on the portal
-// itself and publishes it once inside loginUpdate. It is the one publication
-// path of both the old driver and the attempt runtime: a replaced, cancelled
-// or disabled attempt, a stale generation and a shutdown store nothing. It
-// reports whether the session was published; on success discovery is armed and
-// the worker signalled, and on failure the attempt's view carries the fixed
-// error.
+// itself and publishes it once inside loginUpdate. It reports whether the
+// session was published.
 func (c *Core) completePortal(ctx context.Context, s *svc, a *loginAttempt, jar *Jar, deadline time.Time) bool {
+	published, _ := c.completePortalAttempt(ctx, s, a, jar, deadline)
+	return published
+}
+
+// completePortalAttempt is completePortal and also returns the loggable detail
+// of a failure: the proof client's last request path and status when the proof
+// failed, or a timeout detail when no HTTP answer was awaited. It is the one
+// publication path of both the old driver and the attempt runtime: a replaced,
+// cancelled or disabled attempt, a stale generation and a shutdown store
+// nothing. On success discovery is armed and the worker signalled, and on
+// failure the attempt's view carries the fixed error.
+func (c *Core) completePortalAttempt(ctx context.Context, s *svc, a *loginAttempt, jar *Jar, deadline time.Time) (bool, loginLogDetail) {
 	if c == nil || s == nil || a == nil || jar == nil || ctx == nil {
-		return false
+		return false, loginLogDetail{}
 	}
 
 	// Only the service's own cookies belong to the session it will carry: the
@@ -32,7 +40,7 @@ func (c *Core) completePortal(ctx context.Context, s *svc, a *loginAttempt, jar 
 	// a reason to send the plugin's proof requests any more.
 	if ctx.Err() != nil || !c.clock.Now().Before(deadline) {
 		c.loginFail(s, a, loginMsgNotCompleted)
-		return false
+		return false, loginTimeoutDetail()
 	}
 
 	// The plugin proves the session is authenticated here, so the proof cannot
@@ -58,11 +66,14 @@ func (c *Core) completePortal(ctx context.Context, s *svc, a *loginAttempt, jar 
 	cancel()
 	if err != nil || expired || principal.ID == "" {
 		c.loginFail(s, a, loginMsgNotCompleted)
-		return false
+		if expired {
+			return false, loginClientTimeoutDetail(proved)
+		}
+		return false, loginClientDetail(proved, err)
 	}
 	if reportConflict {
 		c.loginFail(s, a, loginMsgNotCompleted)
-		return false
+		return false, loginClientDetail(proved, nil)
 	}
 	now := c.clock.Now()
 	// Between the proof and the save the attempt may have been cancelled or the
@@ -71,14 +82,14 @@ func (c *Core) completePortal(ctx context.Context, s *svc, a *loginAttempt, jar 
 		// A session that is already inside the reserve, or one that arrived too
 		// late, is not one the core can work with.
 		c.loginFail(s, a, loginMsgNotCompleted)
-		return false
+		return false, loginClientTimeoutDetail(proved)
 	}
 	// A staged self report must agree with the proof before the unpublished
 	// candidate carries it: a contradiction rejects the login.
 	if hasReport {
 		if verr := validateSelfReport(s.def.Name(), principal, report); verr != nil {
 			c.loginFail(s, a, loginMsgNotCompleted)
-			return false
+			return false, loginClientDetail(proved, verr)
 		}
 		if report.actor.Name != "" && (principal.Name == "" || report.actor.Name < principal.Name) {
 			principal.Name = report.actor.Name
@@ -92,7 +103,7 @@ func (c *Core) completePortal(ctx context.Context, s *svc, a *loginAttempt, jar 
 		} else {
 			c.loginFail(s, a, loginMsgNotCompleted)
 		}
-		return false
+		return false, loginClientDetail(proved, perr)
 	}
 	sess.setExpiry(exp, now)
 	sess.refreshedAt = now
@@ -100,8 +111,9 @@ func (c *Core) completePortal(ctx context.Context, s *svc, a *loginAttempt, jar 
 	published := c.publishLogin(ctx, s, a, sess, principal, exp, now, deadline, report, hasReport)
 	if published {
 		s.signal()
+		return true, loginLogDetail{}
 	}
-	return published
+	return false, loginClientDetail(proved, nil)
 }
 
 // publishLogin writes the completed session and makes the service connected.
