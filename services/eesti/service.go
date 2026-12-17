@@ -5,7 +5,6 @@ import (
 	"context"
 	"net/http"
 	"net/url"
-	"strings"
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/tara"
@@ -72,12 +71,7 @@ func (s *Service) CompleteLogin(ctx context.Context, c tara.Client) (tara.Actor,
 	if err != nil {
 		return tara.Actor{}, time.Time{}, err
 	}
-	return tara.Actor{
-		ID:       strings.TrimPrefix(info.PersonalCode, "EE"),
-		Name:     info.FullName,
-		Kind:     "person",
-		Relation: "SELF",
-	}, info.Expiry, nil
+	return selfActor(info), info.Expiry, nil
 }
 
 // Liveness reports the current expiry. The portal's userinfo answer is the
@@ -85,6 +79,9 @@ func (s *Service) CompleteLogin(ctx context.Context, c tara.Client) (tara.Actor,
 func (s *Service) Liveness(ctx context.Context, c tara.Client) (time.Time, error) {
 	info, err := s.userinfo(ctx, c)
 	if err != nil {
+		return time.Time{}, err
+	}
+	if err := reportSelf(c, info); err != nil {
 		return time.Time{}, err
 	}
 	return info.Expiry, nil

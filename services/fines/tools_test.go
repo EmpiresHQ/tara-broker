@@ -844,3 +844,35 @@ func TestFineUnknown(t *testing.T) {
 		t.Errorf("fine sent %d request(s), want 1", n)
 	}
 }
+
+// TestWhoamiProjectionUnchanged checks that the whoami projection keeps its
+// granted shape and that the verified person is staged for the registry
+// without reporting any company group from the same answer.
+func TestWhoamiProjectionUnchanged(t *testing.T) {
+	fc := newToolClient(t)
+	rc := &reportClient{FakeClient: fc}
+	fc.On("fines", 200, testdata(t, "fines.json"))
+	owner := tara.Actor{
+		ID: testSubjectCode, Name: testSubjectName, Kind: "person", Relation: "SELF",
+	}
+	op := taratest.NewOp(fc, owner, owner)
+	op.Client = rc
+
+	got, err := callTool(t, op, "whoami", "")
+	if err != nil {
+		t.Fatalf("whoami returned an error (code %q)", tara.CodeOf(err))
+	}
+	requireJSONText(t, "whoami", got,
+		`{"personal_code":"`+testSubjectCode+`","name":"`+testSubjectName+`"}`)
+	requireReportedSelf(t, "whoami", rc.takeReports(), owner)
+	reqs := fc.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("whoami made %d request(s), want 1", len(reqs))
+	}
+	if reqs[0].Endpoint != "fines" {
+		t.Errorf("whoami asked for %q, want %q", reqs[0].Endpoint, "fines")
+	}
+	requireAccept(t, "whoami", reqs[0], "application/json")
+	requireNoContentType(t, "whoami", reqs[0])
+	requireNoQuery(t, "whoami", reqs[0])
+}

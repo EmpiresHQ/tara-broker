@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/tara"
@@ -120,8 +121,31 @@ func validPersonalCode(code string) bool {
 	return true
 }
 
+// selfActor converts validated authenticated userinfo to the logged-in person
+// actor: the EE prefix is stripped once, keeping the declared eleven-digit
+// namespace shared with the other portals.
+func selfActor(info *userinfo) tara.Actor {
+	return tara.Actor{
+		ID:       strings.TrimPrefix(info.PersonalCode, "EE"),
+		Name:     info.FullName,
+		Kind:     "person",
+		Relation: "SELF",
+	}
+}
+
+// reportSelf stages verified self evidence only for a session that represents
+// the citizen who logged in. A company session is ignored here so that status
+// behaviour is unchanged and no company identity enters the registry.
+func reportSelf(c tara.Client, info *userinfo) error {
+	if info.RepresentedParty.Type != representedPartyCitizen {
+		return nil
+	}
+	return tara.ReportSelf(c, selfActor(info), "")
+}
+
 // personUserinfo is the helper every tool uses: it reads userinfo and refuses
-// a session that acts as a company.
+// a session that acts as a company. A verified person session stages its
+// authenticated self evidence for the core.
 func (s *Service) personUserinfo(ctx context.Context, c tara.Client) (*userinfo, error) {
 	info, err := s.toolUserinfo(ctx, c)
 	if err != nil {
@@ -129,6 +153,9 @@ func (s *Service) personUserinfo(ctx context.Context, c tara.Client) (*userinfo,
 	}
 	if info.RepresentedParty.Type != representedPartyCitizen {
 		return nil, errActingAsCompany
+	}
+	if err := tara.ReportSelf(c, selfActor(info), ""); err != nil {
+		return nil, err
 	}
 	return info, nil
 }

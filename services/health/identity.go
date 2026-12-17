@@ -43,6 +43,10 @@ func (s *Service) Current(ctx context.Context, c tara.Client) (tara.Actor, error
 	if user.IDCode == "" {
 		return tara.Actor{}, tara.Errf(tara.CodeUpstream, "current user has no code")
 	}
+	// The core records verified subject sightings through its guarded actor
+	// path. A plugin must not stage self evidence here: a switch read-back may
+	// name a represented patient labelled SELF or with an empty relation, and
+	// that must stay a distinct identity rather than a conflicting self report.
 	return tara.Actor{
 		ID:       user.IDCode,
 		Name:     user.Name,
@@ -137,6 +141,12 @@ func (s *Service) ListActors(ctx context.Context, c tara.Client) ([]tara.Actor, 
 	for _, person := range answer.Result {
 		id := person.IDCode
 		if id == "" {
+			// The fallback extension is a personal code only when the portal
+			// names it with the verified person OID root. Foreign roots and
+			// empty extensions are not identities we may cache or learn.
+			if person.ID.Root != representativeRoot || person.ID.Extension == "" {
+				continue
+			}
 			id = person.ID.Extension
 		}
 		actors = append(actors, tara.Actor{

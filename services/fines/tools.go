@@ -227,11 +227,20 @@ func parseCompanies(raw json.RawMessage) ([]parsedGroup, error) {
 	return out, nil
 }
 
-// finesData is the validated data object of GET /api/trahviteated.
+// finesData is the validated data object of GET /api/trahviteated. Accepted
+// is false for an explicitly invalid or rejected envelope; its shape is still
+// projected unchanged.
 type finesData struct {
 	Status    string
+	Accepted  bool
 	Person    parsedGroup
 	Companies []parsedGroup
+}
+
+// finesStatusAccepted reports whether a response validation status names an
+// accepted fines answer rather than a refusal.
+func finesStatusAccepted(status string) bool {
+	return status == "OK" || status == "OK_NO_DATA"
 }
 
 // fetchFines reads GET /api/trahviteated and validates its shape.
@@ -253,7 +262,8 @@ func fetchFines(ctx context.Context, c tara.Client) (*finesData, error) {
 		return nil, tara.Errf(tara.CodeUpstream, "unexpected status %d", resp.Status)
 	}
 	var answer struct {
-		Data *struct {
+		Valid *bool `json:"valid"`
+		Data  *struct {
 			ResponseValidationEnum string          `json:"responseValidationEnum"`
 			EraTrahvidGrupp        json.RawMessage `json:"eraTrahvidGrupp"`
 			JurTrahvidGruppList    json.RawMessage `json:"jurTrahvidGruppList"`
@@ -273,8 +283,11 @@ func fetchFines(ctx context.Context, c tara.Client) (*finesData, error) {
 	if err != nil {
 		return nil, err
 	}
+	accepted := (answer.Valid == nil || *answer.Valid) &&
+		finesStatusAccepted(answer.Data.ResponseValidationEnum)
 	return &finesData{
 		Status:    answer.Data.ResponseValidationEnum,
+		Accepted:  accepted,
 		Person:    person,
 		Companies: companies,
 	}, nil
@@ -313,6 +326,21 @@ func handleWhoami(ctx context.Context, op *tara.Op, args json.RawMessage) (any, 
 	res := whoamiResult{PersonalCode: data.Person.Code, Name: data.Person.Name}
 	if err := checkSize(res); err != nil {
 		return nil, err
+	}
+	// The person group of the fines answer is verified self evidence only when
+	// it names the authenticated person; companies and any other code are
+	// never reported as the registry owner.
+	if data.Accepted && data.Person.Code == op.Subject.ID &&
+		(op.Principal.ID == "" || data.Person.Code == op.Principal.ID) {
+		actor := tara.Actor{
+			ID:       data.Person.Code,
+			Name:     data.Person.Name,
+			Kind:     "person",
+			Relation: "SELF",
+		}
+		if err := tara.ReportSelf(op.Client, actor, ""); err != nil {
+			return nil, err
+		}
 	}
 	return res, nil
 }
