@@ -34,6 +34,10 @@ type Store struct {
 	healthy bool
 	dead    bool
 	closed  bool
+
+	// suppressed holds services whose represented grants are suppressed while
+	// a failed time-jump readiness reset is retried. Guarded by mu.
+	suppressed map[string]bool
 }
 
 // AuditRow is one row of the audit table. Methods the owner triggers take an

@@ -20,6 +20,21 @@ type ActorRow struct {
 // check time before that restore and deriving the role from the pinned
 // principal and the exact personal code.
 func (s *Store) ReplaceActors(service, principalID string, rows []ActorRow) error {
+	return s.replaceActors(service, principalID, rows, false)
+}
+
+// ReplaceActorsResettingRefusals replaces the cached list like ReplaceActors,
+// but in the same transaction treats a previously refused actor as unknown
+// again when the incoming list still reports it as unknown. An explicit
+// rediscovery uses it so a failed or stale discovery never clears a refusal
+// before the fresh list is accepted.
+func (s *Store) ReplaceActorsResettingRefusals(service, principalID string, rows []ActorRow) error {
+	return s.replaceActors(service, principalID, rows, true)
+}
+
+// replaceActors is the shared transactional implementation of the two replace
+// entry points. resetRefusals turns a stored "no" into the incoming "unknown".
+func (s *Store) replaceActors(service, principalID string, rows []ActorRow, resetRefusals bool) error {
 	if service == "" {
 		return userError(errors.New("actor list has no service"))
 	}
@@ -42,7 +57,7 @@ func (s *Store) ReplaceActors(service, principalID string, rows []ActorRow) erro
 		for _, row := range rows {
 			incomingAt := row.CheckedAt
 			if row.Switchable == "unknown" {
-				if prev, ok := old[row.ID]; ok {
+				if prev, ok := old[row.ID]; ok && !(resetRefusals && prev.Switchable == "no") {
 					row.Switchable = prev.Switchable
 					row.CheckedAt = prev.CheckedAt
 				}
@@ -68,7 +83,7 @@ func (s *Store) ReplaceActors(service, principalID string, rows []ActorRow) erro
 				return err
 			}
 		}
-		return nil
+		return markRosterReadyTx(tx, service, principalID)
 	})
 }
 

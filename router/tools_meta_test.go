@@ -72,7 +72,21 @@ func newMetaBroker() *taratest.FakeBroker {
 // the tests that need another shape of either.
 func newMetaFixtureWith(t *testing.T, broker tara.Broker, providers []service.Provider, grants []store.Grant) *metaFixture {
 	t.Helper()
+	return newMetaFixtureWithSetup(t, broker, providers, func(*store.Store) []store.Grant {
+		return grants
+	})
+}
+
+// newMetaFixtureWithSetup builds a fixture like newMetaFixtureWith, but lets
+// the test prepare the store before the token is created, so that selector
+// rules can carry the references the setup knows.
+func newMetaFixtureWithSetup(t *testing.T, broker tara.Broker, providers []service.Provider, setup func(*store.Store) []store.Grant) *metaFixture {
+	t.Helper()
 	s := openTestStore(t)
+	var grants []store.Grant
+	if setup != nil {
+		grants = setup(s)
+	}
 
 	srv := httptest.NewUnstartedServer(nil)
 	host := srv.Listener.Addr().String()
@@ -254,6 +268,152 @@ func TestListServicesWritesAudit(t *testing.T) {
 	}
 	if row.FinishedAt != tokenTestNow.Unix() {
 		t.Errorf("finished_at = %d, want the clock's %d", row.FinishedAt, tokenTestNow.Unix())
+	}
+}
+
+// TestDormantInvisibleToMCP: a selector rule that has never been activated
+// grants no discovery and no call. The resolved agent carries no unexpanded
+// selector configuration. After the first verified owner login and accepted
+// roster the rule expands to the exact local self triple: discovery then shows
+// only the owner, and a call as the child is still refused.
+func TestDormantInvisibleToMCP(t *testing.T) {
+	p := &recordProvider{}
+	broker := ruleBroker()
+	f := newMetaFixtureWithSetup(t, broker, []service.Provider{p},
+		func(*store.Store) []store.Grant {
+			return []store.Grant{{Service: testProviderName, Selector: store.GrantSelf}}
+		})
+
+	a, ok, err := f.r.resolve(f.token)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if !ok {
+		t.Fatal("resolve returned no agent for a live token")
+	}
+	if len(a.grants) != 0 {
+		t.Fatalf("a dormant rule reached the agent as %d grants, want none", len(a.grants))
+	}
+
+	res := f.call(toolListServices, nil)
+	if res.IsError {
+		t.Fatal("list_services answered an error before enrollment")
+	}
+	if got, want := resultText(t, res), `{"services":[]}`; got != want {
+		t.Errorf("list_services = %s, want %s", got, want)
+	}
+	desc := f.call(toolDescribeService, map[string]any{"service": testProviderName})
+	if !desc.IsError {
+		t.Fatal("describe_service succeeded for a dormant service")
+	}
+	if got, want := resultText(t, desc), "denied: no access to this service"; got != want {
+		t.Errorf("describe_service answer = %q, want %q", got, want)
+	}
+	callRes := f.call(toolCall, callPayload(testProviderName, "echo", map[string]any{"text": "hi"}, ""))
+	if !callRes.IsError {
+		t.Fatal("call succeeded for a dormant service")
+	}
+	if got, want := resultText(t, callRes), "denied: no access to this service"; got != want {
+		t.Errorf("call answer = %q, want %q", got, want)
+	}
+	if n := runCalls(broker); n != 0 {
+		t.Errorf("the broker ran %d operations, want none: the rule is dormant", n)
+	}
+	if n := p.ran.Load(); n != 0 {
+		t.Errorf("the tool handler ran %d times, want none: the rule is dormant", n)
+	}
+
+	// The first verified owner enrollment pins and activates the selector.
+	seedRuleLogin(t, f.s)
+	seedRuleRoster(t, f.s, ruleActorRows())
+
+	a, ok, err = f.r.resolve(f.token)
+	if err != nil {
+		t.Fatalf("resolve after enrollment: %v", err)
+	}
+	if !ok {
+		t.Fatal("resolve after enrollment returned no agent")
+	}
+	if len(a.grants) != 1 {
+		t.Fatalf("resolved agent has %d grants after enrollment, want 1", len(a.grants))
+	}
+	expectResolvedGrant(t, "resolved self grant", a.grants[0], ruleOwnerCode, false, nil)
+
+	res = f.call(toolListServices, nil)
+	if res.IsError {
+		t.Fatal("list_services answered an error after enrollment")
+	}
+	var listed struct {
+		Services []struct {
+			Name   string `json:"name"`
+			Title  string `json:"title"`
+			State  string `json:"state"`
+			Actors []struct {
+				ID       string `json:"id"`
+				Name     string `json:"name"`
+				Relation string `json:"relation"`
+				Write    bool   `json:"write"`
+			} `json:"actors"`
+		} `json:"services"`
+	}
+	if err := json.Unmarshal([]byte(resultText(t, res)), &listed); err != nil {
+		t.Fatalf("list_services answer is not JSON: %v", err)
+	}
+	if len(listed.Services) != 1 || listed.Services[0].Name != testProviderName {
+		t.Fatalf("list_services returned %d services, want only %s", len(listed.Services), testProviderName)
+	}
+	if listed.Services[0].Title != "Terviseportaal" || listed.Services[0].State != string(tara.StateConnected) {
+		t.Error("listed service title or state does not match")
+	}
+	if len(listed.Services[0].Actors) != 1 {
+		t.Fatalf("list_services returned %d actors, want only the owner", len(listed.Services[0].Actors))
+	}
+	actor := listed.Services[0].Actors[0]
+	expectIdentityMatch(t, "listed actor", actor.ID, ruleOwnerCode)
+	if actor.Name != "Mari" || actor.Relation != "SELF" || actor.Write {
+		t.Errorf("listed actor fields = {%q, %q, %v}, want {Mari, SELF, false}", actor.Name, actor.Relation, actor.Write)
+	}
+
+	desc = f.call(toolDescribeService, map[string]any{"service": testProviderName})
+	if desc.IsError {
+		t.Fatal("describe_service was refused after enrollment")
+	}
+	var described struct {
+		Tools []struct {
+			Name string `json:"name"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal([]byte(resultText(t, desc)), &described); err != nil {
+		t.Fatalf("describe_service answer is not JSON: %v", err)
+	}
+	toolNames := make([]string, 0, len(described.Tools))
+	for _, tool := range described.Tools {
+		toolNames = append(toolNames, tool.Name)
+	}
+	if want := []string{"echo", "big"}; !reflect.DeepEqual(toolNames, want) {
+		t.Errorf("describe_service tools = %v, want %v", toolNames, want)
+	}
+
+	callRes = f.call(toolCall, callPayload(testProviderName, "echo", map[string]any{"text": "hi"}, ""))
+	if callRes.IsError {
+		t.Fatal("the owner's call was refused after enrollment")
+	}
+	out := decodeCallAnswer(t, callRes)
+	expectIdentityMatch(t, "call subject", out.Subject.ID, ruleOwnerCode)
+	expectIdentityMatch(t, "call data.as", out.Data.As, ruleOwnerCode)
+	if out.Data.Text != "hi" {
+		t.Errorf("call data.text = %q, want %q", out.Data.Text, "hi")
+	}
+
+	childRes := f.call(toolCall, callPayload(testProviderName, "echo", map[string]any{"text": "hi"}, ruleChildCode))
+	if !childRes.IsError {
+		t.Fatal("the child's call succeeded although only the owner is granted")
+	}
+	if got, want := resultText(t, childRes), "denied: not allowed to act as this identity"; got != want {
+		t.Errorf("child call answer = %q, want %q", got, want)
+	}
+	if n := p.ran.Load(); n != 1 {
+		t.Errorf("the tool handler ran %d times, want 1: only the owner ran", n)
 	}
 }
 

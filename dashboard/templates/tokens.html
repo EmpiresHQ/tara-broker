@@ -6,12 +6,13 @@
 {{if .Data.Errors}}<ul class="errors">
 {{range .Data.Errors}}<li class="failure" role="alert">{{.}}</li>
 {{end}}</ul>
+{{end}}{{if .Data.PrincipalChanged}}<p class="stale">The service was connected as someone else meanwhile. Reload the page.</p>
 {{end}}{{if .Data.Tokens}}<table class="tokens">
 <thead><tr><th>Token</th><th>Access</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
 <tbody>
 {{range .Data.Tokens}}<tr>
 <td><span class="token-label">{{.Label}}</span><span class="meta">Created {{.CreatedAt}}</span>{{if .RevokedAt}}<span class="meta revoked">Revoked at {{.RevokedAt}}</span>{{end}}</td>
-<td>{{if .Grants}}{{template "access" .Grants}}{{else}}<span class="meta">No access</span>{{end}}</td>
+<td>{{if or .Rules .Grants}}{{if .Rules}}{{template "rule-list" .Rules}}{{end}}{{if .Grants}}{{template "access" .Grants}}{{end}}{{else}}<span class="meta">No access</span>{{end}}</td>
 <td class="row-actions">{{if not .RevokedAt}}<a class="small-button" href="/tokens/{{.ID}}/edit">Edit</a><form method="post" action="/tokens/{{.ID}}/revoke"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Revoke</button></form>{{end}}</td>
 </tr>
 {{end}}</tbody>
@@ -24,8 +25,9 @@
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <p><label for="token-label">Label</label>
 <input id="token-label" type="text" name="label" maxlength="64" autocomplete="off" value="{{.Data.Label}}"></p>
-{{template "grant-form" .Data.Services}}<button type="submit">Create token</button>
+{{template "grant-form" .Data.Form}}<button type="submit">Create token</button>
 </form>
+<script src="/static/grant.js" defer></script>
 </section>
 </div>
 {{end}}

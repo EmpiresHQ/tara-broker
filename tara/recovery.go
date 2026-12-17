@@ -82,6 +82,39 @@ func (c *Core) recover(s *svc, sess *session, gen uint64) {
 	defer cancel()
 
 	name := s.def.Name()
+	// A recovery whose readiness reset failed on a time jump must retry that
+	// reset successfully before it may run the session check or be accepted.
+	if c.rosterRetryPending(name) {
+		if resetErr := c.opts.Store.ClearRosterReady(name); resetErr != nil {
+			// Keep represented grants suppressed while the retry keeps failing.
+			if serr := c.opts.Store.SuppressRoster(name); serr != nil {
+				s.mu.Lock()
+				s.lastErr = CodeStorage
+				s.mu.Unlock()
+			}
+			now := c.clock.Now()
+			s.mu.Lock()
+			expiresAt := sess.expiresAt
+			s.mu.Unlock()
+			if !now.Before(expiresAt) {
+				c.clearRosterRetry(name)
+				c.expire(s, gen, "expired")
+				return
+			}
+			_, _ = s.publish(gen, func() error {
+				s.recoverBackoff = backoff(s.recoverBackoff)
+				retryAt := now.Add(s.recoverBackoff)
+				if expiresAt.Before(retryAt) {
+					retryAt = expiresAt
+				}
+				s.recoverRetryAt = retryAt
+				s.lastErr = CodeStorage
+				return nil
+			})
+			return
+		}
+		c.clearRosterRetry(name)
+	}
 	principal, hasPrincipal := s.selfPrincipal()
 	closed := &atomic.Bool{}
 	cl := &client{sess: sess, def: s.def, closed: closed}
@@ -149,6 +182,16 @@ func (c *Core) recover(s *svc, sess *session, gen uint64) {
 					return nil
 				}
 			}
+			// A verified recovery confirms the exact current service principal
+			// and its verified registry person in the grant scope. Represented
+			// readiness was already cleared when this recovery generation began
+			// and stays cleared until a fresh principal-scoped discovery succeeds.
+			if hasPrincipal {
+				if cerr := c.opts.Store.ConfirmGrantScope(name, principal.ID); cerr != nil {
+					writeErr = cerr
+					return nil
+				}
+			}
 			sess.setExpiry(exp, now)
 			sess.unsettledCheckPrev = time.Time{}
 			sess.unsettledCheckLast = time.Time{}
@@ -186,12 +229,51 @@ func (c *Core) recover(s *svc, sess *session, gen uint64) {
 // slept. The generation is the one the wait was entered with, so a session that
 // was replaced meanwhile is left alone.
 func (c *Core) timeJump(s *svc, gen uint64) {
+	name := s.def.Name()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.state != StateConnected || s.gen != gen {
 		return
 	}
+	// A new recovery generation clears represented readiness before entering the
+	// recovering state, so a blocked or failing check cannot keep cached
+	// represented grants effective.
+	if err := c.opts.Store.ClearRosterReady(name); err != nil {
+		s.lastErr = CodeStorage
+		// Suppress represented grants immediately even though the reset failed;
+		// recovery retries ClearRosterReady before accepting any recovered
+		// session. A failed suppression keeps the retry pending as well.
+		if serr := c.opts.Store.SuppressRoster(name); serr != nil {
+			s.lastErr = CodeStorage
+		}
+		c.markRosterRetry(name)
+	}
 	s.state = StateRecovering
 	s.needRecover = true
 	s.recoverRetryAt = time.Time{}
+}
+
+// markRosterRetry records that a service's time-jump readiness reset failed and
+// that recovery must retry it before being accepted.
+func (c *Core) markRosterRetry(service string) {
+	c.rosterMu.Lock()
+	if c.rosterPending == nil {
+		c.rosterPending = make(map[string]bool)
+	}
+	c.rosterPending[service] = true
+	c.rosterMu.Unlock()
+}
+
+// rosterRetryPending reports whether the service's readiness reset is pending.
+func (c *Core) rosterRetryPending(service string) bool {
+	c.rosterMu.Lock()
+	defer c.rosterMu.Unlock()
+	return c.rosterPending[service]
+}
+
+// clearRosterRetry forgets a pending readiness reset of one service.
+func (c *Core) clearRosterRetry(service string) {
+	c.rosterMu.Lock()
+	delete(c.rosterPending, service)
+	c.rosterMu.Unlock()
 }

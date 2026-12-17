@@ -30,3 +30,10 @@ func (d *Dashboard) FlashCount() int {
 func (d *Dashboard) SetAfterHashRead(fn func()) {
 	d.auth.setAfterHashRead(fn)
 }
+
+// SetAfterTokenCreate installs a hook the creation route calls after the token
+// creation transaction commits and before the confirmation summary is read.
+// Passing nil removes it.
+func (d *Dashboard) SetAfterTokenCreate(fn func()) {
+	d.afterTokenCreate = fn
+}

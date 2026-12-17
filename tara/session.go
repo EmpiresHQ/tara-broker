@@ -8,8 +8,10 @@ import (
 )
 
 // DefaultUserAgent is the browser every request to a portal claims to be. A
-// portal session belongs to a browser, so the core always sends one.
-const DefaultUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+// portal session belongs to a browser, so the core always sends one. It
+// matches the Chrome 120 TLS and HTTP/2 fingerprint that
+// daemon.go impersonates through imroc/req; keep the two in step.
+const DefaultUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
 // session is declared in svc.go: it belongs to the service state, whose
 // fields E3-T7 fixed there.
