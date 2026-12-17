@@ -77,8 +77,9 @@ const (
 // tokensPage is what tokens.html renders.
 type tokensPage struct {
 	Tokens []tokenView
-	// Form is the shared grant form model of the new token form.
-	Form grantFormModel
+	// Form is the shared grant form model of the new token form, grouped by
+	// catalog category for display.
+	Form grantFormView
 	// PrincipalChanged is true when a connected service answered another
 	// principal while the page read its identities.
 	PrincipalChanged bool
@@ -132,7 +133,7 @@ func (v grantView) Access() string {
 type tokenEditPage struct {
 	ID    int64
 	Label string
-	Form  grantFormModel
+	Form  grantFormView
 	// PrincipalChanged is true when a connected service answered another
 	// principal while the page read its identities.
 	PrincipalChanged bool
@@ -141,6 +142,67 @@ type tokenEditPage struct {
 	Kept []grantView
 	// Errors are the sentences of a refused submission.
 	Errors []string
+}
+
+// grantFormView is the rendered view of one grant form: the shared model's
+// digest, rules, unavailable rules and owner choices, with the catalog services
+// grouped by category in stable catalog order.
+type grantFormView struct {
+	Digest       string
+	OwnerChoices []grantPersonChoice
+	Catalog      []grantServiceGroupView
+	Rules        []grantRuleView
+	Unavailable  []grantRuleView
+}
+
+// grantServiceGroupView is one category group of the grant form.
+type grantServiceGroupView struct {
+	Key      string
+	Label    string
+	Services []grantServiceChoiceView
+}
+
+// grantServiceChoiceView is one service block of the grant form with its local
+// icon or text fallback.
+type grantServiceChoiceView struct {
+	grantServiceChoice
+	Icon     string
+	IconText string
+}
+
+// newGrantFormView groups the flat catalog model of the grant form by category
+// using the same stable order and icons as the services page catalog. The
+// digest and saved rules are unchanged: grouping is display only.
+func (d *Dashboard) newGrantFormView(model grantFormModel) grantFormView {
+	byName := make(map[string]grantServiceChoice, len(model.Services))
+	entries := make([]catalogEntry, 0, len(model.Services))
+	for i, sc := range model.Services {
+		byName[sc.Name] = sc
+		title := sc.Title
+		if title == "" {
+			title = sc.Name
+		}
+		meta := d.portalMeta(sc.Name)
+		entries = append(entries, newCatalogEntry(i, sc.Name, title, meta))
+	}
+	view := grantFormView{
+		Digest:       model.Digest,
+		OwnerChoices: model.OwnerChoices,
+		Rules:        model.Rules,
+		Unavailable:  model.Unavailable,
+	}
+	for _, group := range groupCatalogEntries(entries) {
+		gv := grantServiceGroupView{Key: group.Key, Label: group.Label}
+		for _, entry := range group.Entries {
+			gv.Services = append(gv.Services, grantServiceChoiceView{
+				grantServiceChoice: byName[entry.Name],
+				Icon:               entry.Icon,
+				IconText:           entry.IconText,
+			})
+		}
+		view.Catalog = append(view.Catalog, gv)
+	}
+	return view
 }
 
 // createdTokenPage is what token_created.html renders: the token string, once.
@@ -274,7 +336,7 @@ func (d *Dashboard) tokensPage(label string) (tokensPage, error) {
 	if err != nil {
 		return tokensPage{}, err
 	}
-	return tokensPage{Tokens: tokens, Form: form, PrincipalChanged: d.principalChanged(), Label: label}, nil
+	return tokensPage{Tokens: tokens, Form: d.newGrantFormView(form), PrincipalChanged: d.principalChanged(), Label: label}, nil
 }
 
 // principalChanged reports whether a connected service answered another
@@ -738,7 +800,7 @@ func (d *Dashboard) tokenEditPage(tok store.Token) (tokenEditPage, error) {
 		return tokenEditPage{}, err
 	}
 	names := make(map[grantKey]map[string]actorName)
-	page := tokenEditPage{ID: tok.ID, Label: tok.Label, Form: form, PrincipalChanged: d.principalChanged()}
+	page := tokenEditPage{ID: tok.ID, Label: tok.Label, Form: d.newGrantFormView(form), PrincipalChanged: d.principalChanged()}
 	for _, g := range current {
 		if g.Selector != "" {
 			continue

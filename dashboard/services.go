@@ -3,8 +3,12 @@ package dashboard
 import (
 	"context"
 	"net/http"
+	"sort"
+	"strings"
 	"time"
+	"unicode"
 
+	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 )
@@ -28,6 +32,10 @@ const (
 	reasonNever      = "never"
 	reasonExpired    = "expired"
 	reasonUnreadable = "unreadable"
+
+	// catalogOtherCategory is the fallback group of a portal whose provider
+	// declares no usable manifest category.
+	catalogOtherCategory = "other"
 )
 
 // servicesPage is what services.html renders.
@@ -38,7 +46,53 @@ type servicesPage struct {
 	// holds no token that is not revoked: the owner's next step is then to
 	// connect an agent.
 	NextStep bool
+	// Services are the enabled portals, in stable catalog order.
 	Services []serviceView
+	// Catalog holds the disabled portals under the searchable Add a portal
+	// area, grouped by category.
+	Catalog catalogView
+}
+
+// catalogView is the Add a portal area of the services page.
+type catalogView struct {
+	Show   bool
+	Groups []catalogGroupView
+}
+
+// catalogGroupView is one category group of disabled portals.
+type catalogGroupView struct {
+	Key      string
+	Label    string
+	Services []serviceView
+}
+
+// portalMeta is the catalog metadata a portal declares through service.Plugin.
+type portalMeta struct {
+	Category    string
+	Icon        string
+	Order       int
+	HasManifest bool
+}
+
+// catalogEntry is one portal of a catalog listing: the services page catalog
+// and the grant forms share the same ordering and grouping.
+type catalogEntry struct {
+	Name          string
+	Title         string
+	Category      string
+	CategoryLabel string
+	Icon          string
+	IconText      string
+	Order         int
+	HasManifest   bool
+	seq           int
+}
+
+// catalogGroup is one category group of catalog entries.
+type catalogGroup struct {
+	Key     string
+	Label   string
+	Entries []catalogEntry
 }
 
 // updateBoxView is the update box at the top of the services page.
@@ -55,6 +109,8 @@ type updateBoxView struct {
 type serviceView struct {
 	Name       string
 	Title      string
+	Icon       string
+	IconText   string
 	StateText  string
 	ReasonText string
 	Disabled   bool
@@ -204,26 +260,207 @@ func (d *Dashboard) pruneFlashesLocked(now time.Time) {
 // servicesPage reads every service's status and identities from the broker. A
 // service whose identities cannot be read is shown without them and with the
 // code that failed: one broken service must not cost the owner the page of the
-// others.
+// others. Enabled services come first in stable catalog order; disabled ones
+// live in the searchable Add a portal catalog grouped by category.
 func (d *Dashboard) servicesPage() servicesPage {
 	statuses := d.broker.Statuses()
-	page := servicesPage{
-		Update:   d.updateBox(),
-		Services: make([]serviceView, 0, len(statuses)),
-	}
+	now := d.clock.Now()
+	page := servicesPage{Update: d.updateBox()}
+	views := make(map[string]serviceView, len(statuses))
+	var enabledEntries, disabledEntries []catalogEntry
 	connected := false
-	for _, st := range statuses {
+	for i, st := range statuses {
+		view := newServiceView(st, now)
+		meta := d.portalMeta(st.Service)
+		view.Icon = meta.Icon
+		view.IconText = catalogIconText(view.Title, view.Name)
+		if st.State == tara.StateDisabled {
+			// A disabled portal has no session to read identities from, and
+			// rendering the page must not contact it.
+			view.Actors = nil
+			view.ActorsError = ""
+		} else {
+			view.Actors, view.ActorsError = d.serviceActors(st)
+		}
 		if st.State == tara.StateConnected {
 			connected = true
 		}
-		view := newServiceView(st, d.clock.Now())
-		view.Actors, view.ActorsError = d.serviceActors(st)
-		page.Services = append(page.Services, view)
+		views[st.Service] = view
+		entry := newCatalogEntry(i, st.Service, view.Title, meta)
+		if st.State == tara.StateDisabled {
+			disabledEntries = append(disabledEntries, entry)
+		} else {
+			enabledEntries = append(enabledEntries, entry)
+		}
 	}
+	for _, entry := range sortCatalogEntries(enabledEntries) {
+		page.Services = append(page.Services, views[entry.Name])
+	}
+	for _, group := range groupCatalogEntries(disabledEntries) {
+		view := catalogGroupView{Key: group.Key, Label: group.Label}
+		for _, entry := range group.Entries {
+			view.Services = append(view.Services, views[entry.Name])
+		}
+		page.Catalog.Groups = append(page.Catalog.Groups, view)
+	}
+	page.Catalog.Show = len(page.Catalog.Groups) > 0
 	if connected {
 		page.NextStep = d.noLiveToken()
 	}
 	return page
+}
+
+// portalMeta reads the catalog metadata of one service when its provider
+// declares a manifest. A provider without a manifest, or with an unusable
+// category or icon, falls back to the plain Other group and a text icon.
+func (d *Dashboard) portalMeta(name string) portalMeta {
+	meta := portalMeta{Category: catalogOtherCategory}
+	provider := d.services[name]
+	if provider == nil {
+		return meta
+	}
+	plugin, ok := provider.(service.Plugin)
+	if !ok {
+		return meta
+	}
+	manifest := plugin.Manifest()
+	if validCatalogCategory(manifest.Category) {
+		meta.Category = manifest.Category
+	}
+	if validCatalogKey(manifest.Icon) {
+		meta.Icon = manifest.Icon
+	}
+	if manifest.Order > 0 {
+		meta.Order = manifest.Order
+	}
+	meta.HasManifest = true
+	return meta
+}
+
+// validCatalogKey reports a plain lower-case catalog segment or icon key.
+func validCatalogKey(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' {
+			continue
+		}
+		if i == 0 || c != '-' && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+// validCatalogCategory reports a non-empty '/'-separated path of plain keys.
+func validCatalogCategory(category string) bool {
+	if category == "" {
+		return false
+	}
+	for _, segment := range strings.Split(category, "/") {
+		if !validCatalogKey(segment) {
+			return false
+		}
+	}
+	return true
+}
+
+// catalogCategoryLabel turns a category path into the heading the owner sees.
+func catalogCategoryLabel(category string) string {
+	if category == "" || category == catalogOtherCategory {
+		return "Other"
+	}
+	segments := strings.Split(category, "/")
+	for i, segment := range segments {
+		segments[i] = catalogSegmentLabel(segment)
+	}
+	return strings.Join(segments, " / ")
+}
+
+func catalogSegmentLabel(segment string) string {
+	words := strings.FieldsFunc(segment, func(r rune) bool { return r == '-' || r == '_' })
+	for i, word := range words {
+		runes := []rune(word)
+		runes[0] = unicode.ToUpper(runes[0])
+		words[i] = string(runes)
+	}
+	return strings.Join(words, " ")
+}
+
+// catalogIconText is the text fallback of a portal without a known local
+// icon: the first letter or digit of its title, or of its name.
+func catalogIconText(title, name string) string {
+	text := strings.TrimSpace(title)
+	if text == "" {
+		text = strings.TrimSpace(name)
+	}
+	for _, r := range text {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return string(unicode.ToUpper(r))
+		}
+	}
+	return "?"
+}
+
+func newCatalogEntry(seq int, name, title string, meta portalMeta) catalogEntry {
+	return catalogEntry{
+		Name:          name,
+		Title:         title,
+		Category:      meta.Category,
+		CategoryLabel: catalogCategoryLabel(meta.Category),
+		Icon:          meta.Icon,
+		IconText:      catalogIconText(title, name),
+		Order:         meta.Order,
+		HasManifest:   meta.HasManifest,
+		seq:           seq,
+	}
+}
+
+// sortCatalogEntries returns a copy in stable catalog order: portals with a
+// manifest come in positive manifest order first, ties by name, and portals
+// without an order last; portals without a manifest keep their input order.
+func sortCatalogEntries(entries []catalogEntry) []catalogEntry {
+	out := append([]catalogEntry(nil), entries...)
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.HasManifest != b.HasManifest {
+			return a.HasManifest
+		}
+		if a.HasManifest && b.HasManifest {
+			aZero, bZero := a.Order == 0, b.Order == 0
+			if aZero != bZero {
+				return bZero
+			}
+			if a.Order != b.Order {
+				return a.Order < b.Order
+			}
+			if a.Name != b.Name {
+				return a.Name < b.Name
+			}
+		}
+		return a.seq < b.seq
+	})
+	return out
+}
+
+// groupCatalogEntries sorts entries by stable catalog order and groups them by
+// category; category groups appear in the order of their first entry.
+func groupCatalogEntries(entries []catalogEntry) []catalogGroup {
+	sorted := sortCatalogEntries(entries)
+	index := make(map[string]int)
+	var groups []catalogGroup
+	for _, entry := range sorted {
+		i, ok := index[entry.Category]
+		if !ok {
+			i = len(groups)
+			index[entry.Category] = i
+			groups = append(groups, catalogGroup{Key: entry.Category, Label: entry.CategoryLabel})
+		}
+		groups[i].Entries = append(groups[i].Entries, entry)
+	}
+	return groups
 }
 
 // noLiveToken reports whether the store holds no token that is not revoked. A
@@ -348,6 +585,7 @@ func newServiceView(st tara.Status, now time.Time) serviceView {
 	v := serviceView{
 		Name:         st.Service,
 		Title:        st.Title,
+		IconText:     catalogIconText(st.Title, st.Service),
 		StateText:    stateText(st.State),
 		ReasonText:   reasonText(st.Reason),
 		Disabled:     st.State == tara.StateDisabled,
