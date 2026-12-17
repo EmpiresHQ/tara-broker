@@ -5,15 +5,16 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/store"
 )
 
 // finishLogin completes the login TARA reported COMPLETED: it accepts the login
-// on TARA's side, walks the chain back to the service, proves the session works
-// and publishes it. Every request goes through l.do, so the allowed hosts and
-// the attempt's deadline bind the accept step as well.
+// on TARA's side, walks the chain back to the service and hands the attempt to
+// the shared completion. Every request goes through l.do, so the allowed hosts
+// and the attempt's deadline bind the accept step as well.
 func (l *loginRun) finishLogin(ctx context.Context, csrf string) {
 	if ctx == nil || csrf == "" {
 		l.fail(loginMsgNotUnderstood)
@@ -28,41 +29,7 @@ func (l *loginRun) finishLogin(ctx context.Context, csrf string) {
 		l.fail(loginMsgNotCompleted)
 		return
 	}
-
-	// Only the service's own cookies belong to the session it will carry: the
-	// ones TARA and GovSSO handed out during the chain stay with the login.
-	l.jar.KeepOnly(hostOf(l.s.def.Origin()))
-	sess := newSession(0, DefaultUserAgent, l.jar.Snapshot(), l.c.opts.Transport,
-		l.c.clock.Now, l.c.opts.AllowInsecureHTTP)
-
-	// The chain may have ended after the deadline: a late landing answer is not
-	// a reason to send the plugin's proof requests any more.
-	if !l.c.clock.Now().Before(l.deadline) {
-		l.fail(loginMsgNotCompleted)
-		return
-	}
-
-	// The plugin proves the session is authenticated here, so the proof cannot
-	// take longer than one portal request, nor outlive the attempt.
-	cctx, cancel := context.WithTimeout(ctx, RequestTimeout)
-	defer cancel()
-	principal, exp, err := l.s.def.CompleteLogin(cctx, &client{sess: sess, def: l.s.def})
-	if err != nil {
-		l.fail(loginMsgNotCompleted)
-		return
-	}
-	now := l.c.clock.Now()
-	if !now.Before(l.deadline) || !exp.After(now.Add(RefreshReserve)) {
-		// A session that is already inside the reserve, or one that arrived too
-		// late, is not one the core can work with.
-		l.fail(loginMsgNotCompleted)
-		return
-	}
-	sess.setExpiry(exp, now)
-	sess.refreshedAt = now
-
-	l.publish(sess, principal, exp, now)
-	l.s.signal()
+	l.c.completePortal(ctx, l.s, l.a, l.jar, l.deadline)
 }
 
 // accept posts the CSRF token to TARA's accept endpoint and follows the chain
@@ -159,30 +126,105 @@ func (l *loginRun) onServiceOrigin(at *url.URL, ans *loginAnswer) bool {
 	return ans.status < http.StatusBadRequest
 }
 
-// publish stores the completed session and makes the service connected. The
-// whole of it runs inside loginUpdate, so a replaced or cancelled attempt, a
-// disabled service and a daemon that is shutting down store nothing; and the
+// completePortal proves the session the attempt's jar holds on the portal
+// itself and publishes it once inside loginUpdate. It is the one publication
+// path of both the old driver and the attempt runtime: a replaced, cancelled
+// or disabled attempt, a stale generation and a shutdown store nothing. It
+// reports whether the session was published; on success discovery is armed and
+// the worker signalled, and on failure the attempt's view carries the fixed
+// error.
+func (c *Core) completePortal(ctx context.Context, s *svc, a *loginAttempt, jar *Jar, deadline time.Time) bool {
+	if c == nil || s == nil || a == nil || jar == nil || ctx == nil {
+		return false
+	}
+
+	// Only the service's own cookies belong to the session it will carry: the
+	// ones TARA and GovSSO handed out during the chain stay with the login.
+	jar.KeepOnly(hostOf(s.def.Origin()))
+	sess := newSession(0, DefaultUserAgent, jar.Snapshot(), c.opts.Transport,
+		c.clock.Now, c.opts.AllowInsecureHTTP)
+
+	// The chain may have ended after the deadline: a late landing answer is not
+	// a reason to send the plugin's proof requests any more.
+	if ctx.Err() != nil || !c.clock.Now().Before(deadline) {
+		c.loginFail(s, a, loginMsgNotCompleted)
+		return false
+	}
+
+	// The plugin proves the session is authenticated here, so the proof cannot
+	// take longer than one portal request, nor outlive the attempt. The client
+	// is scoped to the proof: its operation context is the proof context and it
+	// is closed on every exit of the callback, so a plugin that keeps it cannot
+	// send anything once CompleteLogin has returned.
+	closed := &atomic.Bool{}
+	cctx, cancel := context.WithTimeout(ctx, RequestTimeout)
+	// The proof scope must end on every exit of the callback, including a
+	// plugin panic; the explicit cancel below covers the normal path after
+	// the expiry has been observed.
+	defer cancel()
+	proved := &client{sess: sess, def: s.def, closed: closed, opCtx: cctx}
+	principal, exp, err := func() (Actor, time.Time, error) {
+		defer closed.Store(true)
+		return s.def.CompleteLogin(cctx, proved)
+	}()
+	// The proof scope ends with the callback; a proof that came back after the
+	// scope expired is late and not ours to believe.
+	expired := cctx.Err() != nil
+	cancel()
+	if err != nil || expired || principal.ID == "" {
+		c.loginFail(s, a, loginMsgNotCompleted)
+		return false
+	}
+	now := c.clock.Now()
+	// Between the proof and the save the attempt may have been cancelled or the
+	// deadline may have passed: a late reply is not ours to publish.
+	if ctx.Err() != nil || !now.Before(deadline) || !exp.After(now.Add(RefreshReserve)) {
+		// A session that is already inside the reserve, or one that arrived too
+		// late, is not one the core can work with.
+		c.loginFail(s, a, loginMsgNotCompleted)
+		return false
+	}
+	sess.setExpiry(exp, now)
+	sess.refreshedAt = now
+
+	published := c.publishLogin(ctx, s, a, sess, principal, exp, now, deadline)
+	if published {
+		s.signal()
+	}
+	return published
+}
+
+// publishLogin writes the completed session and makes the service connected.
+// The whole of it runs inside loginUpdate, so a replaced or cancelled attempt,
+// a disabled service and a daemon that is shutting down store nothing; and the
 // store write happens before the memory changes, so a failure leaves the
-// service where it was.
-func (l *loginRun) publish(sess *session, principal Actor, exp, now time.Time) {
-	s := l.s
-	// The plugin's own strings are read before the mutex is taken: a plugin
+// service where it was. It reports whether a session was published.
+func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *session, principal Actor, exp, now, deadline time.Time) bool {
+	// The plugin's own string is read before the mutex is taken: a plugin
 	// method is never called under it, and the call itself may take long enough
 	// for the attempt to expire.
 	name := s.def.Name()
-
-	l.c.loginUpdate(s, l.a, func() {
-		// The clock is read once more here: the checks before took time, and a
-		// session past the deadline or inside the refresh reserve is not one the
-		// core can work with.
-		fresh := l.c.clock.Now()
-		if !fresh.Before(l.deadline) || !exp.After(fresh.Add(RefreshReserve)) {
-			l.a.view.State = loginStateFailed
-			l.a.view.Error = loginMsgNotCompleted
+	published := false
+	c.loginUpdate(s, a, func() {
+		// The scope is checked once more here: a reply that arrived after the
+		// attempt was cancelled between proof and save cannot publish.
+		if ctx.Err() != nil {
+			a.view.State = loginStateFailed
+			a.view.Error = loginMsgNotCompleted
 			s.state = StateNotConnected
 			return
 		}
-		if err := l.c.opts.Store.SaveLogin(
+		// The clock is read once more here: the checks before took time, and a
+		// session past the deadline or inside the refresh reserve is not one the
+		// core can work with.
+		fresh := c.clock.Now()
+		if !fresh.Before(deadline) || !exp.After(fresh.Add(RefreshReserve)) {
+			a.view.State = loginStateFailed
+			a.view.Error = loginMsgNotCompleted
+			s.state = StateNotConnected
+			return
+		}
+		if err := c.opts.Store.SaveLogin(
 			store.Principal{ID: principal.ID, Name: principal.Name},
 			store.Session{
 				Service:        name,
@@ -193,8 +235,8 @@ func (l *loginRun) publish(sess *session, principal Actor, exp, now time.Time) {
 				CreatedAt:      now.Unix(),
 				UnsettledSince: 0,
 			}); err != nil {
-			l.a.view.State = loginStateFailed
-			l.a.view.Error = loginMsgNotSaved
+			a.view.State = loginStateFailed
+			a.view.Error = loginMsgNotSaved
 			s.state = StateNotConnected
 			return
 		}
@@ -209,6 +251,8 @@ func (l *loginRun) publish(sess *session, principal Actor, exp, now time.Time) {
 		s.lastErr = ""
 		s.needDiscover = true
 		s.clearWorkLocked()
-		l.a.view.State = loginStateDone
+		a.view.State = loginStateDone
+		published = true
 	})
+	return published
 }
