@@ -192,3 +192,24 @@ func (t *pcscTransport) Close() error {
 	}
 	return first
 }
+
+// cardProtocolForScard maps the PC/SC active protocol reported by the
+// connected card to the helper's protocol.
+func cardProtocolForScard(p scard.Protocol) cardProtocol {
+	switch p {
+	case scard.ProtocolT0:
+		return cardProtocolT0
+	case scard.ProtocolT1:
+		return cardProtocolT1
+	default:
+		return cardProtocolUnknown
+	}
+}
+
+// transportProtocol reports the protocol PC/SC negotiated for the card.
+func (t *pcscTransport) transportProtocol() cardProtocol {
+	if t == nil || t.closed || t.card == nil {
+		return cardProtocolUnknown
+	}
+	return cardProtocolForScard(t.card.ActiveProtocol())
+}

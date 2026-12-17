@@ -89,6 +89,35 @@ type cardTransport interface {
 	Close() error
 }
 
+// cardProtocol is the smart-card transport protocol negotiated by PC/SC.
+type cardProtocol uint8
+
+const (
+	cardProtocolUnknown cardProtocol = iota
+	cardProtocolT0
+	cardProtocolT1
+)
+
+// protocolTransport is optional: a transport that knows the negotiated
+// smart-card protocol reports it here (the PC/SC transport in main.go reports
+// the connected card's ActiveProtocol). Transports that do not implement it
+// keep the T=1 case-4 form of EIDThales.cpp:54.
+type protocolTransport interface {
+	transportProtocol() cardProtocol
+}
+
+func transportCardProtocol(tr cardTransport) cardProtocol {
+	if p, ok := tr.(protocolTransport); ok {
+		switch p.transportProtocol() {
+		case cardProtocolT0:
+			return cardProtocolT0
+		case cardProtocolT1:
+			return cardProtocolT1
+		}
+	}
+	return cardProtocolT1
+}
+
 type openTransport func() (cardTransport, error)
 
 type cardProfile interface {
@@ -106,7 +135,9 @@ type helperDeps struct {
 	ops      *lockOps
 }
 
-func builtinProfiles() []cardProfile { return []cardProfile{newIDEMIAProfile()} }
+func builtinProfiles() []cardProfile {
+	return []cardProfile{newIDEMIAProfile(), newThalesProfile()}
+}
 
 func readRequestLine(r io.Reader) ([]byte, error) {
 	if r == nil {
