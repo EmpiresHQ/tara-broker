@@ -43,9 +43,9 @@ const (
 	malformedRuleText    = "A rule is incomplete. Reload the page and choose again."
 	unknownPersonText    = "A rule names a person who is not known. Reload the page."
 	ownerChoiceText      = "Choose one verified owner for the new rules."
-	ownerLockedText      = "The owner of a rule cannot be changed."
 	ownerUnknownText     = "A rule names an owner who is not a verified owner."
 	toolWithoutGrantText = "A tool choice needs its identity to be chosen too."
+	removalRuleText      = "A rule to remove is not one of the unavailable rules of the token. Reload the page."
 )
 
 // grantFormModel is the shared new/edit model of the token grant form.
@@ -54,6 +54,10 @@ type grantFormModel struct {
 	OwnerChoices []grantPersonChoice
 	Services     []grantServiceChoice
 	Rules        []grantRuleView
+	// Unavailable are saved selector rules whose catalog service or person is
+	// no longer offered as a normal choice; the edit form carries an explicit
+	// removal checkbox for each.
+	Unavailable []grantRuleView
 }
 
 // grantPersonChoice is one registry person offered as a named choice or an
@@ -97,6 +101,21 @@ type grantToolChoiceView struct {
 	Write        bool
 	Checked      bool
 	WriteChecked bool
+}
+
+// ToolSummary is the text of one scope choice's tools block: "All tools" or
+// how many declared tools the choice has ticked.
+func (c grantChoiceView) ToolSummary() string {
+	if c.AllTools {
+		return "All tools"
+	}
+	n := 0
+	for _, tool := range c.Tools {
+		if tool.Checked {
+			n++
+		}
+	}
+	return strconv.Itoa(n) + " tools"
 }
 
 // grantRuleView is one saved selector rule with its selected scope, dormant
@@ -146,6 +165,7 @@ type grantFormContext struct {
 	candidateByPerson map[int64]bool
 	current           []store.Grant
 	savedByValue      map[string]store.Grant
+	unavailableValues map[string]bool
 	statuses          map[string]tara.Status
 }
 
@@ -205,6 +225,7 @@ func (d *Dashboard) loadGrantForm(tokenID int64) (grantFormContext, error) {
 		candidateByPerson: make(map[int64]bool, len(contact.Candidates)),
 		current:           current,
 		savedByValue:      make(map[string]store.Grant),
+		unavailableValues: make(map[string]bool),
 		statuses:          make(map[string]tara.Status),
 	}
 	for _, entry := range ctx.catalog {
@@ -290,6 +311,19 @@ func (d *Dashboard) loadGrantForm(tokenID int64) (grantFormContext, error) {
 				ctx.choiceView(entry, store.GrantPerson, id.PersonID, label, grantPersonScopePrefix+label, activations))
 		}
 		model.Services = append(model.Services, view)
+	}
+	offered := make(map[string]bool)
+	for _, service := range model.Services {
+		for _, choice := range service.Choices {
+			offered[choice.Value] = true
+		}
+	}
+	for _, rule := range model.Rules {
+		if offered[rule.Value] {
+			continue
+		}
+		model.Unavailable = append(model.Unavailable, rule)
+		ctx.unavailableValues[rule.Value] = true
 	}
 	model.Digest = grantFormDigest(ctx.catalog, identities, contact.Candidates, current)
 	ctx.model = model
@@ -703,16 +737,49 @@ func sameStoredTools(a, b []store.ToolAccess) bool {
 	return true
 }
 
+// grantFormSelection is the decoded configuration of one grant form
+// submission: the selector rules to store, which scopes the model offered and
+// which unavailable saved rules the owner checked for explicit removal.
+type grantFormSelection struct {
+	Grants   []store.Grant
+	Offered  map[string]bool
+	Removals map[string]bool
+}
+
 // decodeGrantForm validates a selector-rule submission against the current
 // model and returns the rules it describes.
 func (d *Dashboard) decodeGrantForm(tokenID int64, post url.Values) ([]store.Grant, []string, error) {
+	selection, problems, err := d.decodeGrantFormSelection(tokenID, post)
+	return selection.Grants, problems, err
+}
+
+// decodeGrantFormSelection is decodeGrantForm with the offered scope values
+// and the explicitly removed unavailable rules the edit path also needs.
+func (d *Dashboard) decodeGrantFormSelection(tokenID int64, post url.Values) (grantFormSelection, []string, error) {
 	ctx, err := d.loadGrantForm(tokenID)
 	if err != nil {
-		return nil, nil, err
+		return grantFormSelection{}, nil, err
+	}
+	offered := make(map[string]bool)
+	for _, service := range ctx.model.Services {
+		for _, choice := range service.Choices {
+			offered[choice.Value] = true
+		}
 	}
 	shown := post["shown"]
 	if len(shown) != 1 || shown[0] == "" || shown[0] != ctx.model.Digest {
-		return nil, []string{staleRuleFormText}, nil
+		return grantFormSelection{}, []string{staleRuleFormText}, nil
+	}
+
+	// Explicit removal of an unavailable saved selector. The value must be a
+	// rule the current model rendered as unavailable, never an offered scope
+	// or a forged value; the shown digest already pinned the saved rules.
+	removals := make(map[string]bool)
+	for _, raw := range post["remove"] {
+		if raw == "" || removals[raw] || !ctx.unavailableValues[raw] {
+			return grantFormSelection{}, []string{removalRuleText}, nil
+		}
+		removals[raw] = true
 	}
 
 	// 1. The selected scopes.
@@ -721,10 +788,10 @@ func (d *Dashboard) decodeGrantForm(tokenID int64, post url.Values) ([]store.Gra
 	for _, raw := range post["grant"] {
 		draft, problem := parseGrantRuleValue(&ctx, raw)
 		if problem != "" {
-			return nil, []string{problem}, nil
+			return grantFormSelection{}, []string{problem}, nil
 		}
 		if _, duplicate := chosen[draft.value]; duplicate {
-			return nil, []string{malformedRuleText}, nil
+			return grantFormSelection{}, []string{malformedRuleText}, nil
 		}
 		chosen[draft.value] = draft
 		drafts = append(drafts, draft)
@@ -734,13 +801,13 @@ func (d *Dashboard) decodeGrantForm(tokenID int64, post url.Values) ([]store.Gra
 	allTools := make(map[string]bool)
 	for _, raw := range post["alltools"] {
 		if _, problem := parseGrantRuleValue(&ctx, raw); problem != "" {
-			return nil, []string{problem}, nil
+			return grantFormSelection{}, []string{problem}, nil
 		}
 		if _, ok := chosen[raw]; !ok {
-			return nil, []string{toolWithoutGrantText}, nil
+			return grantFormSelection{}, []string{toolWithoutGrantText}, nil
 		}
 		if allTools[raw] {
-			return nil, []string{malformedRuleText}, nil
+			return grantFormSelection{}, []string{malformedRuleText}, nil
 		}
 		allTools[raw] = true
 	}
@@ -750,15 +817,15 @@ func (d *Dashboard) decodeGrantForm(tokenID int64, post url.Values) ([]store.Gra
 	for _, raw := range post["tool"] {
 		ruleValue, toolName, ok := splitToolValue(raw)
 		if !ok {
-			return nil, []string{unknownToolText}, nil
+			return grantFormSelection{}, []string{unknownToolText}, nil
 		}
 		draft, ok := chosen[ruleValue]
 		if !ok {
-			return nil, []string{toolWithoutGrantText}, nil
+			return grantFormSelection{}, []string{toolWithoutGrantText}, nil
 		}
 		capable, found := ctx.toolWriteCapable(draft.service, ruleValue, toolName)
 		if !found {
-			return nil, []string{unknownToolText}, nil
+			return grantFormSelection{}, []string{unknownToolText}, nil
 		}
 		byRule := toolsByRule[ruleValue]
 		if byRule == nil {
@@ -766,7 +833,7 @@ func (d *Dashboard) decodeGrantForm(tokenID int64, post url.Values) ([]store.Gra
 			toolsByRule[ruleValue] = byRule
 		}
 		if _, duplicate := byRule[toolName]; duplicate {
-			return nil, []string{malformedRuleText}, nil
+			return grantFormSelection{}, []string{malformedRuleText}, nil
 		}
 		byRule[toolName] = &grantToolSelection{writeCapable: capable}
 	}
@@ -775,11 +842,11 @@ func (d *Dashboard) decodeGrantForm(tokenID int64, post url.Values) ([]store.Gra
 	for _, raw := range post["toolwrite"] {
 		ruleValue, toolName, ok := splitToolValue(raw)
 		if !ok {
-			return nil, []string{toolWriteText}, nil
+			return grantFormSelection{}, []string{toolWriteText}, nil
 		}
 		sel := toolsByRule[ruleValue][toolName]
 		if sel == nil || !sel.writeCapable {
-			return nil, []string{toolWriteText}, nil
+			return grantFormSelection{}, []string{toolWriteText}, nil
 		}
 		sel.write = true
 	}
@@ -788,13 +855,13 @@ func (d *Dashboard) decodeGrantForm(tokenID int64, post url.Values) ([]store.Gra
 	writes := make(map[string]bool)
 	for _, raw := range post["write"] {
 		if _, problem := parseGrantRuleValue(&ctx, raw); problem != "" {
-			return nil, []string{problem}, nil
+			return grantFormSelection{}, []string{problem}, nil
 		}
 		if _, ok := chosen[raw]; !ok {
-			return nil, []string{writeWithoutGrantText}, nil
+			return grantFormSelection{}, []string{writeWithoutGrantText}, nil
 		}
 		if writes[raw] {
-			return nil, []string{malformedRuleText}, nil
+			return grantFormSelection{}, []string{malformedRuleText}, nil
 		}
 		writes[raw] = true
 	}
@@ -803,12 +870,12 @@ func (d *Dashboard) decodeGrantForm(tokenID int64, post url.Values) ([]store.Gra
 	ownerID := int64(0)
 	owners := post["owner"]
 	if len(owners) > 1 {
-		return nil, []string{ownerChoiceText}, nil
+		return grantFormSelection{}, []string{ownerChoiceText}, nil
 	}
 	if len(owners) == 1 {
 		id, ok := parseCanonicalPositiveID(owners[0])
 		if !ok || !ctx.candidateByPerson[id] {
-			return nil, []string{ownerUnknownText}, nil
+			return grantFormSelection{}, []string{ownerUnknownText}, nil
 		}
 		ownerID = id
 	}
@@ -821,10 +888,8 @@ func (d *Dashboard) decodeGrantForm(tokenID int64, post url.Values) ([]store.Gra
 		saved, hasSaved := ctx.savedByValue[draft.value]
 		switch {
 		case hasSaved && saved.OwnerID > 0:
-			if ownerID != 0 && ownerID != saved.OwnerID {
-				problems = append(problems, ownerLockedText)
-				continue
-			}
+			// A bound rule keeps its pin: the owner choice applies only to new
+			// or still-unbound rules.
 			g.OwnerID = saved.OwnerID
 		case ownerID != 0:
 			g.OwnerID = ownerID
@@ -874,9 +939,9 @@ func (d *Dashboard) decodeGrantForm(tokenID int64, post url.Values) ([]store.Gra
 		grants = append(grants, g)
 	}
 	if len(problems) > 0 {
-		return nil, problems, nil
+		return grantFormSelection{}, problems, nil
 	}
-	return grants, nil, nil
+	return grantFormSelection{Grants: grants, Offered: offered, Removals: removals}, nil, nil
 }
 
 // parseGrantRuleValue decodes and validates one selector rule form value.

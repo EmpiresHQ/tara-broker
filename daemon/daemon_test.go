@@ -1056,7 +1056,7 @@ func TestDaemonPassesProvidersToDashboard(t *testing.T) {
 	d := newE2EDashboard(t, info.DashboardURL)
 	d.login()
 
-	grant := "health|" + testPrincipalID + "|" + testPrincipalID
+	grant := "health|" + store.GrantSelf
 	tool := grant + "|whoami"
 	deadline := time.Now().Add(time.Second)
 	for {

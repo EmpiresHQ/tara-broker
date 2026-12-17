@@ -673,15 +673,6 @@ func TestRuleFormRejectsForgery(t *testing.T) {
 			want: ownerChoiceText,
 		},
 		{
-			name: "changing a bound owner pin",
-			post: url.Values{
-				"shown": {model.Digest}, "grant": {healthSelf},
-				"tool":  {healthSelf + grantSeparator + "profile"},
-				"owner": {strconv.FormatInt(otherID, 10)},
-			},
-			want: ownerLockedText,
-		},
-		{
 			name: "foreign digest",
 			post: func() url.Values {
 				p := url.Values{"shown": {"0000000000000000"}, "grant": {newRule}, "alltools": {newRule}}
@@ -917,5 +908,57 @@ func setGrantFormStatus(t *testing.T, b *taratest.FakeBroker, service string, st
 	b.SetStatus(st)
 	if _, err := b.Status(service); err != nil {
 		t.Fatalf("Status after SetStatus for %q: %v", service, err)
+	}
+}
+
+// TestOwnerChoiceAppliesOnlyToNewRules covers the E19-T8e rework: choosing a
+// different verified owner for a new rule keeps the existing rules' owner pins
+// and permissions unchanged.
+func TestOwnerChoiceAppliesOnlyToNewRules(t *testing.T) {
+	broker := taratest.NewFakeBroker(
+		taratest.FakeService{Name: "health", Title: "Terviseportaal", State: tara.StateConnected,
+			Principal: &tara.Actor{ID: grantFormOwnerCode, Name: "MARI TAMM", Kind: "person", Relation: "SELF"}},
+		taratest.FakeService{Name: "eesti", Title: "eesti.ee", State: tara.StateConnected,
+			Principal: &tara.Actor{ID: grantFormOtherDisplay, Name: "Matti Mets", Kind: "person", Relation: "SELF"}},
+		taratest.FakeService{Name: "fines", Title: "Trahvid", State: tara.StateNotConnected},
+	)
+	fx := newGrantFormFixture(t, broker, nil)
+	ownerID := seedGrantOwner(t, fx.store, "health", grantFormOwnerCode, "MARI TAMM", testStart.Unix())
+	otherID := seedGrantOwner(t, fx.store, "eesti", grantFormOtherDisplay, "Matti Mets", testStart.Unix())
+	healthSelf := ruleValue("health", store.GrantSelf)
+	finesAll := ruleValue("fines", store.GrantAllRepresented)
+	eestiSelf := ruleValue("eesti", store.GrantSelf)
+	tok, _ := seedToken(t, fx.store, grantFormTokenLabel,
+		store.Grant{Service: "health", Selector: store.GrantSelf, OwnerID: ownerID},
+		store.Grant{Service: "fines", Selector: store.GrantAllRepresented, OwnerID: ownerID},
+	)
+	model, err := fx.d.grantFormModel(tok.ID)
+	if err != nil {
+		t.Fatalf("grantFormModel: %v", err)
+	}
+	post := url.Values{
+		"shown":    {model.Digest},
+		"grant":    {healthSelf, finesAll, eestiSelf},
+		"alltools": {healthSelf, finesAll, eestiSelf},
+		"owner":    {strconv.FormatInt(otherID, 10)},
+	}
+	grants, problems, err := fx.d.decodeGrantForm(tok.ID, post)
+	if err != nil {
+		t.Fatalf("decodeGrantForm: %v", err)
+	}
+	if len(problems) != 0 {
+		t.Fatalf("adding a differently pinned rule reported %d problems, want 0", len(problems))
+	}
+	if len(grants) != 3 {
+		t.Fatalf("decoded %d rules, want the two retained permissions and the new one", len(grants))
+	}
+	if got := findDecodedRule(t, grants, "health", store.GrantSelf, 0); got.OwnerID != ownerID {
+		t.Error("the existing health rule did not keep its owner pin")
+	}
+	if got := findDecodedRule(t, grants, "fines", store.GrantAllRepresented, 0); got.OwnerID != ownerID {
+		t.Error("the existing fines rule did not keep its owner pin")
+	}
+	if got := findDecodedRule(t, grants, "eesti", store.GrantSelf, 0); got.OwnerID != otherID {
+		t.Error("the new rule did not take the chosen verified owner")
 	}
 }
