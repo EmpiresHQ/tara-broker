@@ -905,3 +905,421 @@ func TestCompanyLoginNotRecorded(t *testing.T) {
 		t.Fatal("the company login did not store its principal")
 	}
 }
+
+// pinNamesakeCode is a synthetic second personal code that carries the same
+// display name as registryOwnerCode. No failure message prints it.
+const pinNamesakeCode = "49901010001"
+
+// newEnrolledPinTest builds a core with the owner enrolled through the owner
+// QR login, optionally with a namesake known to the portal.
+func newEnrolledPinTest(t *testing.T, namesake bool) (*Core, *fakeportal.Portal, *store.Store) {
+	t.Helper()
+	p := fakeportal.New(t)
+	p.AddPerson(registryOwnerCode, registryOwnerName)
+	if namesake {
+		p.AddPerson(pinNamesakeCode, registryOwnerName)
+	}
+	st := testStore(t)
+	c := newTestCore(t, st, p, newTestService(p))
+	if err := c.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service: %v", err)
+	}
+	completeLogin(t, c, p, registryOwnerCode)
+	return c, p, st
+}
+
+// TestPinSameCodeDifferentName checks the shared pre-publication comparison for
+// synthetic future agent and automatic attempts: the same personal code under
+// another name is the same person and is published, keeping one stable person
+// reference.
+func TestPinSameCodeDifferentName(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source LoginSource
+	}{
+		{name: "agent", source: Agent},
+		{name: "automatic", source: AutomaticCard},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, p, st := newEnrolledPinTest(t, false)
+			personID, err := st.LoginPerson(runService, registryOwnerCode)
+			if err != nil || personID <= 0 {
+				t.Fatalf("LoginPerson returned %d (err %v), want the enrolled person", personID, err)
+			}
+			pin, err := c.pinLoginPerson(runService, registryOwnerCode)
+			if err != nil || pin == nil {
+				t.Fatalf("pinLoginPerson returned no pin (err %v)", err)
+			}
+			if pin.personID != personID || pin.principalID != registryOwnerCode {
+				t.Fatal("pinLoginPerson did not capture the stable reference and exact principal")
+			}
+			p.Clock.Advance(time.Second)
+			p.AddPerson(registryOwnerCode, "MARI MAASIKAS")
+			portalSession := p.NewSession(registryOwnerCode)
+			s := testSvc(t, c)
+			deadline := p.Clock.Now().Add(LoginTimeout)
+			attempt := startAttempt(t, s, "pin-same-person", deadline)
+			attempt.pin = pin
+			attempt.view.Source = tc.source
+			attempt.view.PinnedPersonID = pin.personID
+			if !c.completePortal(context.Background(), s, attempt, portalJar(t, p, portalSession), deadline) {
+				t.Fatal("a pinned login with the same code and another name was not published")
+			}
+			if attempt.view.State != loginStateDone || attempt.view.Error != "" {
+				t.Fatalf("the pinned login ended in state %q with error %q, want done without error",
+					attempt.view.State, attempt.view.Error)
+			}
+			principal, err := st.LoadPrincipal(runService)
+			if err != nil {
+				t.Fatalf("LoadPrincipal after the pinned login: %v", err)
+			}
+			if principal.ID != registryOwnerCode || principal.Name != "MARI MAASIKAS" {
+				t.Fatal("the pinned login did not store the same code with its newer name")
+			}
+			owner, ok := registryIdentity(t, st, registryOwnerCode)
+			if !ok || owner.PersonID != personID {
+				t.Fatal("the pinned login changed the stable registry person reference")
+			}
+			if owner.Name != "MARI MAASIKAS" {
+				t.Fatal("the registry did not accept the newer spelling for the same person")
+			}
+			ids, err := st.KnownIdentities()
+			if err != nil {
+				t.Fatalf("KnownIdentities after the pinned login: %v", err)
+			}
+			if len(ids) != 1 {
+				t.Fatalf("the pinned login left %d identities, want 1", len(ids))
+			}
+		})
+	}
+}
+
+// TestPinNamesakesDiffer checks that the shared pre-publication comparison
+// compares the code and service principal, never the display name: an equal
+// name with a different code is refused with the original different-person
+// error and changes nothing.
+func TestPinNamesakesDiffer(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source LoginSource
+	}{
+		{name: "agent", source: Agent},
+		{name: "automatic", source: AutomaticCard},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, p, st := newEnrolledPinTest(t, true)
+			personID, err := st.LoginPerson(runService, registryOwnerCode)
+			if err != nil || personID <= 0 {
+				t.Fatalf("LoginPerson returned %d (err %v), want the enrolled person", personID, err)
+			}
+			pin, err := c.pinLoginPerson(runService, registryOwnerCode)
+			if err != nil || pin == nil {
+				t.Fatalf("pinLoginPerson returned no pin (err %v)", err)
+			}
+			prior, ok := storedRow(t, st)
+			if !ok {
+				t.Fatal("the enrolled owner has no stored session")
+			}
+			priorPrincipal, err := st.LoadPrincipal(runService)
+			if err != nil {
+				t.Fatalf("LoadPrincipal before the namesake login: %v", err)
+			}
+			beforeIDs, err := st.KnownIdentities()
+			if err != nil {
+				t.Fatalf("KnownIdentities before the namesake login: %v", err)
+			}
+			portalSession := p.NewSession(pinNamesakeCode)
+			s := testSvc(t, c)
+			deadline := p.Clock.Now().Add(LoginTimeout)
+			attempt := startAttempt(t, s, "pin-namesake", deadline)
+			attempt.pin = pin
+			attempt.view.Source = tc.source
+			attempt.view.PinnedPersonID = pin.personID
+			if c.completePortal(context.Background(), s, attempt, portalJar(t, p, portalSession), deadline) {
+				t.Fatal("a pinned login published a namesake with a different code")
+			}
+			if attempt.view.State != loginStateFailed ||
+				attempt.view.Error != "the login was confirmed by a different person" {
+				t.Fatalf("a rejected namesake ended in state %q with error %q, want the fixed different-person failure",
+					attempt.view.State, attempt.view.Error)
+			}
+			if got := stateOf(testSvc(t, c)); got != StateNotConnected {
+				t.Fatalf("a rejected namesake left the service in state %q, want %q", got, StateNotConnected)
+			}
+			after, ok := storedRow(t, st)
+			if !ok {
+				t.Fatal("a rejected namesake removed the prior stored session")
+			}
+			if len(after.Cookies) != len(prior.Cookies) || after.CreatedAt != prior.CreatedAt ||
+				after.ExpiresAt != prior.ExpiresAt {
+				t.Fatal("a rejected namesake changed the prior stored session")
+			}
+			for i := range prior.Cookies {
+				if after.Cookies[i].Name != prior.Cookies[i].Name ||
+					after.Cookies[i].Value != prior.Cookies[i].Value ||
+					after.Cookies[i].Domain != prior.Cookies[i].Domain ||
+					after.Cookies[i].Path != prior.Cookies[i].Path {
+					t.Fatal("a rejected namesake changed the prior stored session cookies")
+				}
+			}
+			principal, err := st.LoadPrincipal(runService)
+			if err != nil {
+				t.Fatalf("LoadPrincipal after the rejected namesake: %v", err)
+			}
+			if principal.ID != priorPrincipal.ID || principal.Name != priorPrincipal.Name {
+				t.Fatal("a rejected namesake changed the stored principal")
+			}
+			afterIDs, err := st.KnownIdentities()
+			if err != nil {
+				t.Fatalf("KnownIdentities after the rejected namesake: %v", err)
+			}
+			if len(afterIDs) != len(beforeIDs) {
+				t.Fatalf("a rejected namesake left %d identities, want %d", len(afterIDs), len(beforeIDs))
+			}
+			if _, ok := registryIdentity(t, st, pinNamesakeCode); ok {
+				t.Fatal("a rejected namesake learned the other person as an identity")
+			}
+		})
+	}
+}
+
+// TestFirstOwnerEnrollment checks that an authenticated owner QR setup
+// establishes the first identity, while a guarded attempt with no prior
+// enrollment is refused and writes nothing.
+func TestFirstOwnerEnrollment(t *testing.T) {
+	p := fakeportal.New(t)
+	p.AddPerson(registryOwnerCode, registryOwnerName)
+	st := testStore(t)
+	c := newTestCore(t, st, p, newTestService(p))
+	if err := c.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service: %v", err)
+	}
+	if _, err := st.LoginPerson(runService, registryOwnerCode); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("LoginPerson before owner enrollment returned %v, want ErrNotFound", err)
+	}
+	if _, err := c.pinLoginPerson(runService, registryOwnerCode); err == nil {
+		t.Fatal("pinLoginPerson accepted a service with no enrolled principal")
+	}
+
+	completeLogin(t, c, p, registryOwnerCode)
+	personID, err := st.LoginPerson(runService, registryOwnerCode)
+	if err != nil || personID <= 0 {
+		t.Fatalf("LoginPerson after owner enrollment returned %d (err %v)", personID, err)
+	}
+	pin, err := c.pinLoginPerson(runService, registryOwnerCode)
+	if err != nil || pin == nil {
+		t.Fatalf("pinLoginPerson after owner enrollment returned no pin (err %v)", err)
+	}
+	if pin.personID != personID || pin.principalID != registryOwnerCode {
+		t.Fatal("pinLoginPerson did not capture the enrolled reference and exact principal")
+	}
+	owner, ok := registryIdentity(t, st, registryOwnerCode)
+	if !ok || len(owner.Sources) != 1 || owner.Sources[0].Role != "principal" {
+		t.Fatal("the authenticated owner setup did not establish the principal source")
+	}
+
+	for _, tc := range []struct {
+		name   string
+		source LoginSource
+	}{
+		{name: "agent", source: Agent},
+		{name: "automatic", source: AutomaticCard},
+	} {
+		t.Run(tc.name+" guarded first attempt", func(t *testing.T) {
+			p2 := fakeportal.New(t)
+			p2.AddPerson(registryOwnerCode, registryOwnerName)
+			st2 := testStore(t)
+			c2 := newTestCore(t, st2, p2, newTestService(p2))
+			if err := c2.Enable(runService, "admin"); err != nil {
+				t.Fatalf("enabling the service: %v", err)
+			}
+			portalSession := p2.NewSession(registryOwnerCode)
+			s := testSvc(t, c2)
+			deadline := p2.Clock.Now().Add(LoginTimeout)
+			attempt := startAttempt(t, s, "guarded-first", deadline)
+			attempt.pin = &loginPin{personID: 1, principalID: registryOwnerCode}
+			attempt.view.Source = tc.source
+			attempt.view.PinnedPersonID = 1
+			if c2.completePortal(context.Background(), s, attempt, portalJar(t, p2, portalSession), deadline) {
+				t.Fatal("a guarded attempt enrolled the first identity")
+			}
+			if attempt.view.State != loginStateFailed ||
+				attempt.view.Error != "the login was confirmed by a different person" {
+				t.Fatalf("a guarded first attempt ended in state %q with error %q, want the fixed different-person failure",
+					attempt.view.State, attempt.view.Error)
+			}
+			if got := stateOf(testSvc(t, c2)); got != StateNotConnected {
+				t.Fatalf("a guarded first attempt left the service in state %q, want %q", got, StateNotConnected)
+			}
+			if _, ok := storedRow(t, st2); ok {
+				t.Fatal("a guarded first attempt stored a session")
+			}
+			if _, err := st2.LoadPrincipal(runService); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("a guarded first attempt stored a principal (err %v)", err)
+			}
+			if ids, err := st2.KnownIdentities(); err != nil || len(ids) != 0 {
+				t.Fatalf("a guarded first attempt left %d identities (err %v), want none", len(ids), err)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name   string
+		source LoginSource
+	}{
+		{name: "agent", source: Agent},
+		{name: "automatic", source: AutomaticCard},
+	} {
+		t.Run(tc.name+" guarded first attempt without pin", func(t *testing.T) {
+			p2 := fakeportal.New(t)
+			p2.AddPerson(registryOwnerCode, registryOwnerName)
+			st2 := testStore(t)
+			c2 := newTestCore(t, st2, p2, newTestService(p2))
+			if err := c2.Enable(runService, "admin"); err != nil {
+				t.Fatalf("enabling the service: %v", err)
+			}
+			portalSession := p2.NewSession(registryOwnerCode)
+			s := testSvc(t, c2)
+			deadline := p2.Clock.Now().Add(LoginTimeout)
+			attempt := startAttempt(t, s, "guarded-no-pin", deadline)
+			attempt.view.Source = tc.source
+			if c2.completePortal(context.Background(), s, attempt, portalJar(t, p2, portalSession), deadline) {
+				t.Fatal("a guarded attempt without a pin enrolled the first identity")
+			}
+			if attempt.view.State != loginStateFailed ||
+				attempt.view.Error != "the login was confirmed by a different person" {
+				t.Fatalf("a guarded attempt without a pin ended in state %q with error %q",
+					attempt.view.State, attempt.view.Error)
+			}
+			if got := stateOf(testSvc(t, c2)); got != StateNotConnected {
+				t.Fatalf("a guarded attempt without a pin left the service in state %q, want %q", got, StateNotConnected)
+			}
+			if _, ok := storedRow(t, st2); ok {
+				t.Fatal("a guarded attempt without a pin stored a session")
+			}
+			if _, err := st2.LoadPrincipal(runService); !errors.Is(err, store.ErrNotFound) {
+				t.Fatalf("a guarded attempt without a pin stored a principal (err %v)", err)
+			}
+			if ids, err := st2.KnownIdentities(); err != nil || len(ids) != 0 {
+				t.Fatalf("a guarded attempt without a pin left %d identities (err %v), want none", len(ids), err)
+			}
+		})
+	}
+
+	t.Run("stored owner push proves the selected code", func(t *testing.T) {
+		p3 := fakeportal.New(t)
+		p3.AddPerson(registryOwnerCode, registryOwnerName)
+		p3.AddPerson(pinNamesakeCode, registryOwnerName)
+		st3 := testStore(t)
+		c3 := newTestCore(t, st3, p3, newTestService(p3))
+		if err := c3.Enable(runService, "admin"); err != nil {
+			t.Fatalf("enabling the service: %v", err)
+		}
+		if err := st3.SetAdminHash("test-admin-hash", 1, nil); err != nil {
+			t.Fatalf("seeding the admin setup: %v", err)
+		}
+		if err := st3.SaveOwnerContact(store.OwnerContact{
+			IDCode: registryOwnerCode, Phone: taraPushPhone, Revision: 1,
+		}, 1); err != nil {
+			t.Fatalf("saving the owner push contact: %v", err)
+		}
+
+		// A namesake with a different code never satisfies the selected code.
+		p3.LoginAs(pinNamesakeCode)
+		if id, err := c3.BeginLogin(runService, LoginOptions{Method: LoginMobileID}); err != nil || id == "" {
+			t.Fatalf("BeginLogin refused the stored Mobile-ID push: id=%q err=%v", id, err)
+		}
+		p3.WaitRequest(t, http.MethodPost, "/auth/mid/init")
+		p3.Confirm()
+		p3.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c3).State) })
+		view := loginOf(c3)
+		if view.State != loginStateFailed || view.Error != "the login was confirmed by a different person" {
+			t.Fatalf("a stored push confirmed by another code ended in state %q with error %q",
+				view.State, view.Error)
+		}
+		if _, ok := storedRow(t, st3); ok {
+			t.Fatal("a stored push confirmed by another code stored a session")
+		}
+		if ids, err := st3.KnownIdentities(); err != nil || len(ids) != 0 {
+			t.Fatalf("a refused stored push left %d identities (err %v), want none", len(ids), err)
+		}
+
+		// The selected code, proved by the portal, establishes the first identity.
+		p3.LoginAs(registryOwnerCode)
+		p3.ResetRequests()
+		if id, err := c3.BeginLogin(runService, LoginOptions{Method: LoginMobileID}); err != nil || id == "" {
+			t.Fatalf("BeginLogin refused the stored Mobile-ID push: id=%q err=%v", id, err)
+		}
+		p3.WaitRequest(t, http.MethodPost, "/auth/mid/init")
+		p3.Confirm()
+		p3.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c3).State) })
+		view = loginOf(c3)
+		if view.State != loginStateDone || view.Error != "" {
+			t.Fatalf("a stored push with the selected code ended in state %q with error %q",
+				view.State, view.Error)
+		}
+		if _, ok := storedRow(t, st3); !ok {
+			t.Fatal("a stored push with the selected code stored no session")
+		}
+		if personID, err := st3.LoginPerson(runService, registryOwnerCode); err != nil || personID <= 0 {
+			t.Fatalf("LoginPerson after the stored push returned %d (err %v)", personID, err)
+		}
+		if owner, ok := registryIdentity(t, st3, registryOwnerCode); !ok || len(owner.Sources) != 1 ||
+			owner.Sources[0].Role != "principal" {
+			t.Fatal("the stored push did not establish the first principal source")
+		}
+	})
+
+	t.Run("manual Mobile-ID code must match portal proof", func(t *testing.T) {
+		p4 := fakeportal.New(t)
+		p4.AddPerson(registryOwnerCode, registryOwnerName)
+		p4.AddPerson(pinNamesakeCode, registryOwnerName)
+		st4 := testStore(t)
+		c4 := newTestCore(t, st4, p4, newTestService(p4))
+		if err := c4.Enable(runService, "admin"); err != nil {
+			t.Fatalf("enabling the service: %v", err)
+		}
+		manual := LoginOptions{Method: LoginMobileID, Phone: taraPushPhone, IDCode: registryOwnerCode}
+
+		// The portal authenticates another person than the manually supplied code.
+		p4.LoginAs(pinNamesakeCode)
+		if id, err := c4.BeginLogin(runService, manual); err != nil || id == "" {
+			t.Fatalf("BeginLogin refused the manual Mobile-ID login: id=%q err=%v", id, err)
+		}
+		p4.WaitRequest(t, http.MethodPost, "/auth/mid/init")
+		p4.Confirm()
+		p4.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c4).State) })
+		view := loginOf(c4)
+		if view.State != loginStateFailed || view.Error != "the login was confirmed by a different person" {
+			t.Fatalf("a manual code proved as another person ended in state %q with error %q",
+				view.State, view.Error)
+		}
+		if _, ok := storedRow(t, st4); ok {
+			t.Fatal("a mismatched manual Mobile-ID code stored a session")
+		}
+		if ids, err := st4.KnownIdentities(); err != nil || len(ids) != 0 {
+			t.Fatalf("a mismatched manual code left %d identities (err %v), want none", len(ids), err)
+		}
+
+		// The same manual code, proved by the portal, enrolls the first owner.
+		p4.LoginAs(registryOwnerCode)
+		p4.ResetRequests()
+		if id, err := c4.BeginLogin(runService, manual); err != nil || id == "" {
+			t.Fatalf("BeginLogin refused the matching manual Mobile-ID login: id=%q err=%v", id, err)
+		}
+		p4.WaitRequest(t, http.MethodPost, "/auth/mid/init")
+		p4.Confirm()
+		p4.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c4).State) })
+		view = loginOf(c4)
+		if view.State != loginStateDone || view.Error != "" {
+			t.Fatalf("a matching manual Mobile-ID login ended in state %q with error %q",
+				view.State, view.Error)
+		}
+		if _, ok := storedRow(t, st4); !ok {
+			t.Fatal("a matching manual Mobile-ID login stored no session")
+		}
+		if personID, err := st4.LoginPerson(runService, registryOwnerCode); err != nil || personID <= 0 {
+			t.Fatalf("LoginPerson after the manual login returned %d (err %v)", personID, err)
+		}
+	})
+}

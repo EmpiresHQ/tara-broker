@@ -597,3 +597,69 @@ func refreshDisplayName(tx identityTx, personID int64) error {
 		`UPDATE known_identities SET name = ? WHERE person_id = ?`, display, personID)
 	return err
 }
+
+// LoginPerson resolves the enrolled person reference of a service's current
+// authenticated principal. It requires the current principals row for that
+// service plus an authenticated principal source of the same service, never a
+// represented-only row or an enrollment seen only on another portal. Missing or
+// ineligible evidence is ErrNotFound.
+func (s *Store) LoginPerson(service, principalID string) (int64, error) {
+	var personID int64
+	err := s.read(func(tx *sql.Tx) error {
+		var err error
+		personID, err = loginPersonTx(tx, service, principalID)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	return personID, nil
+}
+
+// loginPersonTx is the transaction-local version of LoginPerson shared by the
+// guarded login saves. It validates every argument explicitly and never
+// creates a person or source row.
+func loginPersonTx(tx identityTx, service, principalID string) (int64, error) {
+	if tx == nil {
+		return 0, userError(errors.New("login person has no transaction"))
+	}
+	if service == "" {
+		return 0, userError(errors.New("login person has no service"))
+	}
+	if principalID == "" {
+		return 0, userError(errors.New("login person has no principal"))
+	}
+	code, ok := canonicalPersonCode(service, principalID)
+	if !ok {
+		return 0, userError(ErrNotFound)
+	}
+	ctx := context.Background()
+	var current string
+	err := tx.QueryRowContext(ctx, `SELECT id FROM principals WHERE service = ?`, service).Scan(&current)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, userError(ErrNotFound)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if current != principalID {
+		return 0, userError(ErrNotFound)
+	}
+	var personID int64
+	err = tx.QueryRowContext(ctx,
+		`SELECT k.person_id
+		 FROM known_identities k
+		 JOIN identity_sources s
+		   ON s.person_id = k.person_id AND s.service = ? AND s.role = 'principal'
+		 WHERE k.personal_code = ?`, service, code).Scan(&personID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, userError(ErrNotFound)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if personID <= 0 {
+		return 0, userError(ErrNotFound)
+	}
+	return personID, nil
+}

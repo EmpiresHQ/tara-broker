@@ -30,6 +30,10 @@ type Session struct {
 	// a canonical Estonian code. It is write-only metadata and never persisted
 	// as a session column.
 	LoginPerson bool
+	// ExpectedPersonID is the stable registry reference captured before a
+	// guarded login. It is nonpersisted and required by agent and automatic
+	// guarded saves.
+	ExpectedPersonID int64
 	// PhoneHint is the optional unconfirmed self phone suggestion from the
 	// verified login. It is write-only metadata and never persisted as a
 	// session column.
@@ -130,6 +134,48 @@ func (s *Store) SaveLogin(p Principal, sess Session) error {
 	})
 }
 
+// guardLoginPersonTx is the shared transactional predicate of a guarded login
+// save. It requires a nonzero expected person reference captured before the
+// attempt, a verified person, the authenticated code matching that existing
+// identity and the service's current principal row matching both. It runs
+// before any write and never creates a person row to justify a match.
+func guardLoginPersonTx(tx *sql.Tx, p Principal, sess Session) error {
+	if sess.ExpectedPersonID < 0 {
+		return userError(errors.New("login expected person reference is invalid"))
+	}
+	if sess.ExpectedPersonID == 0 {
+		return nil
+	}
+	if !sess.LoginPerson {
+		return userError(errors.New("guarded login needs a verified person"))
+	}
+	code, ok := canonicalPersonCode(sess.Service, p.ID)
+	if !ok {
+		return userError(ErrNotFound)
+	}
+	var expectedCode string
+	err := tx.QueryRow(
+		`SELECT personal_code FROM known_identities WHERE person_id = ?`, sess.ExpectedPersonID).
+		Scan(&expectedCode)
+	if errors.Is(err, sql.ErrNoRows) {
+		return userError(ErrNotFound)
+	}
+	if err != nil {
+		return err
+	}
+	if expectedCode != code {
+		return userError(ErrNotFound)
+	}
+	personID, err := loginPersonTx(tx, sess.Service, p.ID)
+	if err != nil {
+		return err
+	}
+	if personID != sess.ExpectedPersonID {
+		return userError(ErrNotFound)
+	}
+	return nil
+}
+
 // saveLoginTx writes the principal row, the optional verified-person
 // observation and the session row in the caller's transaction. It is the one
 // login save path every guarded save shares: a failed write leaves neither
@@ -139,6 +185,9 @@ func (s *Store) SaveLogin(p Principal, sess Session) error {
 func saveLoginTx(tx *sql.Tx, p Principal, sess Session) error {
 	if sess.PhoneHint != "" && !validPhone(sess.PhoneHint) {
 		return userError(errors.New("login phone hint is not a valid phone number"))
+	}
+	if err := guardLoginPersonTx(tx, p, sess); err != nil {
+		return err
 	}
 	cookies, err := encodeCookies(sess.Cookies)
 	if err != nil {
@@ -155,6 +204,9 @@ func saveLoginTx(tx *sql.Tx, p Principal, sess Session) error {
 			personID, err := mergePerson(tx, sess.Service, rolePrincipal, code, p.Name, sess.CreatedAt)
 			if err != nil {
 				return err
+			}
+			if sess.ExpectedPersonID > 0 && personID != sess.ExpectedPersonID {
+				return userError(ErrNotFound)
 			}
 			if sess.PhoneHint != "" {
 				if err := storePhoneHint(tx, personID, sess.PhoneHint); err != nil {

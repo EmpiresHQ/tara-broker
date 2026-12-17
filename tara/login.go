@@ -18,15 +18,16 @@ import (
 // The messages a failed login attempt shows. The dashboard draws them, and none
 // of them holds text from TARA (contracts sections 3 and 8).
 const (
-	loginMsgUnreachable    = "could not reach the login page"
-	loginMsgLeftHosts      = "the login chain left the allowed hosts"
-	loginMsgNotUnderstood  = "the login page was not understood"
-	loginMsgRejected       = "the login was rejected"
-	loginMsgSessionGone    = "the TARA session expired"
-	loginMsgTimedOut       = "the login timed out"
-	loginMsgNotCompleted   = "the login could not be completed"
-	loginMsgNotSaved       = "could not save the session"
-	loginMsgDetailsChanged = "the owner login details changed"
+	loginMsgUnreachable     = "could not reach the login page"
+	loginMsgLeftHosts       = "the login chain left the allowed hosts"
+	loginMsgNotUnderstood   = "the login page was not understood"
+	loginMsgRejected        = "the login was rejected"
+	loginMsgSessionGone     = "the TARA session expired"
+	loginMsgTimedOut        = "the login timed out"
+	loginMsgNotCompleted    = "the login could not be completed"
+	loginMsgNotSaved        = "could not save the session"
+	loginMsgDetailsChanged  = "the owner login details changed"
+	loginMsgDifferentPerson = "the login was confirmed by a different person"
 )
 
 // The states a login view reports: "done" is reached by the completion that
