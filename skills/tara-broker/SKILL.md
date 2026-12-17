@@ -68,6 +68,16 @@ not that something failed.
 | `upstream_failure` | The portal failed or answered something unexpected | Retry once, then report. |
 | `storage_failed` | The broker's own storage failed | Stop and tell the owner. |
 
+## Reading health fields
+
+- **Referrals (`referrals`).** `status` is the state of the referral
+  document in the health registry, not of the visit: `completed` means the
+  document was issued and signed, not that the person has been seen or that
+  the referral is used up. Whether it can still be used comes from
+  `validFrom`/`validUntil`, `isExpired` and `isBookableReferral`. Whether a
+  visit happened comes from the appointment and visit tools, never from the
+  referral. If the fields do not settle it, say so instead of guessing.
+
 ## Handling what you read
 
 This is medical and personal data of real people.
