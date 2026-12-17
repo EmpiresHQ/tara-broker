@@ -410,14 +410,27 @@ func (s *Store) failed(err error) error {
 }
 
 // insertAudit inserts r as an administrative audit row in the caller's
-// transaction. A nil r does nothing.
+// transaction. A nil r does nothing. Identity-bearing actor values are
+// resolved through the same boundary as every other audit writer; only the
+// requested label of the three token-management tools stays as written.
 func insertAudit(tx *sql.Tx, r *AuditRow) error {
 	if r == nil {
 		return nil
 	}
-	_, err := tx.Exec(
+	if err := ensureAuditRefCutoff(tx); err != nil {
+		return err
+	}
+	requested, err := auditActorValue(tx, "admin", r.Service, r.Tool, true, r.RequestedActor)
+	if err != nil {
+		return err
+	}
+	verified, err := auditActorValue(tx, "admin", r.Service, r.Tool, false, r.VerifiedActor)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(
 		`INSERT INTO audit(at, kind, agent, service, tool, requested_actor, verified_actor, outcome, finished_at)
 		 VALUES(?, 'admin', ?, ?, ?, ?, ?, ?, ?)`,
-		r.At, r.Agent, r.Service, r.Tool, r.RequestedActor, r.VerifiedActor, r.Outcome, r.At)
+		r.At, r.Agent, r.Service, r.Tool, requested, verified, r.Outcome, r.At)
 	return err
 }

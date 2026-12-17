@@ -1,8 +1,10 @@
 package dashboard
 
 import (
+	"database/sql"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -11,6 +13,8 @@ import (
 
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
+	"github.com/EmpiresHQ/tara-broker/tara/taratest"
+	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
 
 // The audit page: the newest rows of the audit table, paged by row id, with the
@@ -19,12 +23,123 @@ import (
 // that carry each other's value, must fail a test rather than pass a search of
 // the whole page.
 
+// The synthetic personal codes seeded into the registry by these tests. They
+// are never printed in a failure message.
+const (
+	auditActorCode = "60001019906"
+	auditChildCode = "51203011234"
+)
+
+// auditPersonSeed is one synthetic person to seed in the registry before a
+// fixture is built.
+type auditPersonSeed struct {
+	Code, Name string
+}
+
+// auditHistoricRow is one audit row inserted directly in SQL, the way rows
+// written before the opaque-reference boundary look.
+type auditHistoricRow struct {
+	At                                     int64
+	Kind, Agent, Service, Tool             string
+	RequestedActor, VerifiedActor, Outcome string
+}
+
 // newAuditFixture is a dashboard with a logged-in owner over a connected health
 // service. The login itself writes one audit row, so every page of this file
 // holds the "login" row of kind "admin" last.
 func newAuditFixture(t *testing.T) *servicesFixture {
 	t.Helper()
-	return newServicesFixture(t, healthService(tara.StateConnected))
+	fx, _ := newAuditSeededFixture(t, nil, nil)
+	return fx
+}
+
+// newAuditSeededFixture builds the audit fixture over a store that has the
+// given synthetic people in its registry and, when asked, historical plaintext
+// audit rows inserted directly in SQL. It returns the internal person ids of
+// the seeded people in the same order.
+func newAuditSeededFixture(t *testing.T, people []auditPersonSeed, historic []auditHistoricRow) (*servicesFixture, []int64) {
+	t.Helper()
+	stateDir := filepath.Join(t.TempDir(), "state")
+	s, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if err := s.SetAdminHash(testAdminHash, testStart.Unix(), nil); err != nil {
+		t.Fatalf("SetAdminHash: %v", err)
+	}
+	for _, person := range people {
+		sess := store.Session{
+			Service:     "health",
+			UserAgent:   "audit-test",
+			ExpiresAt:   testStart.Unix() + 3600,
+			RefreshedAt: testStart.Unix(),
+			CreatedAt:   testStart.Unix(),
+			LoginPerson: true,
+		}
+		if err := s.SaveLogin(store.Principal{ID: person.Code, Name: person.Name}, sess); err != nil {
+			t.Fatalf("seeding a synthetic registry person: %v", err)
+		}
+	}
+	identities, err := s.KnownIdentities()
+	if err != nil {
+		t.Fatalf("KnownIdentities: %v", err)
+	}
+	personIDs := make([]int64, len(people))
+	for i, person := range people {
+		found := false
+		for _, id := range identities {
+			if id.IDCode == person.Code {
+				personIDs[i] = id.PersonID
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatal("a seeded synthetic person is missing from the registry")
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("closing the store before historic fixtures: %v", err)
+	}
+	if len(historic) > 0 {
+		raw, err := sql.Open("sqlite", filepath.Join(stateDir, "broker.db"))
+		if err != nil {
+			t.Fatalf("opening the database for historic fixtures: %v", err)
+		}
+		for _, h := range historic {
+			if _, err := raw.Exec(
+				`INSERT INTO audit(at, kind, agent, service, tool, requested_actor, verified_actor, outcome, finished_at)
+				 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				h.At, h.Kind, h.Agent, h.Service, h.Tool, h.RequestedActor, h.VerifiedActor, h.Outcome, h.At); err != nil {
+				raw.Close()
+				t.Fatalf("inserting a historical audit row directly: %v", err)
+			}
+		}
+		if err := raw.Close(); err != nil {
+			t.Fatalf("closing the raw database: %v", err)
+		}
+	}
+	s, err = store.Open(stateDir)
+	if err != nil {
+		t.Fatalf("reopening the store after historic fixtures: %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+
+	fake := taratest.NewFakeBroker(healthService(tara.StateConnected))
+	clock := fakeportal.NewFakeClock(testStart)
+	d, err := New(Options{
+		Broker: fake,
+		Store:  s,
+		Clock:  clock,
+		Hosts:  []string{testHost},
+	})
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	d.SetPasswordCheck(func(hash, password string) bool { return password == testPassword })
+	fx := &servicesFixture{d: d, store: s, clock: clock, broker: fake}
+	fx.cookie = fx.login(t)
+	return fx, personIDs
 }
 
 // auditRow writes one finished row of the audit table.
@@ -111,24 +226,28 @@ func checkAuditPageRow(t *testing.T, rows [][]string, i int, want []string) {
 	}
 	for j := range want {
 		if got[j] != want[j] {
-			t.Errorf("row %d (%q) cell %d is %q, want %q", i, got[4], j, got[j], want[j])
+			t.Errorf("row %d (%q) cell %d does not match the expected value (%d bytes, want %d)",
+				i, got[4], j, len(got[j]), len(want[j]))
 		}
 	}
 }
 
 func TestAuditPageLists(t *testing.T) {
-	fx := newAuditFixture(t)
+	fx, _ := newAuditSeededFixture(t, []auditPersonSeed{
+		{Code: auditActorCode, Name: "Jaan Tamm"},
+		{Code: auditChildCode, Name: "Mari Tamm"},
+	}, nil)
 
 	first := testStart.Add(-2 * time.Hour)
 	second := first.Add(time.Minute)
 	fx.auditRow(t, store.AuditRow{
 		At: first.Unix(), Kind: "call", Agent: "laptop", Service: "health",
-		Tool: "prescriptions", RequestedActor: "actor-jaan", VerifiedActor: "actor-jaan",
+		Tool: "prescriptions", RequestedActor: auditActorCode, VerifiedActor: auditActorCode,
 		Outcome: "ok",
 	})
 	fx.auditRow(t, store.AuditRow{
 		At: second.Unix(), Kind: "denied", Agent: "phone", Service: "health",
-		Tool: "referrals", RequestedActor: "actor-jaan", Outcome: "denied",
+		Tool: "referrals", RequestedActor: auditActorCode, Outcome: "denied",
 	})
 
 	page := fx.getAuditPage(t, "/audit")
@@ -149,11 +268,12 @@ func TestAuditPageLists(t *testing.T) {
 		}
 	}
 
-	// Every cell of every row, newest first, the denied row's empty verified
-	// actor and the fixture's own login row included.
+	// The two current rows resolve their opaque references to the seeded
+	// synthetic person; the empty verified actor and the login row stay empty.
+	actorCell := "Jaan Tamm (" + auditActorCode + ")"
 	checkAuditPageRows(t, page, [][]string{
-		{localTimeText(second), "denied", "phone", "health", "referrals", "actor-jaan", "", "denied"},
-		{localTimeText(first), "call", "laptop", "health", "prescriptions", "actor-jaan", "actor-jaan", "ok"},
+		{localTimeText(second), "denied", "phone", "health", "referrals", actorCell, "", "denied"},
+		{localTimeText(first), "call", "laptop", "health", "prescriptions", actorCell, actorCell, "ok"},
 		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "ok"},
 	})
 
@@ -164,7 +284,18 @@ func TestAuditPageLists(t *testing.T) {
 }
 
 func TestAuditShowsActorNames(t *testing.T) {
-	fx := newAuditFixture(t)
+	fx, _ := newAuditSeededFixture(t,
+		[]auditPersonSeed{{Code: auditActorCode, Name: "Mari Tamm"}},
+		[]auditHistoricRow{
+			{
+				At: testStart.Add(-3 * time.Hour).Unix(), Kind: "call", Agent: "laptop", Service: "health",
+				Tool: "referrals", RequestedActor: "actor-gone", VerifiedActor: "actor-gone", Outcome: "ok",
+			},
+			{
+				At: testStart.Add(-2 * time.Hour).Unix(), Kind: "call", Agent: "laptop", Service: "health",
+				Tool: "historic", RequestedActor: "actor-jaan", VerifiedActor: "actor-mari", Outcome: "ok",
+			},
+		})
 	fx.broker.SetActors("health", []tara.KnownActor{
 		{Actor: tara.Actor{ID: "actor-mari", Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
 			Switchable: tara.SwitchYes},
@@ -172,64 +303,72 @@ func TestAuditShowsActorNames(t *testing.T) {
 			Switchable: tara.SwitchYes},
 	})
 
+	// A current row goes through the reference boundary and resolves from the
+	// seeded registry.
 	fx.auditRow(t, store.AuditRow{
-		At: testStart.Unix(), Kind: "call", Agent: "laptop", Service: "health",
-		Tool: "prescriptions", RequestedActor: "actor-jaan", VerifiedActor: "actor-mari",
-		Outcome: "ok",
-	})
-	fx.auditRow(t, store.AuditRow{
-		At: testStart.Unix(), Kind: "call", Agent: "laptop", Service: "health",
-		Tool: "referrals", RequestedActor: "actor-gone", VerifiedActor: "actor-gone",
+		At: testStart.Add(time.Hour).Unix(), Kind: "call", Agent: "laptop", Service: "health",
+		Tool: "prescriptions", RequestedActor: auditActorCode, VerifiedActor: auditActorCode,
 		Outcome: "ok",
 	})
 
 	page := fx.getAuditPage(t, "/audit")
 
-	// A known identity is shown with its name and its id, requested and
-	// verified each in its own column; an id the broker does not know is shown
-	// as the id it is, without a name that belongs to nobody.
+	// Legacy plaintext rows still use the service's actor lookup; current
+	// opaque references resolve from the registry; an unknown historic id is
+	// shown as it was written.
+	currentCell := "Mari Tamm (" + auditActorCode + ")"
 	checkAuditPageRows(t, page, [][]string{
-		{localTimeText(testStart), "call", "laptop", "health", "referrals", "actor-gone", "actor-gone", "ok"},
-		{localTimeText(testStart), "call", "laptop", "health", "prescriptions",
-			"Jaan Tamm (actor-jaan)", "Mari Tamm (actor-mari)", "ok"},
+		{localTimeText(testStart.Add(time.Hour)), "call", "laptop", "health", "prescriptions",
+			currentCell, currentCell, "ok"},
 		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "ok"},
+		{localTimeText(testStart.Add(-2 * time.Hour)), "call", "laptop", "health", "historic",
+			"Jaan Tamm (actor-jaan)", "Mari Tamm (actor-mari)", "ok"},
+		{localTimeText(testStart.Add(-3 * time.Hour)), "call", "laptop", "health", "referrals",
+			"actor-gone", "actor-gone", "ok"},
 	})
 }
 
 func TestAuditEscapes(t *testing.T) {
-	fx := newAuditFixture(t)
+	fx, _ := newAuditSeededFixture(t,
+		[]auditPersonSeed{{Code: auditActorCode, Name: `Mari <script>alert(1)</script> Tamm`}},
+		[]auditHistoricRow{{
+			At: testStart.Add(-1 * time.Hour).Unix(), Kind: "call", Agent: "phone", Service: "health",
+			Tool: "old", RequestedActor: "actor-legacy", VerifiedActor: "actor-legacy", Outcome: "ok",
+		}})
 	fx.broker.SetActors("health", []tara.KnownActor{
 		{Actor: tara.Actor{
-			ID: "actor-mari", Name: `Mari <script>alert(1)</script> Tamm`,
+			ID: "actor-legacy", Name: `Mari <b>Legacy</b>`,
 			Kind: "person", Relation: "SELF",
 		}, Switchable: tara.SwitchYes},
 	})
 	fx.auditRow(t, store.AuditRow{
-		At: testStart.Unix(), Kind: "call",
+		At: testStart.Add(time.Hour).Unix(), Kind: "call",
 		Agent:          `<script>alert("agent")</script>`,
 		Service:        "health",
 		Tool:           `<img src=x onerror="alert(1)">`,
-		RequestedActor: "actor-mari", VerifiedActor: "actor-mari",
+		RequestedActor: auditActorCode, VerifiedActor: auditActorCode,
 		Outcome: "ok",
 	})
 
 	page := fx.getAuditPage(t, "/audit")
 
-	for _, raw := range []string{"<script>", "<img src=x"} {
+	for _, raw := range []string{"<script>", "<img src=x", "<b>"} {
 		if strings.Contains(page, raw) {
 			t.Errorf("the page carries %q unescaped", raw)
 		}
 	}
 
-	// The escaped text of every cell that carries markup.
-	const escapedName = `Mari &lt;script&gt;alert(1)&lt;/script&gt; Tamm (actor-mari)`
+	const escapedName = `Mari &lt;script&gt;alert(1)&lt;/script&gt; Tamm (` + auditActorCode + `)`
 	checkAuditPageRows(t, page, [][]string{
-		{localTimeText(testStart), "call",
+		{localTimeText(testStart.Add(time.Hour)), "call",
 			`&lt;script&gt;alert(&#34;agent&#34;)&lt;/script&gt;`,
 			"health",
 			`&lt;img src=x onerror=&#34;alert(1)&#34;&gt;`,
 			escapedName, escapedName, "ok"},
 		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "ok"},
+		{localTimeText(testStart.Add(-1 * time.Hour)), "call", "phone", "health", "old",
+			`Mari &lt;b&gt;Legacy&lt;/b&gt; (actor-legacy)`,
+			`Mari &lt;b&gt;Legacy&lt;/b&gt; (actor-legacy)`, "ok"},
 	})
 }
 
@@ -322,4 +461,53 @@ func TestAuditPaging(t *testing.T) {
 			t.Errorf("GET %s: status %d, want 400", target, rec.Code)
 		}
 	}
+}
+
+func TestAuditAdminActorBoundary(t *testing.T) {
+	fx, ids := newAuditSeededFixture(t, []auditPersonSeed{{Code: auditActorCode, Name: "Mari Tamm"}}, nil)
+	ref := "person:" + strconv.FormatInt(ids[0], 10)
+
+	// token-create exempts only its requested label column: a label that looks
+	// like a reference stays literal, while its verified actor resolves.
+	fx.auditRow(t, store.AuditRow{
+		At: testStart.Add(time.Minute).Unix(), Kind: "admin", Agent: "admin",
+		Tool: "token-create", RequestedActor: ref, VerifiedActor: auditActorCode, Outcome: "ok",
+	})
+	// A service-less non-token admin event resolves both actor columns.
+	fx.auditRow(t, store.AuditRow{
+		At: testStart.Add(2 * time.Minute).Unix(), Kind: "admin", Agent: "admin",
+		Tool: "login-details-save", RequestedActor: auditActorCode, VerifiedActor: auditActorCode,
+		Outcome: "ok",
+	})
+
+	page := fx.getAuditPage(t, "/audit")
+
+	actorCell := "Mari Tamm (" + auditActorCode + ")"
+	checkAuditPageRows(t, page, [][]string{
+		{localTimeText(testStart.Add(2 * time.Minute)), "admin", "admin", "", "login-details-save",
+			actorCell, actorCell, "ok"},
+		{localTimeText(testStart.Add(time.Minute)), "admin", "admin", "", "token-create",
+			ref, actorCell, "ok"},
+		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "ok"},
+	})
+}
+
+func TestAuditHistoricalForgedRefLiteral(t *testing.T) {
+	fx, ids := newAuditSeededFixture(t,
+		[]auditPersonSeed{{Code: auditActorCode, Name: "Mari Tamm"}},
+		[]auditHistoricRow{{
+			At: testStart.Add(-1 * time.Hour).Unix(), Kind: "denied", Agent: "phone", Service: "health",
+			Tool: "documents", RequestedActor: "person:1", VerifiedActor: "person:1", Outcome: "denied",
+		}})
+	if len(ids) != 1 || ids[0] != 1 {
+		t.Fatal("the seeded synthetic person did not receive the first registry id")
+	}
+
+	page := fx.getAuditPage(t, "/audit")
+
+	checkAuditPageRows(t, page, [][]string{
+		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "ok"},
+		{localTimeText(testStart.Add(-1 * time.Hour)), "denied", "phone", "health", "documents",
+			"person:1", "person:1", "denied"},
+	})
 }
