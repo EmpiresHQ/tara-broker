@@ -69,9 +69,14 @@ func requireActor(t *testing.T, what string, got, want tara.Actor) {
 		t.Errorf("%s: unexpected identity", what)
 		return
 	}
-	if got.Name != want.Name || got.Kind != want.Kind || got.Relation != want.Relation {
-		t.Errorf("%s: name %q kind %q relation %q, want name %q kind %q relation %q",
-			what, got.Name, got.Kind, got.Relation, want.Name, want.Kind, want.Relation)
+	if got.Name != want.Name {
+		t.Errorf("%s: unexpected name", what)
+	}
+	if got.Kind != want.Kind {
+		t.Errorf("%s: unexpected kind", what)
+	}
+	if got.Relation != want.Relation {
+		t.Errorf("%s: unexpected relation", what)
 	}
 }
 

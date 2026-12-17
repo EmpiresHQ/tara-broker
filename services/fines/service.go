@@ -104,6 +104,9 @@ func (s *Service) CompleteLogin(ctx context.Context, c tara.Client) (tara.Actor,
 		Kind:     "person",
 		Relation: "SELF",
 	}
+	if err := tara.ReportSelf(c, actor, ""); err != nil {
+		return tara.Actor{}, time.Time{}, err
+	}
 	return actor, s.now().Add(sessionLifetime), nil
 }
 
@@ -143,6 +146,15 @@ func (s *Service) Liveness(ctx context.Context, c tara.Client) (time.Time, error
 	if code == "" {
 		return time.Time{}, tara.ErrExpired
 	}
+	actor := tara.Actor{
+		ID:       code,
+		Name:     user.Name,
+		Kind:     "person",
+		Relation: "SELF",
+	}
+	if err := tara.ReportSelf(c, actor, ""); err != nil {
+		return time.Time{}, err
+	}
 	return s.now().Add(sessionLifetime), nil
 }
 
@@ -180,12 +192,18 @@ type userData struct {
 	Name         string         `json:"name"`
 }
 
-// parseUser decodes GET /api/user. The error never carries the body.
+// parseUser decodes GET /api/user. An explicitly invalid envelope is refused
+// before a login or session check can accept or report its evidence. The error
+// never carries the body.
 func parseUser(body []byte) (*userData, error) {
 	var answer struct {
-		Data *userData `json:"data"`
+		Valid *bool     `json:"valid"`
+		Data  *userData `json:"data"`
 	}
 	if err := decodeOne(body, &answer); err != nil || answer.Data == nil {
+		return nil, errUnreadableAnswer
+	}
+	if answer.Valid != nil && !*answer.Valid {
 		return nil, errUnreadableAnswer
 	}
 	return answer.Data, nil

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -66,9 +67,14 @@ func requireActor(t *testing.T, what string, got, want tara.Actor) {
 		t.Errorf("%s: unexpected identity", what)
 		return
 	}
-	if got.Name != want.Name || got.Kind != want.Kind || got.Relation != want.Relation {
-		t.Errorf("%s: name %q kind %q relation %q, want name %q kind %q relation %q",
-			what, got.Name, got.Kind, got.Relation, want.Name, want.Kind, want.Relation)
+	if got.Name != want.Name {
+		t.Errorf("%s: unexpected name", what)
+	}
+	if got.Kind != want.Kind {
+		t.Errorf("%s: unexpected kind", what)
+	}
+	if got.Relation != want.Relation {
+		t.Errorf("%s: unexpected relation", what)
 	}
 }
 
@@ -345,4 +351,319 @@ func TestLivenessAliveAndRefresh(t *testing.T) {
 			requireAccept(t, method, reqs[0], "application/json")
 		})
 	}
+}
+
+// reportedSelf is one staged self report a fake reporter received.
+type reportedSelf struct {
+	actor tara.Actor
+	phone string
+}
+
+// reportClient is a fake client that records every self report the plugin
+// stages, so that the tests assert the parser's exact evidence.
+type reportClient struct {
+	*taratest.FakeClient
+	mu      sync.Mutex
+	reports []reportedSelf
+}
+
+// ReportSelf records one staged report.
+func (c *reportClient) ReportSelf(actor tara.Actor, phoneHint string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.reports = append(c.reports, reportedSelf{actor: actor, phone: phoneHint})
+	return nil
+}
+
+// takeReports returns and clears the reports recorded so far.
+func (c *reportClient) takeReports() []reportedSelf {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := append([]reportedSelf(nil), c.reports...)
+	c.reports = nil
+	return out
+}
+
+// requireReportedSelf asserts exactly one report of want with no phone hint.
+// The identity itself is never printed.
+func requireReportedSelf(t *testing.T, what string, reports []reportedSelf, want tara.Actor) {
+	t.Helper()
+	if len(reports) != 1 {
+		t.Fatalf("%s reported %d self observation(s), want 1", what, len(reports))
+	}
+	if reports[0].actor.ID != want.ID {
+		t.Errorf("%s reported a different identity", what)
+		return
+	}
+	if reports[0].actor.Name != want.Name {
+		t.Errorf("%s reported a different name", what)
+	}
+	if reports[0].actor.Kind != want.Kind {
+		t.Errorf("%s reported a different kind", what)
+	}
+	if reports[0].actor.Relation != want.Relation {
+		t.Errorf("%s reported a different relation", what)
+	}
+	if reports[0].phone != "" {
+		t.Errorf("%s reported a phone hint, want none", what)
+	}
+}
+
+// requireNoSelfReport asserts that no self observation was staged.
+func requireNoSelfReport(t *testing.T, what string, reports []reportedSelf) {
+	t.Helper()
+	if len(reports) != 0 {
+		t.Errorf("%s reported %d self observation(s), want none", what, len(reports))
+	}
+}
+
+func TestFinesRegistryUser(t *testing.T) {
+	owner := tara.Actor{
+		ID: testSubjectCode, Name: testSubjectName, Kind: "person", Relation: "SELF",
+	}
+
+	t.Run("valid user response is reported for every session read", func(t *testing.T) {
+		t.Run("CompleteLogin", func(t *testing.T) {
+			fc := newTestClient(t)
+			rc := &reportClient{FakeClient: fc}
+			fc.On("user", 200, testdata(t, "user.json"))
+
+			actor, expiresAt, err := newTestService().CompleteLogin(context.Background(), rc)
+			if err != nil {
+				t.Fatalf("CompleteLogin() error code %q, want nil", tara.CodeOf(err))
+			}
+			requireActor(t, "CompleteLogin()", actor, owner)
+			if expiresAt.IsZero() {
+				t.Errorf("CompleteLogin() returned a zero expiry")
+			}
+			requireReportedSelf(t, "CompleteLogin", rc.takeReports(), owner)
+			reqs := fc.Requests()
+			if len(reqs) != 1 || reqs[0].Endpoint != "user" {
+				t.Errorf("CompleteLogin() made %d request(s), want one user request", len(reqs))
+			}
+		})
+		for _, method := range []string{"Liveness", "Refresh"} {
+			t.Run(method, func(t *testing.T) {
+				fc := newTestClient(t)
+				rc := &reportClient{FakeClient: fc}
+				fc.On("user", 200, testdata(t, "user.json"))
+
+				var expiresAt time.Time
+				var err error
+				svc := newTestService()
+				if method == "Liveness" {
+					expiresAt, err = svc.Liveness(context.Background(), rc)
+				} else {
+					expiresAt, err = svc.Refresh(context.Background(), rc)
+				}
+				if err != nil {
+					t.Fatalf("%s() error code %q, want nil", method, tara.CodeOf(err))
+				}
+				if expiresAt.IsZero() {
+					t.Errorf("%s() returned a zero expiry", method)
+				}
+				requireReportedSelf(t, method, rc.takeReports(), owner)
+				reqs := fc.Requests()
+				if len(reqs) != 1 || reqs[0].Endpoint != "user" {
+					t.Errorf("%s() made %d request(s), want one user request", method, len(reqs))
+				}
+			})
+		}
+	})
+
+	t.Run("anonymous user response reports nothing", func(t *testing.T) {
+		t.Run("CompleteLogin", func(t *testing.T) {
+			fc := newTestClient(t)
+			rc := &reportClient{FakeClient: fc}
+			fc.On("user", 200, testdata(t, "user.anonymous.json"))
+
+			if _, _, err := newTestService().CompleteLogin(context.Background(), rc); tara.CodeOf(err) != tara.CodeUpstream {
+				t.Fatalf("CompleteLogin() error code = %q, want %q", tara.CodeOf(err), tara.CodeUpstream)
+			}
+			requireNoSelfReport(t, "CompleteLogin", rc.takeReports())
+			if reqs := fc.Requests(); len(reqs) != 1 || reqs[0].Endpoint != "user" {
+				t.Errorf("CompleteLogin() made %d request(s), want one user request", len(reqs))
+			}
+		})
+		for _, method := range []string{"Liveness", "Refresh"} {
+			t.Run(method, func(t *testing.T) {
+				fc := newTestClient(t)
+				rc := &reportClient{FakeClient: fc}
+				fc.On("user", 200, testdata(t, "user.anonymous.json"))
+
+				svc := newTestService()
+				var err error
+				if method == "Liveness" {
+					_, err = svc.Liveness(context.Background(), rc)
+				} else {
+					_, err = svc.Refresh(context.Background(), rc)
+				}
+				if !errors.Is(err, tara.ErrExpired) {
+					t.Fatalf("%s() error = %v, want tara.ErrExpired", method, err)
+				}
+				requireNoSelfReport(t, method, rc.takeReports())
+				if reqs := fc.Requests(); len(reqs) != 1 || reqs[0].Endpoint != "user" {
+					t.Errorf("%s() made %d request(s), want one user request", method, len(reqs))
+				}
+			})
+		}
+	})
+
+	t.Run("rejected and malformed user responses report nothing", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			status int
+			body   string
+			method string
+		}{
+			{name: "401 liveness", status: 401, body: "", method: "Liveness"},
+			{name: "403 refresh", status: 403, body: "", method: "Refresh"},
+			{name: "500 login", status: 500, body: `{"detail":"` + testMarker + `"}`, method: "CompleteLogin"},
+			{name: "malformed json", status: 200, body: "not json " + testMarker, method: "Liveness"},
+			{name: "absent personal code", status: 200,
+				body:   `{"valid":true,"msg":null,"data":{"name":"` + testSubjectName + `"}}`,
+				method: "CompleteLogin"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fc := newTestClient(t)
+				rc := &reportClient{FakeClient: fc}
+				fc.On("user", tc.status, tc.body)
+				svc := newTestService()
+				var err error
+				switch tc.method {
+				case "CompleteLogin":
+					_, _, err = svc.CompleteLogin(context.Background(), rc)
+				case "Liveness":
+					_, err = svc.Liveness(context.Background(), rc)
+				case "Refresh":
+					_, err = svc.Refresh(context.Background(), rc)
+				default:
+					t.Fatalf("test case has an unknown method")
+				}
+				if err == nil {
+					t.Fatalf("%s() accepted a rejected or malformed user response", tc.method)
+				}
+				if strings.Contains(err.Error(), testMarker) {
+					t.Errorf("%s() error text carries the response body", tc.method)
+				}
+				requireNoSelfReport(t, tc.method, rc.takeReports())
+				if reqs := fc.Requests(); len(reqs) != 1 || reqs[0].Endpoint != "user" {
+					t.Errorf("%s() made %d request(s), want one user request", tc.method, len(reqs))
+				}
+			})
+		}
+	})
+
+	t.Run("whoami rejected response reports nothing", func(t *testing.T) {
+		fc := newToolClient(t)
+		rc := &reportClient{FakeClient: fc}
+		fc.On("fines", 500, `{"detail":"`+testMarker+`"}`)
+		op := taratest.NewOp(fc, owner, owner)
+		op.Client = rc
+		got, err := callTool(t, op, "whoami", "")
+		if !errors.Is(err, tara.ErrMaybeExpired) {
+			t.Fatalf("whoami() error = %v, want tara.ErrMaybeExpired", err)
+		}
+		if got != nil {
+			t.Errorf("whoami returned a result together with an error")
+		}
+		if strings.Contains(err.Error(), testMarker) {
+			t.Errorf("whoami error text carries the response body")
+		}
+		requireNoSelfReport(t, "whoami", rc.takeReports())
+		if reqs := fc.Requests(); len(reqs) != 1 || reqs[0].Endpoint != "fines" {
+			t.Errorf("whoami made %d request(s), want one fines request", len(reqs))
+		}
+	})
+
+	t.Run("explicitly invalid user response is rejected without reporting", func(t *testing.T) {
+		body := `{"valid":false,"msg":"FORBIDDEN","data":{"personalCode":"` +
+			testSubjectCode + `","name":"` + testSubjectName + `","selectedLanguage":null}}`
+		for _, method := range []string{"CompleteLogin", "Liveness", "Refresh"} {
+			t.Run(method, func(t *testing.T) {
+				fc := newTestClient(t)
+				rc := &reportClient{FakeClient: fc}
+				fc.On("user", 200, body)
+				svc := newTestService()
+				var err error
+				switch method {
+				case "CompleteLogin":
+					_, _, err = svc.CompleteLogin(context.Background(), rc)
+				case "Liveness":
+					_, err = svc.Liveness(context.Background(), rc)
+				case "Refresh":
+					_, err = svc.Refresh(context.Background(), rc)
+				}
+				if err == nil {
+					t.Fatalf("%s() accepted a user answer with valid false", method)
+				}
+				if tara.CodeOf(err) != tara.CodeUpstream {
+					t.Errorf("%s() error code = %q, want %q", method, tara.CodeOf(err), tara.CodeUpstream)
+				}
+				requireNoSelfReport(t, method, rc.takeReports())
+				if reqs := fc.Requests(); len(reqs) != 1 || reqs[0].Endpoint != "user" {
+					t.Errorf("%s() made %d request(s), want one user request", method, len(reqs))
+				}
+			})
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{
+			name: "rejected status envelope",
+			body: `{"valid":true,"msg":null,"data":{"responseValidationEnum":"FORBIDDEN",` +
+				`"eraTrahvidGrupp":{"adressaatNimetus":"` + testSubjectName + `",` +
+				`"adresaatKood":"` + testSubjectCode + `","adressaatNimi":"` + testSubjectName + `",` +
+				`"juriidilineVormEnum":"ERA","info":"refused","trahvidList":[]},` +
+				`"jurTrahvidGruppList":[]}}`,
+		},
+		{
+			name: "valid false envelope",
+			body: `{"valid":false,"msg":"FORBIDDEN","data":{"responseValidationEnum":"OK",` +
+				`"eraTrahvidGrupp":{"adressaatNimetus":"` + testSubjectName + `",` +
+				`"adresaatKood":"` + testSubjectCode + `","adressaatNimi":"` + testSubjectName + `",` +
+				`"juriidilineVormEnum":"ERA","info":"refused","trahvidList":[]},` +
+				`"jurTrahvidGruppList":[]}}`,
+		},
+	} {
+		t.Run("whoami "+tc.name+" reports nothing", func(t *testing.T) {
+			fc := newToolClient(t)
+			rc := &reportClient{FakeClient: fc}
+			fc.On("fines", 200, tc.body)
+			op := taratest.NewOp(fc, owner, owner)
+			op.Client = rc
+			got, err := callTool(t, op, "whoami", "")
+			if err != nil {
+				t.Fatalf("whoami returned an error (code %q)", tara.CodeOf(err))
+			}
+			requireJSONText(t, "whoami", got,
+				`{"personal_code":"`+testSubjectCode+`","name":"`+testSubjectName+`"}`)
+			requireNoSelfReport(t, "whoami", rc.takeReports())
+			if reqs := fc.Requests(); len(reqs) != 1 || reqs[0].Endpoint != "fines" {
+				t.Errorf("whoami made %d request(s), want one fines request", len(reqs))
+			}
+		})
+	}
+
+	t.Run("whoami person that does not match is not reported", func(t *testing.T) {
+		fc := newToolClient(t)
+		rc := &reportClient{FakeClient: fc}
+		fc.On("fines", 200, testdata(t, "fines.json"))
+		op := taratest.NewOp(fc, testPrincipalActor(), testPrincipalActor())
+		op.Client = rc
+		got, err := callTool(t, op, "whoami", "")
+		if err != nil {
+			t.Fatalf("whoami returned an error (code %q)", tara.CodeOf(err))
+		}
+		requireJSONText(t, "whoami", got,
+			`{"personal_code":"`+testSubjectCode+`","name":"`+testSubjectName+`"}`)
+		requireNoSelfReport(t, "whoami with a different person", rc.takeReports())
+		if reqs := fc.Requests(); len(reqs) != 1 || reqs[0].Endpoint != "fines" {
+			t.Errorf("whoami made %d request(s), want one fines request", len(reqs))
+		}
+	})
 }

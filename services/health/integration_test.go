@@ -24,6 +24,13 @@ const (
 	integrationChildName     = "Jaan Maasikas"
 	integrationTTL           = 20 * time.Minute
 	integrationDone          = "done"
+
+	// IntegrationRegistry constants are canonical synthetic Estonian person
+	// codes used only by the registry test. No failure message prints them.
+	integrationRegistryPrincipalID   = "48001010001"
+	integrationRegistryPrincipalName = "Mari Maasikas"
+	integrationRegistryChildID       = "49001010002"
+	integrationRegistryChildName     = "Jaan Maasikas"
 )
 
 // newIntegrationCore builds the real core around the real health plugin and
@@ -31,10 +38,29 @@ const (
 // lives in a temporary directory and the core is closed when the test ends.
 func newIntegrationCore(t *testing.T) (*tara.Core, *fakeportal.Portal, *Service) {
 	t.Helper()
+	c, p, svc, _ := newIntegrationCoreFor(t,
+		integrationPrincipalID, integrationPrincipalName,
+		integrationChildID, integrationChildName)
+	return c, p, svc
+}
+
+// newRegistryIntegrationCore builds the real core around the real health
+// plugin and the fake portal with canonical synthetic person codes, so that
+// the shared registry records its actors, and returns the store to read them.
+func newRegistryIntegrationCore(t *testing.T) (*tara.Core, *fakeportal.Portal, *Service, *store.Store) {
+	t.Helper()
+	return newIntegrationCoreFor(t,
+		integrationRegistryPrincipalID, integrationRegistryPrincipalName,
+		integrationRegistryChildID, integrationRegistryChildName)
+}
+
+// newIntegrationCoreFor builds the integration core for the given identities.
+func newIntegrationCoreFor(t *testing.T, principalID, principalName, childID, childName string) (*tara.Core, *fakeportal.Portal, *Service, *store.Store) {
+	t.Helper()
 	p := fakeportal.New(t)
-	p.AddPerson(integrationPrincipalID, integrationPrincipalName)
-	p.AddPerson(integrationChildID, integrationChildName)
-	p.AddChild(integrationPrincipalID, integrationChildID)
+	p.AddPerson(principalID, principalName)
+	p.AddPerson(childID, childName)
+	p.AddChild(principalID, childID)
 	p.SetTTL(integrationTTL)
 
 	st, err := store.Open(filepath.Join(t.TempDir(), "state"))
@@ -62,7 +88,7 @@ func newIntegrationCore(t *testing.T) (*tara.Core, *fakeportal.Portal, *Service)
 	if err := c.Enable(integrationService, "admin"); err != nil {
 		t.Fatalf("Enable returned an error: %v", err)
 	}
-	return c, p, svc
+	return c, p, svc, st
 }
 
 // integrationRequestSeen reports whether the fake has received a request with
@@ -93,7 +119,20 @@ func integrationStatus(t *testing.T, c *tara.Core) tara.Status {
 // the session and the expiry is exact.
 func completeIntegrationLogin(t *testing.T, c *tara.Core, p *fakeportal.Portal) tara.Status {
 	t.Helper()
-	p.LoginAs(integrationPrincipalID)
+	return completeLoginAs(t, c, p, integrationPrincipalID)
+}
+
+// completeRegistryLogin walks a QR login of the canonical registry principal.
+func completeRegistryLogin(t *testing.T, c *tara.Core, p *fakeportal.Portal) tara.Status {
+	t.Helper()
+	return completeLoginAs(t, c, p, integrationRegistryPrincipalID)
+}
+
+// completeLoginAs walks a QR login of person to its end and returns the
+// connected status.
+func completeLoginAs(t *testing.T, c *tara.Core, p *fakeportal.Portal, person string) tara.Status {
+	t.Helper()
+	p.LoginAs(person)
 	p.ResetRequests()
 
 	release := p.Hold(http.MethodGet, "/sso/callback")
@@ -186,7 +225,7 @@ func TestLoginAndDiscovery(t *testing.T) {
 		t.Fatalf("the principal is not the person who logged in")
 	}
 	if status.Principal.Name != integrationPrincipalName {
-		t.Fatalf("the principal's name = %q, want %q", status.Principal.Name, integrationPrincipalName)
+		t.Fatalf("the principal's name does not match the expected value")
 	}
 	if status.Principal.Relation != "SELF" {
 		t.Fatalf("the principal's relation = %q, want %q", status.Principal.Relation, "SELF")
@@ -245,7 +284,7 @@ func TestToolAsPrincipal(t *testing.T) {
 		t.Fatalf("whoami did not report the principal's id")
 	}
 	if got["name"] != integrationPrincipalName {
-		t.Fatalf("whoami reported name %q, want %q", got["name"], integrationPrincipalName)
+		t.Fatalf("whoami reported a name that does not match the expected value")
 	}
 	if got["relation"] != "SELF" {
 		t.Fatalf("whoami reported relation %q, want %q", got["relation"], "SELF")
@@ -286,7 +325,7 @@ func TestToolAsChild(t *testing.T) {
 		t.Fatalf("whoami did not report the child's id")
 	}
 	if got["name"] != integrationChildName {
-		t.Fatalf("whoami reported name %q, want %q", got["name"], integrationChildName)
+		t.Fatalf("whoami reported a name that does not match the expected value")
 	}
 	if got["relation"] != "CHILD1" {
 		t.Fatalf("whoami reported relation %q, want %q", got["relation"], "CHILD1")
