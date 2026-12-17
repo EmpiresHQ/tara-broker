@@ -776,3 +776,8 @@ E18-T4 put the ported accept boundary in `providers/govsso/accept.go` (`acceptHo
 - Add `providers/govsso/qr.go` and `providers/govsso/bind.go` to E19-T4's files, next to the already listed `qr_test.go`.
 - Update the QR request-sequence assertions (`TestQRFirstNull`, `TestSessionTokenRotation`, `TestQRConformance`) to include the accept and the landing.
 - Add `TestQRLandsOnPortal`.
+
+
+## Additions (senior, 2026-12-17): E19-T8b may hold pending suppression in the store
+
+- Add `store/store.go` to E19-T8b's files, only for the in-memory set of actors whose grants are suppressed while a recovery reset is pending (guarded by the store mutex, cleared only after the reset transaction commits).
