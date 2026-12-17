@@ -3,6 +3,8 @@ package tara
 import (
 	"context"
 	"errors"
+
+	"github.com/EmpiresHQ/tara-broker/store"
 )
 
 // ensureSubject verifies, before an operation's handler runs, that the session
@@ -62,6 +64,11 @@ func (c *Core) ensureSubject(ctx context.Context, s *svc, sess *session, gen uin
 	}
 	if !s.currentSession(sess, gen) {
 		return Actor{}, Errf(CodeNotConnected, "session changed")
+	}
+	// The portal proved who the session resolves to on the live generation:
+	// record that sighting in the shared registry before anything else runs.
+	if err := c.learnSubject(ctx, s, gen, p, cur); err != nil {
+		return Actor{}, err
 	}
 	if cur.ID == want {
 		return cur, nil
@@ -155,6 +162,9 @@ func (c *Core) switchViaPrincipal(ctx context.Context, s *svc, sess *session, ge
 	if home.ID != p {
 		return Actor{}, c.unsettledSwitchError(s, sess, gen)
 	}
+	if err := c.learnSubject(ctx, s, gen, p, home); err != nil {
+		return Actor{}, err
+	}
 
 	res, err = c.attemptSwitch(ctx, s, sess, want)
 	if err != nil {
@@ -191,10 +201,61 @@ func (c *Core) verifySwitch(ctx context.Context, s *svc, sess *session, gen uint
 		c.markUnsettled(s, sess, gen)
 		return Actor{}, Errf(CodeUpstream, "identity could not be verified")
 	}
+	// A verified switch read-back is a fresh sighting of the patient, under the
+	// pinned principal and the generation the switch was admitted on.
+	if err := c.learnSubject(ctx, s, gen, p, after); err != nil {
+		return Actor{}, err
+	}
 	if want != p {
 		c.setSwitchable(s, gen, p, want, SwitchYes)
 	}
 	return after, nil
+}
+
+// learnSubject records one verified subject sighting in the shared registry at
+// the broker's clock time, before the operation's handler runs. It runs through
+// publish, so a stale generation reports that the session changed and a reply
+// whose context is canceled writes nothing. An ineligible observation (not a
+// person, an opaque local key or an actor outside the cached scope) is skipped;
+// an actual storage failure is reported as one.
+func (c *Core) learnSubject(ctx context.Context, s *svc, gen uint64, principalID string, subject Actor) error {
+	if c == nil || s == nil || s.def == nil || s.ident == nil || principalID == "" || subject.ID == "" {
+		return nil
+	}
+	if ctx == nil {
+		return Errf(CodeBadRequest, "context is nil")
+	}
+	name := s.def.Name()
+	row := store.ActorRow{
+		ID:         subject.ID,
+		Name:       subject.Name,
+		Kind:       subject.Kind,
+		Relation:   subject.Relation,
+		Switchable: string(SwitchUnknown),
+		CheckedAt:  c.clock.Now().Unix(),
+	}
+	canceled := false
+	ran, err := s.publish(gen, func() error {
+		if ctx.Err() != nil {
+			canceled = true
+			return nil
+		}
+		oerr := c.opts.Store.ObservePerson(name, principalID, row, "")
+		if errors.Is(oerr, store.ErrNotFound) {
+			return nil
+		}
+		return oerr
+	})
+	if !ran {
+		return Errf(CodeNotConnected, "session changed")
+	}
+	if canceled {
+		return nil
+	}
+	if err != nil {
+		return Errf(CodeStorage, "could not save state")
+	}
+	return nil
 }
 
 // readBack asks the portal who the session resolves to while a switch's outcome

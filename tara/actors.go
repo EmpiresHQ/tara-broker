@@ -178,6 +178,9 @@ func (c *Core) readActors(ctx context.Context, s *svc, sess *session, gen uint64
 
 	rows := actorRows(list, principal.ID, c.clock.Now().Unix())
 	ran, werr := s.publish(gen, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := c.opts.Store.ReplaceActors(name, principal.ID, rows); err != nil {
 			return err
 		}
@@ -203,6 +206,9 @@ func (c *Core) readActors(ctx context.Context, s *svc, sess *session, gen uint64
 		// with a list that is not in the cache.
 		return Errf(CodeNotConnected, "session changed")
 	case werr != nil:
+		if errors.Is(werr, context.Canceled) || errors.Is(werr, context.DeadlineExceeded) {
+			return c.discoveryFailed(ctx, s, sess, gen, Errf(CodeTimeout, "discovery stopped"))
+		}
 		return c.discoveryFailed(ctx, s, sess, gen, Errf(CodeStorage, "could not save the actor list"))
 	}
 	return nil

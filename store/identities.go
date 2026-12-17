@@ -50,9 +50,10 @@ func validEstonianCode(code string) bool {
 	return true
 }
 
-// seededCode extracts the canonical person code from one legacy portal key.
-// For eesti the single portal "EE" prefix is validated and stripped once.
-func seededCode(service, raw string) (string, bool) {
+// canonicalPersonCode extracts the canonical Estonian person code from one
+// portal principal or actor key. For eesti the single portal "EE" prefix is
+// validated and stripped once. Opaque keys and other codes are not persons.
+func canonicalPersonCode(service, raw string) (string, bool) {
 	code := raw
 	if service == "eesti" && strings.HasPrefix(code, "EE") {
 		code = code[len("EE"):]
@@ -61,6 +62,23 @@ func seededCode(service, raw string) (string, bool) {
 		return "", false
 	}
 	return code, true
+}
+
+// validPhone reports whether phone is an E.164 number: a plus, then eight to
+// fifteen digits with a nonzero first digit.
+func validPhone(phone string) bool {
+	if len(phone) < 9 || len(phone) > 16 || phone[0] != '+' {
+		return false
+	}
+	if phone[1] == '0' {
+		return false
+	}
+	for i := 1; i < len(phone); i++ {
+		if phone[i] < '0' || phone[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // seedKnownIdentities fills the registry from the identities the earlier
@@ -83,7 +101,7 @@ func seedKnownIdentities(tx identityTx) error {
 			principalRows.Close()
 			return err
 		}
-		code, ok := seededCode(service, id)
+		code, ok := canonicalPersonCode(service, id)
 		if !ok || at < 0 {
 			continue
 		}
@@ -114,7 +132,7 @@ func seedKnownIdentities(tx identityTx) error {
 			actorRows.Close()
 			return err
 		}
-		code, ok := seededCode("health", id)
+		code, ok := canonicalPersonCode("health", id)
 		if !ok || at < 0 {
 			continue
 		}
@@ -200,6 +218,69 @@ func readIdentities(tx identityTx) ([]KnownIdentity, error) {
 		return nil, err
 	}
 	return identities, nil
+}
+
+// ObservePerson records one verified person sighting under the current
+// principal of a service, in one write transaction. The role follows from the
+// pinned principal and the exact personal code: only the principal's own code
+// is a principal source, whatever relation label the portal used. A represented
+// actor must already be in the actor cache of that principal. An ineligible
+// observation (not a person, an opaque key, a missing or mismatched principal
+// or an actor outside the cached scope) returns ErrNotFound so callers can skip
+// it. phoneHint is the optional unconfirmed self phone suggestion.
+func (s *Store) ObservePerson(service, principalID string, row ActorRow, phoneHint string) error {
+	if service == "" {
+		return userError(errors.New("identity observation has no service"))
+	}
+	if principalID == "" {
+		return userError(errors.New("identity observation has no principal"))
+	}
+	if row.Kind != "person" {
+		return userError(ErrNotFound)
+	}
+	if row.CheckedAt < 0 {
+		return userError(ErrNotFound)
+	}
+	if phoneHint != "" && !validPhone(phoneHint) {
+		return userError(errors.New("identity observation has an invalid phone suggestion"))
+	}
+	principalCode, ok := canonicalPersonCode(service, principalID)
+	if !ok {
+		return userError(ErrNotFound)
+	}
+	code, ok := canonicalPersonCode(service, row.ID)
+	if !ok {
+		return userError(ErrNotFound)
+	}
+	role := roleRepresented
+	if code == principalCode {
+		role = rolePrincipal
+	}
+
+	return s.write(func(tx *sql.Tx) error {
+		var current string
+		err := tx.QueryRow(`SELECT id FROM principals WHERE service = ?`, service).Scan(&current)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && current != principalID) {
+			return userError(ErrNotFound)
+		}
+		if err != nil {
+			return err
+		}
+		if role == roleRepresented {
+			var kind string
+			err := tx.QueryRow(
+				`SELECT kind FROM actors WHERE service = ? AND principal_id = ? AND id = ?`,
+				service, principalID, row.ID).Scan(&kind)
+			if errors.Is(err, sql.ErrNoRows) || (err == nil && kind != "person") {
+				return userError(ErrNotFound)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		_, err = mergePerson(tx, service, role, code, row.Name, row.CheckedAt)
+		return err
+	})
 }
 
 // KnownIdentity returns the identity with the given personal code, or

@@ -25,6 +25,11 @@ type Session struct {
 	RefreshedAt    int64
 	UnsettledSince int64 // 0 when not flagged
 	CreatedAt      int64
+
+	// LoginPerson marks a login write whose CompleteLogin proved a person with
+	// a canonical Estonian code. It is write-only metadata and never persisted
+	// as a session column.
+	LoginPerson bool
 }
 
 // ServiceEnabled reports whether the service is enabled. An unknown name is
@@ -84,26 +89,43 @@ func upsertService(tx *sql.Tx, name string, enabled bool) error {
 // principal's updated_at is the session's creation time.
 func (s *Store) SaveLogin(p Principal, sess Session) error {
 	return s.write(func(tx *sql.Tx) error {
-		cookies, err := encodeCookies(sess.Cookies)
-		if err != nil {
-			return userError(err)
-		}
-		if _, err := tx.Exec(
-			`INSERT INTO principals(service, id, name, updated_at) VALUES(?, ?, ?, ?)
-			 ON CONFLICT(service) DO UPDATE SET id = excluded.id, name = excluded.name, updated_at = excluded.updated_at`,
-			sess.Service, p.ID, p.Name, sess.CreatedAt); err != nil {
-			return err
-		}
-		_, err = tx.Exec(
-			`INSERT INTO sessions(service, user_agent, cookies, expires_at, refreshed_at, unsettled_since, created_at)
-			 VALUES(?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(service) DO UPDATE SET user_agent = excluded.user_agent, cookies = excluded.cookies,
-				expires_at = excluded.expires_at, refreshed_at = excluded.refreshed_at,
-				unsettled_since = excluded.unsettled_since, created_at = excluded.created_at`,
-			sess.Service, sess.UserAgent, cookies, sess.ExpiresAt, sess.RefreshedAt,
-			nullableSeconds(sess.UnsettledSince), sess.CreatedAt)
-		return err
+		return saveLoginTx(tx, p, sess)
 	})
+}
+
+// saveLoginTx writes the principal row, the optional verified-person
+// observation and the session row in the caller's transaction. It is the one
+// login save path every guarded save shares: a failed write leaves neither
+// the session nor an identity observation behind. The observation is recorded
+// only when sess.LoginPerson is set and the principal key is a canonical person
+// code for the service; opaque keys and companies are skipped.
+func saveLoginTx(tx *sql.Tx, p Principal, sess Session) error {
+	cookies, err := encodeCookies(sess.Cookies)
+	if err != nil {
+		return userError(err)
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO principals(service, id, name, updated_at) VALUES(?, ?, ?, ?)
+		 ON CONFLICT(service) DO UPDATE SET id = excluded.id, name = excluded.name, updated_at = excluded.updated_at`,
+		sess.Service, p.ID, p.Name, sess.CreatedAt); err != nil {
+		return err
+	}
+	if sess.LoginPerson {
+		if code, ok := canonicalPersonCode(sess.Service, p.ID); ok {
+			if _, err := mergePerson(tx, sess.Service, rolePrincipal, code, p.Name, sess.CreatedAt); err != nil {
+				return err
+			}
+		}
+	}
+	_, err = tx.Exec(
+		`INSERT INTO sessions(service, user_agent, cookies, expires_at, refreshed_at, unsettled_since, created_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(service) DO UPDATE SET user_agent = excluded.user_agent, cookies = excluded.cookies,
+			expires_at = excluded.expires_at, refreshed_at = excluded.refreshed_at,
+			unsettled_since = excluded.unsettled_since, created_at = excluded.created_at`,
+		sess.Service, sess.UserAgent, cookies, sess.ExpiresAt, sess.RefreshedAt,
+		nullableSeconds(sess.UnsettledSince), sess.CreatedAt)
+	return err
 }
 
 // LoadSession returns the stored session of a service. A row whose columns

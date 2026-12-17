@@ -856,3 +856,52 @@ func TestCompleteLoginClientScoped(t *testing.T) {
 		t.Fatal("a client handed to a panicking CompleteLogin kept working")
 	}
 }
+
+// companyLoginService proves the session through the test plugin but reports
+// the logged-in identity as a company with an eleven-digit registry code. It
+// embeds plainService so no identity discovery can report the company as a
+// person after the login.
+type companyLoginService struct {
+	*plainService
+	actor Actor
+}
+
+func (s *companyLoginService) CompleteLogin(ctx context.Context, c Client) (Actor, time.Time, error) {
+	_, exp, err := s.plainService.CompleteLogin(ctx, c)
+	if err != nil {
+		return Actor{}, time.Time{}, err
+	}
+	return s.actor, exp, nil
+}
+
+// TestCompanyLoginNotRecorded checks that a company login never becomes a
+// registry person, even when its registry code has eleven digits.
+func TestCompanyLoginNotRecorded(t *testing.T) {
+	p := fakeportal.New(t)
+	p.AddPerson(registryOwnerCode, "Example OÜ")
+	svc := &companyLoginService{
+		plainService: &plainService{inner: newTestService(p)},
+		actor:        Actor{ID: registryOwnerCode, Name: "Example OÜ", Kind: "company", Relation: "OWNER"},
+	}
+	st := testStore(t)
+	c := newTestCore(t, st, p, svc)
+	if err := c.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service: %v", err)
+	}
+	completeLogin(t, c, p, registryOwnerCode)
+
+	ids, err := st.KnownIdentities()
+	if err != nil {
+		t.Fatalf("reading the identity registry: %v", err)
+	}
+	if len(ids) != 0 {
+		t.Fatalf("a company login recorded %d identity row(s), want none", len(ids))
+	}
+	principal, err := st.LoadPrincipal(runService)
+	if err != nil {
+		t.Fatalf("LoadPrincipal returned an error: %v", err)
+	}
+	if principal.ID != registryOwnerCode {
+		t.Fatal("the company login did not store its principal")
+	}
+}

@@ -265,3 +265,113 @@ func TestSetSwitchableValidates(t *testing.T) {
 		t.Errorf("after a valid change the row is %q at %d, want %q at 400", got[0].Switchable, got[0].CheckedAt, "yes")
 	}
 }
+
+// TestActorDiscoveryAtomic checks that a replaced actor list merges its valid
+// person rows in the cache replacement transaction: the role comes from the
+// pinned principal and the exact code (never a relation label), incoming check
+// times count before prior switch metadata is restored, and a refused
+// replacement writes no partial observation. Failure messages never print codes.
+func TestActorDiscoveryAtomic(t *testing.T) {
+	s := openTest(t)
+	const service = "health"
+
+	seed := []ActorRow{
+		{ID: identityOwnerCode, Name: "Mari Maasikas", Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: 100},
+		{ID: identityChildCode, Name: "Jaan Maasikas", Kind: "person", Relation: "SELF", Switchable: "unknown", CheckedAt: 120},
+		{ID: "12345678", Name: "Example OÜ", Kind: "company", Relation: "OWNER", Switchable: "no", CheckedAt: 130},
+		{ID: "LOCAL-42", Name: "Local Person", Kind: "person", Relation: "CHILD1", Switchable: "unknown", CheckedAt: 140},
+	}
+	if err := s.ReplaceActors(service, identityOwnerCode, seed); err != nil {
+		t.Fatalf("first ReplaceActors: %v", err)
+	}
+	byCode := identitiesByCode(t, s)
+	if len(byCode) != 2 {
+		t.Fatalf("a discovery recorded %d identities, want the principal and one child", len(byCode))
+	}
+	owner, ok := byCode[identityOwnerCode]
+	if !ok {
+		t.Fatal("the discovery recorded no identity for the principal")
+	}
+	expectSource(t, owner, 0, service, "principal", "Mari Maasikas", 100, 100)
+	child, ok := byCode[identityChildCode]
+	if !ok {
+		t.Fatal("the discovery recorded no identity for the child")
+	}
+	// The child's relation label says SELF, but its exact code is not the
+	// pinned principal's: it stays a represented person.
+	expectSource(t, child, 0, service, "represented", "Jaan Maasikas", 120, 120)
+
+	// An incoming "unknown" keeps the prior cached verdict and check time, while
+	// the registry observation uses the incoming check time before that restore.
+	refused := []ActorRow{
+		{ID: identityOwnerCode, Name: "Mari Maasikas", Kind: "person", Relation: "SELF", Switchable: "no", CheckedAt: 300},
+		{ID: identityChildCode, Name: "Jaan Maasikas", Kind: "person", Relation: "CHILD1", Switchable: "no", CheckedAt: 300},
+	}
+	if err := s.ReplaceActors(service, identityOwnerCode, refused); err != nil {
+		t.Fatalf("second ReplaceActors: %v", err)
+	}
+	incoming := []ActorRow{
+		{ID: identityOwnerCode, Name: "Mari Maasikas", Kind: "person", Relation: "SELF", Switchable: "unknown", CheckedAt: 500},
+		{ID: identityChildCode, Name: "Jaan Maasikas", Kind: "person", Relation: "CHILD1", Switchable: "unknown", CheckedAt: 500},
+	}
+	if err := s.ReplaceActors(service, identityOwnerCode, incoming); err != nil {
+		t.Fatalf("third ReplaceActors: %v", err)
+	}
+	rows, err := s.ListActors(service, identityOwnerCode)
+	if err != nil {
+		t.Fatalf("ListActors after the third replace: %v", err)
+	}
+	cached := actorByID(t, rows, identityChildCode)
+	if cached.Switchable != "no" || cached.CheckedAt != 300 {
+		t.Errorf("the cache restored %q at %d, want %q at 300", cached.Switchable, cached.CheckedAt, "no")
+	}
+	byCode = identitiesByCode(t, s)
+	owner, ok = byCode[identityOwnerCode]
+	if !ok {
+		t.Fatal("the principal identity disappeared after a later discovery")
+	}
+	if owner.LastSeen != 500 {
+		t.Errorf("the principal identity last_seen = %d after an incoming check time of 500, want 500", owner.LastSeen)
+	}
+	child, ok = byCode[identityChildCode]
+	if !ok {
+		t.Fatal("the child identity disappeared after a later discovery")
+	}
+	if child.LastSeen != 500 {
+		t.Errorf("the child identity last_seen = %d after an incoming check time of 500, want 500", child.LastSeen)
+	}
+
+	// A replacement the store must refuse leaves the cache and the registry
+	// exactly as they were: no row of the rejected list may be observed.
+	bad := []ActorRow{
+		{ID: identityRelationCode, Name: "Kolmas Laps", Kind: "person", Relation: "CHILD1", Switchable: "unknown", CheckedAt: 600},
+		{ID: identityRelationCode, Name: "Kolmas Laps", Kind: "person", Relation: "CHILD1", Switchable: "no", CheckedAt: 610},
+	}
+	if err := s.ReplaceActors(service, identityOwnerCode, bad); err == nil {
+		t.Fatal("ReplaceActors accepted a list with duplicate actor ids")
+	}
+	if !s.Healthy() {
+		t.Error("Healthy() is false after a rejected actor list")
+	}
+	afterRows, err := s.ListActors(service, identityOwnerCode)
+	if err != nil {
+		t.Fatalf("ListActors after a rejected replace: %v", err)
+	}
+	if len(afterRows) != len(incoming) {
+		t.Errorf("a rejected replace left %d cached actors, want %d", len(afterRows), len(incoming))
+	}
+	after := identitiesByCode(t, s)
+	if len(after) != 2 {
+		t.Fatalf("a rejected replace left %d identities, want 2", len(after))
+	}
+	if _, ok := after[identityRelationCode]; ok {
+		t.Error("a rejected replace observed a person from the refused list")
+	}
+	child, ok = after[identityChildCode]
+	if !ok {
+		t.Fatal("a rejected replace dropped a previously known identity")
+	}
+	if child.LastSeen != 500 {
+		t.Errorf("a rejected replace changed the child last_seen to %d, want 500", child.LastSeen)
+	}
+}
