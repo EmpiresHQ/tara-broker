@@ -14,6 +14,7 @@ type FakeClock struct {
 	mu      sync.Mutex
 	now     time.Time
 	waiters []*clockWaiter
+	changed chan struct{} // closed and cleared whenever a waiter is added
 }
 
 // clockWaiter is one timer still waiting for its time to come.
@@ -47,6 +48,10 @@ func (c *FakeClock) After(d time.Duration) <-chan time.Time {
 		return ch
 	}
 	c.waiters = append(c.waiters, &clockWaiter{at: c.now.Add(d), ch: ch})
+	if c.changed != nil {
+		close(c.changed)
+		c.changed = nil
+	}
 	c.mu.Unlock()
 
 	return ch
@@ -119,5 +124,36 @@ func Never(t testing.TB, cond func() bool) {
 			t.Fatal("the condition became true while it had to stay false")
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+// WaitWaiters blocks until at least n timers are waiting on the clock. It never
+// moves the clock. After 2 s of real time it calls t.Fatalf.
+func (c *FakeClock) WaitWaiters(t testing.TB, n int) {
+	t.Helper()
+	var deadline <-chan time.Time // created on the first wait, not before
+	for {
+		c.mu.Lock()
+		if len(c.waiters) >= n {
+			c.mu.Unlock()
+			return
+		}
+		if c.changed == nil {
+			c.changed = make(chan struct{})
+		}
+		changed := c.changed
+		c.mu.Unlock()
+
+		if deadline == nil {
+			deadline = time.After(2 * time.Second)
+		}
+		select {
+		case <-changed:
+		case <-deadline:
+			c.mu.Lock()
+			got := len(c.waiters)
+			c.mu.Unlock()
+			t.Fatalf("the clock has %d pending waiter(s), want at least %d within 2s of real time", got, n)
+		}
 	}
 }

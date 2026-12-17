@@ -1294,6 +1294,7 @@ func TestStaleFrame(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("the refresh request never reached the blocked transport")
 		}
+		p.Clock.WaitWaiters(t, 2) // the deadline watcher and the frame watcher
 
 		p.Clock.Advance(3 * time.Second)
 		fakeportal.Eventually(t, func() bool { return storedLoginView(t, c).QRPNG == "" })
@@ -1328,6 +1329,7 @@ func TestStaleFrame(t *testing.T) {
 			t.Fatal("the first frame was not delivered")
 		}
 		assertFramePixels(t, prompts[0].PNGDataURI, false)
+		clock.WaitWaiters(t, 2) // the deadline watcher and the first frame watcher
 		clock.Advance(time.Second)
 		if err := rt.Show(authn.Prompt{
 			Surface:    authn.SurfaceQRPNG,
@@ -1343,6 +1345,7 @@ func TestStaleFrame(t *testing.T) {
 		assertFramePixels(t, prompts[1].PNGDataURI, true)
 		// The first frame's FrameUntil (2s) passes while the second frame
 		// (5s) is still fresh: its stale timer must do nothing.
+		clock.WaitWaiters(t, 3) // the deadline watcher and both frame watchers
 		clock.Advance(2 * time.Second)
 		fakeportal.Never(t, func() bool { return rec.count() > 2 })
 		// Passing the second FrameUntil clears it exactly once.
