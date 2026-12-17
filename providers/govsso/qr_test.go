@@ -562,6 +562,29 @@ func TestQRInitAnswerRefusals(t *testing.T) {
 	}
 }
 
+// TestQRInitAnswersWithPage is the live TARA shape: the init answers 200
+// with the login page, and the device link comes from the polls.
+func TestQRInitAnswersWithPage(t *testing.T) {
+	s := newQRScript(t, testNow)
+	s.landing = goodLanding()
+	s.init = authn.Reply{Status: 200, Body: []byte("<!DOCTYPE html><html><title>TARA</title></html>")}
+	s.polls = []authn.Reply{
+		pending(`{"status":"PENDING","deviceLink":"` + testLinkOne + `"}`),
+		pending(`{"status":"COMPLETED"}`),
+	}
+	s.accept, s.home = goodAcceptAndHome()
+	proof, err := runQRTest(t, s)
+	if err != nil {
+		t.Fatalf("Run: unexpected error %v", err)
+	}
+	if proof.Kind != authn.Landed {
+		t.Errorf("proof kind = %d, want the verified portal landing", proof.Kind)
+	}
+	if len(s.rt.Prompts) != 1 {
+		t.Errorf("the attempt showed %d prompts, want the one link from the poll", len(s.rt.Prompts))
+	}
+}
+
 func TestQRInitRejected(t *testing.T) {
 	s := newQRScript(t, testNow)
 	s.landing = goodLanding()
