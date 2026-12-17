@@ -663,3 +663,98 @@ func loginPersonTx(tx identityTx, service, principalID string) (int64, error) {
 	}
 	return personID, nil
 }
+
+// verifiedActorPersonTx resolves the registry person reference of one verified
+// actor under a service's current authenticated principal, inside the caller's
+// transaction. The service must be enrolled with that current principal and a
+// principal source (loginPersonTx), and actorID must be that principal itself
+// or a currently cached represented person of it. Missing or ineligible
+// evidence is ErrNotFound; nothing is created.
+func verifiedActorPersonTx(tx identityTx, service, principalID, actorID string) (int64, error) {
+	if tx == nil {
+		return 0, userError(errors.New("verified actor has no transaction"))
+	}
+	if service == "" {
+		return 0, userError(errors.New("verified actor has no service"))
+	}
+	if principalID == "" {
+		return 0, userError(errors.New("verified actor has no principal"))
+	}
+	if actorID == "" {
+		return 0, userError(errors.New("verified actor has no actor"))
+	}
+	principalPerson, err := loginPersonTx(tx, service, principalID)
+	if err != nil {
+		return 0, err
+	}
+	ctx := context.Background()
+	var enabled int64
+	err = tx.QueryRowContext(ctx,
+		`SELECT enabled FROM services WHERE name = ?`, service).Scan(&enabled)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && enabled == 0) {
+		return 0, userError(ErrNotFound)
+	}
+	if err != nil {
+		return 0, err
+	}
+	var ownerID, rosterReady int64
+	err = tx.QueryRowContext(ctx,
+		`SELECT owner_id, roster_ready FROM grant_scope WHERE service = ?`, service).
+		Scan(&ownerID, &rosterReady)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, userError(ErrNotFound)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if ownerID != principalPerson {
+		return 0, userError(ErrNotFound)
+	}
+	if actorID == principalID {
+		return principalPerson, nil
+	}
+	principalCode, ok := canonicalPersonCode(service, principalID)
+	if !ok {
+		return 0, userError(ErrNotFound)
+	}
+	actorCode, ok := canonicalPersonCode(service, actorID)
+	if !ok {
+		return 0, userError(ErrNotFound)
+	}
+	if actorCode == principalCode {
+		return principalPerson, nil
+	}
+	if rosterReady == 0 {
+		return 0, userError(ErrNotFound)
+	}
+	var kind, switchable string
+	err = tx.QueryRowContext(ctx,
+		`SELECT kind, switchable FROM actors WHERE service = ? AND principal_id = ? AND id = ?`,
+		service, principalID, actorID).Scan(&kind, &switchable)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && kind != "person") {
+		return 0, userError(ErrNotFound)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if switchable != "yes" && switchable != "unknown" {
+		return 0, userError(ErrNotFound)
+	}
+	var personID int64
+	err = tx.QueryRowContext(ctx,
+		`SELECT k.person_id
+		 FROM known_identities k
+		 JOIN identity_sources s
+		   ON s.person_id = k.person_id AND s.service = ? AND s.role = 'represented'
+		 WHERE k.personal_code = ?`, service, actorCode).Scan(&personID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, userError(ErrNotFound)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if personID <= 0 {
+		return 0, userError(ErrNotFound)
+	}
+	return personID, nil
+}
