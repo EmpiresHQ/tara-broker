@@ -169,7 +169,9 @@ func referralsTool() service.Tool {
 	return service.Tool{
 		Name: "referrals",
 		Description: "Lists the referrals (saatekirjad) written for the person the call is made as, " +
-			"with the service and how long the referral is valid.",
+			"with the service and how long the referral is valid. " +
+			"status is the state of the referral document (completed means issued), not of a visit; " +
+			"use validUntil, isExpired and isBookableReferral to tell whether it can still be used.",
 		InputSchema:  json.RawMessage(referralsSchema),
 		OutputSchema: json.RawMessage(listOutputSchema),
 		Handler:      handleReferrals,

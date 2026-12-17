@@ -70,6 +70,10 @@ type session struct {
 	// unsettledSince is when an identity switch became ambiguous; zero when the
 	// session is not flagged.
 	unsettledSince time.Time
+	// unsettledCheckPrev and unsettledCheckLast are the two latest session
+	// checks that gave no verdict; a zero time means there is no such check.
+	unsettledCheckPrev time.Time
+	unsettledCheckLast time.Time
 }
 
 // job is one agent operation on its way to the worker.
