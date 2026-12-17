@@ -184,6 +184,11 @@ func (a *qrAttempt) init(ctx context.Context, csrf string) error {
 	if !successful(reply.Status) {
 		return errNotUnderstood
 	}
+	// Live TARA answers the init with its login page, not JSON (as v0.2.0
+	// assumed); the link then comes from the polls.
+	if isPage(reply.Body) {
+		return nil
+	}
 	var ans qrAnswer
 	if err := decodeAnswer(reply.Body, &ans); err != nil {
 		return err
@@ -261,11 +266,16 @@ func (a *qrAttempt) takeLink(ans qrAnswer) error {
 	})
 }
 
+// isPage reports whether an answer is an HTML page rather than JSON.
+func isPage(body []byte) bool {
+	return strings.HasPrefix(strings.TrimSpace(string(body)), "<")
+}
+
 // decodeAnswer reads one AJAX answer. A page where JSON was expected means
 // the login session died on TARA's side; anything else unparseable is
 // nothing we can act on.
 func decodeAnswer(body []byte, ans *qrAnswer) error {
-	if strings.HasPrefix(strings.TrimSpace(string(body)), "<") {
+	if isPage(body) {
 		return errSessionGone
 	}
 	if err := json.Unmarshal(body, ans); err != nil {
