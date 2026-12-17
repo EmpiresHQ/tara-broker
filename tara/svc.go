@@ -110,10 +110,12 @@ const (
 // loginAttempt is one login in flight. Its fields are guarded by the state
 // mutex of the service the attempt belongs to.
 type loginAttempt struct {
-	id     string // 16 random bytes, hex
-	gen    uint64 // svc.gen when the attempt began
-	cancel context.CancelFunc
-	view   LoginView
+	id      string // 16 random bytes, hex
+	gen     uint64 // svc.gen when the attempt began
+	cancel  context.CancelFunc
+	view    LoginView
+	push    *loginPushInputs   // pinned owner push inputs, nil when none
+	browser *browserController // one browser controller per attempt
 }
 
 // publish runs fn under the state mutex, and only while gen is still the

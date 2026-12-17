@@ -18,14 +18,15 @@ import (
 // The messages a failed login attempt shows. The dashboard draws them, and none
 // of them holds text from TARA (contracts sections 3 and 8).
 const (
-	loginMsgUnreachable   = "could not reach the login page"
-	loginMsgLeftHosts     = "the login chain left the allowed hosts"
-	loginMsgNotUnderstood = "the login page was not understood"
-	loginMsgRejected      = "the login was rejected"
-	loginMsgSessionGone   = "the TARA session expired"
-	loginMsgTimedOut      = "the login timed out"
-	loginMsgNotCompleted  = "the login could not be completed"
-	loginMsgNotSaved      = "could not save the session"
+	loginMsgUnreachable    = "could not reach the login page"
+	loginMsgLeftHosts      = "the login chain left the allowed hosts"
+	loginMsgNotUnderstood  = "the login page was not understood"
+	loginMsgRejected       = "the login was rejected"
+	loginMsgSessionGone    = "the TARA session expired"
+	loginMsgTimedOut       = "the login timed out"
+	loginMsgNotCompleted   = "the login could not be completed"
+	loginMsgNotSaved       = "could not save the session"
+	loginMsgDetailsChanged = "the owner login details changed"
 )
 
 // The states a login view reports: "done" is reached by the completion that
@@ -60,6 +61,7 @@ const (
 	loginErrSourceUnavailable  = "login source is not available"
 	loginErrUnknownSource      = "unknown login source"
 	loginErrMethodUnsupported  = "login method is not supported"
+	loginErrStoredPushMissing  = "login method does not support stored inputs"
 )
 
 // loginRun is one attempt's own work: its own cookie jar and HTTP client, so
@@ -71,6 +73,7 @@ type loginRun struct {
 	jar      *Jar
 	httpc    *http.Client
 	deadline time.Time
+	inputs   *loginPushInputs // pinned owner push inputs, nil when none
 }
 
 // BeginLogin starts a login attempt on the service and returns its id. The
@@ -115,18 +118,26 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 	// caller happened to leave in opt.Method.
 	opt.Method = offer.Method
 	switch offer.Method {
-	case LoginSmartIDQR:
-		// The QR exchange needs nothing but the method: the device link names
-		// the Smart-ID session once TARA hands one out.
-	case LoginMobileID:
-		// The exchange is bound to one phone and one personal code; TARA cannot
-		// start it without both, so neither can we.
-		if opt.Phone == "" || opt.IDCode == "" {
-			return "", Errf(CodeBadRequest, "phone number and personal code are required")
-		}
+	case LoginSmartIDQR, LoginMobileID:
 	default:
 		// Other methods arrive with the provider runner.
 		return "", Errf(CodeBadRequest, loginErrMethodUnsupported)
+	}
+	if !offer.StoredPush && (offer.Method == LoginSmartIDCode || offer.Method == LoginMobileID) &&
+		opt.Phone == "" && opt.IDCode == "" {
+		return "", Errf(CodeBadRequest, loginErrStoredPushMissing)
+	}
+	push, err := c.resolveOwnerPush(opt, offer.Method)
+	if err != nil {
+		return "", err
+	}
+	driverOpt := opt
+	if offer.Method == LoginMobileID {
+		if push == nil || push.push.idCode == "" || push.push.phone == "" {
+			return "", Errf(CodeBadRequest, loginErrPhoneAndCode)
+		}
+		driverOpt.Phone = push.push.phone
+		driverOpt.IDCode = push.push.idCode
 	}
 
 	id, err := newLoginID()
@@ -155,7 +166,9 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 			Deadline:  deadline,
 			Source:    opt.Source,
 		},
+		push: push,
 	}
+	a.browser = newBrowserController(ctx, c.clock, service, id, s.gen, opt.Source, offer.Method, deadline)
 	s.login = a
 	s.state = StateLoggingIn
 
@@ -174,9 +187,10 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 		// The whole attempt, from this moment to publication, must finish
 		// before the deadline.
 		deadline: deadline,
+		inputs:   push,
 	}
 	c.wg.Add(1)
-	go l.run(ctx, opt)
+	go l.run(ctx, driverOpt)
 	return id, nil
 }
 
@@ -194,7 +208,10 @@ func selectLoginOffer(configured bool, offers []authn.Offer, opt LoginOptions) (
 		case "", LoginSmartIDQR:
 			return authn.Offer{Method: LoginSmartIDQR, Input: authn.InputNone, Surface: authn.SurfaceQRLink}, nil
 		case LoginMobileID:
-			return authn.Offer{Method: LoginMobileID, Input: authn.InputPhoneAndCode, Surface: authn.SurfaceCompare}, nil
+			return authn.Offer{
+				Method: LoginMobileID, Input: authn.InputPhoneAndCode,
+				Surface: authn.SurfaceCompare, StoredPush: true,
+			}, nil
 		default:
 			if !validLoginMethod(opt.Method) {
 				return authn.Offer{}, Errf(CodeBadRequest, loginErrUnknownMethod)
@@ -447,6 +464,12 @@ func (l *loginRun) do(req *http.Request) (*http.Response, error) {
 	if !l.allowedHop(req.URL) {
 		l.fail(loginMsgLeftHosts)
 		return nil, errLoginStopped
+	}
+	if l.inputs != nil {
+		if err := l.inputs.recheck(req.Context()); err != nil {
+			l.fail(loginMsgDetailsChanged)
+			return nil, errLoginStopped
+		}
 	}
 	if !l.c.clock.Now().Before(l.deadline) {
 		l.fail(loginMsgTimedOut)

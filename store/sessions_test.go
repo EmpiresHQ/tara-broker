@@ -444,3 +444,141 @@ func reportPrincipalDiff(t *testing.T, what string, got, want Principal) {
 		t.Errorf("%s fields differ from what was saved: %s", what, strings.Join(diff, ", "))
 	}
 }
+
+// TestSaveOwnerLoginGuards checks the owner stored-push save: it stores the
+// principal and session only while the pinned owner contact revision and its
+// resolved identity are still current, and every refusal leaves the store as
+// it was.
+func TestSaveOwnerLoginGuards(t *testing.T) {
+	const (
+		ownerPhone = "+37250000009"
+		otherPhone = "+37250000008"
+		otherCode  = "51203011234"
+	)
+	s := openTest(t)
+	seedAdminSetup(t, s)
+	if err := s.SaveOwnerContact(OwnerContact{IDCode: legacyHealthCode, Phone: ownerPhone, Revision: 1}, 10); err != nil {
+		t.Fatalf("SaveOwnerContact returned an error: %v", err)
+	}
+	contact, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact returned an error: %v", err)
+	}
+	if contact.IDCode != legacyHealthCode || contact.Phone != ownerPhone || contact.Revision <= 0 {
+		t.Fatalf("the stored owner contact is not the one saved")
+	}
+	p := Principal{ID: legacyHealthCode, Name: "Mari Maasikas"}
+	sess := Session{
+		Service:     "health",
+		UserAgent:   "agent",
+		Cookies:     testCookies(),
+		ExpiresAt:   500,
+		RefreshedAt: 400,
+		CreatedAt:   400,
+		LoginPerson: true,
+	}
+	if err := s.SaveOwnerLogin(p, sess, 0); err == nil {
+		t.Fatal("SaveOwnerLogin accepted a zero contact revision")
+	}
+	if err := s.SaveOwnerLogin(p, sess, -1); err == nil {
+		t.Fatal("SaveOwnerLogin accepted a negative contact revision")
+	}
+	if err := s.SaveOwnerLogin(p, sess, contact.Revision+1); err == nil {
+		t.Fatal("SaveOwnerLogin accepted a stale contact revision")
+	}
+	other := Principal{ID: otherCode, Name: "Jaan Maasikas"}
+	if err := s.SaveOwnerLogin(other, sess, contact.Revision); err == nil {
+		t.Fatal("SaveOwnerLogin accepted a principal that is not the owner contact")
+	}
+	noPerson := sess
+	noPerson.LoginPerson = false
+	if err := s.SaveOwnerLogin(p, noPerson, contact.Revision); err == nil {
+		t.Fatal("SaveOwnerLogin accepted a session without a verified person")
+	}
+	if _, err := s.LoadSession("health"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("a refused owner login stored a session (err %v)", err)
+	}
+	if _, err := s.LoadPrincipal("health"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("a refused owner login stored a principal (err %v)", err)
+	}
+	identities, err := s.KnownIdentities()
+	if err != nil {
+		t.Fatalf("KnownIdentities returned an error: %v", err)
+	}
+	if len(identities) != 0 {
+		t.Fatalf("a refused owner login created %d registry identities, want none", len(identities))
+	}
+
+	if err := s.SaveOwnerLogin(p, sess, contact.Revision); err != nil {
+		t.Fatalf("SaveOwnerLogin refused the current owner contact: %v", err)
+	}
+	got, err := s.LoadSession("health")
+	if err != nil {
+		t.Fatalf("LoadSession after SaveOwnerLogin returned an error: %v", err)
+	}
+	if diff := sessionDiff(got, sess); len(diff) > 0 {
+		t.Errorf("the saved owner session fields differ: %s", strings.Join(diff, ","))
+	}
+	gotPrincipal, err := s.LoadPrincipal("health")
+	if err != nil {
+		t.Fatalf("LoadPrincipal after SaveOwnerLogin returned an error: %v", err)
+	}
+	if diff := principalDiff(gotPrincipal, p); len(diff) > 0 {
+		t.Errorf("the saved owner principal fields differ: %s", strings.Join(diff, ","))
+	}
+	if _, err := s.KnownIdentity(legacyHealthCode); err != nil {
+		t.Fatalf("a saved owner login did not record the verified person")
+	}
+	saved := got
+
+	// An edit of the contact invalidates the pinned revision.
+	contact2, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact after the save returned an error: %v", err)
+	}
+	if err := s.SaveOwnerContact(OwnerContact{PersonID: contact2.PersonID, Phone: otherPhone, Revision: contact2.Revision}, 20); err != nil {
+		t.Fatalf("editing the owner contact returned an error: %v", err)
+	}
+	edited, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact after the edit returned an error: %v", err)
+	}
+	if edited.Revision <= contact2.Revision || edited.Phone != otherPhone {
+		t.Fatalf("editing the owner contact did not advance the revision and store the phone")
+	}
+	if err := s.SaveOwnerLogin(p, sess, contact2.Revision); err == nil {
+		t.Fatal("SaveOwnerLogin accepted the revision of an edited owner contact")
+	}
+	afterEdit, err := s.LoadSession("health")
+	if err != nil {
+		t.Fatalf("LoadSession after a refused edit returned an error: %v", err)
+	}
+	if diff := sessionDiff(afterEdit, saved); len(diff) > 0 {
+		t.Errorf("a refused owner login changed the stored session: %s", strings.Join(diff, ","))
+	}
+
+	// A clear invalidates the pinned revision and no cleared contact saves.
+	if err := s.ClearOwnerContact(edited.Revision, 30); err != nil {
+		t.Fatalf("ClearOwnerContact returned an error: %v", err)
+	}
+	cleared, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact after the clear returned an error: %v", err)
+	}
+	if cleared.Mode != "cleared" || cleared.IDCode != "" || cleared.Phone != "" || cleared.Revision <= edited.Revision {
+		t.Fatalf("the cleared owner contact is not empty with an advanced revision")
+	}
+	if err := s.SaveOwnerLogin(p, sess, edited.Revision); err == nil {
+		t.Fatal("SaveOwnerLogin accepted the revision of a cleared owner contact")
+	}
+	if err := s.SaveOwnerLogin(p, sess, cleared.Revision); err == nil {
+		t.Fatal("SaveOwnerLogin accepted a cleared owner contact")
+	}
+	afterClear, err := s.LoadSession("health")
+	if err != nil {
+		t.Fatalf("LoadSession after a refused clear returned an error: %v", err)
+	}
+	if diff := sessionDiff(afterClear, saved); len(diff) > 0 {
+		t.Errorf("a refused owner login after a clear changed the stored session: %s", strings.Join(diff, ","))
+	}
+}
