@@ -183,7 +183,7 @@ func TestViewSnapshots(t *testing.T) {
 			t.Fatalf("a new attempt carries no future deadline")
 		}
 
-		p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginOf(c).DeviceLink != "" })
+		eventually(t, "the login never showed a device link", func() bool { return loginOf(c).DeviceLink != "" })
 		link := loginOf(c).DeviceLink
 		if link == "" {
 			t.Fatalf("the login never showed a device link")
@@ -230,7 +230,7 @@ func TestViewSnapshots(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BeginLogin returned an error: %v", err)
 		}
-		p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginOf(c).DeviceLink != "" })
+		eventually(t, "the login never showed a device link", func() bool { return loginOf(c).DeviceLink != "" })
 		if loginOf(c).DeviceLink == "" {
 			t.Fatalf("the login never showed a device link")
 		}
