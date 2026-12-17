@@ -5,13 +5,14 @@
 {{if .Data.Errors}}<ul class="errors">
 {{range .Data.Errors}}<li class="failure" role="alert">{{.}}</li>
 {{end}}</ul>
+{{end}}{{if .Data.PrincipalChanged}}<p class="stale">The service was connected as someone else meanwhile. Reload the page.</p>
 {{end}}<p class="meta">{{.Data.Label}}</p>
 <form method="post" action="/tokens/{{.Data.ID}}/edit">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
-<input type="hidden" name="shown" value="{{.Data.Shown}}">
-{{template "grant-form" .Data.Services}}<div class="form-actions"><button type="submit">Save</button>
+{{template "grant-form" .Data.Form}}<div class="form-actions"><button type="submit">Save</button>
 <a href="/tokens">Cancel</a></div>
 </form>
+<script src="/static/grant.js" defer></script>
 {{if .Data.Kept}}<h2>Kept as they are:</h2>
 {{template "access" .Data.Kept}}
 {{end}}</section>

@@ -38,6 +38,12 @@ const (
 	e2eOtherChildID = "C2"
 	e2eOtherChild   = "Kadi Maasikas"
 
+	// The registry-backed people of the end-to-end test: eleven-digit codes so
+	// the shared registry records them, and names no failure message prints.
+	e2eOwnerCode      = "60001019906"
+	e2eChildCode      = "51203011234"
+	e2eOtherChildCode = "49001010001"
+
 	e2eAdminPassword = "a password long enough"
 	e2eTokenLabel    = "owner-laptop"
 	e2eChildLabel    = "child-tablet"
@@ -50,7 +56,6 @@ const (
 // their shape is the dashboard's contract with the browser this test plays.
 var (
 	e2eCSRFField     = regexp.MustCompile(`name="csrf" value="([^"]*)"`)
-	e2eGrantField    = regexp.MustCompile(`name="grant" value="([^"]*)"`)
 	e2eTokenCell     = regexp.MustCompile(`<p class="token"><code>([^<]+)</code></p>`)
 	e2eTableCell     = regexp.MustCompile(`(?s)<td>(.*?)</td>`)
 	e2eAttemptIDCell = regexp.MustCompile(`data-attempt-id="([^"]+)"`)
@@ -173,18 +178,25 @@ type e2eLoginStatus struct {
 	Error       string `json:"error"`
 }
 
-// loginStatus reads the progress of the service's login attempt under the
-// exact attempt id the connect page carries.
+// loginStatus reads the progress of the health service's login attempt under
+// the exact attempt id the connect page carries.
 func (d *e2eDashboard) loginStatus() e2eLoginStatus {
 	d.t.Helper()
+	return d.loginStatusFor(e2eService)
+}
+
+// loginStatusFor reads the progress of one service's login attempt under the
+// exact attempt id its connect page carries.
+func (d *e2eDashboard) loginStatusFor(service string) e2eLoginStatus {
+	d.t.Helper()
 	if d.attemptID == "" {
-		m := e2eAttemptIDCell.FindStringSubmatch(d.page("/services/" + e2eService + "/login"))
+		m := e2eAttemptIDCell.FindStringSubmatch(d.page("/services/" + service + "/login"))
 		if m == nil {
 			d.t.Fatal("the connect page carries no login attempt id")
 		}
 		d.attemptID = m[1]
 	}
-	target := "/services/" + e2eService + "/login/status?attempt_id=" + url.QueryEscape(d.attemptID)
+	target := "/services/" + service + "/login/status?attempt_id=" + url.QueryEscape(d.attemptID)
 	var st e2eLoginStatus
 	if err := json.Unmarshal([]byte(d.page(target)), &st); err != nil {
 		d.t.Fatalf("the login status is not JSON: %v", err)
@@ -196,8 +208,14 @@ func (d *e2eDashboard) loginStatus() e2eLoginStatus {
 // The token is a secret: it is returned and never printed.
 func (d *e2eDashboard) createToken(label, grant string) string {
 	d.t.Helper()
+	formPage := d.page("/tokens")
+	shown := grantShownField.FindStringSubmatch(formPage)
+	if shown == nil || shown[1] == "" {
+		d.t.Fatal("the tokens page carries no grant form digest")
+	}
 	status, page := d.postForm("/tokens", url.Values{
 		"label":    {label},
+		"shown":    {shown[1]},
 		"grant":    {grant},
 		"alltools": {grant},
 	})
@@ -211,15 +229,16 @@ func (d *e2eDashboard) createToken(label, grant string) string {
 	return m[1]
 }
 
-// e2eGrantFor returns the grant value the creation form offers for one identity.
-func e2eGrantFor(t *testing.T, page, actorID string) string {
+// e2eGrantFor returns the named-person grant value the creation form offers on
+// one service for the person whose label carries name.
+func e2eGrantFor(t *testing.T, page, service, name string) string {
 	t.Helper()
-	for _, m := range e2eGrantField.FindAllStringSubmatch(page, -1) {
-		if strings.HasSuffix(m[1], "|"+actorID) {
+	for _, m := range grantChoiceField.FindAllStringSubmatch(page, -1) {
+		if strings.HasPrefix(m[1], service+"|person|") && strings.Contains(m[2], name) {
 			return m[1]
 		}
 	}
-	t.Fatalf("the tokens page offers no grant for the identity the test names")
+	t.Fatalf("the tokens page offers no named-person grant for the service and person the test names")
 	return ""
 }
 
@@ -253,17 +272,24 @@ func e2eResultText(t *testing.T, res *mcp.CallToolResult) string {
 	return text.Text
 }
 
-// e2eCallAs calls one service tool through the call tool, optionally as an
-// identity.
+// e2eCallAs calls one tool of the health service through the call tool,
+// optionally as an identity.
 func e2eCallAs(t *testing.T, sess *mcp.ClientSession, tool, as string) *mcp.CallToolResult {
 	t.Helper()
-	args := map[string]any{"service": e2eService, "tool": tool}
+	return e2eCallServiceAs(t, sess, e2eService, tool, as)
+}
+
+// e2eCallServiceAs calls one tool of the named service through the call tool,
+// optionally as an identity.
+func e2eCallServiceAs(t *testing.T, sess *mcp.ClientSession, service, tool, as string) *mcp.CallToolResult {
+	t.Helper()
+	args := map[string]any{"service": service, "tool": tool}
 	if as != "" {
 		args["as"] = as
 	}
 	res, err := sess.CallTool(context.Background(), &mcp.CallToolParams{Name: "call", Arguments: args})
 	if err != nil {
-		t.Fatalf("call %s/%s: %v", e2eService, tool, err)
+		t.Fatalf("call %s/%s: %v", service, tool, err)
 	}
 	return res
 }
@@ -355,11 +381,11 @@ func e2eProviderTools(t *testing.T, providers []service.Provider, name string) [
 // is the only test that runs these parts together.
 func TestEndToEnd(t *testing.T) {
 	p := fakeportal.New(t)
-	p.AddPerson(e2ePrincipalID, e2ePrincipal)
-	p.AddPerson(e2eChildID, e2eChild)
-	p.AddPerson(e2eOtherChildID, e2eOtherChild)
-	p.AddChild(e2ePrincipalID, e2eChildID)
-	p.AddChild(e2ePrincipalID, e2eOtherChildID)
+	p.AddPerson(e2eOwnerCode, e2ePrincipal)
+	p.AddPerson(e2eChildCode, e2eChild)
+	p.AddPerson(e2eOtherChildCode, e2eOtherChild)
+	p.AddChild(e2eOwnerCode, e2eChildCode)
+	p.AddChild(e2eOwnerCode, e2eOtherChildCode)
 
 	// 1. The admin password is in the store before the daemon opens it: the
 	// dashboard answers 503 until it is.
@@ -399,7 +425,7 @@ func TestEndToEnd(t *testing.T) {
 	})
 
 	// The human scans the code and confirms on the phone.
-	p.LoginAs(e2ePrincipalID)
+	p.LoginAs(e2eOwnerCode)
 	p.Confirm()
 	p.Clock.AdvanceUntil(t, tara.LoginPoll, func() bool {
 		return d.loginStatus().State == e2eStateDone
@@ -415,8 +441,11 @@ func TestEndToEnd(t *testing.T) {
 	// The creation form offers one grant per identity; the token is made from
 	// the value the page itself renders.
 	tokensPage := d.page("/tokens")
-	principalGrant := e2eGrantFor(t, tokensPage, e2ePrincipalID)
-	childGrant := e2eGrantFor(t, tokensPage, e2eChildID)
+	principalGrant := e2eService + "|" + store.GrantSelf
+	if !strings.Contains(tokensPage, `name="grant" value="`+principalGrant+`"`) {
+		t.Fatalf("the tokens page does not offer the self scope for the connected service")
+	}
+	childGrant := e2eGrantFor(t, tokensPage, e2eService, e2eChild)
 	principalToken := d.createToken(e2eTokenLabel, principalGrant)
 
 	// 4. The principal's token sees the connected service, its tools and the
@@ -448,7 +477,7 @@ func TestEndToEnd(t *testing.T) {
 	if len(health.Actors) != 1 {
 		t.Fatalf("list_services reports %d identities, want the granted one", len(health.Actors))
 	}
-	if health.Actors[0].ID != e2ePrincipalID {
+	if health.Actors[0].ID != e2eOwnerCode {
 		t.Errorf("list_services reports an identity that is not the granted principal")
 	}
 	if health.Actors[0].Name != e2ePrincipal {
@@ -485,7 +514,7 @@ func TestEndToEnd(t *testing.T) {
 	}
 
 	self := e2eAnswer(t, e2eCallAs(t, principalMCP, "whoami", ""))
-	if self.Subject.ID != e2ePrincipalID {
+	if self.Subject.ID != e2eOwnerCode {
 		t.Errorf("whoami's subject is not the logged-in principal")
 	}
 	if self.Subject.Name != e2ePrincipal {
@@ -506,8 +535,8 @@ func TestEndToEnd(t *testing.T) {
 	refused := e2eCallAs(t, childMCP, "whoami", "")
 	e2eRequireCode(t, refused, tara.CodeDenied)
 
-	asChild := e2eAnswer(t, e2eCallAs(t, childMCP, "whoami", e2eChildID))
-	if asChild.Subject.ID != e2eChildID {
+	asChild := e2eAnswer(t, e2eCallAs(t, childMCP, "whoami", e2eChildCode))
+	if asChild.Subject.ID != e2eChildCode {
 		t.Errorf("whoami's subject is not the child the call was made as")
 	}
 	if asChild.Subject.Name != e2eChild {
@@ -516,16 +545,17 @@ func TestEndToEnd(t *testing.T) {
 	if asChild.Data.Name != e2eChild {
 		t.Errorf("whoami reports the identity as %q, want the fake child %q", asChild.Data.Name, e2eChild)
 	}
-	if got := p.Subject(p.LastSession()); got != e2eChildID {
+	if got := p.Subject(p.LastSession()); got != e2eChildCode {
 		t.Errorf("the portal's session does not resolve to the child after the call")
 	}
 
-	// 6. A disabled service serves no call, whoever asks.
+	// 6. A disabled service serves no call, whoever asks: its confirmed scope is
+	// cleared, so the selector rule becomes dormant and grants nothing.
 	if status, _ := d.postForm("/services/"+e2eService+"/disable", nil); status != http.StatusSeeOther {
 		t.Fatalf("POST the disable form = %d, want %d", status, http.StatusSeeOther)
 	}
 	offline := e2eCallAs(t, principalMCP, "whoami", "")
-	e2eRequireCode(t, offline, tara.CodeNotConnected)
+	e2eRequireCode(t, offline, tara.CodeDenied)
 
 	// 7. The audit page shows what was done: both successful calls and both
 	// refusals.
@@ -539,8 +569,8 @@ func TestEndToEnd(t *testing.T) {
 	if !e2eHasRow(rows, "denied", e2eChildLabel, "whoami", string(tara.CodeDenied)) {
 		t.Errorf("the audit has no refused call of the child's token")
 	}
-	if !e2eHasRow(rows, "denied", e2eTokenLabel, "whoami", string(tara.CodeNotConnected)) {
-		t.Errorf("the audit has no call refused because the service was disabled")
+	if !e2eHasRow(rows, "denied", e2eTokenLabel, "whoami", string(tara.CodeDenied)) {
+		t.Errorf("the audit has no call refused because the disabled service's selector rule is dormant")
 	}
 
 	if err := h.stop(t); err != nil {
@@ -900,7 +930,7 @@ func TestFourthPortalNoWiring(t *testing.T) {
 		}
 	}
 	wantTools := e2eProviderTools(t, d.services(), "second")
-	grant := "second|" + testPrincipalID + "|" + testPrincipalID
+	grant := "second|" + store.GrantSelf
 	deadline := time.Now().Add(time.Second)
 	for {
 		tokensPage := dash.page("/tokens")
@@ -954,6 +984,250 @@ func TestFourthPortalNoWiring(t *testing.T) {
 			t.Errorf("describe_service lists tool %d as %q, want %q", i, described.Tools[i].Name, want)
 		}
 	}
+
+	if err := h.stop(t); err != nil {
+		t.Errorf("run returned %v after its context ended, want nil", err)
+	}
+}
+
+// The synthetic people of the dormant-grant test: eleven-digit codes so the
+// shared registry records them, and names no failure message prints.
+const (
+	grantOwnerCode     = "60001019906"
+	grantOwnerName     = "Mari Grant"
+	grantMatchedCode   = "51203011234"
+	grantMatchedName   = "Jaan Grant"
+	grantUnmatchedCode = "49001010001"
+	grantUnmatchedName = "Kadi Grant"
+)
+
+// grantChoiceField matches a grant choice of the new selector form: the
+// checkbox value and the person label of its enclosing label.
+var grantChoiceField = regexp.MustCompile(`(?s)<label class="pick-who"><input[^>]*name="grant" value="([^"]*)"[^>]*><span class="who">([^<]*)</span>`)
+
+// grantShownField matches the hidden digest of the grant form.
+var grantShownField = regexp.MustCompile(`name="shown" value="([^"]*)"`)
+
+// grantChoiceFor returns the form value of the named person's scope on one
+// service. The value itself is never put in a failure message.
+func grantChoiceFor(t *testing.T, page, service, who string) string {
+	t.Helper()
+	for _, m := range grantChoiceField.FindAllStringSubmatch(page, -1) {
+		if strings.HasPrefix(m[1], service+"|person|") && strings.Contains(m[2], who) {
+			return m[1]
+		}
+	}
+	t.Fatalf("the tokens page offers no named-person choice for the person on %q", service)
+	return ""
+}
+
+// seedGrantPortal stores what an earlier run leaves behind for one enabled
+// service: a verified owner login with its principal source and the discovered
+// person roster including the children.
+func seedGrantPortal(t *testing.T, p *fakeportal.Portal, st *store.Store, service string,
+	children []struct{ id, name string }) {
+	t.Helper()
+	p.AddPerson(grantOwnerCode, grantOwnerName)
+	value := p.NewSession(grantOwnerCode)
+	now := p.Clock.Now()
+	if err := st.SetServiceEnabled(service, true, nil); err != nil {
+		t.Fatalf("storing the enabled flag: %v", err)
+	}
+	if err := st.SaveLogin(store.Principal{ID: grantOwnerCode, Name: grantOwnerName}, store.Session{
+		Service:     service,
+		UserAgent:   tara.DefaultUserAgent,
+		Cookies:     []store.Cookie{{Name: "__Host-SESSION", Value: value, Domain: "portal.test", HostOnly: true, Path: "/", Secure: true, HTTPOnly: true, Expires: now.Add(time.Hour).Unix()}},
+		ExpiresAt:   now.Add(15 * time.Minute).Unix(),
+		RefreshedAt: now.Unix(),
+		CreatedAt:   now.Unix(),
+		LoginPerson: true,
+	}); err != nil {
+		t.Fatalf("storing the verified login: %v", err)
+	}
+	rows := []store.ActorRow{{ID: grantOwnerCode, Name: grantOwnerName, Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: now.Unix()}}
+	for _, child := range children {
+		p.AddPerson(child.id, child.name)
+		p.AddChild(grantOwnerCode, child.id)
+		rows = append(rows, store.ActorRow{ID: child.id, Name: child.name, Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: now.Unix()})
+	}
+	if err := st.ReplaceActors(service, grantOwnerCode, rows); err != nil {
+		t.Fatalf("storing the person roster: %v", err)
+	}
+}
+
+// TestGrantBeforeConnect covers E19-T8e: the owner creates a scoped token for a
+// disabled, never-used service in the dashboard form; the rule grants nothing
+// after saving or enabling alone, and after the service connects it authorizes
+// only the named person without editing the token, denying an unmatched person.
+func TestGrantBeforeConnect(t *testing.T) {
+	p := fakeportal.New(t)
+	children := []struct{ id, name string }{
+		{grantMatchedCode, grantMatchedName},
+		{grantUnmatchedCode, grantUnmatchedName},
+	}
+	// The state left by an earlier run: one verified portal with the person
+	// roster, and the admin password. The target service is not enabled and
+	// has never been used.
+	dir := seedDir(t, func(st *store.Store) {
+		hash, err := dashboard.HashPassword(e2eAdminPassword)
+		if err != nil {
+			t.Fatalf("dashboard.HashPassword: %v", err)
+		}
+		if err := st.SetAdminHash(hash, p.Clock.Now().Unix(), nil); err != nil {
+			t.Fatalf("store.SetAdminHash: %v", err)
+		}
+		seedGrantPortal(t, p, st, e2eService, children)
+	})
+
+	d := testDeps(p)
+	d.services = func() []service.Provider {
+		return []service.Provider{
+			health.New(health.Options{Origin: p.URL}),
+			secondPortal{health.New(health.Options{Origin: p.URL})},
+		}
+	}
+
+	h := startRun(t, testConfig(dir), d)
+	info := h.waitReady(t)
+
+	dash := newE2EDashboard(t, info.DashboardURL)
+	dash.login()
+
+	// 1. The creation form offers a named-person scope on the disabled,
+	// never-used portal; the token is created from the value the page renders.
+	tokensPage := dash.page("/tokens")
+	choice := grantChoiceFor(t, tokensPage, "second", grantMatchedName)
+	shown := grantShownField.FindStringSubmatch(tokensPage)
+	if shown == nil || shown[1] == "" {
+		t.Fatal("the tokens page carries no grant form digest")
+	}
+	status, created := dash.postForm("/tokens", url.Values{
+		"label":    {e2eTokenLabel},
+		"shown":    {shown[1]},
+		"grant":    {choice},
+		"alltools": {choice},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("POST /tokens for the disabled service = %d, want %d", status, http.StatusOK)
+	}
+	m := e2eTokenCell.FindStringSubmatch(created)
+	if m == nil {
+		t.Fatal("the created-token page carries no token string")
+	}
+	token := m[1]
+	sess := connectMCP(t, info.MCPURL, token)
+
+	listServices := func() []string {
+		var listing struct {
+			Services []struct {
+				Name   string `json:"name"`
+				Actors []struct {
+					ID string `json:"id"`
+				} `json:"actors"`
+			} `json:"services"`
+		}
+		if err := json.Unmarshal([]byte(toolText(t, callTool(t, sess, "list_services", nil))), &listing); err != nil {
+			t.Fatalf("list_services answered something that is not JSON: %v", err)
+		}
+		var names []string
+		for _, s := range listing.Services {
+			names = append(names, s.Name)
+		}
+		return names
+	}
+
+	// 2. After saving, the dormant rule grants nothing: the service is not
+	// listed and the named person cannot be called.
+	if names := listServices(); len(names) != 0 {
+		t.Errorf("list_services lists %d services for a dormant rule, want none", len(names))
+	}
+	e2eRequireCode(t, e2eCallServiceAs(t, sess, "second", "whoami", grantMatchedCode), tara.CodeDenied)
+
+	// 3. Enabling the service alone still grants nothing: there is no verified
+	// principal, so the rule stays dormant.
+	if status, _ := dash.postForm("/services/second/enable", nil); status != http.StatusSeeOther {
+		t.Fatalf("POST the enable form = %d, want %d", status, http.StatusSeeOther)
+	}
+	if names := listServices(); len(names) != 0 {
+		t.Errorf("list_services lists %d services after enable alone, want none", len(names))
+	}
+	e2eRequireCode(t, e2eCallServiceAs(t, sess, "second", "whoami", grantMatchedCode), tara.CodeDenied)
+
+	// 4. Connect the service as the known owner. The rule binds without any
+	// edit of the token.
+	if status, _ := dash.postForm("/services/second/login", url.Values{
+		"method": {string(tara.LoginSmartIDQR)},
+	}); status != http.StatusSeeOther {
+		t.Fatalf("POST the login form = %d, want %d", status, http.StatusSeeOther)
+	}
+	p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
+	p.Clock.AdvanceUntil(t, tara.LoginPoll, func() bool {
+		return dash.loginStatusFor("second").QR != ""
+	})
+	p.LoginAs(grantOwnerCode)
+	p.Confirm()
+	p.Clock.AdvanceUntil(t, tara.LoginPoll, func() bool {
+		return dash.loginStatusFor("second").State == e2eStateDone
+	})
+
+	fakeportal.Eventually(t, func() bool {
+		var listing struct {
+			Services []struct {
+				Name   string `json:"name"`
+				Actors []struct {
+					ID string `json:"id"`
+				} `json:"actors"`
+			} `json:"services"`
+		}
+		text, ok := func() (string, bool) {
+			res, err := sess.CallTool(context.Background(), &mcp.CallToolParams{Name: "list_services", Arguments: nil})
+			if err != nil || res == nil || res.IsError || len(res.Content) != 1 {
+				return "", false
+			}
+			tc, ok := res.Content[0].(*mcp.TextContent)
+			if !ok {
+				return "", false
+			}
+			return tc.Text, true
+		}()
+		if !ok {
+			return false
+		}
+		if err := json.Unmarshal([]byte(text), &listing); err != nil {
+			return false
+		}
+		for _, s := range listing.Services {
+			if s.Name == "second" && len(s.Actors) == 1 && s.Actors[0].ID == grantMatchedCode {
+				return true
+			}
+		}
+		return false
+	})
+
+	// 5. Only the matched person is usable and an unmatched person is denied.
+	var listing struct {
+		Services []struct {
+			Name   string `json:"name"`
+			Actors []struct {
+				ID string `json:"id"`
+			} `json:"actors"`
+		} `json:"services"`
+	}
+	if err := json.Unmarshal([]byte(toolText(t, callTool(t, sess, "list_services", nil))), &listing); err != nil {
+		t.Fatalf("list_services answered something that is not JSON: %v", err)
+	}
+	if len(listing.Services) != 1 || listing.Services[0].Name != "second" {
+		t.Fatalf("list_services names %d services, want only the connected target portal", len(listing.Services))
+	}
+	if len(listing.Services[0].Actors) != 1 || listing.Services[0].Actors[0].ID != grantMatchedCode {
+		t.Error("list_services does not report exactly the matched represented person for the token")
+	}
+	answer := e2eAnswer(t, e2eCallServiceAs(t, sess, "second", "whoami", grantMatchedCode))
+	if answer.Subject.ID != grantMatchedCode {
+		t.Error("whoami as the matched represented person does not name that person as subject")
+	}
+	e2eRequireCode(t, e2eCallServiceAs(t, sess, "second", "whoami", grantUnmatchedCode), tara.CodeDenied)
+	e2eRequireCode(t, e2eCallServiceAs(t, sess, "second", "whoami", ""), tara.CodeDenied)
 
 	if err := h.stop(t); err != nil {
 		t.Errorf("run returned %v after its context ended, want nil", err)

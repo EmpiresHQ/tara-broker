@@ -204,6 +204,11 @@ tr:has(.revoked) { opacity: .55; }
 .pick-who, .pick-write { display: flex; align-items: center; gap: 10px; padding: 11px 0; cursor: pointer; }
 .pick-who { flex: 1; min-width: 0; }
 .pick-who .who { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pick-who .scope { color: var(--muted); font-size: 13px; }
+.rule-scope, .rule-state { font-size: 13px; color: var(--muted); }
+.rule-state.dormant, .pick .rule-state.dormant { color: #ffca7c; }
+.rule-state.active, .pick .rule-state.active { color: var(--green); }
+.owner-pick .owner-choice { display: flex; align-items: center; gap: 8px; padding: 4px 0; cursor: pointer; }
 .pick-write { gap: 7px; font-size: 13px; color: var(--muted); white-space: nowrap; }
 .pick-write input { width: 16px; height: 16px; }
 .pick:not(:has(.pick-who input:checked)) .pick-write { opacity: .35; }

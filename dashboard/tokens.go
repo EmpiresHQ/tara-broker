@@ -1,8 +1,6 @@
 package dashboard
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"net/http"
 	"slices"
@@ -78,8 +76,12 @@ const (
 
 // tokensPage is what tokens.html renders.
 type tokensPage struct {
-	Tokens   []tokenView
-	Services []grantServiceView
+	Tokens []tokenView
+	// Form is the shared grant form model of the new token form.
+	Form grantFormModel
+	// PrincipalChanged is true when a connected service answered another
+	// principal while the page read its identities.
+	PrincipalChanged bool
 	// Label is what the creation form came back with after a refused
 	// submission, so that the owner does not retype it.
 	Label string
@@ -97,7 +99,10 @@ type tokenView struct {
 	// RevokedAt is empty while the token is valid; a valid token is the one
 	// with a Revoke form and an Edit link.
 	RevokedAt string
-	Grants    []grantView
+	// Rules are the token's saved selector rules, with their scope and current
+	// dormant or active state. Grants are its legacy exact triples.
+	Rules  []grantRuleView
+	Grants []grantView
 }
 
 // grantView is one grant as the page shows it: "service: actor name
@@ -121,83 +126,19 @@ func (v grantView) Access() string {
 	return "read"
 }
 
-// grantServiceView is one block of the grant form (creation and edit): the
-// identities one service offers a token.
-type grantServiceView struct {
-	Name   string
-	Title  string
-	Actors []grantActorView
-	// NoPrincipal is true for a service that is not connected: it offers no
-	// grant, because a grant names the identity that logged in.
-	NoPrincipal bool
-	// PrincipalChanged is true when the identities came back for another
-	// principal than the one the status named. The block then offers no grant:
-	// its checkboxes would combine two principals' identities.
-	PrincipalChanged bool
-	// ActorsError is the code of a failed identity read; the block then shows
-	// the code instead of a list that may be stale.
-	ActorsError tara.Code
-}
-
-// grantActorView is one checkbox of the creation form or the edit form.
-type grantActorView struct {
-	Value    string // service|principal|actor
-	Label    string // "Mari Tamm (SELF)"
-	Name     string // as the portal gives it
-	Relation string // the portal's code, "" for none
-	// Checked and Write are the state of the boxes on the edit form: whether
-	// the token already holds the grant and whether it may write. The creation
-	// form leaves both false.
-	Checked bool
-	Write   bool
-	// AllTools is the state of the identity's "All tools" box. It is ticked
-	// by default and unticked for a stored grant that has a tool list.
-	AllTools bool
-	// Tools are the service's tools, when the daemon has a provider for it. A
-	// service without a provider has none, and its grant form is the E10 form.
-	Tools []grantToolView
-}
-
-// grantToolView is one tool row of an identity's tools block.
-type grantToolView struct {
-	Value        string // service|principal|actor|tool
-	Name         string
-	Description  string // the first sentence of the tool's description
-	Write        bool   // the tool changes something on the portal
-	Checked      bool   // the "Use" box of a stored tool list
-	WriteChecked bool   // the "write" box of a stored tool list
-}
-
-// ToolSummary is the text of the tools block's summary: "All tools" or how
-// many tools the form has ticked.
-func (a grantActorView) ToolSummary() string {
-	if a.AllTools {
-		return "All tools"
-	}
-	n := 0
-	for _, tool := range a.Tools {
-		if tool.Checked {
-			n++
-		}
-	}
-	return strconv.Itoa(n) + " tools"
-}
-
 // tokenEditPage is what token_edit.html renders: one token's label, the form
-// of the identities it may be granted, and the grants the form cannot show.
+// of the scopes it may be granted, and the hidden legacy grants the form cannot
+// show.
 type tokenEditPage struct {
-	ID       int64
-	Label    string
-	Services []grantServiceView
-	// Kept are the token's grants the form cannot show: a service without a
-	// connected principal, or a grant of another principal than the connected
-	// one. An edit leaves them unchanged.
+	ID    int64
+	Label string
+	Form  grantFormModel
+	// PrincipalChanged is true when a connected service answered another
+	// principal while the page read its identities.
+	PrincipalChanged bool
+	// Kept are the legacy exact grants the selector form cannot show. An edit
+	// preserves them unchanged.
 	Kept []grantView
-	// Shown is the digest of the identity checkboxes the form offered, carried
-	// by the form in its "shown" field: a submission whose current set of
-	// offered identities differs was rendered from an older page and is
-	// refused.
-	Shown string
 	// Errors are the sentences of a refused submission.
 	Errors []string
 }
@@ -207,6 +148,7 @@ type createdTokenPage struct {
 	Token     string
 	Label     string
 	CreatedAt string
+	Rules     []grantRuleView
 	Grants    []grantView
 }
 
@@ -229,12 +171,16 @@ func (d *Dashboard) getTokens(w http.ResponseWriter, r *http.Request) {
 // and no audit row, so the audit cannot announce a token that does not exist.
 func (d *Dashboard) postTokens(w http.ResponseWriter, r *http.Request) {
 	label := r.PostFormValue("label")
-	grantValues := r.PostForm["grant"]
-	writeValues := r.PostForm["write"]
 
-	grants, problems := d.tokenGrantsWithTools(grantValues, r.PostForm["alltools"], r.PostForm["tool"], r.PostForm["toolwrite"], nil)
-	problems = append(problems, writeWithoutGrant(writeValues, grantValues)...)
-	grants = applyWrite(grants, writeValues)
+	grants, problems, err := d.decodeGrantForm(0, r.PostForm)
+	if err != nil {
+		d.logger.Error("dashboard: cannot read the grant form")
+		writeText(w, http.StatusServiceUnavailable, storageFailureText)
+		return
+	}
+	if len(problems) == 0 && len(grants) == 0 {
+		problems = append(problems, grantRequiredText)
+	}
 	if !validTokenLabel(label) {
 		problems = append([]string{labelText}, problems...)
 	}
@@ -252,15 +198,23 @@ func (d *Dashboard) postTokens(w http.ResponseWriter, r *http.Request) {
 		d.renderTokenProblems(w, r, label, []string{tokenNotCreatedText}, http.StatusInternalServerError)
 		return
 	}
+	if d.afterTokenCreate != nil {
+		d.afterTokenCreate()
+	}
 
-	names := make(map[grantKey]map[string]actorName)
+	var rules []grantRuleView
+	if model, err := d.grantFormModel(created.ID); err != nil {
+		// The token is already committed: the confirmation must still carry
+		// the only copy of its plaintext, only without the optional summary.
+		d.logger.Error("dashboard: cannot read the rule summary of a created token")
+	} else {
+		rules = model.Rules
+	}
 	page := createdTokenPage{
 		Token:     token,
 		Label:     created.Label,
 		CreatedAt: localTimeText(time.Unix(created.CreatedAt, 0)),
-	}
-	for _, g := range grants {
-		page.Grants = append(page.Grants, d.grantView(g, names))
+		Rules:     rules,
 	}
 	d.render(w, r, http.StatusOK, "token_created", page)
 }
@@ -316,7 +270,37 @@ func (d *Dashboard) tokensPage(label string) (tokensPage, error) {
 	if err != nil {
 		return tokensPage{}, err
 	}
-	return tokensPage{Tokens: tokens, Services: d.grantServices(), Label: label}, nil
+	form, err := d.grantFormModel(0)
+	if err != nil {
+		return tokensPage{}, err
+	}
+	return tokensPage{Tokens: tokens, Form: form, PrincipalChanged: d.principalChanged(), Label: label}, nil
+}
+
+// principalChanged reports whether a connected service answered another
+// principal than the status list named while its identities were read. The
+// grant form itself uses no connected principal; the notice keeps a session
+// replaced mid-request visible to the owner.
+func (d *Dashboard) principalChanged() bool {
+	for _, st := range d.broker.Statuses() {
+		if st.Service == "" || st.State != tara.StateConnected || st.Principal == nil {
+			continue
+		}
+		res := d.confirmedActors(st.Service, true)
+		switch res.Outcome {
+		case identitiesFailed:
+			d.logger.Error("dashboard: cannot read the identities of a service",
+				"service", st.Service, "code", string(res.Code))
+		case identitiesChanged:
+			return true
+		case identitiesOffline:
+		default:
+			if res.Principal != st.Principal.ID {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // tokenViews turns every token of the store into a row of the table.
@@ -343,7 +327,15 @@ func (d *Dashboard) tokenViews() ([]tokenView, error) {
 		if tok.RevokedAt != 0 {
 			v.RevokedAt = localTimeText(time.Unix(tok.RevokedAt, 0))
 		}
+		model, err := d.grantFormModel(tok.ID)
+		if err != nil {
+			return nil, err
+		}
+		v.Rules = model.Rules
 		for _, g := range grants {
+			if g.Selector != "" {
+				continue
+			}
 			v.Grants = append(v.Grants, d.grantView(g, names))
 		}
 		views = append(views, v)
@@ -422,95 +414,6 @@ func (d *Dashboard) currentActors(service, grantPrincipal string) map[string]act
 		known[a.ID] = actorName{Name: a.Name, Relation: a.Relation}
 	}
 	return known
-}
-
-// grantServices builds the creation form: one block per service, with one
-// checkbox per identity, but only for a service that has a principal. A grant
-// names the principal that logged in, so a service without one cannot be
-// granted at all.
-func (d *Dashboard) grantServices() []grantServiceView {
-	statuses := d.broker.Statuses()
-	views := make([]grantServiceView, 0, len(statuses))
-	for _, st := range statuses {
-		v := grantServiceView{Name: st.Service, Title: st.Title}
-		// A service that is not connected may keep its principal and its
-		// cached identities; it still offers no grant, because the session
-		// behind them may be gone.
-		if st.State != tara.StateConnected || st.Principal == nil {
-			v.NoPrincipal = true
-			views = append(views, v)
-			continue
-		}
-		res := d.confirmedActors(st.Service, true)
-		switch res.Outcome {
-		case identitiesFailed:
-			if res.Stage == identitiesStageActors {
-				d.logger.Error("dashboard: cannot read the identities of a service",
-					"service", st.Service, "code", string(res.Code))
-			} else {
-				d.logger.Error("dashboard: cannot read a service",
-					"service", st.Service, "code", string(res.Code))
-			}
-			v.ActorsError = res.Code
-		case identitiesOffline:
-			v.NoPrincipal = true
-		case identitiesChanged:
-			v.PrincipalChanged = true
-		default:
-			if res.Principal != st.Principal.ID {
-				v.PrincipalChanged = true
-				break
-			}
-			for _, a := range res.Actors {
-				value := strings.Join([]string{st.Service, st.Principal.ID, a.ID}, grantSeparator)
-				v.Actors = append(v.Actors, grantActorView{
-					Value:    value,
-					Label:    actorLabel(a),
-					Name:     a.Name,
-					Relation: a.Relation,
-					AllTools: true,
-					Tools:    d.toolViews(st.Service, value, nil),
-				})
-			}
-		}
-		views = append(views, v)
-	}
-	return views
-}
-
-// actorLabel is one identity of the creation form: its name and relation.
-func actorLabel(a tara.KnownActor) string {
-	if a.Relation == "" {
-		return a.Name
-	}
-	return a.Name + " (" + a.Relation + ")"
-}
-
-// toolViews is the tools block of one identity: one row per tool of the
-// service, in the provider's order. granted marks the tools of a stored list
-// and whether each may write; a nil list leaves every box unticked.
-func (d *Dashboard) toolViews(service, value string, granted []store.ToolAccess) []grantToolView {
-	provider := d.services[service]
-	if provider == nil {
-		return nil
-	}
-	stored := make(map[string]bool, len(granted))
-	for _, entry := range granted {
-		stored[entry.Name] = entry.Write
-	}
-	var views []grantToolView
-	for _, tool := range provider.Tools() {
-		write, checked := stored[tool.Name]
-		views = append(views, grantToolView{
-			Value:        strings.Join([]string{value, tool.Name}, grantSeparator),
-			Name:         tool.Name,
-			Description:  firstSentence(tool.Description),
-			Write:        tool.Write,
-			Checked:      checked,
-			WriteChecked: checked && write,
-		})
-	}
-	return views
 }
 
 // serviceToolNames is the set of tool names a service offers.
@@ -799,17 +702,6 @@ func applyWrite(grants []store.Grant, writeValues []string) []store.Grant {
 	return grants
 }
 
-// offeredGrantValues is the set of the checkbox values the grant form shows.
-func offeredGrantValues(services []grantServiceView) map[string]bool {
-	offered := make(map[string]bool)
-	for _, s := range services {
-		for _, a := range s.Actors {
-			offered[a.Value] = true
-		}
-	}
-	return offered
-}
-
 // validToken resolves the id of the request to a token that exists and is not
 // revoked. A malformed id and an id that names no valid token are both a 404:
 // a revoked token is no more editable than one that never existed. It answers
@@ -833,54 +725,25 @@ func (d *Dashboard) validToken(w http.ResponseWriter, r *http.Request) (store.To
 	return tok, true
 }
 
-// tokenEditPage reads everything token_edit.html shows for one token. A grant
-// the form can show is ticked in the block of its identity; a grant the form
-// cannot show is listed as kept.
+// tokenEditPage reads everything token_edit.html shows for one token. Saved
+// selector rules are ticked by the shared form model; legacy exact grants the
+// selector form cannot show are listed as kept.
 func (d *Dashboard) tokenEditPage(tok store.Token) (tokenEditPage, error) {
-	grants, err := d.store.GrantsOf(tok.ID)
+	current, err := d.store.GrantsOf(tok.ID)
 	if err != nil {
 		return tokenEditPage{}, err
 	}
-	services := d.grantServices()
-	offered := offeredGrantValues(services)
-
-	names := make(map[grantKey]map[string]actorName)
-	page := tokenEditPage{
-		ID:       tok.ID,
-		Label:    tok.Label,
-		Services: services,
-		Shown:    identitySetDigest(services),
+	form, err := d.grantFormModel(tok.ID)
+	if err != nil {
+		return tokenEditPage{}, err
 	}
-	held := make(map[string]store.Grant, len(grants))
-	for _, g := range grants {
-		value := grantValueOf(g)
-		held[value] = g
-		if !offered[value] {
-			page.Kept = append(page.Kept, d.grantView(g, names))
+	names := make(map[grantKey]map[string]actorName)
+	page := tokenEditPage{ID: tok.ID, Label: tok.Label, Form: form, PrincipalChanged: d.principalChanged()}
+	for _, g := range current {
+		if g.Selector != "" {
 			continue
 		}
-		// A stored entry whose tool the service no longer offers cannot be
-		// ticked in the form. It is kept as it is, so an edit cannot drop it.
-		unknown := d.unknownTools(g.Service, g.Tools)
-		if len(unknown) > 0 {
-			kept := d.grantView(g, names)
-			kept.Tools = unknown
-			kept.Write = anyToolWrite(unknown)
-			page.Kept = append(page.Kept, kept)
-		}
-	}
-	for i := range page.Services {
-		for j := range page.Services[i].Actors {
-			a := &page.Services[i].Actors[j]
-			g, ok := held[a.Value]
-			if !ok {
-				continue
-			}
-			a.Checked = true
-			a.Write = g.Write
-			a.AllTools = g.Tools == nil
-			a.Tools = d.toolViews(page.Services[i].Name, a.Value, g.Tools)
-		}
+		page.Kept = append(page.Kept, d.grantView(g, names))
 	}
 	return page, nil
 }
@@ -916,21 +779,41 @@ func (d *Dashboard) postTokenEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	services := d.grantServices()
-	if !formMatchesShown(r.PostForm["shown"], services) {
-		d.renderTokenEditProblems(w, r, tok, []string{staleFormText})
+	selection, problems, err := d.decodeGrantFormSelection(tok.ID, r.PostForm)
+	if err != nil {
+		d.logger.Error("dashboard: cannot read the grant form")
+		writeText(w, http.StatusServiceUnavailable, storageFailureText)
 		return
 	}
-
-	grants, problems := d.editGrants(offeredGrantValues(services), current, r.PostForm["grant"], r.PostForm["write"],
-		r.PostForm["alltools"], r.PostForm["tool"], r.PostForm["toolwrite"])
 	if len(problems) > 0 {
 		d.renderTokenEditProblems(w, r, tok, problems)
 		return
 	}
 
+	next := make([]store.Grant, 0, len(current)+len(selection.Grants))
+	for _, g := range current {
+		if g.Selector == "" {
+			// Legacy exact grants stay hidden and unchanged on an edit.
+			next = append(next, g)
+			continue
+		}
+		value := grantRuleValueOf(g)
+		if selection.Offered[value] {
+			// The form showed this selector as a normal choice: leaving its
+			// grant box unticked removes it.
+			continue
+		}
+		if selection.Removals[value] {
+			// The owner ticked the explicit removal checkbox.
+			continue
+		}
+		// An unchecked removal checkbox preserves the unavailable rule.
+		next = append(next, g)
+	}
+	next = append(next, selection.Grants...)
+
 	now := d.clock.Now()
-	err = d.store.ReplaceGrants(tok.ID, grants, now.Unix(), &store.AuditRow{
+	err = d.store.ReplaceGrants(tok.ID, next, now.Unix(), &store.AuditRow{
 		At:             now.Unix(),
 		Kind:           "admin",
 		Agent:          adminAgent,
@@ -955,74 +838,6 @@ func (d *Dashboard) postTokenEdit(w http.ResponseWriter, r *http.Request) {
 // grantTriple is the identity a grant names: two grants of the same triple are
 // the same grant, whatever their write flag says.
 type grantTriple struct{ service, principalID, actorID string }
-
-// identitySetDigest is a stable digest of the identity checkboxes a grant form
-// offers. The edit form carries it in its "shown" field so that a submission
-// built from an older page is refused when background discovery changed the
-// offered identities meanwhile.
-func identitySetDigest(services []grantServiceView) string {
-	offered := offeredGrantValues(services)
-	values := make([]string, 0, len(offered))
-	for v := range offered {
-		values = append(values, v)
-	}
-	sort.Strings(values)
-	h := sha256.New()
-	for _, v := range values {
-		h.Write([]byte(strconv.Itoa(len(v)) + ":"))
-		h.Write([]byte(v))
-	}
-	return hex.EncodeToString(h.Sum(nil))
-}
-
-// formMatchesShown reports whether the submitted edit form was rendered from
-// the identities the broker offers now: it must carry exactly one "shown"
-// value and that value must be the digest of services.
-func formMatchesShown(shownValues []string, services []grantServiceView) bool {
-	if len(shownValues) != 1 || shownValues[0] == "" {
-		return false
-	}
-	return shownValues[0] == identitySetDigest(services)
-}
-
-// editGrants validates the grants an edit form sends exactly like the creation
-// form and returns the grants of the token afterwards: the ones the form could
-// not show, unchanged, plus the ones it sent. offered is the set of identities
-// the submitted form was rendered with, which the caller confirmed still
-// matches the broker's choices now.
-func (d *Dashboard) editGrants(offered map[string]bool, current []store.Grant, grantValues, writeValues, allToolValues, toolValues, toolWriteValues []string) ([]store.Grant, []string) {
-	problems := writeWithoutGrant(writeValues, grantValues)
-	sent, grantProblems := d.parseGrants(grantValues, allToolValues, toolValues, toolWriteValues, current)
-	problems = append(problems, grantProblems...)
-	if len(problems) > 0 {
-		return nil, problems
-	}
-	sent = applyWrite(sent, writeValues)
-
-	next := make([]store.Grant, 0, len(current)+len(sent))
-	seen := make(map[grantTriple]bool, len(current)+len(sent))
-	for _, g := range current {
-		if offered[grantValueOf(g)] {
-			// The form showed this grant: the submission decides whether it stays.
-			continue
-		}
-		triple := grantTriple{g.Service, g.PrincipalID, g.ActorID}
-		if seen[triple] {
-			continue
-		}
-		seen[triple] = true
-		next = append(next, g)
-	}
-	for _, g := range sent {
-		triple := grantTriple{g.Service, g.PrincipalID, g.ActorID}
-		if seen[triple] {
-			continue
-		}
-		seen[triple] = true
-		next = append(next, g)
-	}
-	return next, nil
-}
 
 // renderTokenEditProblems shows the edit form again with what was wrong with
 // the submission. Nothing changed, so the boxes show the token's stored grants.
