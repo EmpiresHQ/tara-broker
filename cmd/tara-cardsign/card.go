@@ -106,7 +106,7 @@ type helperDeps struct {
 	ops      *lockOps
 }
 
-func builtinProfiles() []cardProfile { return nil }
+func builtinProfiles() []cardProfile { return []cardProfile{newIDEMIAProfile()} }
 
 func readRequestLine(r io.Reader) ([]byte, error) {
 	if r == nil {
