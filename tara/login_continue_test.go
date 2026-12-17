@@ -538,7 +538,11 @@ func TestClearedDuringPush(t *testing.T) {
 		gate:        make(chan struct{}),
 		reached:     make(chan struct{}, 1),
 	}
-	c, err := New(testCoreOptions(st, p, gated))
+	opts := testCoreOptions(st, p, gated)
+	if policies := testLoginPoliciesFor(gated); policies != nil {
+		opts.Policies = policies
+	}
+	c, err := New(opts)
 	if err != nil {
 		t.Fatalf("New returned an error: %v", err)
 	}

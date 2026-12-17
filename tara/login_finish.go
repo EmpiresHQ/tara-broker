@@ -3,129 +3,12 @@ package tara
 import (
 	"context"
 	"errors"
-	"net/http"
-	"net/url"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/store"
 )
-
-// finishLogin completes the login TARA reported COMPLETED: it accepts the login
-// on TARA's side, walks the chain back to the service and hands the attempt to
-// the shared completion. Every request goes through l.do, so the allowed hosts
-// and the attempt's deadline bind the accept step as well.
-func (l *loginRun) finishLogin(ctx context.Context, csrf string) {
-	if ctx == nil || csrf == "" {
-		l.fail(loginMsgNotUnderstood)
-		return
-	}
-
-	final, ans, ok := l.accept(ctx, csrf)
-	if !ok {
-		return
-	}
-	if !l.onServiceOrigin(final, ans) {
-		l.fail(loginMsgNotCompleted)
-		return
-	}
-	l.c.completePortal(ctx, l.s, l.a, l.jar, l.deadline)
-}
-
-// accept posts the CSRF token to TARA's accept endpoint and follows the chain
-// it starts back to the service. TARA may answer with a page that renders a
-// fresh token; that one is posted once more, and only then is the chain
-// followed.
-func (l *loginRun) accept(ctx context.Context, csrf string) (*url.URL, *loginAnswer, bool) {
-	target := l.taraBase() + "/auth/accept"
-	ans, ok := l.postAccept(ctx, target, csrf)
-	if !ok {
-		return nil, nil, false
-	}
-	if ans.status >= http.StatusBadRequest {
-		l.fail(loginMsgNotCompleted)
-		return nil, nil, false
-	}
-	if fresh := freshCSRF(ans, csrf); fresh != "" {
-		ans, ok = l.postAccept(ctx, target, fresh)
-		if !ok {
-			return nil, nil, false
-		}
-		if ans.status >= http.StatusBadRequest {
-			l.fail(loginMsgNotCompleted)
-			return nil, nil, false
-		}
-	}
-	return l.followFrom(ctx, target, ans)
-}
-
-// postAccept sends one accept request, with the headers TARA's AJAX endpoints
-// require.
-func (l *loginRun) postAccept(ctx context.Context, target, csrf string) (*loginAnswer, bool) {
-	form := url.Values{"_csrf": {csrf}}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, strings.NewReader(form.Encode()))
-	if err != nil {
-		l.fail(loginMsgNotUnderstood)
-		return nil, false
-	}
-	ajaxHeaders(req, l.taraBase(), l.taraBase()+"/auth/init")
-	return l.send(req)
-}
-
-// freshCSRF returns the token a successful accept answer renders, when it is not
-// the one that was sent: TARA answers a stale token with a fresh page instead of
-// a redirect.
-func freshCSRF(ans *loginAnswer, sent string) string {
-	if ans == nil || ans.status < 200 || ans.status >= 300 {
-		return ""
-	}
-	fresh := extractCSRF(ans.body)
-	if fresh == "" || fresh == sent {
-		return ""
-	}
-	return fresh
-}
-
-// followFrom continues the login chain at the Location of ans, or ends it where
-// ans stands when it is not a redirect.
-func (l *loginRun) followFrom(ctx context.Context, from string, ans *loginAnswer) (*url.URL, *loginAnswer, bool) {
-	at, err := url.Parse(from)
-	if err != nil || at.Scheme == "" || at.Host == "" {
-		l.fail(loginMsgUnreachable)
-		return nil, nil, false
-	}
-	if ans == nil {
-		l.fail(loginMsgUnreachable)
-		return nil, nil, false
-	}
-	if ans.status < 300 || ans.status >= 400 {
-		return at, ans, true
-	}
-	location := ans.header.Get("Location")
-	if location == "" {
-		l.fail(loginMsgUnreachable)
-		return nil, nil, false
-	}
-	next, err := at.Parse(location)
-	if err != nil {
-		l.fail(loginMsgUnreachable)
-		return nil, nil, false
-	}
-	return l.follow(ctx, next.String())
-}
-
-// onServiceOrigin reports whether the chain ended on the service's own host with
-// an answer that is not a failure.
-func (l *loginRun) onServiceOrigin(at *url.URL, ans *loginAnswer) bool {
-	if at == nil || ans == nil || at.Hostname() == "" {
-		return false
-	}
-	if !strings.EqualFold(at.Hostname(), hostOf(l.s.def.Origin())) {
-		return false
-	}
-	return ans.status < http.StatusBadRequest
-}
 
 // completePortal proves the session the attempt's jar holds on the portal
 // itself and publishes it once inside loginUpdate. It is the one publication

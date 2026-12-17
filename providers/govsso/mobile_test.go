@@ -508,3 +508,68 @@ func TestMobileConformance(t *testing.T) {
 		t.Error("the cancelled mobile attempt touched the scripted runtime")
 	}
 }
+
+// TestControlCodeLongerNumbers ports the current chain's control-code parsing
+// assertions into the provider: a personal code before the control code, a
+// longer number that merely starts with four digits, and a page without one.
+func TestControlCodeLongerNumbers(t *testing.T) {
+	cases := []struct {
+		name string
+		page string
+		want string
+	}{
+		{
+			name: "personal code before the control code",
+			page: `<p>Isikukood: 60001019999</p><p>Kontrollkood: 4321</p>`,
+			want: "4321",
+		},
+		{
+			name: "a long number and no control code",
+			page: `<p>Isikukood: 60001019999</p>`,
+			want: "",
+		},
+		{
+			name: "only the control code",
+			page: `<p>Kontrollkood: 4321</p>`,
+			want: "4321",
+		},
+		{
+			name: "no number at all",
+			page: `<p>nothing to compare here</p>`,
+			want: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := controlCode([]byte(tc.page))
+			if got != tc.want {
+				t.Errorf("controlCode() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestMobileIgnoresDeviceLink proves the Mobile-ID poll never shows a QR link
+// a portal answer carries anyway.
+func TestMobileIgnoresDeviceLink(t *testing.T) {
+	s := newMidScript(t, testNow)
+	s.landing = midGoodLanding()
+	s.init = pending(midInitPage(midTestCode, ""))
+	s.polls = []authn.Reply{
+		pending(`{"name":"PENDING","deviceLink":"` + testLinkOne + `"}`),
+		pending(`{"name":"COMPLETED"}`),
+	}
+	s.accept = authn.Reply{Status: 302, Location: testPortal + "/sso/callback"}
+	s.home = authn.Reply{Status: 200, URL: testPortal + "/landing"}
+	if _, err := runMid(t, s); err != nil {
+		t.Fatalf("Run: unexpected error %v", err)
+	}
+	if len(s.rt.Prompts) != 1 || s.rt.Prompts[0].Surface != authn.SurfaceCompare {
+		t.Fatal("a Mobile-ID answer carrying a device link showed a QR prompt")
+	}
+	for _, p := range s.rt.Prompts {
+		if p.DeviceLink != "" || p.PNGDataURI != "" {
+			t.Fatal("a Mobile-ID prompt carried a QR link or picture")
+		}
+	}
+}

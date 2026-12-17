@@ -80,12 +80,6 @@ type Service interface {
 	Origin() string // "https://minu.terviseportaal.ee"
 	Endpoints() []Endpoint
 
-	// LoginStart is the URL whose redirect chain ends on TARA's login page.
-	LoginStart() string
-	// LoginHosts are host names the login chain may pass through, in addition
-	// to the service origin and the core's TARA and GovSSO hosts.
-	LoginHosts() []string
-
 	// CompleteLogin runs after the redirect chain has returned to the service.
 	// It proves the session is authenticated and reports who logged in and
 	// until when the session is valid.

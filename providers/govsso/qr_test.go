@@ -23,9 +23,14 @@ type qrScript struct {
 	landing  authn.Reply
 	init     authn.Reply
 	polls    []authn.Reply
+	accept   authn.Reply
+	home     authn.Reply
 	served   []string // request kinds, in the order the script answered them
 	onPoll   []func(authn.Request)
 	seenPoll int
+	accepts  int
+	homes    int
+	lastHome authn.Request
 }
 
 func newQRScript(t *testing.T, base time.Time) *qrScript {
@@ -75,9 +80,23 @@ func (s *qrScript) answer(q authn.Request) (authn.Reply, error) {
 		s.seenPoll++
 		s.served = append(s.served, "poll")
 		return s.polls[s.seenPoll-1], nil
+	case acceptPath:
+		if s.accept.Status == 0 {
+			s.t.Errorf("the script received an accept request it did not script")
+			return authn.Reply{}, errors.New("script: unscripted accept")
+		}
+		s.accepts++
+		s.served = append(s.served, "accept")
+		return s.accept, nil
 	default:
-		s.t.Errorf("the provider requested an undeclared path")
-		return authn.Reply{}, errors.New("script: unscripted path")
+		if s.home.Status == 0 {
+			s.t.Errorf("the provider requested an undeclared path")
+			return authn.Reply{}, errors.New("script: unscripted path")
+		}
+		s.homes++
+		s.lastHome = q
+		s.served = append(s.served, "home")
+		return s.home, nil
 	}
 }
 
@@ -97,6 +116,13 @@ func qrOffer() authn.Offer {
 
 // goodLanding scripts the exact TARA init landing: the chain ends on TARA's
 // host and the page renders the CSRF token.
+// goodAcceptAndHome scripts the accept redirect and the portal landing that
+// follow a completed QR exchange.
+func goodAcceptAndHome() (authn.Reply, authn.Reply) {
+	return authn.Reply{Status: 302, Location: testPortal + "/sso/callback"},
+		authn.Reply{Status: 200, URL: testPortal + "/toolaud/et/"}
+}
+
 func goodLanding() authn.Reply {
 	return authn.Reply{
 		Status: 200,
@@ -158,6 +184,7 @@ func TestQRFirstNull(t *testing.T) {
 		pending(`{"status":"PENDING","deviceLink":"` + testLinkOne + `"}`),
 		pending(`{"status":"COMPLETED"}`),
 	}
+	s.accept, s.home = goodAcceptAndHome()
 	// What the recorder must hold at the moment each poll is answered.
 	beforePoll := []int{}
 	hook := func(authn.Request) { beforePoll = append(beforePoll, len(s.rt.Prompts)) }
@@ -167,19 +194,20 @@ func TestQRFirstNull(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run: unexpected error %v", err)
 	}
-	if proof.Kind != authn.SessionInJar {
-		t.Errorf("proof kind = %d, want SessionInJar", proof.Kind)
+	if proof.Kind != authn.Landed {
+		t.Errorf("proof kind = %d, want the verified portal landing", proof.Kind)
 	}
 	if proof.ReturnToken != "" || proof.State != "" {
 		t.Error("the QR proof carries a payload of its own")
 	}
 
-	// The landing, the init and three polls, in that order and no more.
-	if len(s.rt.Requests) != 5 {
-		t.Fatalf("the attempt sent %d requests, want 5", len(s.rt.Requests))
+	// The landing, the init, three polls, the accept and the landing, in
+	// that order and no more.
+	if len(s.rt.Requests) != 7 {
+		t.Fatalf("the attempt sent %d requests, want 7", len(s.rt.Requests))
 	}
-	if want := []string{"landing", "init", "poll", "poll", "poll"}; !sameServingOrder(s, want) {
-		t.Errorf("the script served %v, want five answered kinds", s.served)
+	if want := []string{"landing", "init", "poll", "poll", "poll", "accept", "home"}; !sameServingOrder(s, want) {
+		t.Errorf("the script served %v, want seven answered kinds", s.served)
 	}
 
 	// Nothing was shown for the null init or the null first poll; exactly
@@ -244,15 +272,20 @@ func TestSessionTokenRotation(t *testing.T) {
 		pending(`{"status":"PENDING","deviceLink":"` + testLinkOne + `"}`),
 		pending(`{"status":"COMPLETED","deviceLink":"` + testLinkTwo + `"}`),
 	}
+	s.accept, s.home = goodAcceptAndHome()
 
 	if _, err := runQRTest(t, s); err != nil {
 		t.Fatalf("Run: unexpected error %v", err)
 	}
 
 	// poll 1 carries the token from the init link, poll 2 the token from
-	// poll 1's link, poll 3 the token from poll 2's (rotated back).
-	if len(s.rt.Requests) != 5 {
-		t.Fatalf("the attempt sent %d requests, want 5", len(s.rt.Requests))
+	// poll 1's link, poll 3 the token from poll 2's (rotated back), then
+	// the accept and the landing home.
+	if len(s.rt.Requests) != 7 {
+		t.Fatalf("the attempt sent %d requests, want 7", len(s.rt.Requests))
+	}
+	if want := []string{"landing", "init", "poll", "poll", "poll", "accept", "home"}; !sameServingOrder(s, want) {
+		t.Errorf("the script served %v, want seven answered kinds", s.served)
 	}
 	wantPollToken(t, requestAt(t, s, 2), testToken1, "poll 1")
 	wantPollToken(t, requestAt(t, s, 3), testToken2, "poll 2")
@@ -445,11 +478,12 @@ func TestQRLandingMustBeTARA(t *testing.T) {
 		}
 		s.init = pending(`{"deviceLink":null}`)
 		s.polls = []authn.Reply{pending(`{"status":"COMPLETED"}`)}
+		s.accept, s.home = goodAcceptAndHome()
 		if _, err := runQRTest(t, s); err != nil {
 			t.Errorf("Run refused the effective port: %v", err)
 		}
-		if len(s.rt.Requests) != 3 {
-			t.Errorf("the attempt sent %d requests, want 3", len(s.rt.Requests))
+		if len(s.rt.Requests) != 5 {
+			t.Errorf("the attempt sent %d requests, want 5", len(s.rt.Requests))
 		}
 	})
 }
@@ -627,6 +661,7 @@ func TestQRConformance(t *testing.T) {
 				s.landing = goodLanding()
 				s.init = pending(`{"deviceLink":"` + testLinkOne + `"}`)
 				s.polls = []authn.Reply{pending(`{"status":"COMPLETED"}`)}
+				s.accept, s.home = goodAcceptAndHome()
 				proof, err := prov.Run(context.Background(), s.rt, qrOffer(), authn.Start{Redirect: testStart})
 				if err != nil {
 					t.Fatalf("Run: unexpected error %v", err)
@@ -634,11 +669,14 @@ func TestQRConformance(t *testing.T) {
 				if err := authn.ValidateProof(proof); err != nil {
 					t.Fatalf("the proof does not validate: %v", err)
 				}
-				if proof.Kind != authn.SessionInJar {
-					t.Errorf("proof kind = %d, want the staged accept boundary (SessionInJar)", proof.Kind)
+				if proof.Kind != authn.Landed {
+					t.Errorf("proof kind = %d, want the verified portal landing", proof.Kind)
 				}
-				if len(s.rt.Requests) != 3 {
-					t.Errorf("the completed attempt sent %d requests, want 3", len(s.rt.Requests))
+				if len(s.rt.Requests) != 5 {
+					t.Errorf("the completed attempt sent %d requests, want 5", len(s.rt.Requests))
+				}
+				if want := []string{"landing", "init", "poll", "accept", "home"}; !sameServingOrder(s, want) {
+					t.Errorf("the script served %v, want five answered kinds", s.served)
 				}
 			},
 		},
@@ -672,3 +710,66 @@ func mustJSON(v any) []byte {
 
 // testNow is the fixed start of the scripted clock for the QR tests.
 var testNow = time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+// TestQRLandsOnPortal proves the QR exchange completes through the same
+// accept boundary as Mobile-ID: the page's CSRF token is posted, the chain is
+// followed home once and only a landing on the exact portal produces a proof.
+func TestQRLandsOnPortal(t *testing.T) {
+	t.Run("accepts and lands on the portal", func(t *testing.T) {
+		s := newQRScript(t, testNow)
+		s.landing = goodLanding()
+		s.init = pending(`{"deviceLink":"` + testLinkOne + `"}`)
+		s.polls = []authn.Reply{pending(`{"status":"COMPLETED"}`)}
+		s.accept, s.home = goodAcceptAndHome()
+
+		proof, err := runQRTest(t, s)
+		if err != nil {
+			t.Fatalf("Run: unexpected error %v", err)
+		}
+		if proof.Kind != authn.Landed || proof.ReturnToken != "" || proof.State != "" {
+			t.Errorf("proof = kind %d, want a payload-free landed proof", proof.Kind)
+		}
+		if err := authn.ValidateProof(proof); err != nil {
+			t.Errorf("the proof does not validate: %v", err)
+		}
+		if s.accepts != 1 || s.homes != 1 {
+			t.Fatalf("the attempt accepted %d times and landed %d times, want once each", s.accepts, s.homes)
+		}
+		acceptReq := requestAt(t, s, 3)
+		if acceptReq.Route != acceptRoute {
+			t.Errorf("request 3 names route %q, want the accept", acceptReq.Route)
+		}
+		form, err := url.ParseQuery(string(acceptReq.Body))
+		if err != nil {
+			t.Fatal("the accept body is not a form")
+		}
+		if got := form.Get("_csrf"); got != testCSRF {
+			t.Error("the accept did not post the login page's CSRF token")
+		}
+		if acceptReq.Header["Content-Type"] != "application/x-www-form-urlencoded" {
+			t.Error("the accept request is not a form post")
+		}
+		if s.lastHome.URL != testPortal+"/sso/callback" || !s.lastHome.Follow || s.lastHome.Route != "" {
+			t.Error("the landing chain did not start at the resolved portal callback with follow")
+		}
+	})
+
+	t.Run("a landing away from the portal is refused", func(t *testing.T) {
+		s := newQRScript(t, testNow)
+		s.landing = goodLanding()
+		s.init = pending(`{"deviceLink":"` + testLinkOne + `"}`)
+		s.polls = []authn.Reply{pending(`{"status":"COMPLETED"}`)}
+		s.accept = authn.Reply{Status: 302, Location: testPortal + "/sso/callback"}
+		s.home = authn.Reply{Status: 200, URL: govSSOOrigin + "/oauth2/done"}
+		proof, err := runQRTest(t, s)
+		if !errors.Is(err, errWrongReturn) {
+			t.Fatalf("Run: err = %v, want the fixed wrong-return failure", err)
+		}
+		if proof != (authn.Proof{}) {
+			t.Error("a refused landing still returned a proof")
+		}
+		if s.accepts != 1 || s.homes != 1 {
+			t.Errorf("the attempt accepted %d times and landed %d times, want once each", s.accepts, s.homes)
+		}
+	})
+}

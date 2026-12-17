@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/store"
 )
 
@@ -17,8 +18,9 @@ type Core struct {
 	opts          Options
 	clock         Clock
 	svcs          map[string]*svc
-	order         []string        // service names in Options.Services order
-	workCtx       context.Context // cancelled when the shutdown grace is over
+	order         []string                 // service names in Options.Services order
+	offers        map[string][]authn.Offer // immutable offer snapshot per service
+	workCtx       context.Context          // cancelled when the shutdown grace is over
 	cancelWork    context.CancelFunc
 	wg            sync.WaitGroup // workers and login goroutines
 	closeOnce     sync.Once
@@ -88,6 +90,15 @@ func New(opts Options) (*Core, error) {
 	if opts.Policies != nil {
 		if err := c.bindPolicies(opts.Policies); err != nil {
 			return nil, err
+		}
+	}
+	// Provider offers are immutable declarations: read them once before any
+	// worker exists, so selection and status never call provider methods
+	// while another goroutine may hold a service mutex.
+	c.offers = make(map[string][]authn.Offer, len(c.order))
+	for _, name := range c.order {
+		if list := c.svcs[name].offerList(); list != nil {
+			c.offers[name] = list
 		}
 	}
 
@@ -272,7 +283,7 @@ func (c *Core) Status(service string) (Status, error) {
 // before the mutex is taken: a plugin method is never called under it.
 func (c *Core) status(s *svc) Status {
 	name, title := s.def.Name(), s.def.Title()
-	offers := s.offerList()
+	offers := copyOfferList(c.offers[name])
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

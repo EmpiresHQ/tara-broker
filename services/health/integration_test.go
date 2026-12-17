@@ -77,6 +77,7 @@ func newIntegrationCoreFor(t *testing.T, principalID, principalName, childID, ch
 		Transport:  p.Transport(),
 		TARABase:   p.TARAURL,
 		GovSSOHost: "govsso.test",
+		Policies:   map[string]tara.Policy{svc.Name(): svc.Manifest().Policy},
 	})
 	if err != nil {
 		t.Fatalf("tara.New returned an error: %v", err)

@@ -1,15 +1,19 @@
 package tara
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/authn"
+	"github.com/EmpiresHQ/tara-broker/providers/govsso"
+	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
 
@@ -34,9 +38,13 @@ func newLoginTest(t *testing.T) (*Core, *fakeportal.Portal) {
 // insecure. The one service is enabled and waiting for a login.
 func newLoginTestWith(t *testing.T, p *fakeportal.Portal, rec http.RoundTripper, insecure bool) *Core {
 	t.Helper()
-	opts := testCoreOptions(testStore(t), p, newTestService(p))
+	def := newTestService(p)
+	opts := testCoreOptions(testStore(t), p, def)
 	opts.Transport = rec
 	opts.AllowInsecureHTTP = insecure
+	if policies := testLoginPoliciesFor(def); policies != nil {
+		opts.Policies = policies
+	}
 	c, err := New(opts)
 	if err != nil {
 		t.Fatalf("New returned an error: %v", err)
@@ -86,12 +94,23 @@ func (h *hopTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		path:        r.URL.Path,
 	})
 	h.mu.Unlock()
+	origPath := r.URL.Path
+	// The fake portal has no handler for the root landing path: the
+	// transport serves the landing page there while the recorded hop keeps
+	// the root path the login really asked for.
+	if r.Method == http.MethodGet && r.URL.Hostname() == "portal.test" && origPath == "/" {
+		clone := r.Clone(r.Context())
+		u := *r.URL
+		u.Path = "/toolaud/et/"
+		clone.URL = &u
+		r = clone
+	}
 	resp, err := h.base.RoundTrip(r)
 	if err != nil || h.landing == "" {
 		return resp, err
 	}
 	if r.Method == http.MethodGet && r.URL.Hostname() == "portal.test" &&
-		r.URL.Path == "/sso/callback" && resp != nil && resp.Header.Get("Location") != "" {
+		origPath == "/sso/callback" && resp != nil && resp.Header.Get("Location") != "" {
 		resp.Header.Set("Location", h.landing)
 	}
 	return resp, nil
@@ -782,8 +801,8 @@ func TestLoginUpgradesHTTPRedirect(t *testing.T) {
 		name    string
 		landing string
 	}{
-		{name: "no port", landing: "http://portal.test/toolaud/et/"},
-		{name: "explicit port 80", landing: "http://portal.test:80/toolaud/et/"},
+		{name: "no port", landing: "http://portal.test/"},
+		{name: "explicit port 80", landing: "http://portal.test:80/"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -794,7 +813,7 @@ func TestLoginUpgradesHTTPRedirect(t *testing.T) {
 
 			completeLogin(t, c, p, testPrincipalID)
 
-			hops := rec.hopsTo("/toolaud/et/")
+			hops := rec.hopsTo("/")
 			if len(hops) != 1 {
 				t.Fatalf("the chain's last hop reached the transport %d times, want 1", len(hops))
 			}
@@ -821,90 +840,131 @@ func TestLoginUpgradesHTTPRedirect(t *testing.T) {
 
 func TestLoginUpgradedHopStillHostChecked(t *testing.T) {
 	c, p := newLoginTest(t)
-	rec := &hopTransport{base: p.Transport()}
-	s := testSvc(t, c)
-	a := &loginAttempt{id: "probe", view: LoginView{State: loginStatePending}}
-	s.mu.Lock()
-	s.state = StateLoggingIn
-	s.login = a
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		s.login = nil
-		s.state = StateNotConnected
-		s.mu.Unlock()
-	}()
-	l := &loginRun{
-		c:        c,
-		s:        s,
-		a:        a,
-		httpc:    &http.Client{Transport: rec},
-		deadline: c.clock.Now().Add(time.Minute),
-	}
-	req, err := http.NewRequest(http.MethodGet, "http://evil.example/", nil)
-	if err != nil {
-		t.Fatalf("building the hop request returned an error: %v", err)
-	}
-	resp, err := l.do(req)
-	if resp != nil {
-		t.Fatalf("do() returned a response for a hop outside the allowed hosts")
-	}
-	if !errors.Is(err, errLoginStopped) {
-		t.Fatalf("do() returned an error other than stopping the login")
-	}
-	if got := len(rec.allHops()); got != 0 {
-		t.Fatalf("do() sent %d requests for a hop outside the allowed hosts, want 0", got)
-	}
+	// A hop handed back on plain http is upgraded before the host check:
+	// the foreign host is still refused and nothing leaves the core for it.
+	p.SetLoginDetour("http://evil.test/x")
+	beginTestLogin(t, c)
+
+	eventually(t, "the login did not refuse an upgraded foreign hop", func() bool {
+		return loginOf(c).State == "failed"
+	})
 	view := loginOf(c)
-	if view.State != loginStateFailed {
-		t.Fatalf("the refused hop left the attempt in state %q, want %q", view.State, loginStateFailed)
-	}
 	if view.Error != loginMsgLeftHosts {
-		t.Fatalf("the refused hop failed with %q, want %q", view.Error, loginMsgLeftHosts)
+		t.Fatalf("an upgraded foreign hop failed with %q, want %q", view.Error, loginMsgLeftHosts)
 	}
-	if req.URL.Scheme != "https" {
-		t.Fatalf("the hop's scheme is %q, want it upgraded to %q before the host check", req.URL.Scheme, "https")
+	if requestsToHost(p, "evil.test") {
+		t.Fatalf("the core sent a request for the upgraded foreign host")
 	}
-	if req.URL.Host != "evil.example" {
-		t.Fatalf("the refused hop's URL host is %q, want %q", req.URL.Host, "evil.example")
-	}
-	if req.Host != "evil.example" {
-		t.Fatalf("the refused hop's request Host is %q, want %q", req.Host, "evil.example")
+	if got := stateOf(testSvc(t, c)); got != StateNotConnected {
+		t.Fatalf("a refused hop left the service in state %q, want %q", got, StateNotConnected)
 	}
 }
 
-func TestLoginHTTPUnchangedInInsecureMode(t *testing.T) {
-	cases := []struct {
-		name     string
-		landing  string
-		wantHost string
-	}{
-		{name: "no port", landing: "http://portal.test/toolaud/et/", wantHost: "portal.test"},
-		{name: "explicit port 80", landing: "http://portal.test:80/toolaud/et/", wantHost: "portal.test:80"},
+// insecureLoopbackService is a self-only test plugin on a loopback http
+// origin: the test override lets it accept a plain http landing unchanged.
+type insecureLoopbackService struct {
+	origin  string
+	clock   Clock
+	binding authn.Binding
+}
+
+func (s *insecureLoopbackService) Name() string          { return runService }
+func (s *insecureLoopbackService) Title() string         { return "Insecure loopback" }
+func (s *insecureLoopbackService) Origin() string        { return s.origin }
+func (s *insecureLoopbackService) Endpoints() []Endpoint { return nil }
+func (s *insecureLoopbackService) CompleteLogin(ctx context.Context, c Client) (Actor, time.Time, error) {
+	return Actor{ID: testPrincipalID, Name: runPrincipalName, Kind: "person", Relation: "SELF"},
+		s.clock.Now().Add(time.Hour), nil
+}
+func (s *insecureLoopbackService) Liveness(ctx context.Context, c Client) (time.Time, error) {
+	return s.clock.Now().Add(time.Hour), nil
+}
+func (s *insecureLoopbackService) Refresh(ctx context.Context, c Client) (time.Time, error) {
+	return s.clock.Now().Add(time.Hour), nil
+}
+
+// insecureLoopbackProvider lands on the http portal with one GET and returns
+// a landed proof. It performs no other operation.
+type insecureLoopbackProvider struct{}
+
+func (insecureLoopbackProvider) ID() string { return "loop" }
+func (insecureLoopbackProvider) Offers() []authn.Offer {
+	return []authn.Offer{{
+		Binding: "loop", Provider: "loop",
+		Method: authn.MethodSmartIDQR, Input: authn.InputNone, Surface: authn.SurfaceQRLink,
+	}}
+}
+func (insecureLoopbackProvider) Run(ctx context.Context, rt authn.Runtime, offer authn.Offer, start authn.Start) (authn.Proof, error) {
+	reply, err := rt.Request(ctx, authn.Request{URL: start.Redirect, Follow: true})
+	if err != nil {
+		return authn.Proof{}, err
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			p := fakeportal.New(t)
-			p.AddPerson(testPrincipalID, runPrincipalName)
-			rec := &hopTransport{base: p.Transport(), landing: tc.landing}
-			c := newLoginTestWith(t, p, rec, true)
+	if reply.Status != http.StatusOK || !strings.HasPrefix(reply.URL, "http://127.0.0.1/") {
+		return authn.Proof{}, errors.New("loopback provider: unexpected landing")
+	}
+	return authn.Proof{Kind: authn.Landed}, nil
+}
 
-			completeLogin(t, c, p, testPrincipalID)
-
-			hops := rec.hopsTo("/toolaud/et/")
-			if len(hops) != 1 {
-				t.Fatalf("the chain's last hop reached the transport %d times, want 1", len(hops))
+func TestLoginHTTPUnchangedInInsecureMode(t *testing.T) {
+	p := fakeportal.New(t)
+	origin := "https://127.0.0.1"
+	binding := authn.Binding{
+		Key:      "loop",
+		Provider: insecureLoopbackProvider{},
+		Allowed:  []authn.Method{authn.MethodSmartIDQR},
+		Prepare: func(context.Context, authn.PortalIO, authn.Offer) (authn.Start, error) {
+			return authn.Start{Redirect: origin + "/start"}, nil
+		},
+		Finalize: func(ctx context.Context, pio authn.PortalIO, proof authn.Proof) error {
+			return authn.ValidateProof(proof)
+		},
+	}
+	def := &insecureLoopbackService{origin: origin, clock: p.Clock, binding: binding}
+	requests := 0
+	rec := &scriptedTransport{handle: func(r *http.Request) (*http.Response, error) {
+		requests++
+		if r.URL.Host != "127.0.0.1" {
+			return nil, errors.New("unexpected URL")
+		}
+		if r.URL.Path == "/start" {
+			if r.URL.Scheme != "https" {
+				return nil, errors.New("unexpected start scheme")
 			}
-			if hops[0].scheme != "http" {
-				t.Fatalf("in insecure mode the chain's last hop was sent with scheme %q, want %q", hops[0].scheme, "http")
-			}
-			if hops[0].host != tc.wantHost {
-				t.Fatalf("in insecure mode the chain's last hop has URL host %q, want %q", hops[0].host, tc.wantHost)
-			}
-			if hops[0].requestHost != tc.wantHost {
-				t.Fatalf("in insecure mode the chain's last hop has request Host %q, want %q", hops[0].requestHost, tc.wantHost)
-			}
-		})
+			return runtimeReply(http.StatusFound, "", nil,
+				http.Header{"Location": []string{"http://127.0.0.1/toolaud/et/"}}), nil
+		}
+		if r.URL.Scheme != "http" {
+			return nil, errors.New("the landing was upgraded in insecure mode")
+		}
+		return runtimeReply(http.StatusOK, "text/html", []byte("<html>landed</html>"), nil), nil
+	}}
+	opts := testCoreOptions(testStore(t), p, def)
+	opts.Transport = rec
+	opts.AllowInsecureHTTP = true
+	opts.Policies = map[string]Policy{def.Name(): testLoginPolicy(binding)}
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	if err := c.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service: %v", err)
+	}
+	id, err := c.BeginLogin(runService, qrLogin)
+	if err != nil || id == "" {
+		t.Fatalf("BeginLogin returned id %q and error %v", id, err)
+	}
+	eventually(t, "the insecure loopback login did not finish", func() bool {
+		return loginIsOver(loginOf(c).State)
+	})
+	if view := loginOf(c); view.State != loginStateDone || view.Error != "" {
+		t.Fatalf("the insecure loopback login ended in state %q with error %q", view.State, view.Error)
+	}
+	if requests != 2 {
+		t.Fatalf("the loopback login sent %d request(s), want the start and one unchanged http landing", requests)
 	}
 }
 
@@ -983,14 +1043,14 @@ func TestCancelStaleID(t *testing.T) {
 // and the only advertised offer is Mobile-ID, the attempt must actually run
 // the Mobile-ID exchange rather than defaulting back to QR.
 func TestOmittedMethodStartsSelectedOffer(t *testing.T) {
-	offers := []authn.Offer{{
-		Binding: "govsso", Provider: "snap",
-		Method: authn.MethodMobileID, Input: authn.InputPhoneAndCode, Surface: authn.SurfaceCompare,
-	}}
-	c, p, _ := newSnapshotCore(t, offers)
-	if err := c.Enable(runService, "admin"); err != nil {
-		t.Fatalf("Enable returned an error: %v", err)
+	p := fakeportal.New(t)
+	p.AddPerson(testPrincipalID, runPrincipalName)
+	def := newTestService(p)
+	binding, ok := testGovssoBinding(def, true, authn.MethodMobileID)
+	if !ok {
+		t.Fatal("the test service has no login start")
 	}
+	c, _ := newBindingLoginTest(t, p, def, binding)
 	id, err := c.BeginLogin(runService, LoginOptions{Phone: midPhone, IDCode: midCode})
 	if err != nil {
 		t.Fatalf("BeginLogin returned an error: %v", err)
@@ -1010,5 +1070,501 @@ func TestOmittedMethodStartsSelectedOffer(t *testing.T) {
 	}
 	if view := loginOf(c); view.Method != LoginMobileID {
 		t.Fatalf("the attempt's view names method %q, want %q", view.Method, LoginMobileID)
+	}
+}
+
+// loginCallbackCounts records what the shared login runner called on one
+// attempt. It lets a test assert the runner order without trusting a view.
+type loginCallbackCounts struct {
+	prepare   atomic.Int32
+	run       atomic.Int32
+	finalize  atomic.Int32
+	completes atomic.Int32
+	proofKind atomic.Int32
+}
+
+// countingLoginProvider wraps a provider to count its Run calls and remember
+// the kind of the proof it returned.
+type countingLoginProvider struct {
+	inner  authn.Provider
+	counts *loginCallbackCounts
+}
+
+func (p countingLoginProvider) ID() string            { return p.inner.ID() }
+func (p countingLoginProvider) Offers() []authn.Offer { return p.inner.Offers() }
+func (p countingLoginProvider) Run(ctx context.Context, rt authn.Runtime, offer authn.Offer, start authn.Start) (authn.Proof, error) {
+	p.counts.run.Add(1)
+	proof, err := p.inner.Run(ctx, rt, offer, start)
+	if err == nil {
+		p.counts.proofKind.Store(int32(proof.Kind))
+	}
+	return proof, err
+}
+
+// wrapCountingBinding counts Prepare, Run and Finalize of one binding.
+func wrapCountingBinding(base authn.Binding, counts *loginCallbackCounts) authn.Binding {
+	out := base
+	out.Provider = countingLoginProvider{inner: base.Provider, counts: counts}
+	prepare := base.Prepare
+	out.Prepare = func(ctx context.Context, pio authn.PortalIO, offer authn.Offer) (authn.Start, error) {
+		counts.prepare.Add(1)
+		return prepare(ctx, pio, offer)
+	}
+	finalize := base.Finalize
+	out.Finalize = func(ctx context.Context, pio authn.PortalIO, proof authn.Proof) error {
+		counts.finalize.Add(1)
+		return finalize(ctx, pio, proof)
+	}
+	return out
+}
+
+// countingCompleteService counts the portal proof call made by completePortal.
+type countingCompleteService struct {
+	*testService
+	completes *atomic.Int32
+}
+
+func (s *countingCompleteService) CompleteLogin(ctx context.Context, c Client) (Actor, time.Time, error) {
+	s.completes.Add(1)
+	return s.testService.CompleteLogin(ctx, c)
+}
+
+// TestFinalizeOnce proves the runner order of E19-T4: Prepare, Run, Finalize
+// and completePortal each run exactly once on one attempt, and a successful
+// provider landing proof publishes the portal session.
+func TestFinalizeOnce(t *testing.T) {
+	p := fakeportal.New(t)
+	p.AddPerson(testPrincipalID, runPrincipalName)
+	p.LoginAs(testPrincipalID)
+
+	var counts loginCallbackCounts
+	def := &countingCompleteService{testService: newTestService(p), completes: &counts.completes}
+	base, ok := testGovssoBinding(def, true)
+	if !ok {
+		t.Fatal("the test service has no login start")
+	}
+	binding := wrapCountingBinding(base, &counts)
+	c, _ := newBindingLoginTest(t, p, def, binding)
+
+	p.ResetRequests()
+	beginTestLogin(t, c)
+	p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
+	p.Confirm()
+	p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+
+	if view := loginOf(c); view.State != loginStateDone || view.Error != "" {
+		t.Fatalf("the login ended in state %q with error %q, want %q without error",
+			view.State, view.Error, loginStateDone)
+	}
+	if got := counts.prepare.Load(); got != 1 {
+		t.Errorf("Prepare ran %d times, want exactly 1", got)
+	}
+	if got := counts.run.Load(); got != 1 {
+		t.Errorf("Run ran %d times, want exactly 1", got)
+	}
+	if got := counts.finalize.Load(); got != 1 {
+		t.Errorf("Finalize ran %d times, want exactly 1", got)
+	}
+	if got := counts.completes.Load(); got != 1 {
+		t.Errorf("CompleteLogin ran %d times, want exactly 1", got)
+	}
+	if got := authn.ProofKind(counts.proofKind.Load()); got != authn.Landed {
+		t.Errorf("the provider returned proof kind %d, want the verified portal landing", got)
+	}
+	if got := countRequests(p, http.MethodPost, "/auth/accept"); got != 1 {
+		t.Errorf("the attempt accepted %d times, want 1", got)
+	}
+	if got := countRequests(p, http.MethodGet, "/toolaud/et/"); got != 1 {
+		t.Errorf("the attempt landed %d times, want 1", got)
+	}
+}
+
+// TestProviderSuccessPortalFailure proves the portal still decides the session
+// after a provider succeeds: a failing CompleteLogin publishes nothing and
+// leaves the stored session, principal, registry and actor cache untouched.
+func TestProviderSuccessPortalFailure(t *testing.T) {
+	p := fakeportal.New(t)
+	p.AddPerson(testPrincipalID, runPrincipalName)
+	p.LoginAs(testPrincipalID)
+
+	var counts loginCallbackCounts
+	def := &countingCompleteService{testService: newTestService(p), completes: &counts.completes}
+	base, ok := testGovssoBinding(def, true)
+	if !ok {
+		t.Fatal("the test service has no login start")
+	}
+	binding := wrapCountingBinding(base, &counts)
+	c, st := newBindingLoginTest(t, p, def, binding)
+	p.FailAlways(http.MethodGet, "/api/auth/current-user", http.StatusInternalServerError, "")
+
+	beginTestLogin(t, c)
+	p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
+	p.Confirm()
+	p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+
+	for name, got := range map[string]int32{
+		"Prepare":  counts.prepare.Load(),
+		"Run":      counts.run.Load(),
+		"Finalize": counts.finalize.Load(),
+	} {
+		if got != 1 {
+			t.Errorf("%s ran %d times, want exactly 1 before the portal proof failed", name, got)
+		}
+	}
+	view := loginOf(c)
+	if view.State != loginStateFailed || view.Error != loginMsgNotCompleted {
+		t.Fatalf("a failed portal proof ended in state %q with error %q, want %q and %q",
+			view.State, view.Error, loginStateFailed, loginMsgNotCompleted)
+	}
+	if got := stateOf(testSvc(t, c)); got != StateNotConnected {
+		t.Fatalf("a failed portal proof left the service in state %q, want %q", got, StateNotConnected)
+	}
+	if _, ok := storedRow(t, st); ok {
+		t.Fatal("a failed portal proof stored a session")
+	}
+	if _, err := st.LoadPrincipal(runService); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("a failed portal proof stored a principal (err %v)", err)
+	}
+	if ids, err := st.KnownIdentities(); err != nil || len(ids) != 0 {
+		t.Fatalf("a failed portal proof left %d registry identities (err %v), want none", len(ids), err)
+	}
+	actors, err := c.Actors(runService)
+	if err != nil {
+		t.Fatalf("Actors after a failed portal proof returned an error: %v", err)
+	}
+	if len(actors) != 0 {
+		t.Fatalf("a failed portal proof left %d cached actor(s), want none", len(actors))
+	}
+}
+
+// TestCancelDuringFinalize cancels an attempt while its Finalize callback is
+// still blocked: the late response must publish nothing and prove no session.
+func TestCancelDuringFinalize(t *testing.T) {
+	p := fakeportal.New(t)
+	p.AddPerson(testPrincipalID, runPrincipalName)
+	p.LoginAs(testPrincipalID)
+
+	var counts loginCallbackCounts
+	def := &countingCompleteService{testService: newTestService(p), completes: &counts.completes}
+	base, ok := testGovssoBinding(def, true)
+	if !ok {
+		t.Fatal("the test service has no login start")
+	}
+	binding := wrapCountingBinding(base, &counts)
+	originalFinalize := binding.Finalize
+	entered := make(chan struct{}, 1)
+	gate := make(chan struct{})
+	release := unblock(t, gate)
+	binding.Finalize = func(ctx context.Context, pio authn.PortalIO, proof authn.Proof) error {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-gate
+		return originalFinalize(ctx, pio, proof)
+	}
+
+	c, st := newBindingLoginTest(t, p, def, binding)
+	id, err := c.BeginLogin(runService, qrLogin)
+	if err != nil || id == "" {
+		t.Fatalf("BeginLogin returned id %q and error %v, want a live attempt", id, err)
+	}
+	p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
+	p.Confirm()
+	p.Clock.AdvanceUntil(t, LoginPoll, func() bool {
+		select {
+		case <-entered:
+			return true
+		default:
+			return false
+		}
+	})
+	if !c.CancelAttempt(runService, id) {
+		t.Fatal("CancelAttempt refused the live attempt during Finalize")
+	}
+	release()
+	c.Close()
+
+	if got := counts.completes.Load(); got != 0 {
+		t.Errorf("CompleteLogin ran %d time(s) after cancellation during Finalize, want none", got)
+	}
+	if got := counts.finalize.Load(); got != 1 {
+		t.Errorf("Finalize ran %d times, want exactly 1", got)
+	}
+	if view := loginOf(c); view != (LoginView{}) {
+		t.Fatalf("a cancelled attempt left a login view in state %q behind", view.State)
+	}
+	if got := stateOf(testSvc(t, c)); got != StateNotConnected {
+		t.Fatalf("a cancelled attempt left the service in state %q, want %q", got, StateNotConnected)
+	}
+	if _, ok := storedRow(t, st); ok {
+		t.Fatal("a late Finalize response stored a session")
+	}
+	if _, err := st.LoadPrincipal(runService); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("a late Finalize response stored a principal (err %v)", err)
+	}
+}
+
+// TestExistingTARAFlows keeps the real TARA QR and Mobile-ID flows, and the
+// SMIT plain-http landing upgrade, working through the shared provider runner
+// and the real core.
+func TestExistingTARAFlows(t *testing.T) {
+	t.Run("qr", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.AddPerson(testPrincipalID, runPrincipalName)
+		p.LoginAs(testPrincipalID)
+		var counts loginCallbackCounts
+		def := &countingCompleteService{testService: newTestService(p), completes: &counts.completes}
+		base, ok := testGovssoBinding(def, true)
+		if !ok {
+			t.Fatal("the test service has no login start")
+		}
+		c, _ := newBindingLoginTest(t, p, def, wrapCountingBinding(base, &counts))
+		p.ResetRequests()
+		beginTestLogin(t, c)
+		p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
+		p.Confirm()
+		p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+
+		if view := loginOf(c); view.State != loginStateDone || view.Error != "" {
+			t.Fatalf("the QR login ended in state %q with error %q, want %q",
+				view.State, view.Error, loginStateDone)
+		}
+		status, err := c.Status(runService)
+		if err != nil || status.State != StateConnected || status.Principal == nil ||
+			status.Principal.ID != testPrincipalID {
+			t.Fatalf("the QR login did not connect the authenticated principal (err %v)", err)
+		}
+		for name, got := range map[string]int32{
+			"Prepare": counts.prepare.Load(), "Run": counts.run.Load(),
+			"Finalize": counts.finalize.Load(), "CompleteLogin": counts.completes.Load(),
+		} {
+			if got != 1 {
+				t.Errorf("QR %s ran %d times, want exactly 1", name, got)
+			}
+		}
+		if got := authn.ProofKind(counts.proofKind.Load()); got != authn.Landed {
+			t.Errorf("QR provider proof kind = %d, want Landed", got)
+		}
+		if got := countRequests(p, http.MethodPost, "/auth/accept"); got != 1 {
+			t.Errorf("QR accepted %d times, want 1", got)
+		}
+		if got := countRequests(p, http.MethodGet, "/toolaud/et/"); got != 1 {
+			t.Errorf("QR landed %d times, want 1", got)
+		}
+	})
+
+	t.Run("mobile-id", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.AddPerson(testPrincipalID, runPrincipalName)
+		p.LoginAs(testPrincipalID)
+		var counts loginCallbackCounts
+		def := &countingCompleteService{testService: newTestService(p), completes: &counts.completes}
+		base, ok := testGovssoBinding(def, true)
+		if !ok {
+			t.Fatal("the test service has no login start")
+		}
+		c, _ := newBindingLoginTest(t, p, def, wrapCountingBinding(base, &counts))
+		p.ResetRequests()
+		beginMIDLogin(t, c)
+		p.WaitRequest(t, http.MethodPost, "/auth/mid/init")
+		eventually(t, "the Mobile-ID attempt never showed its control code", func() bool {
+			return loginOf(c).ControlCode != ""
+		})
+		p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return len(midPollRecords(p)) >= 1 })
+		p.Confirm()
+		p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+
+		if view := loginOf(c); view.State != loginStateDone || view.Error != "" {
+			t.Fatalf("the Mobile-ID login ended in state %q with error %q, want %q",
+				view.State, view.Error, loginStateDone)
+		}
+		status, err := c.Status(runService)
+		if err != nil || status.State != StateConnected || status.Principal == nil ||
+			status.Principal.ID != testPrincipalID {
+			t.Fatalf("the Mobile-ID login did not connect the authenticated principal (err %v)", err)
+		}
+		for name, got := range map[string]int32{
+			"Prepare": counts.prepare.Load(), "Run": counts.run.Load(),
+			"Finalize": counts.finalize.Load(), "CompleteLogin": counts.completes.Load(),
+		} {
+			if got != 1 {
+				t.Errorf("Mobile-ID %s ran %d times, want exactly 1", name, got)
+			}
+		}
+		if got := authn.ProofKind(counts.proofKind.Load()); got != authn.Landed {
+			t.Errorf("Mobile-ID provider proof kind = %d, want Landed", got)
+		}
+		if got := countRequests(p, http.MethodPost, "/auth/accept"); got != 1 {
+			t.Errorf("Mobile-ID accepted %d times, want 1", got)
+		}
+	})
+
+	t.Run("smit upgrades the http landing", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.AddPerson(testPrincipalID, runPrincipalName)
+		p.LoginAs(testPrincipalID)
+		rec := &hopTransport{base: p.Transport(), landing: "http://portal.test/"}
+		var counts loginCallbackCounts
+		def := &countingCompleteService{testService: newTestService(p), completes: &counts.completes}
+		base := govsso.Bind(govsso.Config{
+			Start:      def.LoginStart,
+			ExtraHosts: []string{"govsso.test"},
+			ViaGovSSO:  false,
+		})
+		opts := testCoreOptions(testStore(t), p, def)
+		opts.Transport = rec
+		opts.Policies = map[string]Policy{def.Name(): testLoginPolicy(wrapCountingBinding(base, &counts))}
+		c, err := New(opts)
+		if err != nil {
+			t.Fatalf("New returned an error: %v", err)
+		}
+		if err := c.Start(); err != nil {
+			t.Fatalf("Start returned an error: %v", err)
+		}
+		t.Cleanup(c.Close)
+		if err := c.Enable(runService, "admin"); err != nil {
+			t.Fatalf("enabling the service: %v", err)
+		}
+		p.ResetRequests()
+		beginTestLogin(t, c)
+		p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
+		p.Confirm()
+		p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+
+		if view := loginOf(c); view.State != loginStateDone || view.Error != "" {
+			t.Fatalf("the SMIT login ended in state %q with error %q, want %q",
+				view.State, view.Error, loginStateDone)
+		}
+		if got := authn.ProofKind(counts.proofKind.Load()); got != authn.Landed {
+			t.Errorf("SMIT provider proof kind = %d, want Landed", got)
+		}
+		hops := rec.hopsTo("/")
+		if len(hops) != 1 {
+			t.Fatalf("the http landing hop reached the transport %d times, want 1", len(hops))
+		}
+		if hops[0].scheme != "https" || hops[0].host != "portal.test" {
+			t.Fatalf("the http landing was not upgraded to https on the portal host")
+		}
+	})
+}
+
+// immediatePromptProvider shows its prompt as soon as Run starts and then
+// waits for cancellation. It models a provider that answers before any clock
+// advance.
+type immediatePromptProvider struct {
+	offers []authn.Offer
+}
+
+func (p immediatePromptProvider) ID() string            { return "snap" }
+func (p immediatePromptProvider) Offers() []authn.Offer { return p.offers }
+func (p immediatePromptProvider) Run(ctx context.Context, rt authn.Runtime, offer authn.Offer, start authn.Start) (authn.Proof, error) {
+	if err := rt.Show(authn.Prompt{
+		Surface:    authn.SurfaceQRLink,
+		DeviceLink: "https://smart-id.test/?sessionToken=PROMPT-MARKER",
+	}); err != nil {
+		return authn.Proof{}, err
+	}
+	<-ctx.Done()
+	return authn.Proof{}, ctx.Err()
+}
+
+// TestPromptUpdateKeepsStageRevision proves a prompt inside the pending stage
+// does not move the attempt out of its initial revision: only a new stage
+// advances Revision, even when the provider shows the prompt immediately.
+func TestPromptUpdateKeepsStageRevision(t *testing.T) {
+	p := fakeportal.New(t)
+	def := newTestService(p)
+	offers := []authn.Offer{{
+		Binding: "govsso", Provider: "snap",
+		Method: authn.MethodSmartIDQR, Input: authn.InputNone, Surface: authn.SurfaceQRLink,
+	}}
+	binding := authn.Binding{
+		Key:      "govsso",
+		Provider: immediatePromptProvider{offers: offers},
+		Allowed:  []authn.Method{authn.MethodSmartIDQR},
+		Prepare: func(context.Context, authn.PortalIO, authn.Offer) (authn.Start, error) {
+			return authn.Start{}, nil
+		},
+		Finalize: func(context.Context, authn.PortalIO, authn.Proof) error { return nil },
+	}
+	c, _ := newBindingLoginTest(t, p, def, binding)
+	id, err := c.BeginLogin(runService, qrLogin)
+	if err != nil || id == "" {
+		t.Fatalf("BeginLogin returned id %q and error %v", id, err)
+	}
+	eventually(t, "the immediate prompt was never published", func() bool {
+		return loginOf(c).DeviceLink != ""
+	})
+	view := loginOf(c)
+	if view.Revision != 1 {
+		t.Fatalf("an immediate prompt moved the new attempt to revision %d, want 1", view.Revision)
+	}
+}
+
+// offerCountingProvider counts how often its ID and Offers are read.
+type offerCountingProvider struct {
+	id     atomic.Int32
+	offers atomic.Int32
+	listed []authn.Offer
+}
+
+func (p *offerCountingProvider) ID() string { p.id.Add(1); return "count" }
+func (p *offerCountingProvider) Offers() []authn.Offer {
+	p.offers.Add(1)
+	return p.listed
+}
+func (p *offerCountingProvider) Run(ctx context.Context, rt authn.Runtime, offer authn.Offer, start authn.Start) (authn.Proof, error) {
+	<-ctx.Done()
+	return authn.Proof{}, ctx.Err()
+}
+
+// TestLoginOffersAreImmutableAfterConstruction proves the core snapshots the
+// immutable provider declaration once in New, so selection and status never
+// query provider methods while another goroutine may hold the service mutex.
+func TestLoginOffersAreImmutableAfterConstruction(t *testing.T) {
+	p := fakeportal.New(t)
+	def := newTestService(p)
+	offers := []authn.Offer{{
+		Binding: "govsso", Provider: "count",
+		Method: authn.MethodSmartIDQR, Input: authn.InputNone, Surface: authn.SurfaceQRLink,
+	}}
+	prov := &offerCountingProvider{listed: offers}
+	binding := authn.Binding{
+		Key:      "govsso",
+		Provider: prov,
+		Allowed:  []authn.Method{authn.MethodSmartIDQR},
+		Prepare: func(context.Context, authn.PortalIO, authn.Offer) (authn.Start, error) {
+			return authn.Start{}, nil
+		},
+		Finalize: func(context.Context, authn.PortalIO, authn.Proof) error { return nil },
+	}
+	st := testStore(t)
+	opts := testCoreOptions(st, p, def)
+	opts.Policies = map[string]Policy{def.Name(): testLoginPolicy(binding)}
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	if err := c.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service: %v", err)
+	}
+	prov.id.Store(0)
+	prov.offers.Store(0)
+	if _, err := c.Status(runService); err != nil {
+		t.Fatalf("Status returned an error: %v", err)
+	}
+	if id, err := c.BeginLogin(runService, qrLogin); err != nil || id == "" {
+		t.Fatalf("BeginLogin returned id %q and error %v", id, err)
+	}
+	if got := prov.id.Load(); got != 0 {
+		t.Errorf("Status or BeginLogin called provider ID %d time(s), want none after New", got)
+	}
+	if got := prov.offers.Load(); got != 0 {
+		t.Errorf("Status or BeginLogin called provider Offers %d time(s), want none after New", got)
 	}
 }

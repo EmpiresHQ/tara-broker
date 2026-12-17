@@ -102,9 +102,10 @@ type qrAttempt struct {
 }
 
 // runQR walks the chain from the prepared start to TARA's login page,
-// starts the QR exchange and polls it to its end. The proof names the
-// staged accept boundary (E18-T3): the attempt jar holds a TARA session,
-// and the accept chain of E18-T4 will carry it back to the portal.
+// starts the QR exchange, polls it to its end and then finishes through the
+// same accept boundary as Mobile-ID: the page's CSRF token is kept for the
+// accept post, the chain is followed home and only the exact starting portal
+// yields a landed proof.
 func runQR(ctx context.Context, rt authn.Runtime, start authn.Start) (authn.Proof, error) {
 	if start.Redirect == "" {
 		return authn.Proof{}, errStart
@@ -117,7 +118,7 @@ func runQR(ctx context.Context, rt authn.Runtime, start authn.Start) (authn.Proo
 	if err := a.init(ctx, csrf); err != nil {
 		return authn.Proof{}, err
 	}
-	return a.poll(ctx)
+	return a.poll(ctx, start.Redirect, csrf)
 }
 
 // land walks the start chain (the runtime follows the approved redirects;
@@ -197,7 +198,7 @@ func (a *qrAttempt) init(ctx context.Context, csrf string) error {
 // poll asks TARA what became of the QR code until the person confirms or the
 // attempt is over. Every poll is a GET. The waits are the runtime's, so a
 // cancelled attempt stops inside one and the script goes no further.
-func (a *qrAttempt) poll(ctx context.Context) (authn.Proof, error) {
+func (a *qrAttempt) poll(ctx context.Context, redirect, csrf string) (authn.Proof, error) {
 	for {
 		if err := a.rt.Wait(ctx, qrPollEvery); err != nil {
 			return authn.Proof{}, err
@@ -236,7 +237,7 @@ func (a *qrAttempt) poll(ctx context.Context) (authn.Proof, error) {
 				return authn.Proof{}, err
 			}
 		case statusCompleted:
-			return authn.Proof{Kind: authn.SessionInJar}, nil
+			return acceptHome(ctx, a.rt, redirect, csrf)
 		default:
 			return authn.Proof{}, errNotUnderstood
 		}

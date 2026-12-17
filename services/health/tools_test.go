@@ -243,6 +243,7 @@ func newLoggedIntegrationCore(t *testing.T, logger *slog.Logger) (*tara.Core, *f
 		Transport:  p.Transport(),
 		TARABase:   p.TARAURL,
 		GovSSOHost: "govsso.test",
+		Policies:   map[string]tara.Policy{svc.Name(): svc.Manifest().Policy},
 		Logger:     logger,
 	})
 	if err != nil {

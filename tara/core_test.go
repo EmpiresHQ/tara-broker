@@ -43,7 +43,11 @@ func testCoreOptions(st *store.Store, p *fakeportal.Portal, defs ...Service) Opt
 // newTestCore builds and starts a core, and closes it when the test ends.
 func newTestCore(t *testing.T, st *store.Store, p *fakeportal.Portal, defs ...Service) *Core {
 	t.Helper()
-	c, err := New(testCoreOptions(st, p, defs...))
+	opts := testCoreOptions(st, p, defs...)
+	if policies := testLoginPoliciesFor(defs...); policies != nil {
+		opts.Policies = policies
+	}
+	c, err := New(opts)
 	if err != nil {
 		t.Fatalf("New returned an error: %v", err)
 	}
