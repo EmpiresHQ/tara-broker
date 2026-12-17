@@ -1059,11 +1059,7 @@ func TestGrantBeforeConnect(t *testing.T) {
 	// roster, and the admin password. The target service is not enabled and
 	// has never been used.
 	dir := seedDir(t, func(st *store.Store) {
-		hash, err := dashboard.HashPassword(e2eAdminPassword)
-		if err != nil {
-			t.Fatalf("dashboard.HashPassword: %v", err)
-		}
-		if err := st.SetAdminHash(hash, p.Clock.Now().Unix(), nil); err != nil {
+		if err := st.SetAdminHash(e2eAdminHash, p.Clock.Now().Unix(), nil); err != nil {
 			t.Fatalf("store.SetAdminHash: %v", err)
 		}
 		seedGrantPortal(t, p, st, e2eService, children)
