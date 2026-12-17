@@ -379,6 +379,37 @@ func TestDataUseFailedRegisters(t *testing.T) {
 	})
 }
 
+// TestDataUseNullReceiver is the live shape: one row of many has
+// "receiver": null. The row is kept with an empty receiver and the rest of the
+// answer is not lost.
+func TestDataUseNullReceiver(t *testing.T) {
+	fc := newToolClient(t)
+	fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+	fc.On("usages", 200,
+		`{"findUsageResponses":[`+
+			`{"logTime":"2026-06-01T10:00:00","receiver":null,"infoSystemCode":"rr","action":"View"},`+
+			`{"logTime":"2026-06-01T11:00:00.123","receiver":"Agency","infoSystemCode":"rr","action":"View"}],`+
+			`"failedResponseDataSystems":[],"partiallyLoadedSystems":[]}`)
+	op := trackerOp(fc, testDefaultNow)
+	got, err := callTool(t, op, "data_use", `{"registers":["rr"],"from":"2026-06-01","to":"2026-06-02"}`)
+	if err != nil {
+		t.Fatalf("data_use returned an error (code %q)", tara.CodeOf(err))
+	}
+	encoded, _ := json.Marshal(got)
+	var decoded struct {
+		Items []struct {
+			Receiver string `json:"receiver"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(encoded, &decoded); err != nil || len(decoded.Items) != 2 {
+		t.Fatalf("data_use returned %s, want both rows", encoded)
+	}
+	if decoded.Items[0].Receiver != "Agency" || decoded.Items[1].Receiver != "" {
+		t.Errorf("receivers = %q, %q; want the named one first and the null one empty",
+			decoded.Items[0].Receiver, decoded.Items[1].Receiver)
+	}
+}
+
 func TestDataUseExpired(t *testing.T) {
 	usagesArgs := `{"registers":["rr","emta"],"from":"2026-01-01","to":"2026-01-31"}`
 	cases := []struct {
@@ -682,18 +713,6 @@ func TestTrackerUnreadableAnswer(t *testing.T) {
 				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
 				fc.On("usages", 200,
 					`{"findUsageResponses":[{"logTime":"2026-01-05T10:00:00"}],`+
-						`"failedResponseDataSystems":[],"partiallyLoadedSystems":[]}`)
-			},
-			wantEvents: 2,
-		},
-		{
-			name: "usages row has no receiver",
-			args: usagesArgs,
-			setup: func(fc *taratest.FakeClient) {
-				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
-				fc.On("usages", 200,
-					`{"findUsageResponses":[{"logTime":"2026-01-05T10:00:00",`+
-						`"infoSystemCode":"rr","action":"View"}],`+
 						`"failedResponseDataSystems":[],"partiallyLoadedSystems":[]}`)
 			},
 			wantEvents: 2,
