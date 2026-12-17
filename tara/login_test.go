@@ -291,6 +291,8 @@ func TestBeginRequiresState(t *testing.T) {
 func TestDeviceLinkAppearsAndRotates(t *testing.T) {
 	c, p := newLoginTest(t)
 	beginTestLogin(t, c)
+	p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
+	p.Clock.WaitWaiters(t, 2) // the deadline watcher and the first poll wait
 
 	p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginOf(c).DeviceLink != "" })
 	first := loginOf(c).DeviceLink
@@ -308,6 +310,7 @@ func TestDeviceLinkAppearsAndRotates(t *testing.T) {
 
 	// Every poll hands out a new device link, so the QR code the dashboard
 	// draws changes with it.
+	p.Clock.WaitWaiters(t, 2) // the deadline watcher and the next poll wait
 	p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginOf(c).DeviceLink != first })
 	second := loginOf(c).DeviceLink
 	if second == first {
@@ -333,6 +336,8 @@ func TestDeviceLinkAppearsAndRotates(t *testing.T) {
 func TestLoginNeverPostsPoll(t *testing.T) {
 	c, p := newLoginTest(t)
 	beginTestLogin(t, c)
+	p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
+	p.Clock.WaitWaiters(t, 2) // the deadline watcher and the first poll wait
 
 	p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginOf(c).DeviceLink != "" })
 
@@ -386,6 +391,8 @@ func TestLoginNeverPostsPoll(t *testing.T) {
 func TestLoginTimeout(t *testing.T) {
 	c, p := newLoginTest(t)
 	beginTestLogin(t, c)
+	p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
+	p.Clock.WaitWaiters(t, 2) // the deadline watcher and the first poll wait
 
 	p.Clock.Advance(LoginTimeout + time.Second)
 	p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginOf(c).State == "failed" })
@@ -564,9 +571,12 @@ func TestSecondBeginCancelsFirst(t *testing.T) {
 	}
 
 	// The replaced attempt's later answers change nothing: the second attempt is
-	// still polling and still pending. Waiting for the second attempt's own
-	// device link is what makes this ordering certain: only its own updates are
-	// published now.
+	// still polling and still pending. Wait for the replacement to reach its own
+	// QR init before moving the clock, so the fake clock cannot advance while
+	// the runner is still inside the preceding request.
+	eventually(t, "the replacement login did not reach its QR init", func() bool {
+		return countRequests(p, http.MethodPost, "/auth/sid/qr-code/init") == 2
+	})
 	p.Clock.AdvanceUntil(t, LoginPoll, func() bool {
 		view := loginOf(c)
 		return view.AttemptID == second && view.DeviceLink != ""
@@ -975,7 +985,7 @@ func TestCancelStaleID(t *testing.T) {
 	c, p := newLoginTest(t)
 
 	first := beginTestLogin(t, c)
-	p.WaitRequest(t, http.MethodGet, "/auth/init")
+	p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
 
 	if c.CancelAttempt(runService, "") {
 		t.Fatalf("an empty attempt id cancelled an attempt")
@@ -998,6 +1008,9 @@ func TestCancelStaleID(t *testing.T) {
 		t.Fatalf("a stale cancellation changed the service state to %q", got)
 	}
 
+	eventually(t, "the replacement login did not reach its QR init", func() bool {
+		return countRequests(p, http.MethodPost, "/auth/sid/qr-code/init") == 2
+	})
 	p.Clock.AdvanceUntil(t, LoginPoll, func() bool {
 		view := loginOf(c)
 		return view.AttemptID == second && view.DeviceLink != ""

@@ -210,6 +210,10 @@ func TestLoginPassesThroughVerifying(t *testing.T) {
 func TestLoginRefreshIsScheduled(t *testing.T) {
 	c, p, _ := newFinishTest(t)
 	completeLogin(t, c, p, testPrincipalID)
+	// The completed attempt's deadline timer is still pending on the fake
+	// clock; the second waiter is the connected worker's refresh wait. Wait
+	// for it before moving the clock, so the refresh cannot be missed.
+	p.Clock.WaitWaiters(t, 2)
 
 	if got := countRequests(p, http.MethodGet, "/sso/refresh"); got != 0 {
 		t.Fatalf("the completed login already refreshed the session %d times, want none", got)

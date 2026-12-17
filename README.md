@@ -61,13 +61,13 @@ brew services start tara-broker
 
 It copies the binary to `~/.local/bin/tara-brokerd`, writes and starts the systemd user unit, and prints the dashboard address once the daemon has written it. `tara-brokerd service uninstall` stops and removes the unit but keeps the binary and the state directory. On macOS `service install` points to Homebrew; Windows is not supported yet. To build it yourself instead: `go build ./cmd/tara-brokerd`, with Go 1.26 or newer. To run the daemon in the foreground: `./tara-brokerd run`.
 
-The daemon writes the addresses it listens on to `~/.local/state/tara-brokerd/addresses.json`; the dashboard is at `http://<dashboard_addr>/`. On macOS Homebrew starts the daemon in the background and prints no URL, so read `dashboard_addr` from that file and open `http://<dashboard_addr>/` (for example `http://127.0.0.1:8788/`):
+The daemon writes the addresses it listens on to `~/.local/state/tara-brokerd/addresses.json`; the dashboard is at `http://<dashboard_addr>/` (for example `http://127.0.0.1:8788/`), and `tara-brokerd url` prints both the dashboard and the MCP URL. `tara-brokerd url dashboard` and `tara-brokerd url mcp` print only that one bare URL. On macOS Homebrew starts the daemon in the background and prints no URL, so open the dashboard with:
 
 ```
-cat ~/.local/state/tara-brokerd/addresses.json
+open "$(tara-brokerd url dashboard)"
 ```
 
-On Linux `tara-brokerd service install` prints the dashboard address, and `tara-brokerd run` prints it in the foreground. The first time the dashboard opens it asks you to choose a password for this page; then connect a portal. The password can be changed later on the Password page. Then connect the AI assistants installed on the same machine (Claude Code, Codex, Hermes, pi) on macOS with `tara-brokerd agents install`:
+On Linux `tara-brokerd service install` prints the dashboard address, `tara-brokerd run` prints it in the foreground, and `tara-brokerd url` prints the URLs whenever the daemon is running. The first time the dashboard opens it asks you to choose a password for this page; then connect a portal. The password can be changed later on the Password page. Then connect the AI assistants installed on the same machine (Claude Code, Codex, Hermes, pi) on macOS with `tara-brokerd agents install`:
 
 ```
 tara-brokerd agents install

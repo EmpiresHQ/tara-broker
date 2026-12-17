@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -261,4 +262,56 @@ func TestConcurrentUse(t *testing.T) {
 	if got, want := c.Now(), start.Add(n*time.Millisecond); !got.Equal(want) {
 		t.Fatalf("Now() = %v, want %v", got, want)
 	}
+}
+
+// TestWaitWaitersWaitsForRegistration checks that WaitWaiters blocks until the
+// requested number of timers are pending on the clock and never moves the
+// clock itself. It is what lets a test wait for a goroutine's timer to be
+// registered before advancing time.
+func TestWaitWaitersWaitsForRegistration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := NewFakeClock(start)
+
+		first := c.After(time.Minute)
+		c.WaitWaiters(t, 1)
+		if got := c.Now(); !got.Equal(start) {
+			t.Fatalf("WaitWaiters moved the clock to %v, want %v", got, start)
+		}
+
+		done := make(chan struct{})
+		go func() {
+			c.WaitWaiters(t, 2)
+			close(done)
+		}()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("WaitWaiters returned while only one waiter existed")
+		default:
+		}
+
+		second := c.After(time.Minute)
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("WaitWaiters did not return after the second waiter was registered")
+		}
+		if got := c.Now(); !got.Equal(start) {
+			t.Fatalf("WaitWaiters moved the clock to %v, want %v", got, start)
+		}
+
+		// Both timers are live waiters: time moves and both fire.
+		c.Advance(time.Minute)
+		select {
+		case <-first:
+		default:
+			t.Fatal("the first waiter did not fire after Advance")
+		}
+		select {
+		case <-second:
+		default:
+			t.Fatal("the second waiter did not fire after Advance")
+		}
+	})
 }
