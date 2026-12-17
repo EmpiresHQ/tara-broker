@@ -31,10 +31,11 @@ func newSetupFixture(t *testing.T) *authFixture {
 	broker := taratest.NewFakeBroker()
 	clock := fakeportal.NewFakeClock(testStart)
 	d, err := New(Options{
-		Broker: broker,
-		Store:  s,
-		Clock:  clock,
-		Hosts:  []string{testHost},
+		Broker:             broker,
+		Store:              s,
+		Clock:              clock,
+		Hosts:              []string{testHost},
+		PasswordIterations: testPasswordIterations,
 	})
 	if err != nil {
 		t.Fatalf("New returned an error: %v", err)
@@ -178,6 +179,9 @@ func TestSetupSetsPasswordAndLogsIn(t *testing.T) {
 	stored, err := fx.store.AdminHash()
 	if err != nil {
 		t.Fatalf("AdminHash after setup: %v", err)
+	}
+	if got := passwordHashPrefix(stored); got != "pbkdf2-sha256$1000$" {
+		t.Errorf("setup stored prefix %q, want pbkdf2-sha256$1000$", got)
 	}
 	if !CheckPassword(stored, newSetupPassword) {
 		t.Error("CheckPassword says the stored hash does not match the password that was set")
@@ -417,6 +421,9 @@ func TestChangePassword(t *testing.T) {
 	}
 	if stored == testAdminHash {
 		t.Fatal("POST /password left the stored hash unchanged")
+	}
+	if got := passwordHashPrefix(stored); got != "pbkdf2-sha256$1000$" {
+		t.Errorf("change stored prefix %q, want pbkdf2-sha256$1000$", got)
 	}
 	if !CheckPassword(stored, newPasswordSecond) {
 		t.Error("CheckPassword says the stored hash does not match the new password")

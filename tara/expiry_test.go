@@ -820,6 +820,62 @@ func TestUnsettledWindow(t *testing.T) {
 	}
 }
 
+// TestBlockDoesNotCountAsUnsettled checks that a Cloudflare block on the
+// session check is not an unsettled check: three blocked checks leave the
+// session connected, its row in the store, and log no unsettled warning.
+func TestBlockDoesNotCountAsUnsettled(t *testing.T) {
+	p := fakeportal.New(t)
+	st := testStore(t)
+	sink := &logSink{}
+	base := p.Transport()
+	var checks atomic.Int32
+	tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Hostname() == "portal.test" && r.URL.Path == "/sso/token-info" {
+			checks.Add(1)
+			return runtimeReply(http.StatusForbidden, "text/html; charset=utf-8",
+				[]byte(blockChallengePage), nil), nil
+		}
+		return base.RoundTrip(r)
+	})
+	opts := testCoreOptions(st, p, newTestService(p))
+	opts.Transport = tr
+	opts.Logger = slog.New(sink)
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	connectSession(t, c, p)
+	p.ResetRequests()
+	f := &execTest{c: c, p: p, st: st, s: testSvc(t, c), now: p.Clock.Now()}
+	f.p.FailAlways(http.MethodGet, "/api/data", http.StatusForbidden, "")
+
+	for i := 1; i <= 3; i++ {
+		err := refusalRun(t, f)
+		if CodeOf(err) != CodeBlocked {
+			t.Fatalf("blocked check %d gave code %q, want %q", i, CodeOf(err), CodeBlocked)
+		}
+		if err == nil || err.Error() != wantBlockedErrText {
+			t.Fatalf("blocked check %d did not give the fixed blocked error", i)
+		}
+		if got := stateOf(f.s); got != StateConnected {
+			t.Fatalf("after blocked check %d the service is in state %q, want %q", i, got, StateConnected)
+		}
+		if _, lerr := f.st.LoadSession(runService); lerr != nil {
+			t.Fatalf("after blocked check %d the session row is missing", i)
+		}
+	}
+	if got := checks.Load(); got != 3 {
+		t.Fatalf("the core checked the session %d time(s), want 3", got)
+	}
+	if recs := sink.withMessage("session check could not be settled three times; treating the session as expired"); len(recs) != 0 {
+		t.Fatalf("blocked checks logged the unsettled-expiry warning %d time(s), want none", len(recs))
+	}
+}
+
 // TestRecoveryResetsUnsettledCount checks that a recovery that accepts a live
 // verdict starts the unsettled run over: two unsettled checks, a successful
 // recovery and one more unsettled check leave the session connected.

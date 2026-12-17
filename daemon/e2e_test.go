@@ -17,7 +17,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/EmpiresHQ/tara-broker/catalog"
-	"github.com/EmpiresHQ/tara-broker/dashboard"
 	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/services/health"
 	"github.com/EmpiresHQ/tara-broker/store"
@@ -45,8 +44,11 @@ const (
 	e2eOtherChildCode = "49001010001"
 
 	e2eAdminPassword = "a password long enough"
-	e2eTokenLabel    = "owner-laptop"
-	e2eChildLabel    = "child-tablet"
+	// e2eAdminHash is e2eAdminPassword hashed with 1000 PBKDF2 iterations, cheap
+	// for tests. Production uses 600000. It is never printed.
+	e2eAdminHash  = "pbkdf2-sha256$1000$dGVzdC1zYWx0LTEwMDBpdA$76UL0JzZmwUXKiWE55Oo/eLVPe+QZ83uq21Z9nPNiuQ"
+	e2eTokenLabel = "owner-laptop"
+	e2eChildLabel = "child-tablet"
 
 	// e2eStateDone is the login state a published attempt reports.
 	e2eStateDone = "done"
@@ -390,11 +392,7 @@ func TestEndToEnd(t *testing.T) {
 	// 1. The admin password is in the store before the daemon opens it: the
 	// dashboard answers 503 until it is.
 	dir := seedDir(t, func(st *store.Store) {
-		hash, err := dashboard.HashPassword(e2eAdminPassword)
-		if err != nil {
-			t.Fatalf("dashboard.HashPassword: %v", err)
-		}
-		if err := st.SetAdminHash(hash, p.Clock.Now().Unix(), nil); err != nil {
+		if err := st.SetAdminHash(e2eAdminHash, p.Clock.Now().Unix(), nil); err != nil {
 			t.Fatalf("store.SetAdminHash: %v", err)
 		}
 	})
@@ -592,11 +590,7 @@ func TestRestartKeepsSession(t *testing.T) {
 
 	var token string
 	dir := seedDir(t, func(st *store.Store) {
-		hash, err := dashboard.HashPassword(e2eAdminPassword)
-		if err != nil {
-			t.Fatalf("dashboard.HashPassword: %v", err)
-		}
-		if err := st.SetAdminHash(hash, p.Clock.Now().Unix(), nil); err != nil {
+		if err := st.SetAdminHash(e2eAdminHash, p.Clock.Now().Unix(), nil); err != nil {
 			t.Fatalf("store.SetAdminHash: %v", err)
 		}
 		token = seedToken(t, p, st)
@@ -833,11 +827,7 @@ func TestFourthPortalNoWiring(t *testing.T) {
 	if err != nil {
 		t.Fatalf("opening the store to seed it: %v", err)
 	}
-	hash, err := dashboard.HashPassword(e2eAdminPassword)
-	if err != nil {
-		t.Fatalf("dashboard.HashPassword: %v", err)
-	}
-	if err := st.SetAdminHash(hash, p.Clock.Now().Unix(), nil); err != nil {
+	if err := st.SetAdminHash(e2eAdminHash, p.Clock.Now().Unix(), nil); err != nil {
 		t.Fatalf("store.SetAdminHash: %v", err)
 	}
 	// Only the injected portal is connected: the catalog's own portals stay

@@ -6,7 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"mime"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -14,6 +18,85 @@ import (
 // maxResponseBody is the largest body a portal may answer with (contracts
 // section 5): 8 MiB.
 const maxResponseBody = 8 << 20
+
+// cloudflareBlockBodyLimit is how much of a response body is scanned for the
+// Cloudflare page markers.
+const cloudflareBlockBodyLimit = 64 << 10
+
+// isCloudflareBlockHeader reports whether an answer is a Cloudflare block by
+// header: status 403, 429 or 503 carrying cf-mitigated.
+func isCloudflareBlockHeader(status int, header http.Header) bool {
+	switch status {
+	case http.StatusForbidden, http.StatusTooManyRequests, http.StatusServiceUnavailable:
+	default:
+		return false
+	}
+	return headerCarries(header, "cf-mitigated")
+}
+
+// isCloudflareBlockPage reports whether an answer is a Cloudflare block by
+// page: status 403, 429 or 503, a text/html content type and one of the
+// markers in the bounded prefix of the body.
+func isCloudflareBlockPage(status int, header http.Header, body []byte) bool {
+	switch status {
+	case http.StatusForbidden, http.StatusTooManyRequests, http.StatusServiceUnavailable:
+	default:
+		return false
+	}
+	media, _, err := mime.ParseMediaType(headerValue(header, "content-type"))
+	if err != nil {
+		media = strings.TrimSpace(headerValue(header, "content-type"))
+	}
+	if !strings.EqualFold(strings.TrimSpace(media), "text/html") {
+		return false
+	}
+	if len(body) > cloudflareBlockBodyLimit {
+		body = body[:cloudflareBlockBodyLimit]
+	}
+	return bytes.Contains(body, []byte("challenge-platform")) ||
+		bytes.Contains(body, []byte("cf-error-details"))
+}
+
+// isCloudflareBlock reports whether an answer is a Cloudflare block by either
+// of its two forms.
+func isCloudflareBlock(status int, header http.Header, body []byte) bool {
+	return isCloudflareBlockHeader(status, header) || isCloudflareBlockPage(status, header, body)
+}
+
+// headerCarries reports whether header has an entry for name under any case.
+func headerCarries(header http.Header, name string) bool {
+	for key := range header {
+		if strings.EqualFold(key, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// headerValue returns the first value of header under name, trimmed, or "".
+func headerValue(header http.Header, name string) string {
+	for key, values := range header {
+		if strings.EqualFold(key, name) && len(values) > 0 {
+			return strings.TrimSpace(values[0])
+		}
+	}
+	return ""
+}
+
+// logPortalBlock writes the one warning line of a blocked request: only the
+// service, host, redacted or declared path, status and cf-ray. It never logs a
+// body, cookie, query or token.
+func logPortalBlock(logger *slog.Logger, service, host, path string, status int, cfRay string) {
+	if logger == nil {
+		return
+	}
+	logger.Warn("portal firewall blocked a request",
+		"service", service,
+		"host", host,
+		"path", path,
+		"status", status,
+		"cf_ray", cfRay)
+}
 
 // client is the real Client: it turns a Request into an HTTP request for the
 // declared endpoint, carries the session's cookies, and reads the answer as
@@ -29,6 +112,10 @@ type client struct {
 	refusedMu       sync.Mutex // guards the two fields below
 	refusedEndpoint string     // endpoint of the last refusal, "" when none
 	refusedStatus   int        // HTTP status of the last refusal, 0 when none
+
+	stepMu     sync.Mutex // guards the two fields below
+	lastStep   string     // host and declared path of the last request, "" when none
+	lastStatus int        // HTTP status of the last request, 0 without an answer
 
 	obsMu       sync.Mutex // guards the staged verified self observation
 	hasObs      bool
@@ -59,6 +146,9 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Record the loggable step before anything can fail: the origin's host and
+	// the declared endpoint path, never a path argument value or a query.
+	c.noteRequest(ep.Path)
 
 	// A handler must not escape the operation's deadline by passing another
 	// context: the request ends when either context does.
@@ -83,9 +173,16 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	if err != nil {
 		return nil, requestError(rctx, err)
 	}
+	c.recordAnswer(resp.StatusCode)
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return nil, Errf(CodeUpstream, "unexpected redirect")
+	}
+	// A block carrying cf-mitigated is known from the headers alone; it must
+	// not be turned into a body-limit error or handed to the plugin.
+	if isCloudflareBlockHeader(resp.StatusCode, resp.Header) {
+		c.logBlocked(ep.Path, resp)
+		return nil, Errf(CodeBlocked, "the portal's firewall refused the request; retry later")
 	}
 	// Read one byte past the limit, so that a body that does not fit is refused
 	// instead of being cut into a shorter one.
@@ -93,11 +190,28 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	if err != nil {
 		return nil, requestError(rctx, err)
 	}
+	if isCloudflareBlockPage(resp.StatusCode, resp.Header, body) {
+		c.logBlocked(ep.Path, resp)
+		return nil, Errf(CodeBlocked, "the portal's firewall refused the request; retry later")
+	}
 	if len(body) > maxResponseBody {
 		return nil, Errf(CodeUpstream, "response too large")
 	}
 	c.recordOutcome(ep.Name, resp.StatusCode)
 	return &Response{Status: resp.StatusCode, Header: resp.Header, Body: body}, nil
+}
+
+// logBlocked writes the block warning line of the client's last request.
+func (c *client) logBlocked(path string, resp *http.Response) {
+	if c == nil || c.def == nil || c.sess == nil || resp == nil {
+		return
+	}
+	host := ""
+	if u, err := url.Parse(c.def.Origin()); err == nil {
+		host = u.Host
+	}
+	logPortalBlock(c.sess.logger, c.def.Name(), host, path,
+		resp.StatusCode, headerValue(resp.Header, "cf-ray"))
 }
 
 // recordOutcome remembers the endpoint and status of a request the portal
@@ -123,6 +237,40 @@ func (c *client) lastRefusal() (string, int) {
 	c.refusedMu.Lock()
 	defer c.refusedMu.Unlock()
 	return c.refusedEndpoint, c.refusedStatus
+}
+
+// noteRequest records the host and declared endpoint path of the request
+// about to go out and clears the recorded answer status.
+func (c *client) noteRequest(path string) {
+	step := path
+	if c.def != nil {
+		if u, err := url.Parse(c.def.Origin()); err == nil && u.Host != "" {
+			step = u.Host + path
+		}
+	}
+	c.stepMu.Lock()
+	c.lastStep = step
+	c.lastStatus = 0
+	c.stepMu.Unlock()
+}
+
+// recordAnswer records the HTTP status of the last request.
+func (c *client) recordAnswer(status int) {
+	c.stepMu.Lock()
+	c.lastStatus = status
+	c.stepMu.Unlock()
+}
+
+// lastRequest returns the loggable step and answer status of the client's last
+// request; the status is 0 when no HTTP answer arrived. It never carries a
+// query, a path argument value, a body or a header value.
+func (c *client) lastRequest() (string, int) {
+	if c == nil {
+		return "", 0
+	}
+	c.stepMu.Lock()
+	defer c.stepMu.Unlock()
+	return c.lastStep, c.lastStatus
 }
 
 // buildRequest turns a checked Request into the HTTP request that goes to the
