@@ -278,46 +278,6 @@ func actorRows(list []Actor, principalID string, at int64) []store.ActorRow {
 // starts on a session that was replaced or whose state is not stored yet. It
 // returns how long the discovery may take.
 func (c *Core) discoveryBudget(s *svc, sess *session, gen uint64) (time.Duration, error) {
-	s.mu.Lock()
-	stale := s.sess != sess || s.gen != gen || s.state != StateConnected
-	expiresAt := sess.expiresAt
-	s.mu.Unlock()
-	if stale {
-		return 0, Errf(CodeNotConnected, "session changed")
-	}
-
-	now := c.clock.Now()
-	remaining := expiresAt.Sub(now) - RefreshReserve
-	if remaining >= MinOpBudget {
-		return remaining, nil
-	}
-	// A retry the worker already has planned is not second-guessed here.
-	s.mu.Lock()
-	retryAt := s.refreshRetryAt
-	s.mu.Unlock()
-	if !now.Before(retryAt) {
-		c.refresh(s, sess, gen)
-	}
-	// The refresh may have found the session dead, the service may have been
-	// disabled or replaced while it ran, and its answer may not have reached the
-	// store: only after it is done is the time read again and the state checked.
-	s.mu.Lock()
-	live := s.state == StateConnected && s.gen == gen && s.sess == sess
-	unsaved := live && s.dirtyLocked()
-	if live {
-		expiresAt = sess.expiresAt
-	}
-	s.mu.Unlock()
-	if !live {
-		return 0, Errf(CodeNotConnected, "session expired")
-	}
-	if unsaved || !c.opts.Store.Healthy() {
-		return 0, Errf(CodeStorage, "could not save state")
-	}
-	now = c.clock.Now()
-	remaining = expiresAt.Sub(now) - RefreshReserve
-	if remaining < MinOpBudget {
-		return 0, Errf(CodeTimeout, "session about to expire")
-	}
-	return remaining, nil
+	remaining, _, err := c.operationBudget(s, sess, gen, true)
+	return remaining, err
 }

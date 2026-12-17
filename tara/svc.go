@@ -193,6 +193,48 @@ func copiedBinding(b authn.Binding) authn.Binding {
 	return out
 }
 
+// careWork is the snapshot one worker-local care check starts from: the
+// session and generation it may act on, the service principal and whether the
+// state mutex saw the session unsettled.
+type careWork struct {
+	sess      *session
+	gen       uint64
+	principal Actor
+	unsettled bool
+	dirty     bool
+}
+
+// snapshotCare copies the current connected session, generation and principal
+// for one worker-local care check. A closing or replaced session is refused
+// without any portal traffic.
+func (s *svc) snapshotCare(gen uint64) (careWork, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case s.closing:
+		return careWork{}, Errf(CodeNotConnected, "shutting down")
+	case s.gen != gen || s.sess == nil || s.state != StateConnected:
+		return careWork{}, Errf(CodeNotConnected, "session changed")
+	case s.principal == nil || s.principal.ID == "":
+		return careWork{}, Errf(CodeBadRequest, "principal is required")
+	}
+	return careWork{
+		sess:      s.sess,
+		gen:       gen,
+		principal: *s.principal,
+		unsettled: !s.sess.unsettledSince.IsZero(),
+		dirty:     s.dirtyLocked(),
+	}, nil
+}
+
+// careGeneration reports whether gen and sess still name the service's
+// session, independently of shutdown, and whether the service is closing.
+func (s *svc) careGeneration(gen uint64, sess *session) (current, closing bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gen == gen && s.sess == sess, s.closing
+}
+
 // careLive reports whether gen and sess still name the service's live
 // connected session and whether that session is flagged unsettled. It takes
 // the state mutex and changes nothing.
