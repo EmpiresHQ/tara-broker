@@ -18,3 +18,8 @@ Source: eesti.ee sits behind Cloudflare. A block or challenge from Cloudflare ar
 **Tests:** `TestCloudflareBlockByHeader`, `TestCloudflareBlockByPage`, `TestPortal403NotABlock` (a 403 JSON or a 403 HTML page without the markers stays the plugin's), `TestBlockDoesNotCountAsUnsettled` (three blocked checks leave the session connected), `TestLoginBlockedMessage`, `TestBlockLogLine` (has cf_ray, has no body or cookie).
 
 **Accept:** `GOPROXY=off go test -race -count=1 ./tara/... ./router/...` and `GOPROXY=off go test -race -count=1 ./...`
+
+## Additions
+
+- Senior scope amendment 2026-12-17 (HF12-T1): a block must be handled wherever a portal answer is classified, not only in the client. Add to the Files list: `tara/login.go`, `tara/svc.go`, `tara/login_finish.go`, `tara/recovery.go`, `tara/refresh.go`, `tara/identity.go` and their `_test.go` files. In each, a `blocked` error keeps the session as it is (no expiry, no unsettled count, no actor change) and is returned unchanged.
+- Clarification to the line above: an identity switch whose outcome is unknown because the portal answer was blocked (`SwitchAmbiguous` with `blocked`) still marks the session's actor as unsettled, as the reviewer asked, and returns the original `blocked` error. "No unsettled count" means only the HF9 counter of unsettled session checks.
