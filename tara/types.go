@@ -73,6 +73,28 @@ type SelfReporter interface {
 	ReportSelf(actor Actor, phoneHint string) error
 }
 
+// CareData is one verified family-doctor observation a plugin reports through
+// the scoped client. It holds observation fields only: never an actor, a
+// service or a time.
+type CareData struct {
+	GPCode, GPName, GPList     string
+	PracticeReg, PracticeName  string
+	PlatformCode, PlatformName string
+	PlatformHost               string
+}
+
+// CareSource is the one optional service that reads and reports verified
+// family-doctor evidence. E19-T10c declares it; the core registers at most one.
+type CareSource interface {
+	ReadCare(ctx context.Context, op *Op) (CareData, error)
+}
+
+// CareReporter is optional on a scoped Client. A plugin that has verified the
+// practitioner data of the operation's subject reports it here.
+type CareReporter interface {
+	ReportCare(CareData) error
+}
+
 // Service is everything a portal plugin declares and does.
 type Service interface {
 	Name() string   // "health"

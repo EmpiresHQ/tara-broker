@@ -43,7 +43,12 @@ type FakeClient struct {
 	selfPhone    string     // staged optional phone suggestion
 	hasSelf      bool       // a self observation was staged
 	selfConflict bool       // a report contradicted the staged one
-	closed       bool       // Close was called: the operation is over
+	careAllowed  bool       // the service is the registered care source
+	careBound    bool       // NewOp bound an authenticated person operation
+	careData     tara.CareData
+	hasCare      bool // a care observation was staged
+	careConflict bool // a care report contradicted the staged one
+	closed       bool // Close was called: the operation is over
 }
 
 // NewFakeClient builds a client for def's endpoints. agentMode is true for a
@@ -52,10 +57,12 @@ func NewFakeClient(def tara.Service, agentMode bool) *FakeClient {
 	if def == nil {
 		panic("taratest: NewFakeClient needs a service")
 	}
+	_, careSource := def.(tara.CareSource)
 	return &FakeClient{
-		endpoints: append([]tara.Endpoint(nil), def.Endpoints()...),
-		agent:     agentMode,
-		answers:   make(map[string]answerFunc),
+		endpoints:   append([]tara.Endpoint(nil), def.Endpoints()...),
+		agent:       agentMode,
+		answers:     make(map[string]answerFunc),
+		careAllowed: careSource,
 	}
 }
 
@@ -296,6 +303,78 @@ func (c *FakeClient) ReportSelf(actor tara.Actor, phoneHint string) error {
 	return nil
 }
 
+// validPracticeReg reports whether reg is exactly eight ASCII digits.
+func validPracticeReg(reg string) bool {
+	if len(reg) != 8 {
+		return false
+	}
+	for i := 0; i < len(reg); i++ {
+		if reg[i] < '0' || reg[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// normalizeCareData validates and normalizes one care report like the real
+// scoped client does: observation fields only, a nonempty GP code, an
+// eight-digit practice registration and a valid platform host if present.
+func normalizeCareData(data tara.CareData) (tara.CareData, error) {
+	data.GPCode = strings.TrimSpace(data.GPCode)
+	data.GPName = strings.TrimSpace(data.GPName)
+	data.GPList = strings.TrimSpace(data.GPList)
+	data.PracticeReg = strings.TrimSpace(data.PracticeReg)
+	data.PracticeName = strings.TrimSpace(data.PracticeName)
+	data.PlatformCode = strings.TrimSpace(data.PlatformCode)
+	data.PlatformName = strings.TrimSpace(data.PlatformName)
+	data.PlatformHost = strings.TrimSpace(data.PlatformHost)
+	if data.GPCode == "" {
+		return tara.CareData{}, tara.Errf(tara.CodeBadRequest, "care report has no GP code")
+	}
+	if !validPracticeReg(data.PracticeReg) {
+		return tara.CareData{}, tara.Errf(tara.CodeBadRequest, "care report has an invalid practice registration")
+	}
+	if data.PlatformHost != "" {
+		host, ok := tara.PlatformHost(data.PlatformHost)
+		if !ok {
+			return tara.CareData{}, tara.Errf(tara.CodeBadRequest, "care report has an invalid platform host")
+		}
+		data.PlatformHost = host
+	}
+	return data, nil
+}
+
+// ReportCare stages one verified practitioner observation on the fake for the
+// core to consume after the callback succeeds. Only the registered care
+// source's fake accepts it; a closed fake, malformed data and a contradiction
+// are refused.
+func (c *FakeClient) ReportCare(data tara.CareData) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return tara.Errf(tara.CodeBadRequest, "operation is over")
+	}
+	if !c.careAllowed || !c.careBound {
+		return tara.Errf(tara.CodeBadRequest, "care reporting is not enabled")
+	}
+	normalized, err := normalizeCareData(data)
+	if err != nil {
+		return err
+	}
+	if c.careConflict {
+		return tara.Errf(tara.CodeBadRequest, "conflicting care report")
+	}
+	if !c.hasCare {
+		c.careData, c.hasCare = normalized, true
+		return nil
+	}
+	if c.careData != normalized {
+		c.careConflict = true
+		return tara.Errf(tara.CodeBadRequest, "conflicting care report")
+	}
+	return nil
+}
+
 // Close marks the fake client's operation over, as the core does when a
 // callback returns.
 func (c *FakeClient) Close() {
@@ -334,6 +413,10 @@ func NewOp(c *FakeClient, subject, principal tara.Actor) *tara.Op {
 	if !c.agent {
 		panic("taratest: NewOp needs an agent-mode client")
 	}
+	c.mu.Lock()
+	c.careBound = c.careAllowed && principal.ID != "" && subject.ID != "" && subject.Kind == "person"
+	c.hasCare, c.careData, c.careConflict = false, tara.CareData{}, false
+	c.mu.Unlock()
 	return &tara.Op{Client: c, Subject: subject, Principal: principal, Now: fakeNow}
 }
 

@@ -109,7 +109,7 @@ func (c *Core) execute(s *svc, j *job) {
 		closed: new(atomic.Bool),
 		opCtx:  opCtx,
 	}
-	subject, result, err := c.handle(s, sess, gen, j, opCtx, principal, now, st, cl)
+	subject, result, err := c.handle(s, sess, gen, j, opCtx, principal, now, st, cl, wasUnsettled)
 	if wasUnsettled && s.ident != nil {
 		if err == nil {
 			// The switch we could not read may have landed while the handler ran.
@@ -119,6 +119,12 @@ func (c *Core) execute(s *svc, j *job) {
 			// half of someone's data it may have read leaves with nothing.
 			result = nil
 		}
+	}
+	// A care storage failure latched during the handler is surfaced even when
+	// the handler itself returned another error or ignored the report error.
+	if cerr := c.consumeToolCare(cl); cerr != nil {
+		result = nil
+		err = cerr
 	}
 	if err == nil && principal.ID != "" && sameSelfID(name, principal.ID, subject.ID) {
 		// A verified self report belongs only to an operation that was proven
@@ -157,7 +163,8 @@ func (c *Core) execute(s *svc, j *job) {
 // function with the agent-mode client it may use. The client stops working in
 // every case, a panic in the handler included, and such a panic becomes
 // CodeUpstream.
-func (c *Core) handle(s *svc, sess *session, gen uint64, j *job, opCtx context.Context, principal Actor, now time.Time, st *refusalState, cl *client) (subject Actor, result any, err error) {
+func (c *Core) handle(s *svc, sess *session, gen uint64, j *job, opCtx context.Context, principal Actor, now time.Time, st *refusalState, cl *client, wasUnsettled bool) (subject Actor, result any, err error) {
+	name := s.def.Name()
 	st.cl = cl
 	defer func() {
 		cl.closed.Store(true)
@@ -172,6 +179,16 @@ func (c *Core) handle(s *svc, sess *session, gen uint64, j *job, opCtx context.C
 	subject, err = c.ensureSubject(opCtx, s, sess, gen, principal, j.actorID)
 	if err != nil {
 		return Actor{}, nil, err
+	}
+	// Care reporting is enabled only for the one registered care source, with
+	// the generation, principal, verified subject and source supplied here by
+	// the core and never by the plugin.
+	if c.careSourceName() == name {
+		cl.care = &careTarget{
+			c: c, s: s, service: name, gen: gen, sess: sess,
+			principal: principal, subject: subject,
+			unsettled: wasUnsettled,
+		}
 	}
 	result, err = j.fn(opCtx, &Op{Client: cl, Subject: subject, Principal: principal, Now: now, refusal: st})
 	return subject, result, err
