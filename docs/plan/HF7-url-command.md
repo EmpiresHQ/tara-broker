@@ -16,3 +16,12 @@
 **Tests:** `TestURLPrintsDashboard` (a temp state directory with addresses.json gives the exact stdout line, exit 0). `TestURLNoDaemon` (no file and a file without `dashboard_addr` both give exit 1, the stderr line, and empty stdout). `TestURLStateDirEnv` (the env var is used when the flag is not given).
 
 **Accept:** `GOPROXY=off go test -race -count=1 ./cmd/...`
+
+## Additions
+
+- Owner decision 2026-12-17, overrides HF7-T1 steps 2-3 and its tests: `tara-brokerd url` prints both URLs, from `addresses.json`:
+  ```
+  dashboard: http://<dashboard_addr>/
+  mcp:       http://<mcp_addr>/mcp
+  ```
+  `tara-brokerd url dashboard` and `tara-brokerd url mcp` print only that one bare URL (for scripts and `open "$(tara-brokerd url dashboard)"`). Any other argument: usage error, exit 2. If an address that is asked for is missing, the same stderr line as step 3 and exit 1; in the two-line form both must be present. Tests: `TestURLPrintsBoth`, `TestURLOne` (dashboard and mcp), `TestURLNoDaemon`, `TestURLStateDirEnv`, `TestURLBadArg`. The README shows `tara-brokerd url` and, on macOS, `open "$(tara-brokerd url dashboard)"`.
