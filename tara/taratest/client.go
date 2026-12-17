@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"strings"
 	"sync"
 
 	"github.com/EmpiresHQ/tara-broker/tara"
@@ -37,6 +38,12 @@ type FakeClient struct {
 	def      answerFunc            // nil: noAnswerStatus
 	requests []tara.Request        // every request that passed the rules, in order
 	refused  []tara.Request        // every request the rules rejected, in order
+
+	selfActor    tara.Actor // staged verified self observation
+	selfPhone    string     // staged optional phone suggestion
+	hasSelf      bool       // a self observation was staged
+	selfConflict bool       // a report contradicted the staged one
+	closed       bool       // Close was called: the operation is over
 }
 
 // NewFakeClient builds a client for def's endpoints. agentMode is true for a
@@ -133,6 +140,12 @@ func (c *FakeClient) Refused() []tara.Request {
 // Do applies the request rules, records the request and produces the answer,
 // then applies the response rules of contracts section 5.
 func (c *FakeClient) Do(ctx context.Context, req tara.Request) (*tara.Response, error) {
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return nil, tara.Errf(tara.CodeBadRequest, "operation is over")
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, tara.Errf(tara.CodeTimeout, "deadline reached")
 	}
@@ -188,6 +201,107 @@ func applyResponseRules(resp *tara.Response) (*tara.Response, error) {
 		return nil, tara.Errf(tara.CodeUpstream, "response too large")
 	}
 	return copyResponse(resp), nil
+}
+
+// validSelfPhone reports whether phone is an E.164 number, as the real client
+// and the store require.
+func validSelfPhone(phone string) bool {
+	if len(phone) < 9 || len(phone) > 16 || phone[0] != '+' {
+		return false
+	}
+	if phone[1] == '0' {
+		return false
+	}
+	for i := 1; i < len(phone); i++ {
+		if phone[i] < '0' || phone[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// normalizeSelfReport validates and normalizes one self report like the real
+// scoped client does.
+func normalizeSelfReport(actor tara.Actor, phoneHint string) (tara.Actor, string, error) {
+	actor.ID = strings.TrimSpace(actor.ID)
+	actor.Name = strings.TrimSpace(actor.Name)
+	actor.Kind = strings.ToLower(strings.TrimSpace(actor.Kind))
+	actor.Relation = strings.TrimSpace(actor.Relation)
+	phoneHint = strings.TrimSpace(phoneHint)
+	if actor.ID == "" {
+		return tara.Actor{}, "", tara.Errf(tara.CodeBadRequest, "self report needs an actor id")
+	}
+	if actor.Kind == "" {
+		actor.Kind = "person"
+	}
+	if actor.Kind != "person" {
+		return tara.Actor{}, "", tara.Errf(tara.CodeBadRequest, "self report is not a person")
+	}
+	if actor.Relation == "" {
+		actor.Relation = "SELF"
+	}
+	if phoneHint != "" && !validSelfPhone(phoneHint) {
+		return tara.Actor{}, "", tara.Errf(tara.CodeBadRequest, "phone hint is not a phone number")
+	}
+	return actor, phoneHint, nil
+}
+
+// ReportSelf stages one verified self observation on the fake for the core to
+// consume after the callback succeeds. One consistent person is staged; a
+// contradiction and a closed client are refused.
+func (c *FakeClient) ReportSelf(actor tara.Actor, phoneHint string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return tara.Errf(tara.CodeBadRequest, "operation is over")
+	}
+	actor, phoneHint, err := normalizeSelfReport(actor, phoneHint)
+	if err != nil {
+		return err
+	}
+	if c.selfConflict {
+		return tara.Errf(tara.CodeBadRequest, "conflicting self report")
+	}
+	if !c.hasSelf {
+		c.selfActor, c.selfPhone, c.hasSelf = actor, phoneHint, true
+		return nil
+	}
+	// Validate the whole merge before changing any staged field.
+	if c.selfActor.ID != actor.ID || c.selfActor.Kind != actor.Kind {
+		c.selfConflict = true
+		return tara.Errf(tara.CodeBadRequest, "conflicting self report")
+	}
+	mergedName := c.selfActor.Name
+	switch {
+	case mergedName == "":
+		mergedName = actor.Name
+	case actor.Name != "" && actor.Name < mergedName:
+		mergedName = actor.Name
+	}
+	mergedRelation := c.selfActor.Relation
+	if mergedRelation == "" {
+		mergedRelation = actor.Relation
+	}
+	mergedPhone := c.selfPhone
+	switch {
+	case mergedPhone == "":
+		mergedPhone = phoneHint
+	case phoneHint != "" && mergedPhone != phoneHint:
+		c.selfConflict = true
+		return tara.Errf(tara.CodeBadRequest, "conflicting self report")
+	}
+	c.selfActor.Name = mergedName
+	c.selfActor.Relation = mergedRelation
+	c.selfPhone = mergedPhone
+	return nil
+}
+
+// Close marks the fake client's operation over, as the core does when a
+// callback returns.
+func (c *FakeClient) Close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = true
 }
 
 // mustDeclare panics when an endpoint name is not one the service declares:

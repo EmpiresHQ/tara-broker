@@ -277,7 +277,7 @@ The v1 selector change in T7 supersedes the original E16 Mobile-ID wire input. S
 
 **Goal** — Let a parser report verified self data even where Liveness returns only a time.
 
-**Files:** `tara/types.go`, `tara/types_test.go`, `tara/client.go`, `tara/client_test.go`, `tara/observations.go`, `tara/observations_test.go`, `tara/login_finish.go`, `tara/login_finish_test.go`, `tara/refresh.go`, `tara/refresh_test.go`, `tara/expiry.go`, `tara/expiry_test.go`, `tara/recovery.go`, `tara/recovery_test.go`, `tara/execute.go`, `tara/execute_test.go`, `tara/taratest/client.go`, `tara/taratest/client_test.go`.
+**Files:** `tara/types.go`, `tara/types_test.go`, `tara/client.go`, `tara/client_test.go`, `tara/observations.go`, `tara/observations_test.go`, `tara/login_finish.go`, `tara/login_finish_test.go`, `tara/refresh.go`, `tara/refresh_test.go`, `tara/expiry.go`, `tara/expiry_test.go`, `tara/recovery.go`, `tara/recovery_test.go`, `tara/execute.go`, `tara/execute_test.go`, `tara/taratest/client.go`, `tara/taratest/client_test.go`, `store/identities.go`, `store/identities_test.go`, `store/sessions.go`.
 
 **Do**
 

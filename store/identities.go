@@ -278,9 +278,48 @@ func (s *Store) ObservePerson(service, principalID string, row ActorRow, phoneHi
 				return err
 			}
 		}
-		_, err = mergePerson(tx, service, role, code, row.Name, row.CheckedAt)
-		return err
+		personID, err := mergePerson(tx, service, role, code, row.Name, row.CheckedAt)
+		if err != nil {
+			return err
+		}
+		if role == rolePrincipal && phoneHint != "" {
+			return storePhoneHint(tx, personID, phoneHint)
+		}
+		return nil
 	})
+}
+
+// storePhoneHint records one valid verified self phone suggestion against its
+// verified person in the singleton owner_contact row. Cleared mode suppresses
+// hints, an unchanged hint does not advance the revision, and a changed hint
+// advances it in the same transaction.
+func storePhoneHint(tx identityTx, personID int64, phone string) error {
+	if phone == "" {
+		return nil
+	}
+	ctx := context.Background()
+	var mode, hintPhone string
+	var hintPerson sql.NullInt64
+	var revision int64
+	err := tx.QueryRowContext(ctx,
+		`SELECT mode, hint_person_id, phone_hint, revision FROM owner_contact WHERE id = 1`).
+		Scan(&mode, &hintPerson, &hintPhone, &revision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if mode == "cleared" {
+		return nil
+	}
+	if hintPerson.Valid && hintPerson.Int64 == personID && hintPhone == phone {
+		return nil
+	}
+	_, err = tx.ExecContext(ctx,
+		`UPDATE owner_contact SET hint_person_id = ?, phone_hint = ?, revision = ? WHERE id = 1`,
+		personID, phone, revision+1)
+	return err
 }
 
 // KnownIdentity returns the identity with the given personal code, or

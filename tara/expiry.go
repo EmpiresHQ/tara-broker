@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -59,26 +60,65 @@ func (c *Core) confirmExpiry(ctx context.Context, s *svc, sess *session, gen uin
 		return false, Errf(CodeBadRequest, "context is nil")
 	}
 
-	cl := &client{sess: sess, def: s.def}
+	name := s.def.Name()
+	principal, hasPrincipal := s.selfPrincipal()
+	closed := &atomic.Bool{}
+	cl := &client{sess: sess, def: s.def, closed: closed}
 	// The check is one request, not what is left of the session: it must not
 	// hold the worker for the whole operation budget.
 	checkCtx, cancel := context.WithTimeout(ctx, RequestTimeout)
 	defer cancel()
-	exp, err := sessionCheck(checkCtx, s.def, cl)
+	exp, err := func() (time.Time, error) {
+		defer closed.Store(true)
+		return sessionCheck(checkCtx, s.def, cl)
+	}()
+	report, hasReport, reportConflict := cl.takeSelf()
 	switch {
 	case errors.Is(err, ErrExpired):
 		c.expire(s, gen, "expired")
 		return true, nil
 	case err == nil:
+		if reportConflict {
+			return false, selfConflictError()
+		}
+		if hasReport && checkCtx.Err() != nil {
+			return false, selfCanceledError()
+		}
+		if hasReport {
+			if !hasPrincipal {
+				hasReport = false
+			} else if verr := validateSelfReport(name, principal, report); verr != nil {
+				// An unexpected principal is an identity failure: the session
+				// check must not be accepted as liveness.
+				return false, verr
+			}
+		}
 		now := c.clock.Now()
+		var writeErr error
 		// The check is a verified expiry and nothing else: it does not refresh
 		// the session, so refreshedAt stays as it was. The write waits for the
 		// persist that follows every piece of work.
 		_, _ = s.publish(gen, func() error {
+			if hasReport && checkCtx.Err() != nil {
+				writeErr = selfCanceledError()
+				return nil
+			}
+			if s.sess != sess || s.state != StateConnected {
+				return nil
+			}
+			if hasReport {
+				if rerr := c.recordSelf(name, principal, report, now); rerr != nil {
+					writeErr = rerr
+					return nil
+				}
+			}
 			sess.setExpiry(exp, now)
 			s.expiryDirty = true
 			return nil
 		})
+		if writeErr != nil {
+			return false, writeErr
+		}
 		return false, nil
 	default:
 		return false, Errf(CodeUpstream, "could not check the session")

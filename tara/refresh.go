@@ -2,6 +2,7 @@ package tara
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 )
 
@@ -35,14 +36,59 @@ func (c *Core) refresh(s *svc, sess *session, gen uint64) {
 	ctx, cancel := context.WithTimeout(c.workCtx, RequestTimeout)
 	defer cancel()
 
-	cl := &client{sess: sess, def: s.def}
-	exp, err := refreshCheck(ctx, s.def, cl)
+	principal, hasPrincipal := s.selfPrincipal()
+	closed := &atomic.Bool{}
+	cl := &client{sess: sess, def: s.def, closed: closed}
+	exp, err := func() (time.Time, error) {
+		defer closed.Store(true)
+		return refreshCheck(ctx, s.def, cl)
+	}()
+	report, hasReport, reportConflict := cl.takeSelf()
 	now := c.clock.Now()
 
+	success := err == nil && exp.After(now.Add(RefreshReserve))
+	rejected := false
 	switch {
-	case err == nil && exp.After(now.Add(RefreshReserve)):
+	case reportConflict:
+		// A latched contradiction rejects the refresh whatever the plugin did.
+		success = false
+		rejected = true
+		err = selfConflictError()
+	case success && hasReport && ctx.Err() != nil:
+		// A canceled reporting callback cannot be believed.
+		success = false
+		rejected = true
+		err = selfCanceledError()
+	case success && hasReport:
+		if !hasPrincipal {
+			hasReport = false
+		} else if verr := validateSelfReport(name, principal, report); verr != nil {
+			// A report that names someone else is an identity failure: the
+			// refresh must not be accepted.
+			success = false
+			rejected = true
+			err = verr
+		}
+	}
+
+	switch {
+	case success:
 		recovered := false
+		var writeErr error
 		ran, _ := s.publish(gen, func() error {
+			if hasReport && ctx.Err() != nil {
+				writeErr = selfCanceledError()
+				return nil
+			}
+			if s.sess != sess || s.state != StateConnected {
+				return nil
+			}
+			if hasReport {
+				if rerr := c.recordSelf(name, principal, report, now); rerr != nil {
+					writeErr = rerr
+					return nil
+				}
+			}
 			recovered = s.refreshBackoff > 0
 			sess.setExpiry(exp, now)
 			sess.refreshedAt = now
@@ -52,8 +98,16 @@ func (c *Core) refresh(s *svc, sess *session, gen uint64) {
 			s.expiryDirty = true
 			return nil
 		})
-		if ran && recovered {
+		if writeErr != nil {
+			if delay, sran := c.scheduleRefreshRetry(s, gen, c.clock.Now()); sran {
+				c.logRefreshFailure(name, writeErr, delay)
+			}
+		} else if ran && recovered {
 			c.opts.Logger.Info("refresh succeeded", "service", name)
+		}
+	case rejected:
+		if delay, sran := c.scheduleRefreshRetry(s, gen, c.clock.Now()); sran {
+			c.logRefreshFailure(name, err, delay)
 		}
 	default:
 		// Every other answer is a failure. The portal's own session check is the

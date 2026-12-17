@@ -30,6 +30,10 @@ type Session struct {
 	// a canonical Estonian code. It is write-only metadata and never persisted
 	// as a session column.
 	LoginPerson bool
+	// PhoneHint is the optional unconfirmed self phone suggestion from the
+	// verified login. It is write-only metadata and never persisted as a
+	// session column.
+	PhoneHint string
 }
 
 // ServiceEnabled reports whether the service is enabled. An unknown name is
@@ -100,6 +104,9 @@ func (s *Store) SaveLogin(p Principal, sess Session) error {
 // only when sess.LoginPerson is set and the principal key is a canonical person
 // code for the service; opaque keys and companies are skipped.
 func saveLoginTx(tx *sql.Tx, p Principal, sess Session) error {
+	if sess.PhoneHint != "" && !validPhone(sess.PhoneHint) {
+		return userError(errors.New("login phone hint is not a valid phone number"))
+	}
 	cookies, err := encodeCookies(sess.Cookies)
 	if err != nil {
 		return userError(err)
@@ -112,8 +119,14 @@ func saveLoginTx(tx *sql.Tx, p Principal, sess Session) error {
 	}
 	if sess.LoginPerson {
 		if code, ok := canonicalPersonCode(sess.Service, p.ID); ok {
-			if _, err := mergePerson(tx, sess.Service, rolePrincipal, code, p.Name, sess.CreatedAt); err != nil {
+			personID, err := mergePerson(tx, sess.Service, rolePrincipal, code, p.Name, sess.CreatedAt)
+			if err != nil {
 				return err
+			}
+			if sess.PhoneHint != "" {
+				if err := storePhoneHint(tx, personID, sess.PhoneHint); err != nil {
+					return err
+				}
 			}
 		}
 	}

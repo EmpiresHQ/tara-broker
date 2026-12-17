@@ -29,9 +29,17 @@ type client struct {
 	refusedMu       sync.Mutex // guards the two fields below
 	refusedEndpoint string     // endpoint of the last refusal, "" when none
 	refusedStatus   int        // HTTP status of the last refusal, 0 when none
+
+	obsMu       sync.Mutex // guards the staged verified self observation
+	hasObs      bool
+	obs         selfReport
+	obsConflict bool // a report contradicted the staged one
 }
 
-var _ Client = (*client)(nil)
+var (
+	_ Client       = (*client)(nil)
+	_ SelfReporter = (*client)(nil)
+)
 
 // Do sends one request to the portal and returns its answer. It returns an
 // error only for an unusable request, a transport failure, a redirect, a body

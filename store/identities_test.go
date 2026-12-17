@@ -556,3 +556,100 @@ func TestLoginRegistryAtomic(t *testing.T) {
 		t.Error("a save without the verified-login marker observed its principal")
 	}
 }
+
+// TestLoginPhoneHintAtomic checks that a verified phone suggestion is stored
+// in the login transaction and rolled back with it, and that ObservePerson
+// persists a principal hint only for the matching verified person.
+func TestLoginPhoneHintAtomic(t *testing.T) {
+	s := openTest(t)
+	const hint = "+37250000000"
+
+	ownerContact := func(t *testing.T) (hintPerson sql.NullInt64, hintPhone string, revision int64) {
+		t.Helper()
+		if err := queryOne(s, []any{&hintPerson, &hintPhone, &revision},
+			`SELECT hint_person_id, phone_hint, revision FROM owner_contact WHERE id = 1`); err != nil {
+			t.Fatalf("reading owner_contact: %v", err)
+		}
+		return hintPerson, hintPhone, revision
+	}
+
+	if err := execRaw(s, `CREATE TEMP TRIGGER sessions_hint_fail BEFORE INSERT ON sessions
+		BEGIN SELECT RAISE(ABORT, 'test'); END`); err != nil {
+		t.Fatalf("installing the failing session trigger: %v", err)
+	}
+	p := Principal{ID: identityOwnerCode, Name: "Mari Maasikas"}
+	sess := Session{
+		Service:     "health",
+		UserAgent:   "agent",
+		Cookies:     testCookies(),
+		ExpiresAt:   200,
+		RefreshedAt: 190,
+		CreatedAt:   100,
+		LoginPerson: true,
+		PhoneHint:   hint,
+	}
+	if err := s.SaveLogin(p, sess); err == nil {
+		t.Fatal("SaveLogin returned nil while the session write failed")
+	}
+	hintPerson, hintPhone, revision := ownerContact(t)
+	if hintPerson.Valid || hintPhone != "" || revision != 1 {
+		t.Errorf("a failed login write changed owner_contact (valid=%v, phone set=%v, revision=%d)",
+			hintPerson.Valid, hintPhone != "", revision)
+	}
+	if err := execRaw(s, `DROP TRIGGER sessions_hint_fail`); err != nil {
+		t.Fatalf("dropping the failing session trigger: %v", err)
+	}
+
+	if err := s.SaveLogin(p, sess); err != nil {
+		t.Fatalf("SaveLogin with a phone hint: %v", err)
+	}
+	byCode := identitiesByCode(t, s)
+	owner, ok := byCode[identityOwnerCode]
+	if !ok {
+		t.Fatal("the successful login recorded no identity for its principal")
+	}
+	hintPerson, hintPhone, revision = ownerContact(t)
+	if !hintPerson.Valid || hintPerson.Int64 != owner.PersonID {
+		t.Error("the login did not store the hint against the verified person")
+	}
+	if hintPhone != hint {
+		t.Error("the login did not store the phone hint")
+	}
+	if revision != 2 {
+		t.Errorf("owner_contact revision = %d, want 2 after the first hint", revision)
+	}
+
+	// An invalid phone suggestion is refused before anything is written.
+	badSess := sess
+	badSess.PhoneHint = "12345"
+	if err := s.SaveLogin(p, badSess); err == nil {
+		t.Fatal("SaveLogin accepted a malformed phone suggestion")
+	}
+	// An unchanged sighting does not advance the revision.
+	if err := s.ObservePerson("health", identityOwnerCode, ActorRow{
+		ID: identityOwnerCode, Name: "Mari Maasikas", Kind: "person", Relation: "SELF",
+		Switchable: "unknown", CheckedAt: 200,
+	}, hint); err != nil {
+		t.Fatalf("ObservePerson with the same hint: %v", err)
+	}
+	if _, _, got := ownerContact(t); got != 2 {
+		t.Errorf("owner_contact revision = %d after an unchanged hint, want 2", got)
+	}
+	// A represented child's observation never writes the owner's hint.
+	if err := s.ReplaceActors("health", identityOwnerCode, []ActorRow{{
+		ID: identityChildCode, Name: "Jaan Maasikas", Kind: "person", Relation: "CHILD1",
+		Switchable: "unknown", CheckedAt: 200,
+	}}); err != nil {
+		t.Fatalf("seeding the child actor: %v", err)
+	}
+	if err := s.ObservePerson("health", identityOwnerCode, ActorRow{
+		ID: identityChildCode, Name: "Jaan Maasikas", Kind: "person", Relation: "CHILD1",
+		Switchable: "unknown", CheckedAt: 200,
+	}, "+37250000001"); err != nil {
+		t.Fatalf("ObservePerson for a child: %v", err)
+	}
+	_, gotPhone, _ := ownerContact(t)
+	if gotPhone != hint {
+		t.Error("a child observation changed the owner phone hint")
+	}
+}
