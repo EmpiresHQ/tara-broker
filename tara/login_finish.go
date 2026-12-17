@@ -35,6 +35,7 @@ func (c *Core) completePortalAttempt(ctx context.Context, s *svc, a *loginAttemp
 	jar.KeepOnly(hostOf(s.def.Origin()))
 	sess := newSession(0, DefaultUserAgent, jar.Snapshot(), c.opts.Transport,
 		c.clock.Now, c.opts.AllowInsecureHTTP)
+	sess.logger = c.opts.Logger
 
 	// The chain may have ended after the deadline: a late landing answer is not
 	// a reason to send the plugin's proof requests any more.
@@ -64,6 +65,10 @@ func (c *Core) completePortalAttempt(ctx context.Context, s *svc, a *loginAttemp
 	// scope expired is late and not ours to believe.
 	expired := cctx.Err() != nil
 	cancel()
+	if CodeOf(err) == CodeBlocked && !expired {
+		c.loginFail(s, a, loginMsgFirewallBlocked)
+		return false, loginClientDetail(proved, err)
+	}
 	if err != nil || expired || principal.ID == "" {
 		c.loginFail(s, a, loginMsgNotCompleted)
 		if expired {

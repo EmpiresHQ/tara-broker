@@ -58,6 +58,7 @@ func (c *Core) sessionFromStored(gen uint64, row store.Session, now time.Time) *
 		userAgent = DefaultUserAgent
 	}
 	sess := newSession(gen, userAgent, row.Cookies, c.opts.Transport, c.clock.Now, c.opts.AllowInsecureHTTP)
+	sess.logger = c.opts.Logger
 	sess.refreshedAt = time.Unix(row.RefreshedAt, 0)
 	sess.setExpiry(time.Unix(row.ExpiresAt, 0), now)
 	if row.UnsettledSince != 0 {

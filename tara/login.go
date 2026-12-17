@@ -25,6 +25,7 @@ const (
 	loginMsgNotSaved        = "could not save the session"
 	loginMsgDetailsChanged  = "the owner login details changed"
 	loginMsgDifferentPerson = "the login was confirmed by a different person"
+	loginMsgFirewallBlocked = "the portal's firewall refused the login; try again in a minute"
 )
 
 // The states a login view reports: "done" is reached by the completion that
@@ -165,6 +166,8 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 	jar := NewJar(c.clock.Now, c.opts.AllowInsecureHTTP)
 	rt, err := newLoginRuntime(ctx, loginRuntimeConfig{
 		Clock:            c.clock,
+		Logger:           c.opts.Logger,
+		Service:          s.def.Name(),
 		Jar:              jar,
 		Transport:        c.opts.Transport,
 		AllowInsecure:    c.opts.AllowInsecureHTTP,
@@ -646,6 +649,8 @@ func loginErrorClass(err error) string {
 		return "login"
 	case errors.Is(err, errLoginRuntimeTransport):
 		return "transport"
+	case errors.Is(err, errLoginRuntimeBlocked):
+		return "blocked"
 	case errors.Is(err, errLoginRuntimeExpired), errors.Is(err, errLoginRuntimeLateLanding):
 		return "timeout"
 	case errors.Is(err, errLoginRuntimeOver):
@@ -725,6 +730,8 @@ func loginFailureMessage(err error) string {
 		return loginMsgNotCompleted
 	case errors.Is(err, errLoginRuntimeExpired):
 		return loginMsgTimedOut
+	case errors.Is(err, errLoginRuntimeBlocked):
+		return loginMsgFirewallBlocked
 	case errors.Is(err, errLoginRuntimeContact):
 		return loginMsgDetailsChanged
 	case errors.Is(err, errLoginRuntimeURL):

@@ -2025,3 +2025,226 @@ func TestProofTimeoutKeepsProofStep(t *testing.T) {
 		t.Fatalf("a proof timeout reported class %q, want %q", detail.class, "timeout")
 	}
 }
+
+// TestLoginBlockedMessage checks that a Cloudflare block on any login hop
+// fails the attempt with the fixed owner-facing firewall message: a block on
+// the first hop is still retried once by HF9-T2's retry before it fails, and a
+// block on a later hop is not retried.
+func TestLoginBlockedMessage(t *testing.T) {
+	t.Run("first hop block retried once", func(t *testing.T) {
+		p := fakeportal.New(t)
+		h := http.Header{}
+		h.Set("Content-Type", "text/html; charset=utf-8")
+		h.Set("Cf-Ray", "ray-login-retry")
+		tr := &cloudflareReplyTransport{
+			base:   p.Transport(),
+			match:  func(r *http.Request) bool { return r.URL.Hostname() == "portal.test" && r.URL.Path == "/sso/login" },
+			status: http.StatusForbidden,
+			header: h,
+			body:   []byte(blockChallengePage),
+		}
+		def := markedStartService{testService: newTestService(p), start: p.URL + "/sso/login"}
+		c, counting, _ := newLoggedLogin(t, p, def, func(http.RoundTripper) http.RoundTripper { return tr })
+		beginTestLogin(t, c)
+		p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+
+		if got := counting.requests(); got != 2 {
+			t.Fatalf("a first-hop blocked login sent %d request(s), want the retry and the failed repeat", got)
+		}
+		view := loginOf(c)
+		if view.State != "failed" {
+			t.Fatalf("a blocked login ended in state %q, want %q", view.State, "failed")
+		}
+		if view.Error != wantLoginBlockedMsg {
+			t.Fatalf("blocked login message = %q, want %q", view.Error, wantLoginBlockedMsg)
+		}
+	})
+
+	t.Run("later hop block not retried", func(t *testing.T) {
+		p := fakeportal.New(t)
+		base := p.Transport()
+		tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Hostname() == "portal.test" && r.URL.Path == "/sso/login" {
+				h := http.Header{}
+				h.Set("Location", "/sso/login/second")
+				return runtimeReply(http.StatusFound, "text/html", nil, h), nil
+			}
+			if r.URL.Hostname() == "portal.test" && r.URL.Path == "/sso/login/second" {
+				h := http.Header{}
+				h.Set("Cf-Ray", "ray-login-late")
+				return runtimeReply(http.StatusForbidden, "text/html; charset=utf-8",
+					[]byte(blockChallengePage), h), nil
+			}
+			return base.RoundTrip(r)
+		})
+		def := markedStartService{testService: newTestService(p), start: p.URL + "/sso/login"}
+		c, counting, _ := newLoggedLogin(t, p, def, func(http.RoundTripper) http.RoundTripper { return tr })
+		beginTestLogin(t, c)
+		p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+
+		if got := counting.requests(); got != 2 {
+			t.Fatalf("a later-hop blocked login sent %d request(s), want the start and the blocked hop", got)
+		}
+		view := loginOf(c)
+		if view.State != "failed" {
+			t.Fatalf("a blocked login ended in state %q, want %q", view.State, "failed")
+		}
+		if view.Error != wantLoginBlockedMsg {
+			t.Fatalf("blocked login message = %q, want %q", view.Error, wantLoginBlockedMsg)
+		}
+	})
+}
+
+// assertBlockLogRecord checks one block WARN line: level, message attributes
+// exactly the five loggable fields, and nothing else.
+func assertBlockLogRecord(t *testing.T, rec logRecord, wantService, wantHost, wantPath string, wantStatus int, wantRay string) {
+	t.Helper()
+	if rec.Level != slog.LevelWarn {
+		t.Fatalf("the block log line was logged at %v, want %v", rec.Level, slog.LevelWarn)
+	}
+	if got := stringAttr(t, rec, "service"); got != wantService {
+		t.Fatalf("the block log service = %q, want %q", got, wantService)
+	}
+	if got := stringAttr(t, rec, "host"); got != wantHost {
+		t.Fatalf("the block log host = %q, want %q", got, wantHost)
+	}
+	if got := stringAttr(t, rec, "path"); got != wantPath {
+		t.Fatalf("the block log path = %q, want %q", got, wantPath)
+	}
+	if got := intAttr(t, rec, "status"); got != int64(wantStatus) {
+		t.Fatalf("the block log status = %d, want %d", got, wantStatus)
+	}
+	if got := stringAttr(t, rec, "cf_ray"); got != wantRay {
+		t.Fatalf("the block log cf_ray = %q, want %q", got, wantRay)
+	}
+	if len(rec.Attrs) != 5 {
+		t.Fatalf("the block log line has %d attribute(s), want 5", len(rec.Attrs))
+	}
+}
+
+// TestBlockLogLine checks that every blocked request logs one WARN line with
+// the service, host, redacted path, status and cf_ray, and that no body,
+// cookie, query, token or personal code reaches the log.
+func TestBlockLogLine(t *testing.T) {
+	t.Run("core client", func(t *testing.T) {
+		p := fakeportal.New(t)
+		h := http.Header{}
+		h.Set("Cf-Mitigated", "challenge")
+		h.Set("Cf-Ray", "ray-core-test")
+		h.Set("Set-Cookie", "blocked="+loginSecretCookie+"; Path=/")
+		tr := &cloudflareReplyTransport{
+			base:   p.Transport(),
+			match:  func(r *http.Request) bool { return r.URL.Hostname() == "portal.test" && r.URL.Path == "/api/data" },
+			status: http.StatusTooManyRequests,
+			header: h,
+			body:   []byte("<html>" + loginSecretBody + "</html>"),
+		}
+		c, sink := newBlockLogCore(t, p, tr)
+		result, _, err := c.Run(context.Background(), runService, "", RunHooks{},
+			func(ctx context.Context, op *Op) (any, error) { return readDataOrDenied(ctx, op) })
+		if result != nil {
+			t.Fatalf("a blocked operation returned a result")
+		}
+		if CodeOf(err) != CodeBlocked {
+			t.Fatalf("a blocked operation gave code %q, want %q", CodeOf(err), CodeBlocked)
+		}
+
+		recs := sink.withMessage(wantBlockLogMessage)
+		if len(recs) != 1 {
+			t.Fatalf("the blocked operation logged %d block WARN line(s), want 1", len(recs))
+		}
+		assertBlockLogRecord(t, recs[0], runService, "portal.test", "/api/data", http.StatusTooManyRequests, "ray-core-test")
+
+		text := sink.allText()
+		for name, marker := range map[string]string{
+			"body":          loginSecretBody,
+			"cookie":        loginSecretCookie,
+			"personal code": testPrincipalID,
+		} {
+			if strings.Contains(text, marker) {
+				t.Fatalf("the block log output carried the %s marker", name)
+			}
+		}
+	})
+
+	t.Run("login runtime", func(t *testing.T) {
+		p := fakeportal.New(t)
+		h := http.Header{}
+		h.Set("Cf-Mitigated", "challenge")
+		h.Set("Cf-Ray", "ray-login-test")
+		h.Set("Content-Type", "text/html; charset=utf-8")
+		h.Set("Set-Cookie", "LOGINCOOKIE="+loginSecretCookie+"; Path=/")
+		tr := &cloudflareReplyTransport{
+			base: p.Transport(),
+			match: func(r *http.Request) bool {
+				return r.URL.Hostname() == "portal.test" && r.URL.Path == "/sso/login/"+loginSecretPath
+			},
+			status: http.StatusTooManyRequests,
+			header: h,
+			body:   []byte("<html>" + loginSecretBody + "</html>"),
+		}
+		start := p.URL + "/sso/login/" + loginSecretPath + "?token=" + loginSecretQuery
+		def := markedStartService{testService: newTestService(p), start: start}
+		c, counting, sink := newLoggedLogin(t, p, def, func(http.RoundTripper) http.RoundTripper { return tr })
+		beginTestLogin(t, c)
+		p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+
+		if got := counting.requests(); got != 1 {
+			t.Fatalf("the blocked login sent %d request(s), want 1 and no retry", got)
+		}
+		recs := sink.withMessage(wantBlockLogMessage)
+		if len(recs) != 1 {
+			t.Fatalf("the blocked login logged %d block WARN line(s), want 1", len(recs))
+		}
+		assertBlockLogRecord(t, recs[0], runService, "portal.test", "/sso/login/redacted", http.StatusTooManyRequests, "ray-login-test")
+
+		text := sink.allText()
+		for name, marker := range map[string]string{
+			"body":          loginSecretBody,
+			"cookie":        loginSecretCookie,
+			"query":         loginSecretQuery,
+			"path":          loginSecretPath,
+			"personal code": testPrincipalID,
+		} {
+			if strings.Contains(text, marker) {
+				t.Fatalf("the block log output carried the %s marker", name)
+			}
+		}
+	})
+}
+
+// TestBlockedLoginProofMessage checks that a Cloudflare block on the portal's
+// CompleteLogin proof fails the attempt with the fixed firewall message, not
+// the generic completion message.
+func TestBlockedLoginProofMessage(t *testing.T) {
+	p := fakeportal.New(t)
+	p.AddPerson(testPrincipalID, runPrincipalName)
+	p.LoginAs(testPrincipalID)
+	c, _, sink := newLoggedLogin(t, p, newTestService(p), func(base http.RoundTripper) http.RoundTripper {
+		return roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Hostname() == "portal.test" && r.URL.Path == "/api/auth/current-user" {
+				h := http.Header{}
+				h.Set("Cf-Ray", "ray-proof-block")
+				return runtimeReply(http.StatusForbidden, "text/html; charset=utf-8",
+					[]byte(blockChallengePage), h), nil
+			}
+			return base.RoundTrip(r)
+		})
+	})
+	beginTestLogin(t, c)
+	p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
+	p.Confirm()
+	p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+
+	view := loginOf(c)
+	if view.State != "failed" {
+		t.Fatalf("a blocked proof ended in state %q, want %q", view.State, "failed")
+	}
+	if view.Error != wantLoginBlockedMsg {
+		t.Fatalf("a blocked proof message = %q, want %q", view.Error, wantLoginBlockedMsg)
+	}
+	recs := sink.withMessage(wantBlockLogMessage)
+	if len(recs) != 1 {
+		t.Fatalf("a blocked proof logged %d block WARN line(s), want 1", len(recs))
+	}
+}

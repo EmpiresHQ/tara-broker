@@ -802,3 +802,63 @@ func TestPersistRetriedByWorker(t *testing.T) {
 	}
 	checkDelay(t, "the second retry", second, first, observed, RetryMin)
 }
+
+// TestBlockedRefreshSkipsSessionCheck checks that a refresh blocked by the
+// portal's firewall is treated like a rejected refresh: the attempt is backed
+// off without a session check, so the session stays connected even when the
+// portal's session check would say it is dead.
+func TestBlockedRefreshSkipsSessionCheck(t *testing.T) {
+	p := fakeportal.New(t)
+	st := testStore(t)
+	base := p.Transport()
+	tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		resp, err := base.RoundTrip(r)
+		if err == nil && resp != nil && r.URL.Hostname() == "portal.test" && r.URL.Path == "/sso/refresh" {
+			resp.Header.Set("Cf-Mitigated", "challenge")
+		}
+		return resp, err
+	})
+	opts := testCoreOptions(st, p, newTestService(p))
+	opts.Transport = tr
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	start := connectForRefresh(t, c, p)
+	f := &execTest{c: c, p: p, st: st, s: testSvc(t, c), now: start}
+
+	f.p.FailAlways(http.MethodGet, "/sso/refresh", http.StatusForbidden, "")
+	f.p.FailAlways(http.MethodGet, "/sso/token-info", http.StatusUnauthorized, "")
+
+	attempt := advanceToRefresh(t, f, time.Minute)
+	fakeportal.Eventually(t, func() bool {
+		got, retryAt, _ := refreshTiming(f.s)
+		return stateOf(f.s) != StateConnected || (got == RetryMin && retryAt.After(start))
+	})
+	if got := stateOf(f.s); got != StateConnected {
+		t.Fatalf("a blocked refresh left the service in state %q, want %q", got, StateConnected)
+	}
+	if _, err := f.st.LoadSession(runService); err != nil {
+		t.Fatalf("a blocked refresh lost the stored session")
+	}
+	checks := 0
+	for _, rec := range f.p.Requests() {
+		if rec.Method == http.MethodGet && rec.Path == "/sso/token-info" {
+			checks++
+		}
+	}
+	if checks != 0 {
+		t.Fatalf("a blocked refresh started %d session check(s), want none", checks)
+	}
+	_, retryAt, lastErr := refreshTiming(f.s)
+	if want := attempt.seen.Add(RetryMin); !retryAt.Equal(want) {
+		t.Fatalf("a blocked refresh scheduled the next one %v after it, want %v", retryAt.Sub(attempt.seen), RetryMin)
+	}
+	if lastErr != CodeUpstream {
+		t.Fatalf("a blocked refresh left the error %q, want %q", lastErr, CodeUpstream)
+	}
+}
