@@ -17,7 +17,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/EmpiresHQ/tara-broker/catalog"
-	"github.com/EmpiresHQ/tara-broker/dashboard"
 	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/services/health"
 	"github.com/EmpiresHQ/tara-broker/store"
@@ -1041,11 +1040,7 @@ func TestDaemonPassesProvidersToDashboard(t *testing.T) {
 	p := fakeportal.New(t)
 	p.AddPerson(testPrincipalID, testPrincipal)
 	dir := seedDir(t, func(st *store.Store) {
-		hash, err := dashboard.HashPassword(e2eAdminPassword)
-		if err != nil {
-			t.Fatalf("dashboard.HashPassword: %v", err)
-		}
-		if err := st.SetAdminHash(hash, p.Clock.Now().Unix(), nil); err != nil {
+		if err := st.SetAdminHash(e2eAdminHash, p.Clock.Now().Unix(), nil); err != nil {
 			t.Fatalf("store.SetAdminHash: %v", err)
 		}
 		seedLogin(t, p, st)

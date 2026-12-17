@@ -80,13 +80,19 @@ func (c *Core) ensureSubject(ctx context.Context, s *svc, sess *session, gen uin
 // attemptSwitch sends one switch and applies the pass-through rule to its
 // error: an answer that has to be handed back unchanged comes back as the
 // error, and every other error leaves res to say how unknown the outcome is.
-func (c *Core) attemptSwitch(ctx context.Context, s *svc, sess *session, id string) (SwitchResult, error) {
+// An ambiguous switch that was blocked still flags the session unsettled, but
+// returns the blocked error itself.
+func (c *Core) attemptSwitch(ctx context.Context, s *svc, sess *session, gen uint64, id string) (SwitchResult, error) {
 	res, err := c.switchTo(ctx, s, sess, id)
 	if err == nil {
 		return res, nil
 	}
 	passed := identityErr(err)
 	if passThrough(passed, res) {
+		return res, passed
+	}
+	if res == SwitchAmbiguous && CodeOf(passed) == CodeBlocked {
+		c.markUnsettled(s, sess, gen)
 		return res, passed
 	}
 	return res, nil
@@ -99,7 +105,7 @@ func (c *Core) attemptSwitch(ctx context.Context, s *svc, sess *session, id stri
 func (c *Core) actOnSwitch(ctx context.Context, s *svc, sess *session, gen uint64, principal Actor, cur Actor, want string, cl *client) (Actor, error) {
 	p := principal.ID
 
-	res, err := c.attemptSwitch(ctx, s, sess, want)
+	res, err := c.attemptSwitch(ctx, s, sess, gen, want)
 	if err != nil {
 		return Actor{}, err
 	}
@@ -148,7 +154,7 @@ func (c *Core) switchViaPrincipal(ctx context.Context, s *svc, sess *session, ge
 	p := principal.ID
 	cl := &client{sess: sess, def: s.def}
 
-	res, err := c.attemptSwitch(ctx, s, sess, p)
+	res, err := c.attemptSwitch(ctx, s, sess, gen, p)
 	if err != nil {
 		return Actor{}, err
 	}
@@ -166,7 +172,7 @@ func (c *Core) switchViaPrincipal(ctx context.Context, s *svc, sess *session, ge
 		return Actor{}, err
 	}
 
-	res, err = c.attemptSwitch(ctx, s, sess, want)
+	res, err = c.attemptSwitch(ctx, s, sess, gen, want)
 	if err != nil {
 		return Actor{}, err
 	}
@@ -341,7 +347,7 @@ func identityErr(err error) error {
 	}
 	var own *Error
 	if errors.As(err, &own) && own != nil {
-		if own.Code == CodeTimeout || own.Code == CodeStorage {
+		if own.Code == CodeTimeout || own.Code == CodeStorage || own.Code == CodeBlocked {
 			return err
 		}
 	}
@@ -368,7 +374,7 @@ func passThrough(err error, res SwitchResult) bool {
 
 // passThroughRead reports whether an error of an identity call that is not the
 // switch itself (a check or a read-back) is handed back unchanged: an expiry
-// sentinel, a timeout of ours, or a storage failure.
+// sentinel, a timeout of ours, a storage failure or a blocked answer.
 func passThroughRead(err error) bool {
 	if err == nil {
 		return false
@@ -377,7 +383,7 @@ func passThroughRead(err error) bool {
 		return true
 	}
 	code := CodeOf(err)
-	return code == CodeTimeout || code == CodeStorage
+	return code == CodeTimeout || code == CodeStorage || code == CodeBlocked
 }
 
 // setSwitchable records in the actor cache what the portal answered about one
