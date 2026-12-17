@@ -72,6 +72,13 @@ func Compile(providers []Provider) (map[string]tara.Policy, error) {
 		}
 		policies[name] = manifest.Policy
 	}
+	claims := make(map[string]tara.PlatformClaims, len(policies))
+	for name, policy := range policies {
+		claims[name] = policy.Platforms
+	}
+	if _, err := tara.NewPlatformIndex(claims); err != nil {
+		return nil, err
+	}
 	return policies, nil
 }
 
@@ -187,6 +194,15 @@ func copyPolicy(p tara.Policy) tara.Policy {
 	out := p
 	if p.Cookies != nil {
 		out.Cookies = append([]tara.CookieRule(nil), p.Cookies...)
+	}
+	if p.Platforms.Hosts != nil {
+		out.Platforms.Hosts = append([]string(nil), p.Platforms.Hosts...)
+	}
+	if p.Platforms.Codes != nil {
+		out.Platforms.Codes = append([]string(nil), p.Platforms.Codes...)
+	}
+	if p.Platforms.PracticeRegCodes != nil {
+		out.Platforms.PracticeRegCodes = append([]string(nil), p.Platforms.PracticeRegCodes...)
 	}
 	if p.Login.Bindings != nil {
 		out.Login.Bindings = make([]authn.Binding, len(p.Login.Bindings))

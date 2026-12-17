@@ -15,9 +15,10 @@ import (
 // declaration at startup and the frozen copy is what the core runs on; see
 // docs/plan/contracts.md section 6.
 type Policy struct {
-	Login   LoginPlan
-	Session SessionPolicy
-	Cookies []CookieRule
+	Platforms PlatformClaims // E19-T10b, zero when this portal has no claims
+	Login     LoginPlan
+	Session   SessionPolicy
+	Cookies   []CookieRule
 }
 
 // LoginPlan lists the authentication bindings a portal accepts: ordered, one
@@ -88,6 +89,9 @@ func ValidatePolicy(p Policy, portalOrigin string) error {
 		return err
 	}
 	if err := validateSessionPolicy(p.Session); err != nil {
+		return err
+	}
+	if err := validatePlatformClaims(p.Platforms); err != nil {
 		return err
 	}
 	host, err := policyHost(portalOrigin)

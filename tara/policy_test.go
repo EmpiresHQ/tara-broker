@@ -144,6 +144,39 @@ func TestBadPolicy(t *testing.T) {
 		{"cookie domain with a port", func(p *Policy) {
 			p.Cookies = []CookieRule{{Name: "S", Path: "/", Domain: "portal.example:443"}}
 		}, "domain"},
+		{"platform host is a url", func(p *Policy) {
+			p.Platforms.Hosts = []string{"https://portal.example"}
+		}, "platform"},
+		{"platform host is uppercase", func(p *Policy) {
+			p.Platforms.Hosts = []string{"Portal.Example"}
+		}, "platform"},
+		{"platform host has a port", func(p *Policy) {
+			p.Platforms.Hosts = []string{"portal.example:443"}
+		}, "platform"},
+		{"empty platform host", func(p *Policy) {
+			p.Platforms.Hosts = []string{""}
+		}, "platform"},
+		{"duplicate platform host", func(p *Policy) {
+			p.Platforms.Hosts = []string{"portal.example", "portal.example"}
+		}, "host"},
+		{"practice registration too short", func(p *Policy) {
+			p.Platforms.PracticeRegCodes = []string{"1234567"}
+		}, "practice"},
+		{"practice registration not digits", func(p *Policy) {
+			p.Platforms.PracticeRegCodes = []string{"1234abcd"}
+		}, "practice"},
+		{"empty practice registration", func(p *Policy) {
+			p.Platforms.PracticeRegCodes = []string{""}
+		}, "practice"},
+		{"duplicate practice registration", func(p *Policy) {
+			p.Platforms.PracticeRegCodes = []string{"00012345", "00012345"}
+		}, "practice"},
+		{"empty platform code", func(p *Policy) {
+			p.Platforms.Codes = []string{""}
+		}, "code"},
+		{"duplicate platform code", func(p *Policy) {
+			p.Platforms.Codes = []string{"P1", "P1"}
+		}, "code"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -168,5 +201,16 @@ func TestBadPolicy(t *testing.T) {
 	sub.Cookies = []CookieRule{{Name: "S", Path: "/", Domain: "example"}}
 	if err := ValidatePolicy(sub, "https://a.portal.example"); err != nil {
 		t.Fatalf("ValidatePolicy refused a covering domain: %v", err)
+	}
+
+	// Valid platform claims pass validation on the same policy.
+	claimed := goodPolicy()
+	claimed.Platforms = PlatformClaims{
+		Hosts:            []string{"portal.example"},
+		Codes:            []string{"P1"},
+		PracticeRegCodes: []string{"00012345"},
+	}
+	if err := ValidatePolicy(claimed, policyOrigin); err != nil {
+		t.Fatalf("ValidatePolicy refused valid platform claims: %v", err)
 	}
 }
