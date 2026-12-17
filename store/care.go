@@ -1,0 +1,288 @@
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"strings"
+)
+
+// CareRecord is one verified family-doctor observation as stored in the care
+// history: an assignment of one person on one source plus one practice and
+// platform route within it.
+type CareRecord struct {
+	AssignmentID, RouteID, PersonID, CheckSeq     int64
+	Source, GPCode, GPName, GPList                string
+	PracticeReg, PracticeName                     string
+	PlatformCode, PlatformName, PlatformHost      string
+	ValidFrom, LastCheckedAt, FirstSeen, LastSeen int64
+	ValidTo, ChangedAt                            *int64
+	StaleHint                                     bool
+}
+
+// CarePage is one page of stored care history: the current route when there
+// is one and descending previous routes. NextBefore is zero when no older
+// route exists.
+type CarePage struct {
+	Current    *CareRecord
+	Previous   []CareRecord
+	NextBefore int64
+}
+
+// careMaxLimit bounds one page of previous routes.
+const careMaxLimit = 20
+
+// validPracticeReg reports whether reg is exactly eight ASCII digits, leading
+// zeroes included.
+func validPracticeReg(reg string) bool {
+	if len(reg) != 8 {
+		return false
+	}
+	for i := 0; i < len(reg); i++ {
+		if reg[i] < '0' || reg[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// RecordCare records one verified care observation for (service, principalID,
+// actorID) at the injected time at. Only the observation fields of data are
+// read; identity comes from the verified arguments and time from at. A missing
+// or invalid observation is refused before anything is written.
+func (s *Store) RecordCare(service, principalID, actorID string, data CareRecord, at int64) error {
+	if service == "" {
+		return userError(errors.New("care observation has no service"))
+	}
+	if principalID == "" {
+		return userError(errors.New("care observation has no principal"))
+	}
+	if actorID == "" {
+		return userError(errors.New("care observation has no actor"))
+	}
+	if strings.TrimSpace(data.GPCode) == "" {
+		return userError(errors.New("care observation has no GP code"))
+	}
+	if !validPracticeReg(data.PracticeReg) {
+		return userError(errors.New("care observation has an invalid practice registration"))
+	}
+	if at < 0 {
+		return userError(errors.New("care observation has a negative time"))
+	}
+
+	return s.write(func(tx *sql.Tx) error {
+		personID, err := verifiedActorPersonTx(tx, service, principalID, actorID)
+		if err != nil {
+			return err
+		}
+		var assignmentID, checkSeq, lastChecked int64
+		var gpCode string
+		err = tx.QueryRow(
+			`SELECT assignment_id, gp_code, check_seq, last_checked_at
+			 FROM care_assignments WHERE person_id = ? AND source = ? AND valid_to IS NULL`,
+			personID, service).Scan(&assignmentID, &gpCode, &checkSeq, &lastChecked)
+		if errors.Is(err, sql.ErrNoRows) {
+			return insertCareAssignment(tx, personID, service, data, at, nil)
+		}
+		if err != nil {
+			return err
+		}
+		if at < lastChecked {
+			return userError(errors.New("care observation is older than the stored assignment"))
+		}
+		if gpCode != data.GPCode {
+			if _, err := tx.Exec(
+				`UPDATE care_assignments SET valid_to = last_checked_at WHERE assignment_id = ?`,
+				assignmentID); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(
+				`UPDATE care_routes SET stale_hint = 0 WHERE assignment_id = ?`, assignmentID); err != nil {
+				return err
+			}
+			return insertCareAssignment(tx, personID, service, data, at, &at)
+		}
+
+		if _, err := tx.Exec(
+			`UPDATE care_assignments
+			 SET gp_name = ?, gp_list = ?, last_checked_at = ?, check_seq = check_seq + 1
+			 WHERE assignment_id = ?`,
+			data.GPName, data.GPList, at, assignmentID); err != nil {
+			return err
+		}
+		var routeID int64
+		var practiceReg, platformCode, platformHost string
+		err = tx.QueryRow(
+			`SELECT route_id, practice_reg, platform_code, platform_host
+			 FROM care_routes WHERE assignment_id = ? ORDER BY route_id DESC LIMIT 1`,
+			assignmentID).Scan(&routeID, &practiceReg, &platformCode, &platformHost)
+		if errors.Is(err, sql.ErrNoRows) {
+			return insertCareRoute(tx, assignmentID, data, at)
+		}
+		if err != nil {
+			return err
+		}
+		if practiceReg == data.PracticeReg && platformCode == data.PlatformCode &&
+			platformHost == data.PlatformHost {
+			_, err = tx.Exec(
+				`UPDATE care_routes
+				 SET practice_name = ?, platform_name = ?, last_seen = ?, stale_hint = 0
+				 WHERE route_id = ?`,
+				data.PracticeName, data.PlatformName, at, routeID)
+			return err
+		}
+		if _, err := tx.Exec(
+			`UPDATE care_routes SET stale_hint = 0 WHERE assignment_id = ?`, assignmentID); err != nil {
+			return err
+		}
+		return insertCareRoute(tx, assignmentID, data, at)
+	})
+}
+
+// insertCareAssignment opens a new assignment with its first route in the
+// caller's transaction. changedAt is the change detection time, nil for the
+// first observation of a person on a source.
+func insertCareAssignment(tx *sql.Tx, personID int64, service string, data CareRecord, at int64, changedAt *int64) error {
+	var changed any
+	if changedAt != nil {
+		changed = *changedAt
+	}
+	res, err := tx.Exec(
+		`INSERT INTO care_assignments(
+			person_id, source, gp_code, gp_name, gp_list,
+			valid_from, valid_to, last_checked_at, changed_at, check_seq)
+		 VALUES(?, ?, ?, ?, ?, ?, NULL, ?, ?, 1)`,
+		personID, service, data.GPCode, data.GPName, data.GPList, at, at, changed)
+	if err != nil {
+		return err
+	}
+	assignmentID, err := res.LastInsertId()
+	if err != nil {
+		return err
+	}
+	return insertCareRoute(tx, assignmentID, data, at)
+}
+
+// insertCareRoute appends one practice and platform route to an assignment.
+func insertCareRoute(tx *sql.Tx, assignmentID int64, data CareRecord, at int64) error {
+	_, err := tx.Exec(
+		`INSERT INTO care_routes(
+			assignment_id, practice_reg, practice_name,
+			platform_code, platform_name, platform_host,
+			first_seen, last_seen, stale_hint)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+		assignmentID, data.PracticeReg, data.PracticeName,
+		data.PlatformCode, data.PlatformName, data.PlatformHost, at, at)
+	return err
+}
+
+// careColumns are the joined assignment and route fields of one care record.
+const careColumns = `a.assignment_id, r.route_id, a.person_id, a.check_seq, a.source,
+	a.gp_code, a.gp_name, a.gp_list,
+	r.practice_reg, r.practice_name,
+	r.platform_code, r.platform_name, r.platform_host,
+	a.valid_from, a.last_checked_at, r.first_seen, r.last_seen,
+	a.valid_to, a.changed_at, r.stale_hint`
+
+// scanCareRecord reads one care row into a CareRecord.
+func scanCareRecord(scan func(dest ...any) error) (CareRecord, error) {
+	var record CareRecord
+	var validTo, changedAt sql.NullInt64
+	var staleHint int64
+	if err := scan(
+		&record.AssignmentID, &record.RouteID, &record.PersonID, &record.CheckSeq, &record.Source,
+		&record.GPCode, &record.GPName, &record.GPList,
+		&record.PracticeReg, &record.PracticeName,
+		&record.PlatformCode, &record.PlatformName, &record.PlatformHost,
+		&record.ValidFrom, &record.LastCheckedAt, &record.FirstSeen, &record.LastSeen,
+		&validTo, &changedAt, &staleHint); err != nil {
+		return CareRecord{}, err
+	}
+	if validTo.Valid {
+		v := validTo.Int64
+		record.ValidTo = &v
+	}
+	if changedAt.Valid {
+		v := changedAt.Int64
+		record.ChangedAt = &v
+	}
+	record.StaleHint = staleHint != 0
+	return record, nil
+}
+
+// CareHistory returns the current route and a bounded page of previous routes
+// of one person and source. Previous routes are in descending route order,
+// including earlier routes of the current GP. A before of 0 starts at the
+// newest previous route; a positive before is an exclusive route cursor.
+func (s *Store) CareHistory(personID int64, source string, before int64, limit int) (CarePage, error) {
+	if personID <= 0 {
+		return CarePage{}, userError(errors.New("care history has no person"))
+	}
+	if source == "" {
+		return CarePage{}, userError(errors.New("care history has no source"))
+	}
+	if before < 0 {
+		return CarePage{}, userError(errors.New("care history has a negative cursor"))
+	}
+	if limit < 1 || limit > careMaxLimit {
+		return CarePage{}, userError(errors.New("care history page size is out of range"))
+	}
+
+	var page CarePage
+	err := s.read(func(tx *sql.Tx) error {
+		currentRow := tx.QueryRow(
+			`SELECT `+careColumns+`
+			 FROM care_assignments a
+			 JOIN care_routes r ON r.assignment_id = a.assignment_id
+			 WHERE a.person_id = ? AND a.source = ? AND a.valid_to IS NULL
+			 ORDER BY r.route_id DESC LIMIT 1`, personID, source)
+		current, err := scanCareRecord(currentRow.Scan)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+		case err != nil:
+			return err
+		default:
+			page.Current = &current
+		}
+
+		query := `SELECT ` + careColumns + `
+			FROM care_assignments a
+			JOIN care_routes r ON r.assignment_id = a.assignment_id
+			WHERE a.person_id = ? AND a.source = ?`
+		args := []any{personID, source}
+		if page.Current != nil {
+			query += ` AND r.route_id <> ?`
+			args = append(args, page.Current.RouteID)
+		}
+		if before > 0 {
+			query += ` AND r.route_id < ?`
+			args = append(args, before)
+		}
+		query += ` ORDER BY r.route_id DESC LIMIT ?`
+		args = append(args, limit+1)
+
+		rows, err := tx.Query(query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			record, err := scanCareRecord(rows.Scan)
+			if err != nil {
+				return err
+			}
+			page.Previous = append(page.Previous, record)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if len(page.Previous) > limit {
+			page.Previous = page.Previous[:limit]
+			page.NextBefore = page.Previous[limit-1].RouteID
+		}
+		return nil
+	})
+	if err != nil {
+		return CarePage{}, err
+	}
+	return page, nil
+}
