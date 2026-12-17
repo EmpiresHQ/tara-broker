@@ -2,12 +2,14 @@ package router
 
 import (
 	"bytes"
+	"errors"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
@@ -275,6 +277,250 @@ func TestReloadAfterRevoke(t *testing.T) {
 	if fresh.tokenID != 0 || fresh.label != "" || fresh.grants != nil {
 		t.Error("reload of a revoked token returned a non-empty agent")
 	}
+}
+
+// TestEffectiveGrantReload: resolution and reload both read effective grants,
+// so a dormant selector is absent, its expansion appears after the verified
+// login, and disabling the service, reopening it without a fresh login, or
+// revoking the token removes the expanded grant again.
+func TestEffectiveGrantReload(t *testing.T) {
+	setup := func(s *store.Store) []store.Grant {
+		seedRuleLogin(t, s)
+		seedRuleRoster(t, s, ruleActorRows())
+		return []store.Grant{{Service: testProviderName, Selector: store.GrantSelf}}
+	}
+	f := newCallFixtureWithSetup(t, ruleBroker(), []service.Provider{testProvider{}}, setup)
+
+	a, ok, err := f.r.resolve(f.token)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if !ok {
+		t.Fatal("resolve returned no agent for a live token")
+	}
+	if len(a.grants) != 1 {
+		t.Fatalf("resolved agent has %d grants, want 1 expanded self grant", len(a.grants))
+	}
+	expectResolvedGrant(t, "resolved", a.grants[0], ruleOwnerCode, false, nil)
+
+	fresh, ok, err := f.r.reload(a)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if !ok {
+		t.Fatal("reload returned no agent for a live token")
+	}
+	if len(fresh.grants) != 1 {
+		t.Fatalf("reloaded agent has %d grants, want 1 expanded self grant", len(fresh.grants))
+	}
+	expectResolvedGrant(t, "reloaded", fresh.grants[0], ruleOwnerCode, false, nil)
+
+	// Disabling the service removes the confirmed scope, so the selector no
+	// longer expands and the agent may not call the service at all.
+	if err := f.s.SetServiceEnabled(testProviderName, false, nil); err != nil {
+		t.Fatalf("SetServiceEnabled false: %v", err)
+	}
+	fresh, ok, err = f.r.reload(a)
+	if err != nil {
+		t.Fatalf("reload after disable: %v", err)
+	}
+	if !ok {
+		t.Fatal("reload after disable returned no agent for a live token")
+	}
+	if len(fresh.grants) != 0 {
+		t.Fatalf("reload after disable returned %d grants, want none", len(fresh.grants))
+	}
+	res := f.call(toolCall, callPayload(testProviderName, "echo", map[string]any{"text": "hi"}, ""))
+	if !res.IsError {
+		t.Fatal("a call succeeded after the service was disabled")
+	}
+	if got, want := resultText(t, res), "denied: no access to this service"; got != want {
+		t.Errorf("call answer after disable = %q, want %q", got, want)
+	}
+
+	// Enabling again without a fresh verified login does not restore a scope.
+	if err := f.s.SetServiceEnabled(testProviderName, true, nil); err != nil {
+		t.Fatalf("SetServiceEnabled true: %v", err)
+	}
+	fresh, ok, err = f.r.reload(a)
+	if err != nil {
+		t.Fatalf("reload after enable: %v", err)
+	}
+	if !ok {
+		t.Fatal("reload after enable returned no agent for a live token")
+	}
+	if len(fresh.grants) != 0 {
+		t.Fatalf("reload after enable without login returned %d grants, want none", len(fresh.grants))
+	}
+
+	// A fresh verified login restores the scope and the expansion.
+	seedRuleLogin(t, f.s)
+	fresh, ok, err = f.r.reload(a)
+	if err != nil {
+		t.Fatalf("reload after re-login: %v", err)
+	}
+	if !ok {
+		t.Fatal("reload after re-login returned no agent for a live token")
+	}
+	if len(fresh.grants) != 1 {
+		t.Fatalf("reload after re-login returned %d grants, want 1 expanded self grant", len(fresh.grants))
+	}
+	expectResolvedGrant(t, "reloaded after re-login", fresh.grants[0], ruleOwnerCode, false, nil)
+
+	// Revoking the token removes the agent and its grants at reload.
+	tok := f.tokenRow()
+	if err := f.s.RevokeToken(tok.ID, tokenTestNow.Unix(), nil); err != nil {
+		t.Fatalf("RevokeToken: %v", err)
+	}
+	fresh, ok, err = f.r.reload(a)
+	if err != nil {
+		t.Fatalf("reload after revoke: %v", err)
+	}
+	if ok {
+		t.Fatal("reload accepted a revoked token")
+	}
+	if fresh.tokenID != 0 || fresh.label != "" || fresh.grants != nil {
+		t.Error("reload of a revoked token returned a non-empty agent")
+	}
+	if _, ok, err := f.r.resolve(f.token); err != nil || ok {
+		t.Fatalf("resolve after revoke: ok = %v, err = %v", ok, err)
+	}
+}
+
+// TestAgentByHashRechecksToken: reading the token and its effective grants are
+// two store reads, so a revocation and roster discovery between them could
+// otherwise hand out newly granted identities. The token is read again after
+// the grants and a missing, revoked or replaced token is rejected, while a
+// storage failure is propagated.
+func TestAgentByHashRechecksToken(t *testing.T) {
+	t.Run("revocation and discovery between the reads", func(t *testing.T) {
+		setup := func(s *store.Store) []store.Grant {
+			seedRuleLogin(t, s)
+			seedRuleRoster(t, s, []store.ActorRow{ruleOwnerRow()})
+			return []store.Grant{{Service: testProviderName, Selector: store.GrantAllRepresented}}
+		}
+		f := newCallFixtureWithSetup(t, ruleBroker(), []service.Provider{testProvider{}}, setup)
+		tok := f.tokenRow()
+
+		before, ok, err := f.r.resolve(f.token)
+		if err != nil {
+			t.Fatalf("resolve before the sequence: %v", err)
+		}
+		if !ok {
+			t.Fatal("resolve before the sequence returned no agent")
+		}
+		if len(before.grants) != 0 {
+			t.Fatalf("before the sequence the agent had %d grants, want none", len(before.grants))
+		}
+
+		interleaved := false
+		a, ok, err := agentByHashWith(tara.HashAgentToken(f.token), f.s.FindToken,
+			func(tokenID int64) ([]store.Grant, error) {
+				if tokenID != tok.ID {
+					t.Fatal("effective grants asked for a different token id")
+				}
+				if err := f.s.RevokeToken(tok.ID, tokenTestNow.Unix(), nil); err != nil {
+					t.Fatalf("RevokeToken: %v", err)
+				}
+				seedRuleRoster(t, f.s, ruleActorRows())
+				interleaved = true
+				return f.s.EffectiveGrants(tokenID)
+			})
+		if err != nil {
+			t.Fatalf("agentByHashWith: %v", err)
+		}
+		if !interleaved {
+			t.Fatal("the revocation and discovery did not run between the two reads")
+		}
+		if ok {
+			t.Fatal("a token revoked between the token and grant reads was accepted")
+		}
+		if len(a.grants) != 0 {
+			t.Fatalf("the rejected agent still carries %d grants", len(a.grants))
+		}
+		if a.tokenID != 0 || a.label != "" || a.hash != nil {
+			t.Error("the rejected agent is not empty")
+		}
+	})
+
+	tok := store.Token{ID: 7, Label: "laptop"}
+	grants := []store.Grant{{Service: "health", PrincipalID: "p", ActorID: "p"}}
+
+	t.Run("mismatched token id on recheck", func(t *testing.T) {
+		calls := 0
+		a, ok, err := agentByHashWith([]byte{0x01},
+			func([]byte) (store.Token, error) {
+				calls++
+				if calls == 1 {
+					return tok, nil
+				}
+				return store.Token{ID: tok.ID + 1, Label: "replacement"}, nil
+			},
+			func(int64) ([]store.Grant, error) { return grants, nil })
+		if err != nil {
+			t.Fatalf("agentByHashWith: %v", err)
+		}
+		if calls != 2 {
+			t.Errorf("FindToken was called %d times, want 2: the token is rechecked", calls)
+		}
+		if ok {
+			t.Fatal("a replaced token id was accepted")
+		}
+		if a.tokenID != 0 || a.label != "" || a.grants != nil {
+			t.Error("the rejected agent is not empty")
+		}
+	})
+
+	t.Run("missing token on recheck", func(t *testing.T) {
+		calls := 0
+		a, ok, err := agentByHashWith([]byte{0x02},
+			func([]byte) (store.Token, error) {
+				calls++
+				if calls == 1 {
+					return tok, nil
+				}
+				return store.Token{}, store.ErrNotFound
+			},
+			func(int64) ([]store.Grant, error) { return grants, nil })
+		if err != nil {
+			t.Fatalf("agentByHashWith: %v", err)
+		}
+		if calls != 2 {
+			t.Errorf("FindToken was called %d times, want 2: the token is rechecked", calls)
+		}
+		if ok {
+			t.Fatal("a token missing on recheck was accepted")
+		}
+		if a.tokenID != 0 || a.label != "" || a.grants != nil {
+			t.Error("the rejected agent is not empty")
+		}
+	})
+
+	t.Run("storage error on recheck", func(t *testing.T) {
+		boom := errors.New("storage read failed")
+		calls := 0
+		a, ok, err := agentByHashWith([]byte{0x03},
+			func([]byte) (store.Token, error) {
+				calls++
+				if calls == 1 {
+					return tok, nil
+				}
+				return store.Token{}, boom
+			},
+			func(int64) ([]store.Grant, error) { return grants, nil })
+		if calls != 2 {
+			t.Errorf("FindToken was called %d times, want 2: the token is rechecked", calls)
+		}
+		if !errors.Is(err, boom) {
+			t.Error("the storage error of the recheck was not propagated")
+		}
+		if ok {
+			t.Fatal("a token whose recheck failed was accepted")
+		}
+		if a.tokenID != 0 || a.label != "" || a.grants != nil {
+			t.Error("the failed agent is not empty")
+		}
+	})
 }
 
 // TestNewRequiresItsOptions: New refuses options it cannot work with instead of

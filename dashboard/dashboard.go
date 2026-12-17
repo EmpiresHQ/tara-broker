@@ -121,6 +121,10 @@ type Dashboard struct {
 	// after the owner read the list cannot grant under the new identity. It is
 	// guarded by auth.mu and pruned against the sessions, like flash.
 	apiPrincipals map[string]map[string]string
+
+	// afterTokenCreate is a test-only pause point after the token creation
+	// transaction commits and before the confirmation page reads its summary.
+	afterTokenCreate func()
 }
 
 // New builds a Dashboard. It refuses options that would leave a page without
@@ -244,6 +248,7 @@ func (d *Dashboard) handler(inner http.Handler) http.Handler {
 // nothing is registered anywhere else.
 func (d *Dashboard) routes() {
 	d.mux.Handle("GET /static/", d.staticFiles())
+	d.mux.HandleFunc("GET /static/grant.js", d.getGrantScript)
 
 	d.mux.HandleFunc("GET /login", d.getLogin)
 	d.mux.HandleFunc("POST /login", d.postLogin)
@@ -462,4 +467,40 @@ func pageSources(fsys fs.FS) (map[string]string, error) {
 		sources[strings.TrimSuffix(name, pageSuffix)] = string(text)
 	}
 	return sources, nil
+}
+
+// grantFormScript is the dashboard's own small script for the selector grant
+// form: it keeps nested tool controls disabled while their scope is not
+// chosen, so a browser submits only the chosen scopes' default controls.
+const grantFormScript = `(function () {
+	"use strict";
+	function sync(pick) {
+		var box = pick.querySelector('input[type="checkbox"][name="grant"]');
+		var on = !!(box && box.checked);
+		var fields = pick.querySelectorAll('input[type="checkbox"]');
+		for (var i = 0; i < fields.length; i++) {
+			if (fields[i].name === "grant") {
+				continue;
+			}
+			fields[i].disabled = !on;
+		}
+	}
+	var picks = document.querySelectorAll(".pick[data-grant-pick]");
+	for (var i = 0; i < picks.length; i++) {
+		(function (pick) {
+			var box = pick.querySelector('input[type="checkbox"][name="grant"]');
+			if (box) {
+				box.addEventListener("change", function () { sync(pick); });
+			}
+			sync(pick);
+		})(picks[i]);
+	}
+})();
+`
+
+// getGrantScript serves the selector grant form's own script from the same
+// origin, so the page CSP allows no inline code.
+func (d *Dashboard) getGrantScript(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	_, _ = io.WriteString(w, grantFormScript)
 }

@@ -23,8 +23,9 @@ const (
 
 // The fixed refusals of the owner push inputs.
 const (
-	loginErrPhoneAndCode = "phone number and personal code are required"
-	loginErrPersonalCode = "a personal code is required"
+	loginErrPhoneAndCode   = "phone number and personal code are required"
+	loginErrPersonalCode   = "a personal code is required"
+	loginErrConfirmedPhone = "a confirmed phone number is required"
 )
 
 // The fixed failures of the owner push inputs and the browser login: no
@@ -205,8 +206,11 @@ func (c *Core) resolveOwnerPush(opt LoginOptions, method LoginMethod) (*loginPus
 		personID: contact.PersonID,
 	}
 	if method == LoginMobileID {
-		if contact.IDCode == "" || contact.Phone == "" {
+		if contact.IDCode == "" {
 			return nil, Errf(CodeBadRequest, loginErrPhoneAndCode)
+		}
+		if contact.Phone == "" {
+			return nil, Errf(CodeBadRequest, loginErrConfirmedPhone)
 		}
 		push.phone = contact.Phone
 	} else if contact.IDCode == "" {

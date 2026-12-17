@@ -8,6 +8,7 @@
 <span role="status" id="copy-status"></span>
 <script src="/static/copy.js" defer></script>
 <p class="warning">Copy it now. It is not stored and cannot be shown again.</p>
+{{if .Data.Rules}}{{template "rule-list" .Data.Rules}}{{end}}
 {{if .Data.Grants}}{{template "access" .Data.Grants}}
 {{end}}<p><a href="/tokens">Back to tokens</a></p>
 </section>

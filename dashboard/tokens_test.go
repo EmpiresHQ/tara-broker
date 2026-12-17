@@ -174,17 +174,29 @@ func (fx *servicesFixture) getTokens(t *testing.T) string {
 }
 
 // tokensForm is a creation form carrying the CSRF token of the current tokens
-// page, the label and the grants.
+// page, the form's shown digest, the label and the chosen rule values.
 func (fx *servicesFixture) tokensForm(t *testing.T, label string, grants ...string) url.Values {
 	t.Helper()
+	page := fx.getTokens(t)
 	form := url.Values{
-		"csrf":  {csrfOfPage(t, fx.getTokens(t))},
+		"csrf":  {csrfOfPage(t, page)},
+		"shown": {shownField(t, page)},
 		"label": {label},
 	}
 	for _, g := range grants {
 		form.Add("grant", g)
 	}
 	return form
+}
+
+// ruleValue is a symbolic selector rule form value of one service.
+func ruleValue(service, selector string) string {
+	return grantRuleValue(service, selector, 0)
+}
+
+// toolRuleValue is a tool checkbox value of one rule.
+func toolRuleValue(rule, tool string) string {
+	return rule + grantSeparator + tool
 }
 
 // grantValue is the value of one checkbox of the creation form.
@@ -202,10 +214,15 @@ func tokenFromPage(t *testing.T, page string) string {
 	return page[at[0]:at[1]]
 }
 
-// createToken posts one creation form and returns the response.
+// createToken posts one creation form as a browser does: every chosen scope
+// with its default ticked All tools box, and returns the response.
 func (fx *servicesFixture) createToken(t *testing.T, label string, grants ...string) *httptest.ResponseRecorder {
 	t.Helper()
-	return fx.send(t, http.MethodPost, "/tokens", fx.tokensForm(t, label, grants...))
+	form := fx.tokensForm(t, label, grants...)
+	for _, g := range grants {
+		form.Add("alltools", g)
+	}
+	return fx.send(t, http.MethodPost, "/tokens", form)
 }
 
 // tokenCount reports how many tokens the store holds, revoked ones included.
@@ -287,7 +304,7 @@ func swappingTokensFixture(t *testing.T) (*servicesFixture, *swappingBroker) {
 func TestCreateTokenShowsItOnce(t *testing.T) {
 	fx := newTokensFixture(t)
 
-	rec := fx.createToken(t, tokenLabel, grantValue("health", tokenPrincipal, tokenChild))
+	rec := fx.createToken(t, tokenLabel, ruleValue("health", store.GrantSelf))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /tokens: status %d, want 200", rec.Code)
 	}
@@ -303,19 +320,26 @@ func TestCreateTokenShowsItOnce(t *testing.T) {
 	if !strings.Contains(page, tokenLabel) {
 		t.Errorf("the created page does not name the label %q", tokenLabel)
 	}
+	if !strings.Contains(page, ruleSelfLabel) || !strings.Contains(page, grantSelfScope) {
+		t.Error("the created page does not show the saved self rule and its scope")
+	}
 
 	// The token string is shown once and never again: the list page has the
-	// label and the grants, but not the token.
+	// label and the rules, but not the token.
 	list := fx.getTokens(t)
 	if strings.Contains(list, token) {
 		t.Error("the tokens page shows the token string; it must never be shown again")
 	}
 
-	// The grant of the row, and only the row: the creation form below the
-	// table names the same actors and must not be able to satisfy this.
+	// The rule of the row, and only the row: the creation form below the
+	// table offers the same choice value, so an assertion on a value would not
+	// prove the row is right.
 	row := tokenRow(t, list, tokenLabel)
-	if !hasGrant(row, "Jaan Tamm", "child", "health", "any") {
-		t.Error("the token's row does not show its grant as service, actor name and relation")
+	if !strings.Contains(row, ruleSelfLabel) || !strings.Contains(row, grantSelfScope) {
+		t.Error("the token's row does not show its saved rule label and scope")
+	}
+	if !strings.Contains(row, `class="rule-state `) {
+		t.Error("the token's row does not label the rule active or dormant")
 	}
 	if !strings.Contains(row, testStart.Local().Format(timeLayout)) {
 		t.Error("the token's row does not show when it was created")
@@ -325,7 +349,7 @@ func TestCreateTokenShowsItOnce(t *testing.T) {
 func TestCreatedTokenIsFindable(t *testing.T) {
 	fx := newTokensFixture(t)
 
-	rec := fx.createToken(t, tokenLabel, grantValue("health", tokenPrincipal, tokenPrincipal))
+	rec := fx.createToken(t, tokenLabel, ruleValue("health", store.GrantSelf))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /tokens: status %d, want 200", rec.Code)
 	}
@@ -352,12 +376,10 @@ func TestCreatedTokenIsFindable(t *testing.T) {
 	if len(grants) != 1 {
 		t.Fatalf("the token has %d grants, want 1", len(grants))
 	}
-	want := store.Grant{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal}
 	g := grants[0]
-	if g.Service != want.Service || g.PrincipalID != want.PrincipalID ||
-		g.ActorID != want.ActorID || g.Write != want.Write ||
-		(g.Tools == nil) != (want.Tools == nil) || len(g.Tools) != len(want.Tools) {
-		t.Error("the token's grant is not the one that was checked")
+	if g.Service != "health" || g.Selector != store.GrantSelf || g.PrincipalID != "" || g.ActorID != "" ||
+		g.PersonID != 0 || g.OwnerID != 0 || g.Write || g.Tools != nil {
+		t.Error("the token's grant is not the self rule that was chosen")
 	}
 }
 
@@ -365,7 +387,7 @@ func TestCreateWritesAuditInSameTransaction(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "state")
 	fx := openTokensFixture(t, stateDir)
 
-	if rec := fx.createToken(t, tokenLabel, grantValue("health", tokenPrincipal, tokenChild)); rec.Code != http.StatusOK {
+	if rec := fx.createToken(t, tokenLabel, ruleValue("health", store.GrantSelf)); rec.Code != http.StatusOK {
 		t.Fatalf("POST /tokens: status %d, want 200", rec.Code)
 	}
 
@@ -399,9 +421,9 @@ func TestCreateWritesAuditInSameTransaction(t *testing.T) {
 
 	// A refused submission writes neither the token nor the row.
 	rec := fx.send(t, http.MethodPost, "/tokens",
-		fx.tokensForm(t, "second", grantValue("health", tokenPrincipal, "actor-ghost")))
+		fx.tokensForm(t, "second", grantRuleValue("health", store.GrantPerson, 999)))
 	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("POST /tokens with an unknown identity: status %d, want 400", rec.Code)
+		t.Fatalf("POST /tokens with an unknown person reference: status %d, want 400", rec.Code)
 	}
 	if n := tokenCount(t, fx.store); n != 1 {
 		t.Errorf("the store holds %d tokens after a refused creation, want 1", n)
@@ -427,8 +449,9 @@ func TestCreateWritesAuditInSameTransaction(t *testing.T) {
 	tokensBefore := tokenCount(t, fx.store)
 	rowsBefore := len(auditRows(t, fx.store))
 
-	rec = fx.send(t, http.MethodPost, "/tokens",
-		fx.tokensForm(t, "third", grantValue("health", tokenPrincipal, tokenChild)))
+	thirdForm := fx.tokensForm(t, "third", ruleValue("health", store.GrantSelf))
+	thirdForm.Add("alltools", ruleValue("health", store.GrantSelf))
+	rec = fx.send(t, http.MethodPost, "/tokens", thirdForm)
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("POST /tokens while the audit refuses the row: status %d, want 500", rec.Code)
 	}
@@ -487,72 +510,82 @@ func TestCreateNeedsGrant(t *testing.T) {
 	}
 }
 
+// TestCreateRejectsUnknownActor covers the forged and malformed rule values a
+// submission can send to the creation form.
 func TestCreateRejectsUnknownActor(t *testing.T) {
 	fx := newTokensFixture(t)
 
-	rec := fx.createToken(t, tokenLabel, grantValue("health", tokenPrincipal, "actor-ghost"))
+	rec := fx.createToken(t, tokenLabel, grantRuleValue("health", store.GrantPerson, 999))
 	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("POST /tokens with an identity the service does not list: status %d, want 400", rec.Code)
+		t.Fatalf("POST /tokens with a forged person reference: status %d, want 400", rec.Code)
 	}
-	if page := body(t, rec); !strings.Contains(page, unknownIdentityText) {
-		t.Errorf("the answer of an unknown identity does not say %q", unknownIdentityText)
+	if page := body(t, rec); !strings.Contains(page, unknownPersonText) {
+		t.Errorf("the answer of a forged person reference does not say %q", unknownPersonText)
 	}
 	if n := tokenCount(t, fx.store); n != 0 {
-		t.Errorf("the store holds %d tokens after an unknown identity, want 0", n)
+		t.Errorf("the store holds %d tokens after a forged person reference, want 0", n)
 	}
 
-	// A grant that does not name three parts is refused as a whole, not read
+	// A rule value that is not a declared scope is refused as a whole, not read
 	// as the parts that happen to be there.
-	for _, value := range []string{
-		"health|" + tokenPrincipal,
-		grantValue("health", tokenPrincipal, tokenPrincipal) + "|extra",
-		"||",
-	} {
-		rec := fx.createToken(t, tokenLabel, value)
+	cases := []struct {
+		name, value, want string
+	}{
+		{"old exact triple", grantValue("health", tokenPrincipal, tokenPrincipal), malformedRuleText},
+		{"one part", "health", malformedRuleText},
+		{"extra part", ruleValue("health", store.GrantSelf) + "|extra", malformedRuleText},
+		{"empty parts", "||", malformedRuleText},
+		{"unknown service", "bogus|" + store.GrantSelf, unknownServiceText},
+		{"unknown selector", "health|owner", malformedRuleText},
+		{"non-canonical person", "health|person|0" + strconv.FormatInt(1, 10), malformedRuleText},
+	}
+	for _, tc := range cases {
+		rec := fx.createToken(t, tokenLabel, tc.value)
 		if rec.Code != http.StatusBadRequest {
-			t.Errorf("POST /tokens with the malformed grant of %d parts: status %d, want 400", strings.Count(value, "|")+1, rec.Code)
+			t.Errorf("POST /tokens with %s: status %d, want 400", tc.name, rec.Code)
+			continue
+		}
+		if page := body(t, rec); !strings.Contains(page, tc.want) {
+			t.Errorf("the answer for %s does not say %q", tc.name, tc.want)
 		}
 	}
 	if n := tokenCount(t, fx.store); n != 0 {
-		t.Errorf("the store holds %d tokens after malformed grants, want 0", n)
+		t.Errorf("the store holds %d tokens after malformed rules, want 0", n)
 	}
 }
 
-func TestCreateRejectsStalePrincipal(t *testing.T) {
+// TestCreateTokenAcrossStateChanges covers E19-T8e: the creation form saves a
+// selector rule even when the service's connection state changes while the
+// owner has the form open.
+func TestCreateTokenAcrossStateChanges(t *testing.T) {
 	fx := newTokensFixture(t)
-
-	// The form was rendered while the service was connected as somebody else.
-	rec := fx.createToken(t, tokenLabel, grantValue("health", "actor-other", tokenPrincipal))
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("POST /tokens for a stale principal: status %d, want 400", rec.Code)
+	self := ruleValue("health", store.GrantSelf)
+	page := fx.getTokens(t)
+	form := url.Values{
+		"csrf":     {csrfOfPage(t, page)},
+		"shown":    {shownField(t, page)},
+		"label":    {tokenLabel},
+		"grant":    {self},
+		"alltools": {self},
 	}
-	if page := body(t, rec); !strings.Contains(page, stalePrincipalText) {
-		t.Errorf("the answer of a stale principal does not say %q", stalePrincipalText)
-	}
-	if n := tokenCount(t, fx.store); n != 0 {
-		t.Errorf("the store holds %d tokens after a stale principal, want 0", n)
-	}
-
-	// The whole submission is refused, not the one stale grant: a token with
-	// half of what was asked for would act differently from the form.
-	rec = fx.createToken(t, tokenLabel,
-		grantValue("health", tokenPrincipal, tokenChild),
-		grantValue("health", "actor-other", tokenPrincipal))
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("POST /tokens mixing a live and a stale grant: status %d, want 400", rec.Code)
-	}
-	if n := tokenCount(t, fx.store); n != 0 {
-		t.Errorf("the store holds %d tokens after a mixed submission, want 0", n)
-	}
-
-	// A service the session no longer has a principal for is stale too.
 	fx.broker.SetStatus(tara.Status{Service: "health", Title: "Terviseportaal", State: tara.StateNotConnected, Reason: "expired"})
-	rec = fx.createToken(t, tokenLabel, grantValue("health", tokenPrincipal, tokenPrincipal))
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("POST /tokens for a service without a principal: status %d, want 400", rec.Code)
+	rec := fx.send(t, http.MethodPost, "/tokens", form)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /tokens after a state change: status %d, want 200", rec.Code)
 	}
-	if page := body(t, rec); !strings.Contains(page, stalePrincipalText) {
-		t.Errorf("the answer of a service without a principal does not say %q", stalePrincipalText)
+	if n := tokenCount(t, fx.store); n != 1 {
+		t.Fatalf("the store holds %d tokens after a save across a state change, want 1", n)
+	}
+	tok, err := fx.store.FindToken(tara.HashAgentToken(tokenFromPage(t, body(t, rec))))
+	if err != nil {
+		t.Fatalf("FindToken: %v", err)
+	}
+	grants, err := fx.store.GrantsOf(tok.ID)
+	if err != nil {
+		t.Fatalf("GrantsOf: %v", err)
+	}
+	if len(grants) != 1 || grants[0].Service != "health" || grants[0].Selector != store.GrantSelf || grants[0].Tools != nil {
+		t.Error("the saved rule is not the all-tools self rule that was chosen")
 	}
 }
 
@@ -810,103 +843,36 @@ func TestIdentityReadFailureLogging(t *testing.T) {
 	})
 }
 
-// TestPostTokensStalePrincipalWinsOverFailedReads: a grant of a principal other
-// than the one the service is connected as is refused as stale even when the
-// identity read or the final status read fails; the failure does not turn it
-// into an unreadable-service error.
+// TestPostTokensStalePrincipalWinsOverFailedReads covers E19-T8e: a creation
+// submission built from an older page whose registry choices changed is refused
+// as stale and writes no token.
 func TestPostTokensStalePrincipalWinsOverFailedReads(t *testing.T) {
-	t.Run("identity read fails", func(t *testing.T) {
-		fx := newTokensFixture(t)
-		form := fx.tokensForm(t, tokenLabel, grantValue("health", "actor-other", tokenChild))
-		fx.broker.FailNext("Actors", tara.Errf(tara.CodeStorage, "the disk made a noise"))
-
-		rec := fx.send(t, http.MethodPost, "/tokens", form)
-		if rec.Code != http.StatusBadRequest {
-			t.Fatalf("POST /tokens with a stale principal while the identity read fails: status %d, want 400", rec.Code)
-		}
-		page := body(t, rec)
-		if !strings.Contains(page, stalePrincipalText) {
-			t.Errorf("the answer does not say %q", stalePrincipalText)
-		}
-		if strings.Contains(page, unreadableServiceText) {
-			t.Errorf("the answer says %q for a stale principal, want the stale-principal sentence", unreadableServiceText)
-		}
-		if n := tokenCount(t, fx.store); n != 0 {
-			t.Errorf("the store holds %d tokens after a refused stale principal, want 0", n)
-		}
-	})
-
-	t.Run("final status read fails", func(t *testing.T) {
-		fake := taratest.NewFakeBroker(taratest.FakeService{
-			Name: "health", Title: "Terviseportaal", State: tara.StateConnected,
-			Principal: &tara.Actor{ID: tokenPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
-			Actors:    tokensBrokerActors(),
-		})
-		broker := &finalStatusFailBroker{FakeBroker: fake, err: tara.Errf(tara.CodeStorage, "the disk made a noise")}
-		fx := newServicesFixtureOver(t, broker, fake)
-		form := fx.tokensForm(t, tokenLabel, grantValue("health", "actor-other", tokenChild))
-		broker.seen = 0
-
-		rec := fx.send(t, http.MethodPost, "/tokens", form)
-		if rec.Code != http.StatusBadRequest {
-			t.Fatalf("POST /tokens with a stale principal while the final status read fails: status %d, want 400", rec.Code)
-		}
-		page := body(t, rec)
-		if !strings.Contains(page, stalePrincipalText) {
-			t.Errorf("the answer does not say %q", stalePrincipalText)
-		}
-		if strings.Contains(page, unreadableServiceText) {
-			t.Errorf("the answer says %q for a stale principal, want the stale-principal sentence", unreadableServiceText)
-		}
-		if n := tokenCount(t, fx.store); n != 0 {
-			t.Errorf("the store holds %d tokens after a refused stale principal, want 0", n)
-		}
-	})
-}
-
-// TestCreateRejectsPrincipalChangeDuringValidation: the status and the
-// identity list are two reads, and the session can be replaced between them. A
-// grant must not be accepted from the identities of one principal under the id
-// of another.
-func TestCreateRejectsPrincipalChangeDuringValidation(t *testing.T) {
-	fx, broker := swappingTokensFixture(t)
-
-	// The form and its CSRF token are read before the session moves.
-	form := fx.tokensForm(t, tokenLabel, grantValue("health", tokenPrincipal, tokenChild))
-	broker.swaps = 1
-
+	fx := newTokensFixture(t)
+	self := ruleValue("health", store.GrantSelf)
+	page := fx.getTokens(t)
+	form := url.Values{
+		"csrf":     {csrfOfPage(t, page)},
+		"shown":    {shownField(t, page)},
+		"label":    {tokenLabel},
+		"grant":    {self},
+		"alltools": {self},
+	}
+	if err := fx.store.SaveLogin(store.Principal{ID: grantFormOwnerCode, Name: "MARI TAMM"}, store.Session{
+		Service: "eesti-seed", UserAgent: "test-agent",
+		ExpiresAt: testStart.Add(time.Hour).Unix(), RefreshedAt: testStart.Unix(), CreatedAt: testStart.Unix(),
+		LoginPerson: true,
+	}); err != nil {
+		t.Fatalf("seeding a known identity: %v", err)
+	}
 	rec := fx.send(t, http.MethodPost, "/tokens", form)
 	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("POST /tokens while the principal changed: status %d, want 400", rec.Code)
+		t.Fatalf("POST /tokens from a stale form: status %d, want 400", rec.Code)
 	}
-	if page := body(t, rec); !strings.Contains(page, stalePrincipalText) {
-		t.Errorf("the answer after a principal change does not say %q", stalePrincipalText)
+	if got := body(t, rec); !strings.Contains(got, staleRuleFormText) {
+		t.Errorf("the answer of a stale creation does not say %q", staleRuleFormText)
 	}
 	if n := tokenCount(t, fx.store); n != 0 {
-		t.Errorf("the store holds %d tokens after a principal change, want 0", n)
-	}
-}
-
-// TestTokensPageDropsCheckboxesOfAnotherPrincipal: the creation form names the
-// principal a grant is for, so it may not mix the status of one principal with
-// the identities of the next.
-func TestTokensPageDropsCheckboxesOfAnotherPrincipal(t *testing.T) {
-	fx, broker := swappingTokensFixture(t)
-
-	broker.swaps = 1
-	page := fx.getTokens(t)
-
-	if strings.Contains(page, `value="health|`) {
-		t.Error("the creation form offers grants combining two principals' identities")
-	}
-	if !strings.Contains(page, stalePrincipalText) {
-		t.Errorf("the creation form does not ask the owner to reload after the principal changed")
-	}
-
-	// The next page, built from one principal only, offers the form again.
-	page = fx.getTokens(t)
-	if !strings.Contains(page, `value="`+grantValue("health", "actor-kadri", tokenPrincipal)+`"`) {
-		t.Error("the creation form of the settled session offers no grant")
+		t.Errorf("the store holds %d tokens after a stale creation, want 0", n)
 	}
 }
 
@@ -1032,7 +998,7 @@ func TestLabelValidation(t *testing.T) {
 		t.Run(strconv.Quote(tc.label), func(t *testing.T) {
 			fx := newTokensFixture(t)
 
-			rec := fx.createToken(t, tc.label, grantValue("health", tokenPrincipal, tokenPrincipal))
+			rec := fx.createToken(t, tc.label, ruleValue("health", store.GrantSelf))
 			if tc.ok {
 				if rec.Code != http.StatusOK {
 					t.Fatalf("POST /tokens with the label of %d characters: status %d, want 200",
@@ -1060,7 +1026,7 @@ func TestLabelValidation(t *testing.T) {
 func TestRevoke(t *testing.T) {
 	fx := newTokensFixture(t)
 
-	rec := fx.createToken(t, tokenLabel, grantValue("health", tokenPrincipal, tokenChild))
+	rec := fx.createToken(t, tokenLabel, ruleValue("health", store.GrantSelf))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /tokens: status %d, want 200", rec.Code)
 	}
@@ -1171,7 +1137,7 @@ func TestRevokeAlreadyRevokedToken(t *testing.T) {
 func TestTokenNotInAudit(t *testing.T) {
 	fx := newTokensFixture(t)
 
-	rec := fx.createToken(t, tokenLabel, grantValue("health", tokenPrincipal, tokenChild))
+	rec := fx.createToken(t, tokenLabel, ruleValue("health", store.GrantSelf))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /tokens: status %d, want 200", rec.Code)
 	}
@@ -1196,8 +1162,9 @@ func TestTokenNotInAudit(t *testing.T) {
 	}
 }
 
-// TestTokensPageForm: the creation form offers one checkbox per identity of
-// every service that has a principal, and says so where a service does not.
+// TestTokensPageForm covers E19-T8e: the creation form offers both symbolic
+// scopes and every known registry person on every catalog service, whatever the
+// service's connection state, and never tells the owner to connect it first.
 func TestTokensPageForm(t *testing.T) {
 	fx := newServicesFixture(t,
 		taratest.FakeService{
@@ -1213,23 +1180,26 @@ func TestTokensPageForm(t *testing.T) {
 		{Actor: tara.Actor{ID: tokenPrincipal, Name: "Mari Tamm", Relation: "SELF"}, Switchable: tara.SwitchYes},
 		{Actor: tara.Actor{ID: tokenChild, Name: "Jaan Tamm", Relation: "CHILD1"}, Switchable: tara.SwitchYes},
 	})
+	ownerID := seedGrantOwner(t, fx.store, "eesti", grantFormOwnerCode, "MARI TAMM", testStart.Unix())
+	childID := seedGrantChild(t, fx.store, "eesti", grantFormOwnerCode, grantFormChildCode, "Jaan Tamm", testStart.Unix())
 
 	page := fx.getTokens(t)
 	for _, want := range []string{
 		`name="label"`,
-		`name="grant" value="` + grantValue("health", tokenPrincipal, tokenPrincipal) + `"`,
-		`name="grant" value="` + grantValue("health", tokenPrincipal, tokenChild) + `"`,
-		`<span class="who">Mari Tamm</span><span class="rel">you</span>`,
-		`<span class="who">Jaan Tamm</span><span class="rel">child</span>`,
+		`name="grant" value="` + ruleValue("health", store.GrantSelf) + `"`,
+		`name="grant" value="` + ruleValue("health", store.GrantAllRepresented) + `"`,
+		`name="grant" value="` + ruleValue("emta", store.GrantSelf) + `"`,
+		`name="grant" value="` + grantRuleValue("health", store.GrantPerson, childID) + `"`,
+		`name="grant" value="` + grantRuleValue("emta", store.GrantPerson, ownerID) + `"`,
+		"Jaan Tamm",
 		"e-MTA",
-		"Connect this service first",
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("the creation form does not contain %q", want)
 		}
 	}
-	if strings.Contains(page, `value="emta|`) {
-		t.Error("the creation form offers a grant of a service without a principal")
+	if strings.Contains(page, "Connect this service first") {
+		t.Error("the creation form still tells the owner to connect a service first")
 	}
 }
 
@@ -1289,6 +1259,7 @@ func wantGrants(t *testing.T, s *store.Store, id int64, want []store.Grant) {
 		g, w := got[i], want[i]
 		same := g.Service == w.Service && g.PrincipalID == w.PrincipalID &&
 			g.ActorID == w.ActorID && g.Write == w.Write &&
+			g.Selector == w.Selector && g.PersonID == w.PersonID && g.OwnerID == w.OwnerID &&
 			(g.Tools == nil) == (w.Tools == nil) && len(g.Tools) == len(w.Tools)
 		for j := 0; same && j < len(w.Tools); j++ {
 			same = g.Tools[j] == w.Tools[j]
@@ -1376,16 +1347,16 @@ func assertNoEditAudit(t *testing.T, s *store.Store, rowsBefore int) {
 func TestCreateTokenWithWrite(t *testing.T) {
 	fx := newTokensFixture(t)
 
-	readValue := grantValue("health", tokenPrincipal, tokenPrincipal)
-	writeValue := grantValue("health", tokenPrincipal, tokenChild)
+	readValue := ruleValue("health", store.GrantSelf)
+	writeValue := ruleValue("health", store.GrantAllRepresented)
 
-	// The creation form offers a write checkbox beside every identity
-	// checkbox, with the same value as the grant checkbox beside it.
+	// The creation form offers a write checkbox beside every scope choice,
+	// with the same value as its grant checkbox.
 	page := fx.getTokens(t)
 	for _, value := range []string{readValue, writeValue} {
 		found, checked := checkboxIn(t, page, "write", value)
 		if !found {
-			t.Errorf("the creation form has no write checkbox for the identity of %q", value)
+			t.Errorf("the creation form has no write checkbox for the scope %q", value)
 		}
 		if checked {
 			t.Error("a fresh creation form has a write checkbox ticked")
@@ -1393,17 +1364,19 @@ func TestCreateTokenWithWrite(t *testing.T) {
 	}
 
 	form := fx.tokensForm(t, tokenLabel, readValue, writeValue)
+	form.Add("alltools", readValue)
+	form.Add("alltools", writeValue)
 	form.Add("write", writeValue)
 	rec := fx.send(t, http.MethodPost, "/tokens", form)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("POST /tokens with a write grant: status %d, want 200", rec.Code)
+		t.Fatalf("POST /tokens with a write rule: status %d, want 200", rec.Code)
 	}
 	created := body(t, rec)
-	if !hasGrant(created, "Mari Tamm", "you", "health", "read") {
-		t.Error("the created page does not end the read grant with read")
+	if !strings.Contains(created, ruleSelfLabel) || !strings.Contains(created, grantSelfScope) {
+		t.Error("the created page does not show the saved read rule and its scope")
 	}
-	if !hasGrant(created, "Jaan Tamm", "child", "health", "write") {
-		t.Error("the created page does not end the write grant with read and write")
+	if !strings.Contains(created, ruleAllRepresentedLabel) || !strings.Contains(created, `class="svc write">health · write</span>`) {
+		t.Error("the created page does not show the saved write rule with its scope and write access")
 	}
 
 	token := tokenFromPage(t, created)
@@ -1411,18 +1384,38 @@ func TestCreateTokenWithWrite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FindToken with the hash of the created token: %v", err)
 	}
-	wantGrants(t, fx.store, tok.ID, []store.Grant{
-		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild, Write: true},
-		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal, Write: false},
-	})
+	grants, err := fx.store.GrantsOf(tok.ID)
+	if err != nil {
+		t.Fatalf("GrantsOf: %v", err)
+	}
+	if len(grants) != 2 {
+		t.Fatalf("the token has %d rules, want 2", len(grants))
+	}
+	for _, g := range grants {
+		if g.Service != "health" || g.PrincipalID != "" || g.ActorID != "" || g.PersonID != 0 || g.OwnerID != 0 || g.Tools != nil {
+			t.Error("a created rule does not carry the exact symbolic all-tools shape")
+		}
+		switch g.Selector {
+		case store.GrantSelf:
+			if g.Write {
+				t.Error("the self rule carries a write flag that was not submitted")
+			}
+		case store.GrantAllRepresented:
+			if !g.Write {
+				t.Error("the all-represented rule lost the submitted write flag")
+			}
+		default:
+			t.Error("the token carries a rule with an unexpected selector")
+		}
+	}
 }
 
 func TestCreateTokenWriteWithoutGrant(t *testing.T) {
 	fx := newTokensFixture(t)
-	chosen := grantValue("health", tokenPrincipal, tokenPrincipal)
-	unchosen := grantValue("health", tokenPrincipal, tokenChild)
+	chosen := ruleValue("health", store.GrantSelf)
+	unchosen := ruleValue("health", store.GrantAllRepresented)
 
-	// A write checkbox for an identity whose grant checkbox is not ticked.
+	// A write checkbox for a scope whose grant checkbox is not ticked.
 	form := fx.tokensForm(t, tokenLabel, chosen)
 	form.Add("write", unchosen)
 	rec := fx.send(t, http.MethodPost, "/tokens", form)
@@ -1444,8 +1437,10 @@ func TestCreateTokenWriteWithoutGrant(t *testing.T) {
 	}
 
 	// A write checkbox with no grant checkbox at all.
+	formPage := fx.getTokens(t)
 	form = url.Values{
-		"csrf":  {fx.editCSRF(t)},
+		"csrf":  {csrfOfPage(t, formPage)},
+		"shown": {shownField(t, formPage)},
 		"label": {tokenLabel},
 		"write": {chosen},
 	}
@@ -1507,16 +1502,17 @@ func TestTokensPageShowsAccess(t *testing.T) {
 
 func TestEditPageShowsCurrentGrants(t *testing.T) {
 	fx := newTokensFixture(t)
-	// A third identity no grant of the token names, so that the page shows an
-	// unticked box beside the ticked ones.
-	fx.broker.SetActors("health", append(tokensBrokerActors(), tara.KnownActor{
-		Actor:      tara.Actor{ID: "actor-koit", Name: "Koit Tamm", Kind: "person", Relation: "CHILD2"},
-		Switchable: tara.SwitchYes,
-	}))
+	ownerID := seedGrantOwner(t, fx.store, "eesti", grantFormOwnerCode, "MARI TAMM", testStart.Unix())
+	childID := seedGrantChild(t, fx.store, "eesti", grantFormOwnerCode, grantFormChildCode, "Jaan Tamm", testStart.Unix())
+	otherChildID := seedGrantChild(t, fx.store, "eesti", grantFormOwnerCode, grantFormOtherCode, "Koidu Tamm", testStart.Unix())
 
+	selfVal := ruleValue("health", store.GrantSelf)
+	allVal := ruleValue("health", store.GrantAllRepresented)
+	childVal := grantRuleValue("health", store.GrantPerson, childID)
+	otherVal := grantRuleValue("health", store.GrantPerson, otherChildID)
 	tok, _ := seedToken(t, fx.store, tokenLabel,
-		store.Grant{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal},
-		store.Grant{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild, Write: true},
+		store.Grant{Service: "health", Selector: store.GrantSelf, OwnerID: ownerID},
+		store.Grant{Service: "health", Selector: store.GrantPerson, PersonID: childID, OwnerID: ownerID, Write: true},
 	)
 
 	page := fx.editPage(t, tok.ID)
@@ -1536,7 +1532,7 @@ func TestEditPageShowsCurrentGrants(t *testing.T) {
 		t.Error("the edit page has no Cancel link back to /tokens")
 	}
 	if strings.Contains(page, "Kept as they are:") {
-		t.Error("the edit page lists kept grants although every grant of the token is shown")
+		t.Error("the edit page lists kept grants although the token has only selector rules")
 	}
 
 	cases := []struct {
@@ -1544,23 +1540,33 @@ func TestEditPageShowsCurrentGrants(t *testing.T) {
 		value   string
 		checked bool
 	}{
-		{"grant", grantValue("health", tokenPrincipal, tokenPrincipal), true},
-		{"write", grantValue("health", tokenPrincipal, tokenPrincipal), false},
-		{"grant", grantValue("health", tokenPrincipal, tokenChild), true},
-		{"write", grantValue("health", tokenPrincipal, tokenChild), true},
-		{"grant", grantValue("health", tokenPrincipal, "actor-koit"), false},
-		{"write", grantValue("health", tokenPrincipal, "actor-koit"), false},
+		{"grant", selfVal, true},
+		{"write", selfVal, false},
+		{"grant", childVal, true},
+		{"write", childVal, true},
+		{"grant", allVal, false},
+		{"write", allVal, false},
+		{"grant", otherVal, false},
+		{"write", otherVal, false},
 	}
 	for _, tc := range cases {
 		found, checked := checkboxIn(t, page, tc.field, tc.value)
 		if !found {
-			t.Errorf("the edit page has no %s checkbox for the identity of %q", tc.field, tc.value)
+			t.Errorf("the edit page has no %s checkbox for the scope %q", tc.field, tc.value)
 			continue
 		}
 		if checked != tc.checked {
-			t.Errorf("the %s checkbox for the identity of %q is ticked %v, want %v",
+			t.Errorf("the %s checkbox for the scope %q is ticked %v, want %v",
 				tc.field, tc.value, checked, tc.checked)
 		}
+	}
+	// The All tools box is ticked for an unlimited stored rule and the named
+	// person's label carries the prettified name and code, never in the value.
+	if found, checked := checkboxIn(t, page, "alltools", selfVal); !found || !checked {
+		t.Error("the edit page's All tools box for an unlimited rule is missing or unticked")
+	}
+	if !strings.Contains(page, "Jaan Tamm") || !strings.Contains(page, grantFormChildCode) {
+		t.Error("the edit page does not label the known person with name and code")
 	}
 }
 
@@ -1597,16 +1603,11 @@ func TestEditPageNotFound(t *testing.T) {
 
 func TestEditTokenAddsAndRemoves(t *testing.T) {
 	fx := newTokensFixture(t)
-	_, hash, err := tara.NewAgentToken()
-	if err != nil {
-		t.Fatalf("NewAgentToken: %v", err)
-	}
-	tok, err := fx.store.CreateToken(tokenLabel, hash, []store.Grant{
-		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal},
-	}, testStart.Unix(), nil)
-	if err != nil {
-		t.Fatalf("CreateToken: %v", err)
-	}
+	selfVal := ruleValue("health", store.GrantSelf)
+	allVal := ruleValue("health", store.GrantAllRepresented)
+	tok, hash := seedToken(t, fx.store, tokenLabel, store.Grant{
+		Service: "health", Selector: store.GrantSelf,
+	})
 
 	// The edit page never shows the token string; the CSRF token comes from it.
 	page := fx.editPage(t, tok.ID)
@@ -1615,9 +1616,10 @@ func TestEditTokenAddsAndRemoves(t *testing.T) {
 	}
 
 	form := url.Values{
-		"csrf":  {csrfOfPage(t, page)},
-		"shown": {shownField(t, page)},
-		"grant": {grantValue("health", tokenPrincipal, tokenChild)},
+		"csrf":     {csrfOfPage(t, page)},
+		"shown":    {shownField(t, page)},
+		"grant":    {allVal},
+		"alltools": {allVal},
 	}
 	rec := fx.postEdit(t, tok.ID, form)
 	if rec.Code != http.StatusSeeOther {
@@ -1627,11 +1629,14 @@ func TestEditTokenAddsAndRemoves(t *testing.T) {
 		t.Errorf("POST /tokens/%d/edit: Location %q, want /tokens", tok.ID, loc)
 	}
 
-	// The store holds exactly the new set: the old grant is gone, the new one
-	// is read-only.
+	// The store holds exactly the new rule: the old self rule is gone, the new
+	// one is read-only and unlimited.
 	wantGrants(t, fx.store, tok.ID, []store.Grant{
-		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild},
+		{Service: "health", Selector: store.GrantAllRepresented},
 	})
+	if selfVal == allVal {
+		t.Fatal("the two symbolic choices have the same form value")
+	}
 
 	// The audit row names the edit.
 	rows := auditRows(t, fx.store)
@@ -1660,16 +1665,15 @@ func TestEditTokenAddsAndRemoves(t *testing.T) {
 
 func TestEditTokenTogglesWrite(t *testing.T) {
 	fx := newTokensFixture(t)
+	selfVal := ruleValue("health", store.GrantSelf)
+	allVal := ruleValue("health", store.GrantAllRepresented)
 	tok, _ := seedToken(t, fx.store, tokenLabel, store.Grant{
-		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild,
+		Service: "health", Selector: store.GrantAllRepresented,
 	})
 
-	child := grantValue("health", tokenPrincipal, tokenChild)
-	principal := grantValue("health", tokenPrincipal, tokenPrincipal)
-
-	// A write checkbox without the grant of that identity is refused, with the
+	// A write checkbox without the grant of that scope is refused with the
 	// creation form's sentence, and changes nothing.
-	form := fx.editForm(t, tok.ID, []string{child}, []string{principal})
+	form := fx.editForm(t, tok.ID, []string{allVal}, []string{selfVal})
 	rec := fx.postEdit(t, tok.ID, form)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("POST /tokens/%d/edit with a write without its grant: status %d, want 400", tok.ID, rec.Code)
@@ -1678,25 +1682,38 @@ func TestEditTokenTogglesWrite(t *testing.T) {
 		t.Error("the refused edit does not carry the sentence of a write without a grant")
 	}
 	wantGrants(t, fx.store, tok.ID, []store.Grant{
-		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild},
+		{Service: "health", Selector: store.GrantAllRepresented},
 	})
 
-	// Ticking the write checkbox gives the grant write access.
-	form = fx.editForm(t, tok.ID, []string{child}, []string{child})
+	// Ticking the write checkbox gives the unlimited rule write access.
+	page := fx.editPage(t, tok.ID)
+	form = url.Values{
+		"csrf":     {csrfOfPage(t, page)},
+		"shown":    {shownField(t, page)},
+		"grant":    {allVal},
+		"alltools": {allVal},
+		"write":    {allVal},
+	}
 	if rec := fx.postEdit(t, tok.ID, form); rec.Code != http.StatusSeeOther {
 		t.Fatalf("POST /tokens/%d/edit with write ticked: status %d, want 303", tok.ID, rec.Code)
 	}
 	wantGrants(t, fx.store, tok.ID, []store.Grant{
-		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild, Write: true},
+		{Service: "health", Selector: store.GrantAllRepresented, Write: true},
 	})
 
 	// Unticking it takes write access away again.
-	form = fx.editForm(t, tok.ID, []string{child}, nil)
+	page = fx.editPage(t, tok.ID)
+	form = url.Values{
+		"csrf":     {csrfOfPage(t, page)},
+		"shown":    {shownField(t, page)},
+		"grant":    {allVal},
+		"alltools": {allVal},
+	}
 	if rec := fx.postEdit(t, tok.ID, form); rec.Code != http.StatusSeeOther {
 		t.Fatalf("POST /tokens/%d/edit with write unticked: status %d, want 303", tok.ID, rec.Code)
 	}
 	wantGrants(t, fx.store, tok.ID, []store.Grant{
-		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild},
+		{Service: "health", Selector: store.GrantAllRepresented},
 	})
 }
 
@@ -1707,10 +1724,11 @@ func TestEditTokenKeepsHiddenGrants(t *testing.T) {
 	hiddenOff := store.Grant{Service: "emta", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal}
 	tok, _ := seedToken(t, fx.store, tokenLabel, hiddenOther, hiddenOff)
 
-	// The edit page lists the grants it cannot show under "Kept as they are:".
+	// The edit page lists the legacy exact grants it cannot show under
+	// "Kept as they are:".
 	page := fx.editPage(t, tok.ID)
 	if !strings.Contains(page, "Kept as they are:") {
-		t.Error("the edit page does not list the grants it cannot show")
+		t.Error("the edit page does not list the legacy grants it cannot show")
 	}
 	for _, want := range []struct{ actor, service string }{{"actor-mari", "emta"}, {"actor-jaan", "health"}} {
 		if !hasGrant(page, want.actor, "", want.service, "read") {
@@ -1718,11 +1736,14 @@ func TestEditTokenKeepsHiddenGrants(t *testing.T) {
 		}
 	}
 
-	// An edit adds a visible grant and leaves both hidden ones unchanged.
+	// An edit adds a selector rule and leaves both hidden legacy grants
+	// unchanged.
+	selfVal := ruleValue("health", store.GrantSelf)
 	form := url.Values{
-		"csrf":  {csrfOfPage(t, page)},
-		"shown": {shownField(t, page)},
-		"grant": {grantValue("health", tokenPrincipal, tokenChild)},
+		"csrf":     {csrfOfPage(t, page)},
+		"shown":    {shownField(t, page)},
+		"grant":    {selfVal},
+		"alltools": {selfVal},
 	}
 	rec := fx.postEdit(t, tok.ID, form)
 	if rec.Code != http.StatusSeeOther {
@@ -1731,63 +1752,64 @@ func TestEditTokenKeepsHiddenGrants(t *testing.T) {
 
 	wantGrants(t, fx.store, tok.ID, []store.Grant{
 		{Service: "emta", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal},
+		{Service: "health", Selector: store.GrantSelf},
 		{Service: "health", PrincipalID: "actor-kadri", ActorID: tokenChild},
-		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild},
 	})
 }
 
 func TestEditTokenAllowsEmpty(t *testing.T) {
 	fx := newTokensFixture(t)
 	tok, _ := seedToken(t, fx.store, tokenLabel, store.Grant{
-		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal,
+		Service: "health", Selector: store.GrantSelf,
 	})
 
 	form := fx.editForm(t, tok.ID, nil, nil)
 	rec := fx.postEdit(t, tok.ID, form)
 	if rec.Code != http.StatusSeeOther {
-		t.Fatalf("POST /tokens/%d/edit with no identity chosen: status %d, want 303", tok.ID, rec.Code)
+		t.Fatalf("POST /tokens/%d/edit with no scope chosen: status %d, want 303", tok.ID, rec.Code)
 	}
 	if loc := rec.Result().Header.Get("Location"); loc != "/tokens" {
-		t.Errorf("POST /tokens/%d/edit with no identity chosen: Location %q, want /tokens", tok.ID, loc)
+		t.Errorf("POST /tokens/%d/edit with no scope chosen: Location %q, want /tokens", tok.ID, loc)
 	}
 	wantGrants(t, fx.store, tok.ID, nil)
 
 	// The page of a token with no grants still renders, with no box ticked.
 	page := fx.editPage(t, tok.ID)
-	found, checked := checkboxIn(t, page, "grant", grantValue("health", tokenPrincipal, tokenPrincipal))
+	found, checked := checkboxIn(t, page, "grant", ruleValue("health", store.GrantSelf))
 	if !found || checked {
-		t.Error("the edit page of a token with no grants has the identity box ticked or missing")
+		t.Error("the edit page of a token with no grants has the scope box ticked or missing")
 	}
 }
 
 func TestEditTokenNeedsCSRF(t *testing.T) {
 	fx := newTokensFixture(t)
+	selfVal := ruleValue("health", store.GrantSelf)
+	allVal := ruleValue("health", store.GrantAllRepresented)
 	tok, _ := seedToken(t, fx.store, tokenLabel, store.Grant{
-		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal,
+		Service: "health", Selector: store.GrantSelf,
 	})
-	child := grantValue("health", tokenPrincipal, tokenChild)
-	principal := grantValue("health", tokenPrincipal, tokenPrincipal)
 
-	// A request with the session's CSRF token changes the grants, so the route
+	// A request with the session's CSRF token changes the rules, so the route
 	// is reachable and the refusals below are the CSRF check's own.
-	good := fx.editForm(t, tok.ID, []string{child}, nil)
+	good := fx.editForm(t, tok.ID, []string{allVal}, nil)
+	good.Add("alltools", allVal)
 	if rec := fx.postEdit(t, tok.ID, good); rec.Code != http.StatusSeeOther {
 		t.Fatalf("POST /tokens/%d/edit with a valid CSRF token: status %d, want 303", tok.ID, rec.Code)
 	}
 	rowsBefore := len(auditRows(t, fx.store))
 
 	// Without the CSRF field.
-	if rec := fx.postEdit(t, tok.ID, url.Values{"grant": {principal}}); rec.Code != http.StatusForbidden {
+	if rec := fx.postEdit(t, tok.ID, url.Values{"grant": {selfVal}}); rec.Code != http.StatusForbidden {
 		t.Errorf("POST /tokens/%d/edit without a CSRF token: status %d, want 403", tok.ID, rec.Code)
 	}
 	// With a CSRF token that is not the session's.
-	wrong := url.Values{"csrf": {"not-the-session-token"}, "grant": {principal}}
+	wrong := url.Values{"csrf": {"not-the-session-token"}, "grant": {selfVal}}
 	if rec := fx.postEdit(t, tok.ID, wrong); rec.Code != http.StatusForbidden {
 		t.Errorf("POST /tokens/%d/edit with a wrong CSRF token: status %d, want 403", tok.ID, rec.Code)
 	}
 
 	wantGrants(t, fx.store, tok.ID, []store.Grant{
-		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild},
+		{Service: "health", Selector: store.GrantAllRepresented},
 	})
 	if rows := auditRows(t, fx.store); len(rows) != rowsBefore {
 		t.Errorf("the audit holds %d rows after two refused edits, want %d", len(rows), rowsBefore)
@@ -1875,18 +1897,16 @@ func TestEditEscapes(t *testing.T) {
 	}
 }
 
-// TestEditTokenKeepsGrantOfDisconnectedService: a service that is not connected
-// can keep its principal and its cached actors. Its grants are grants the form
-// cannot show: the form offers no identity for it, refuses a submitted grant
-// for it, and an empty edit leaves its grant, write flag included, unchanged.
+// TestEditTokenKeepsGrantOfDisconnectedService: a disconnected service keeps
+// its cached identities, but the selector form does not show a legacy exact
+// grant. The legacy grant is listed as kept, an old exact-form value is refused
+// as malformed, and an empty edit leaves the legacy grant unchanged.
 func TestEditTokenKeepsGrantOfDisconnectedService(t *testing.T) {
 	fx := newTokensFixture(t)
 	tok, _ := seedToken(t, fx.store, tokenLabel, store.Grant{
 		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild, Write: true,
 	})
 
-	// The session is gone, but the status still names the principal and the
-	// broker still lists the cached identities.
 	fx.broker.SetStatus(tara.Status{
 		Service: "health", Title: "Terviseportaal", State: tara.StateNotConnected, Reason: "expired",
 		Principal: &tara.Actor{ID: tokenPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
@@ -1894,17 +1914,16 @@ func TestEditTokenKeepsGrantOfDisconnectedService(t *testing.T) {
 
 	page := fx.editPage(t, tok.ID)
 	if strings.Contains(page, `value="`+grantValue("health", tokenPrincipal, tokenChild)+`"`) {
-		t.Error("the edit form offers an identity of a service that is not connected")
+		t.Error("the edit form offers the obsolete exact-triple checkbox value")
 	}
 	if !strings.Contains(page, "Kept as they are:") {
-		t.Error("the edit page does not list the grant of the disconnected service as kept")
+		t.Error("the edit page does not list the legacy grant of the disconnected service as kept")
 	}
 	if !hasGrant(page, "Jaan Tamm", "child", "health", "write") {
-		t.Error("the kept grant of the disconnected service is not shown with its write access")
+		t.Error("the kept legacy grant is not shown with its write access")
 	}
 
-	// A grant value of the disconnected service is refused like a stale
-	// principal, and nothing changes.
+	// A legacy exact-form value is refused as malformed, and nothing changes.
 	form := url.Values{
 		"csrf":  {csrfOfPage(t, page)},
 		"shown": {shownField(t, page)},
@@ -1912,133 +1931,99 @@ func TestEditTokenKeepsGrantOfDisconnectedService(t *testing.T) {
 	}
 	rec := fx.postEdit(t, tok.ID, form)
 	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("POST /tokens/%d/edit with a grant of a disconnected service: status %d, want 400", tok.ID, rec.Code)
+		t.Fatalf("POST /tokens/%d/edit with a legacy exact value: status %d, want 400", tok.ID, rec.Code)
 	}
-	if got := body(t, rec); !strings.Contains(got, stalePrincipalText) {
-		t.Error("the refused grant of a disconnected service does not say the principal is stale")
+	if got := body(t, rec); !strings.Contains(got, malformedRuleText) {
+		t.Errorf("the refused legacy exact value does not say %q", malformedRuleText)
 	}
 	wantGrants(t, fx.store, tok.ID, []store.Grant{
 		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild, Write: true},
 	})
 
-	// An empty edit leaves the grant, write flag included, unchanged.
+	// An empty edit leaves the legacy grant, write flag included, unchanged.
 	rec = fx.postEdit(t, tok.ID, url.Values{
 		"csrf":  {csrfOfPage(t, page)},
 		"shown": {shownField(t, page)},
 	})
 	if rec.Code != http.StatusSeeOther {
-		t.Fatalf("POST /tokens/%d/edit with no identity chosen: status %d, want 303", tok.ID, rec.Code)
+		t.Fatalf("POST /tokens/%d/edit with no scope chosen: status %d, want 303", tok.ID, rec.Code)
 	}
 	wantGrants(t, fx.store, tok.ID, []store.Grant{
 		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild, Write: true},
 	})
 }
 
-// TestEditTokenStaleFormKeptGrant: the edit form carries the set of identities
-// it was rendered with. When background discovery changes that set after the
-// page was read, a submission that would now delete a grant the form listed as
-// kept is refused: nothing changes and no success audit row is written.
-func TestEditTokenStaleFormKeptGrant(t *testing.T) {
+// TestEditTokenStaleRuleForm covers E19-T8e: an edit submission built from an
+// older page than the token's saved rules is refused, writes no audit row and
+// changes nothing.
+func TestEditTokenStaleRuleForm(t *testing.T) {
 	fx := newTokensFixture(t)
+	selfVal := ruleValue("health", store.GrantSelf)
 	tok, _ := seedToken(t, fx.store, tokenLabel, store.Grant{
-		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild,
+		Service: "health", Selector: store.GrantSelf,
 	})
-
-	// The child is not listed yet, so the grant is one the form cannot show.
-	fx.broker.SetActors("health", []tara.KnownActor{
-		{Actor: tara.Actor{ID: tokenPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
-			Switchable: tara.SwitchYes},
-	})
-	page := fx.editPage(t, tok.ID)
-	if !strings.Contains(page, "Kept as they are:") {
-		t.Fatal("the edit page does not list the grant it cannot show")
-	}
-	rowsBefore := len(auditRows(t, fx.store))
-
-	// Discovery finds the child while the owner has the old page open. The old
-	// page, submitted empty, would delete the grant it showed as kept.
-	fx.broker.SetActors("health", tokensBrokerActors())
-	form := url.Values{
-		"csrf":  {csrfOfPage(t, page)},
-		"shown": {shownField(t, page)},
-	}
-	rec := fx.postEdit(t, tok.ID, form)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("POST /tokens/%d/edit from a stale identity set: status %d, want 400", tok.ID, rec.Code)
-	}
-	if got := body(t, rec); !strings.Contains(got, "The identities offered here changed meanwhile. Reload the page and choose again.") {
-		t.Error("the refused stale edit does not carry the sentence of a changed identity set")
-	}
-	wantGrants(t, fx.store, tok.ID, []store.Grant{
-		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild},
-	})
-	assertNoEditAudit(t, fx.store, rowsBefore)
-
-	// A submission without the rendered set, or with it twice, is refused too.
-	current := fx.editPage(t, tok.ID)
-	shown := shownField(t, current)
-	csrf := csrfOfPage(t, current)
-	noShown := url.Values{
-		"csrf":  {csrf},
-		"grant": {grantValue("health", tokenPrincipal, tokenPrincipal)},
-	}
-	if rec := fx.postEdit(t, tok.ID, noShown); rec.Code != http.StatusBadRequest {
-		t.Errorf("POST /tokens/%d/edit without the shown identity set: status %d, want 400", tok.ID, rec.Code)
-	}
-	twice := url.Values{
-		"csrf":  {csrf},
-		"shown": {shown, shown},
-		"grant": {grantValue("health", tokenPrincipal, tokenPrincipal)},
-	}
-	if rec := fx.postEdit(t, tok.ID, twice); rec.Code != http.StatusBadRequest {
-		t.Errorf("POST /tokens/%d/edit with two shown identity sets: status %d, want 400", tok.ID, rec.Code)
-	}
-	wantGrants(t, fx.store, tok.ID, []store.Grant{
-		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild},
-	})
-	assertNoEditAudit(t, fx.store, rowsBefore)
-}
-
-// TestEditTokenStaleFormUncheckedWrite: when the owner unticked the write
-// grant and chose another identity, and discovery changed the identities
-// offered before the POST arrived, the old write grant must not be kept as if
-// the owner had never unticked it: the stale submission is refused, nothing
-// changes and no success audit row is written.
-func TestEditTokenStaleFormUncheckedWrite(t *testing.T) {
-	fx := newTokensFixture(t)
-	tok, _ := seedToken(t, fx.store, tokenLabel, store.Grant{
-		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild, Write: true,
-	})
-
 	page := fx.editPage(t, tok.ID)
 	shown := shownField(t, page)
 	csrf := csrfOfPage(t, page)
 	rowsBefore := len(auditRows(t, fx.store))
 
-	// Discovery no longer lists the child before the form the owner read is
-	// posted, while the principal and its cached identities stay.
-	fx.broker.SetActors("health", []tara.KnownActor{
-		{Actor: tara.Actor{ID: tokenPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
-			Switchable: tara.SwitchYes},
+	// The token's saved rules change after the page was rendered.
+	current, err := fx.store.GrantsOf(tok.ID)
+	if err != nil {
+		t.Fatalf("GrantsOf: %v", err)
+	}
+	updated := append(append([]store.Grant(nil), current...), store.Grant{
+		Service: "health", Selector: store.GrantAllRepresented,
 	})
+	if err := fx.store.ReplaceGrants(tok.ID, updated, testStart.Unix(), nil); err != nil {
+		t.Fatalf("ReplaceGrants: %v", err)
+	}
 
-	// The owner unticked the child's grant and write boxes and chose the
-	// principal instead. Treated as a fresh page, the form would keep the old
-	// write grant unchanged because its identity is no longer offered.
+	// The old page submits only the self rule, which would delete the newer
+	// all-represented rule if it were applied.
 	form := url.Values{
-		"csrf":  {csrf},
-		"shown": {shown},
-		"grant": {grantValue("health", tokenPrincipal, tokenPrincipal)},
+		"csrf":     {csrf},
+		"shown":    {shown},
+		"grant":    {selfVal},
+		"alltools": {selfVal},
 	}
 	rec := fx.postEdit(t, tok.ID, form)
 	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("POST /tokens/%d/edit from a stale identity set: status %d, want 400", tok.ID, rec.Code)
+		t.Fatalf("POST /tokens/%d/edit from a stale rule page: status %d, want 400", tok.ID, rec.Code)
 	}
-	if got := body(t, rec); !strings.Contains(got, "The identities offered here changed meanwhile. Reload the page and choose again.") {
-		t.Error("the refused stale edit does not carry the sentence of a changed identity set")
+	if got := body(t, rec); !strings.Contains(got, staleRuleFormText) {
+		t.Errorf("the refused stale edit does not say %q", staleRuleFormText)
 	}
 	wantGrants(t, fx.store, tok.ID, []store.Grant{
-		{Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild, Write: true},
+		{Service: "health", Selector: store.GrantAllRepresented},
+		{Service: "health", Selector: store.GrantSelf},
+	})
+	assertNoEditAudit(t, fx.store, rowsBefore)
+
+	// A submission without the shown digest, or with it twice, is refused too.
+	currentPage := fx.editPage(t, tok.ID)
+	csrf = csrfOfPage(t, currentPage)
+	shown = shownField(t, currentPage)
+	noShown := url.Values{
+		"csrf":     {csrf},
+		"grant":    {selfVal},
+		"alltools": {selfVal},
+	}
+	if rec := fx.postEdit(t, tok.ID, noShown); rec.Code != http.StatusBadRequest {
+		t.Errorf("POST /tokens/%d/edit without the shown digest: status %d, want 400", tok.ID, rec.Code)
+	}
+	twice := url.Values{
+		"csrf":     {csrf},
+		"shown":    {shown, shown},
+		"grant":    {selfVal},
+		"alltools": {selfVal},
+	}
+	if rec := fx.postEdit(t, tok.ID, twice); rec.Code != http.StatusBadRequest {
+		t.Errorf("POST /tokens/%d/edit with two shown digests: status %d, want 400", tok.ID, rec.Code)
+	}
+	wantGrants(t, fx.store, tok.ID, []store.Grant{
+		{Service: "health", Selector: store.GrantAllRepresented},
+		{Service: "health", Selector: store.GrantSelf},
 	})
 	assertNoEditAudit(t, fx.store, rowsBefore)
 }
@@ -2145,15 +2130,9 @@ func newToolTokensFixture(t *testing.T, providers ...service.Provider) *services
 	return fx
 }
 
-// toolCheckValue is the value of one "Use" checkbox: the grant value and the
-// tool name.
-func toolCheckValue(service, principalID, actorID, tool string) string {
-	return grantValue(service, principalID, actorID) + "|" + tool
-}
-
 func TestCreateTokenAllToolsByDefault(t *testing.T) {
 	fx := newToolTokensFixture(t, healthProvider())
-	grant := grantValue("health", tokenPrincipal, tokenPrincipal)
+	grant := ruleValue("health", store.GrantSelf)
 
 	page := fx.getTokens(t)
 	found, checked := checkboxIn(t, page, "alltools", grant)
@@ -2161,7 +2140,7 @@ func TestCreateTokenAllToolsByDefault(t *testing.T) {
 		t.Fatal("the creation form's All tools checkbox is missing or not ticked by default")
 	}
 	for _, name := range []string{"person", "tax_debt", "pay"} {
-		if found, checked := checkboxIn(t, page, "tool", toolCheckValue("health", tokenPrincipal, tokenPrincipal, name)); !found || checked {
+		if found, checked := checkboxIn(t, page, "tool", toolRuleValue(grant, name)); !found || checked {
 			t.Errorf("the creation form's Use checkbox for %q is missing or ticked by default", name)
 		}
 	}
@@ -2177,17 +2156,17 @@ func TestCreateTokenAllToolsByDefault(t *testing.T) {
 		t.Fatalf("FindToken with the hash of the created token: %v", err)
 	}
 	wantGrants(t, fx.store, tok.ID, []store.Grant{{
-		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal,
+		Service: "health", Selector: store.GrantSelf,
 	}})
 }
 
 func TestCreateTokenWithToolList(t *testing.T) {
 	fx := newToolTokensFixture(t, healthProvider())
-	grant := grantValue("health", tokenPrincipal, tokenChild)
+	grant := ruleValue("health", store.GrantAllRepresented)
 
 	form := fx.tokensForm(t, tokenLabel, grant)
-	form.Add("tool", toolCheckValue("health", tokenPrincipal, tokenChild, "person"))
-	pay := toolCheckValue("health", tokenPrincipal, tokenChild, "pay")
+	form.Add("tool", toolRuleValue(grant, "person"))
+	pay := toolRuleValue(grant, "pay")
 	form.Add("tool", pay)
 	form.Add("toolwrite", pay)
 	rec := fx.send(t, http.MethodPost, "/tokens", form)
@@ -2199,14 +2178,14 @@ func TestCreateTokenWithToolList(t *testing.T) {
 		t.Fatalf("FindToken with the hash of the created token: %v", err)
 	}
 	wantGrants(t, fx.store, tok.ID, []store.Grant{{
-		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenChild, Write: true,
+		Service: "health", Selector: store.GrantAllRepresented, Write: true,
 		Tools: []store.ToolAccess{{Name: "pay", Write: true}, {Name: "person"}},
 	}})
 }
 
 func TestCreateTokenNoToolChosen(t *testing.T) {
 	fx := newToolTokensFixture(t, healthProvider())
-	grant := grantValue("health", tokenPrincipal, tokenPrincipal)
+	grant := ruleValue("health", store.GrantSelf)
 
 	form := fx.tokensForm(t, tokenLabel, grant)
 	rec := fx.send(t, http.MethodPost, "/tokens", form)
@@ -2223,10 +2202,10 @@ func TestCreateTokenNoToolChosen(t *testing.T) {
 
 func TestCreateTokenUnknownTool(t *testing.T) {
 	fx := newToolTokensFixture(t, healthProvider())
-	grant := grantValue("health", tokenPrincipal, tokenPrincipal)
+	grant := ruleValue("health", store.GrantSelf)
 
 	form := fx.tokensForm(t, tokenLabel, grant)
-	form.Add("tool", toolCheckValue("health", tokenPrincipal, tokenPrincipal, "ghost"))
+	form.Add("tool", toolRuleValue(grant, "ghost"))
 	rec := fx.send(t, http.MethodPost, "/tokens", form)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("POST /tokens with an unknown tool: status %d, want 400", rec.Code)
@@ -2241,10 +2220,10 @@ func TestCreateTokenUnknownTool(t *testing.T) {
 
 func TestCreateTokenToolWriteOnReadTool(t *testing.T) {
 	fx := newToolTokensFixture(t, healthProvider())
-	grant := grantValue("health", tokenPrincipal, tokenPrincipal)
+	grant := ruleValue("health", store.GrantSelf)
 
 	form := fx.tokensForm(t, tokenLabel, grant)
-	person := toolCheckValue("health", tokenPrincipal, tokenPrincipal, "person")
+	person := toolRuleValue(grant, "person")
 	form.Add("tool", person)
 	form.Add("toolwrite", person)
 	rec := fx.send(t, http.MethodPost, "/tokens", form)
@@ -2261,15 +2240,15 @@ func TestCreateTokenToolWriteOnReadTool(t *testing.T) {
 
 func TestEditShowsToolList(t *testing.T) {
 	fx := newToolTokensFixture(t, healthProvider())
-	grant := grantValue("health", tokenPrincipal, tokenPrincipal)
+	grant := ruleValue("health", store.GrantSelf)
 	tok, _ := seedToken(t, fx.store, tokenLabel, store.Grant{
-		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal,
+		Service: "health", Selector: store.GrantSelf,
 		Tools: []store.ToolAccess{{Name: "pay", Write: true}, {Name: "person"}},
 	})
 
 	page := fx.editPage(t, tok.ID)
 	if found, checked := checkboxIn(t, page, "alltools", grant); !found || checked {
-		t.Error("the edit page's All tools checkbox is missing or ticked for a limited grant")
+		t.Error("the edit page's All tools checkbox is missing or ticked for a limited rule")
 	}
 	if !strings.Contains(page, "2 tools") {
 		t.Error("the tools summary does not say 2 tools for the two stored tools")
@@ -2278,9 +2257,9 @@ func TestEditShowsToolList(t *testing.T) {
 		value   string
 		checked bool
 	}{
-		{toolCheckValue("health", tokenPrincipal, tokenPrincipal, "person"), true},
-		{toolCheckValue("health", tokenPrincipal, tokenPrincipal, "tax_debt"), false},
-		{toolCheckValue("health", tokenPrincipal, tokenPrincipal, "pay"), true},
+		{toolRuleValue(grant, "person"), true},
+		{toolRuleValue(grant, "tax_debt"), false},
+		{toolRuleValue(grant, "pay"), true},
 	} {
 		found, checked := checkboxIn(t, page, "tool", tc.value)
 		if !found {
@@ -2291,11 +2270,11 @@ func TestEditShowsToolList(t *testing.T) {
 			t.Errorf("the Use checkbox of %q is ticked %v, want %v", tc.value, checked, tc.checked)
 		}
 	}
-	pay := toolCheckValue("health", tokenPrincipal, tokenPrincipal, "pay")
+	pay := toolRuleValue(grant, "pay")
 	if found, checked := checkboxIn(t, page, "toolwrite", pay); !found || !checked {
 		t.Error("the edit page's write checkbox for the stored writing tool is missing or not ticked")
 	}
-	person := toolCheckValue("health", tokenPrincipal, tokenPrincipal, "person")
+	person := toolRuleValue(grant, "person")
 	if found, _ := checkboxIn(t, page, "toolwrite", person); found {
 		t.Error("the edit page offers a write checkbox for a read tool")
 	}
@@ -2303,15 +2282,15 @@ func TestEditShowsToolList(t *testing.T) {
 
 func TestEditChangesToolList(t *testing.T) {
 	fx := newToolTokensFixture(t, healthProvider())
-	grant := grantValue("health", tokenPrincipal, tokenPrincipal)
+	grant := ruleValue("health", store.GrantSelf)
 	tok, _ := seedToken(t, fx.store, tokenLabel, store.Grant{
-		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal,
+		Service: "health", Selector: store.GrantSelf,
 		Tools: []store.ToolAccess{{Name: "person"}},
 	})
 
 	form := fx.editForm(t, tok.ID, []string{grant}, nil)
-	form.Add("tool", toolCheckValue("health", tokenPrincipal, tokenPrincipal, "tax_debt"))
-	pay := toolCheckValue("health", tokenPrincipal, tokenPrincipal, "pay")
+	form.Add("tool", toolRuleValue(grant, "tax_debt"))
+	pay := toolRuleValue(grant, "pay")
 	form.Add("tool", pay)
 	form.Add("toolwrite", pay)
 	rec := fx.postEdit(t, tok.ID, form)
@@ -2319,50 +2298,55 @@ func TestEditChangesToolList(t *testing.T) {
 		t.Fatalf("POST /tokens/%d/edit with a new tool list: status %d, want 303", tok.ID, rec.Code)
 	}
 	wantGrants(t, fx.store, tok.ID, []store.Grant{{
-		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal, Write: true,
+		Service: "health", Selector: store.GrantSelf, Write: true,
 		Tools: []store.ToolAccess{{Name: "pay", Write: true}, {Name: "tax_debt"}},
 	}})
 }
 
 func TestEditKeepsUnknownStoredTool(t *testing.T) {
 	fx := newToolTokensFixture(t, healthProvider())
-	grant := grantValue("health", tokenPrincipal, tokenPrincipal)
+	grant := ruleValue("health", store.GrantSelf)
 	tok, _ := seedToken(t, fx.store, tokenLabel, store.Grant{
-		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal, Write: true,
+		Service: "health", Selector: store.GrantSelf, Write: true,
 		Tools: []store.ToolAccess{{Name: "gone", Write: true}, {Name: "person"}},
 	})
 
 	page := fx.editPage(t, tok.ID)
-	if !strings.Contains(page, "Kept as they are:") {
-		t.Fatal("the edit page does not list the stored tool the service no longer has")
+	gone := toolRuleValue(grant, "gone")
+	if found, checked := checkboxIn(t, page, "tool", gone); !found || !checked {
+		t.Error("the edit page does not show the stored tool the service no longer has as checked")
 	}
-	if !strings.Contains(page, `<span class="svc write">health: gone · write</span>`) {
-		t.Error("the kept stored tool is not shown with its service and write access")
+	if found, checked := checkboxIn(t, page, "toolwrite", gone); !found || !checked {
+		t.Error("the edit page does not show the write box of the stored unknown writing tool")
+	}
+	if !strings.Contains(page, "2 tools") {
+		t.Error("the tools summary does not count the stored tool the service no longer declares")
 	}
 
 	form := fx.editForm(t, tok.ID, []string{grant}, nil)
-	form.Add("tool", toolCheckValue("health", tokenPrincipal, tokenPrincipal, "person"))
+	form.Add("tool", toolRuleValue(grant, "person"))
 	rec := fx.postEdit(t, tok.ID, form)
 	if rec.Code != http.StatusSeeOther {
 		t.Fatalf("POST /tokens/%d/edit keeping an unknown tool: status %d, want 303", tok.ID, rec.Code)
 	}
 	wantGrants(t, fx.store, tok.ID, []store.Grant{{
-		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal, Write: true,
+		Service: "health", Selector: store.GrantSelf, Write: true,
 		Tools: []store.ToolAccess{{Name: "gone", Write: true}, {Name: "person"}},
 	}})
 }
 
 func TestEditKeepsStoredToolsWhenProviderOffersNone(t *testing.T) {
 	fx := newToolTokensFixture(t, tokensToolProvider{name: "health"})
-	grant := grantValue("health", tokenPrincipal, tokenPrincipal)
+	grant := ruleValue("health", store.GrantSelf)
 	tok, _ := seedToken(t, fx.store, tokenLabel, store.Grant{
-		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal,
+		Service: "health", Selector: store.GrantSelf,
 		Tools: []store.ToolAccess{{Name: "person"}},
 	})
 
 	page := fx.editPage(t, tok.ID)
-	if !strings.Contains(page, "Kept as they are:") {
-		t.Fatal("the edit page does not list the stored tool of a provider that now offers none")
+	person := toolRuleValue(grant, "person")
+	if found, checked := checkboxIn(t, page, "tool", person); !found || !checked {
+		t.Fatal("the edit page does not show the stored limited tool of a provider that now offers none")
 	}
 
 	form := fx.editForm(t, tok.ID, []string{grant}, nil)
@@ -2371,7 +2355,7 @@ func TestEditKeepsStoredToolsWhenProviderOffersNone(t *testing.T) {
 		t.Fatalf("POST /tokens/%d/edit with a provider that offers no tools: status %d, want 303", tok.ID, rec.Code)
 	}
 	wantGrants(t, fx.store, tok.ID, []store.Grant{{
-		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal,
+		Service: "health", Selector: store.GrantSelf,
 		Tools: []store.ToolAccess{{Name: "person"}},
 	}})
 }
@@ -2422,13 +2406,16 @@ func TestToolFormEscapes(t *testing.T) {
 
 func TestNoServicesNoToolRows(t *testing.T) {
 	fx := newTokensFixture(t)
-	grant := grantValue("health", tokenPrincipal, tokenPrincipal)
+	grant := ruleValue("health", store.GrantSelf)
 
 	page := fx.getTokens(t)
-	for _, want := range []string{`name="alltools"`, `<details class="pick-tools"`, `name="tool"`} {
-		if strings.Contains(page, want) {
-			t.Errorf("the E10 form without service providers contains %q", want)
+	for _, notWant := range []string{`<details class="pick-tools"`, `name="tool"`, `class="pick-tool"`} {
+		if strings.Contains(page, notWant) {
+			t.Errorf("the E10 form without service providers contains %q", notWant)
 		}
+	}
+	if !strings.Contains(page, `name="alltools" value="`+grant+`"`) {
+		t.Error("the form without service providers does not offer the All tools box for its E10 scope")
 	}
 
 	rec := fx.createToken(t, tokenLabel, grant)
@@ -2440,6 +2427,657 @@ func TestNoServicesNoToolRows(t *testing.T) {
 		t.Fatalf("FindToken with the hash of the created token: %v", err)
 	}
 	wantGrants(t, fx.store, tok.ID, []store.Grant{{
-		Service: "health", PrincipalID: tokenPrincipal, ActorID: tokenPrincipal,
+		Service: "health", Selector: store.GrantSelf,
 	}})
+}
+
+// openTokensFixtureWithServices opens the store in stateDir over the broker and
+// providers given, with the admin logged in. It is used to reopen a store with a
+// different catalog, as the removed and re-added service options test does.
+func openTokensFixtureWithServices(t *testing.T, stateDir string, broker *taratest.FakeBroker, providers []service.Provider) *servicesFixture {
+	t.Helper()
+	s, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+	if err := s.SetAdminHash(testAdminHash, testStart.Unix(), nil); err != nil {
+		t.Fatalf("SetAdminHash: %v", err)
+	}
+	fx := &servicesFixture{clock: fakeportal.NewFakeClock(testStart), broker: broker}
+	fx.attachDashboardWithServices(t, s, providers)
+	return fx
+}
+
+// TestNoConnectFirstText covers E19-T8e: the new token form and the edit form
+// no longer tell the owner to connect a service first; every catalog service is
+// selectable whatever its state.
+func TestNoConnectFirstText(t *testing.T) {
+	fx := hiddenGrantsFixture(t)
+	tok, _ := seedToken(t, fx.store, tokenLabel, store.Grant{
+		Service: "health", Selector: store.GrantSelf,
+	})
+	for _, page := range []struct {
+		name string
+		text string
+	}{
+		{"tokens page", fx.getTokens(t)},
+		{"edit page", fx.editPage(t, tok.ID)},
+	} {
+		if strings.Contains(page.text, "Connect this service first") {
+			t.Errorf("the %s still tells the owner to connect a service first", page.name)
+		}
+		want := `name="grant" value="` + grantRuleValue("emta", store.GrantSelf, 0) + `"`
+		if !strings.Contains(page.text, want) {
+			t.Errorf("the %s does not offer the disconnected service's self scope", page.name)
+		}
+	}
+}
+
+// TestAllRepresentedGrantUI covers E19-T8e: both symbolic choices can be saved
+// without any enrolled person, the future-represented scope is displayed and a
+// saved rule with no owner yet is labelled dormant.
+func TestAllRepresentedGrantUI(t *testing.T) {
+	fx := newTokensFixture(t)
+	if err := fx.store.SetServiceEnabled("health", true, nil); err != nil {
+		t.Fatalf("SetServiceEnabled: %v", err)
+	}
+
+	page := fx.getTokens(t)
+	for _, want := range []string{
+		"including people added later",
+		"Excludes the owner, organizations, and removed or refused actors",
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the tokens page does not show the represented-people scope text %q", want)
+		}
+	}
+	selfValue := grantRuleValue("health", store.GrantSelf, 0)
+	allValue := grantRuleValue("health", store.GrantAllRepresented, 0)
+	for _, value := range []string{selfValue, allValue} {
+		if !strings.Contains(page, `name="grant" value="`+value+`"`) {
+			t.Errorf("the creation form does not offer the scope %q", value)
+		}
+	}
+
+	form := url.Values{
+		"csrf":     {csrfOfPage(t, page)},
+		"label":    {tokenLabel},
+		"shown":    {shownField(t, page)},
+		"grant":    {selfValue, allValue},
+		"alltools": {selfValue, allValue},
+		"write":    {allValue},
+	}
+	rec := fx.send(t, http.MethodPost, "/tokens", form)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /tokens with both symbolic choices: status %d, want 200", rec.Code)
+	}
+	created := body(t, rec)
+	tok, err := fx.store.FindToken(tara.HashAgentToken(tokenFromPage(t, created)))
+	if err != nil {
+		t.Fatalf("FindToken: %v", err)
+	}
+	grants, err := fx.store.GrantsOf(tok.ID)
+	if err != nil {
+		t.Fatalf("GrantsOf: %v", err)
+	}
+	if len(grants) != 2 {
+		t.Fatalf("the token has %d grants, want 2", len(grants))
+	}
+	for _, g := range grants {
+		if g.Service != "health" || g.PrincipalID != "" || g.ActorID != "" || g.PersonID != 0 || g.OwnerID != 0 || g.Tools != nil {
+			t.Errorf("a symbolic rule does not carry the exact symbolic shape for service %q", g.Service)
+		}
+	}
+	bySelector := map[string]store.Grant{}
+	for _, g := range grants {
+		bySelector[g.Selector] = g
+	}
+	if bySelector[store.GrantSelf].Write {
+		t.Error("the self rule carries a write flag that was not submitted")
+	}
+	all, ok := bySelector[store.GrantAllRepresented]
+	if !ok || !all.Write {
+		t.Error("the all-represented rule is missing or does not carry the submitted write flag")
+	}
+
+	list := fx.getTokens(t)
+	row := tokenRow(t, list, tokenLabel)
+	for _, want := range []string{
+		"Dormant: " + dormantUnboundOwner,
+		"including people added later",
+	} {
+		if !strings.Contains(row, want) {
+			t.Errorf("the token row does not show %q", want)
+		}
+	}
+}
+
+// TestDormantEditPreservesLimits covers E19-T8e: a saved limited rule shows its
+// exact tool limits and dormant label, and removing then re-adding a service
+// option from the catalog never loses the saved configuration.
+func TestDormantEditPreservesLimits(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	healthTools := []service.Tool{
+		{Name: "person", Description: "Reads one person."},
+		{Name: "pay", Description: "Pays a bill.", Write: true},
+	}
+	finesTools := []service.Tool{
+		{Name: "fine", Description: "Reads one fine."},
+		{Name: "confirm", Description: "Confirms one fine.", Write: true},
+	}
+	healthProv := tokensToolProvider{name: "health", tools: healthTools}
+	finesProv := tokensToolProvider{name: "fines", tools: finesTools}
+
+	brokerWith := func(withFines bool) *taratest.FakeBroker {
+		services := []taratest.FakeService{{
+			Name: "health", Title: "Terviseportaal", State: tara.StateConnected,
+			Principal: &tara.Actor{ID: tokenPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
+		}}
+		if withFines {
+			services = append(services, taratest.FakeService{Name: "fines", Title: "Trahvid", State: tara.StateNotConnected})
+		}
+		return taratest.NewFakeBroker(services...)
+	}
+	providersWith := func(withFines bool) []service.Provider {
+		out := []service.Provider{healthProv}
+		if withFines {
+			out = append(out, finesProv)
+		}
+		return out
+	}
+
+	// First open: seed the registry owner and a token with a limited rule on
+	// each of the two services.
+	fx := openTokensFixtureWithServices(t, stateDir, brokerWith(true), providersWith(true))
+	ownerID := seedGrantOwner(t, fx.store, "eesti-seed", grantFormOwnerCode, "MARI TAMM", testStart.Unix())
+	healthValue := grantRuleValue("health", store.GrantSelf, 0)
+	finesValue := grantRuleValue("fines", store.GrantAllRepresented, 0)
+	tok, _ := seedToken(t, fx.store, tokenLabel,
+		store.Grant{Service: "health", Selector: store.GrantSelf, OwnerID: ownerID,
+			Tools: []store.ToolAccess{{Name: "person"}, {Name: "pay", Write: true}}},
+		store.Grant{Service: "fines", Selector: store.GrantAllRepresented, OwnerID: ownerID,
+			Tools: []store.ToolAccess{{Name: "fine"}}},
+	)
+	page := fx.editPage(t, tok.ID)
+	if !strings.Contains(page, "Dormant: ") {
+		t.Error("the edit page does not label a dormant saved rule")
+	}
+	if !strings.Contains(page, "including people added later") {
+		t.Error("the edit page does not show the all-represented scope text")
+	}
+	for _, want := range []struct {
+		field, value string
+		checked      bool
+	}{
+		{"grant", healthValue, true},
+		{"alltools", healthValue, false},
+		{"tool", healthValue + grantSeparator + "person", true},
+		{"tool", healthValue + grantSeparator + "pay", true},
+		{"toolwrite", healthValue + grantSeparator + "pay", true},
+		{"grant", finesValue, true},
+		{"alltools", finesValue, false},
+		{"tool", finesValue + grantSeparator + "fine", true},
+	} {
+		found, checked := checkboxIn(t, page, want.field, want.value)
+		if !found || checked != want.checked {
+			t.Errorf("the edit page checkbox %s for %q is found=%v checked=%v, want found=true checked=%v",
+				want.field, want.value, found, checked, want.checked)
+		}
+	}
+	if found, _ := checkboxIn(t, page, "toolwrite", healthValue+grantSeparator+"person"); found {
+		t.Error("the edit page offers a write box for a read-only tool")
+	}
+	if err := fx.store.Close(); err != nil {
+		t.Fatalf("closing the store: %v", err)
+	}
+
+	// Second open: the fines service option is removed from the catalog. The
+	// edit form still works for health and preserves the hidden fines rule.
+	fx = openTokensFixtureWithServices(t, stateDir, brokerWith(false), providersWith(false))
+	page = fx.editPage(t, tok.ID)
+	if strings.Contains(page, `name="grant" value="`+finesValue+`"`) {
+		t.Error("the edit form offers the removed service option")
+	}
+	if found, checked := checkboxIn(t, page, "grant", healthValue); !found || !checked {
+		t.Error("the edit form lost the health rule while another service option was removed")
+	}
+	form := url.Values{
+		"csrf":      {csrfOfPage(t, page)},
+		"shown":     {shownField(t, page)},
+		"grant":     {healthValue},
+		"tool":      {healthValue + grantSeparator + "person", healthValue + grantSeparator + "pay"},
+		"toolwrite": {healthValue + grantSeparator + "pay"},
+	}
+	if rec := fx.postEdit(t, tok.ID, form); rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST edit with the service option removed: status %d, want 303", rec.Code)
+	}
+	got, err := fx.store.GrantsOf(tok.ID)
+	if err != nil {
+		t.Fatalf("GrantsOf after the removed option edit: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("the token has %d rules after the removed option edit, want 2", len(got))
+	}
+	for _, g := range got {
+		switch {
+		case g.Service == "health" && g.Selector == store.GrantSelf:
+			if g.OwnerID != ownerID || !sameTools(g.Tools, []store.ToolAccess{{Name: "pay", Write: true}, {Name: "person"}}) {
+				t.Error("the health rule lost its owner pin or tool limits")
+			}
+		case g.Service == "fines" && g.Selector == store.GrantAllRepresented:
+			if g.OwnerID != ownerID || !sameTools(g.Tools, []store.ToolAccess{{Name: "fine"}}) {
+				t.Error("the hidden fines rule lost its owner pin or tool limits")
+			}
+		default:
+			t.Error("the edit produced a rule that names the wrong service or selector")
+		}
+	}
+	if err := fx.store.Close(); err != nil {
+		t.Fatalf("closing the store: %v", err)
+	}
+
+	// Third open: fines is back. The saved rule and its limits are shown again
+	// and a resubmission keeps both rules exactly.
+	fx = openTokensFixtureWithServices(t, stateDir, brokerWith(true), providersWith(true))
+	page = fx.editPage(t, tok.ID)
+	for _, want := range []struct {
+		field, value string
+		checked      bool
+	}{
+		{"grant", finesValue, true},
+		{"alltools", finesValue, false},
+		{"tool", finesValue + grantSeparator + "fine", true},
+		{"grant", healthValue, true},
+		{"tool", healthValue + grantSeparator + "pay", true},
+		{"toolwrite", healthValue + grantSeparator + "pay", true},
+	} {
+		found, checked := checkboxIn(t, page, want.field, want.value)
+		if !found || checked != want.checked {
+			t.Errorf("after re-adding the service option, checkbox %s for %q is found=%v checked=%v, want found=true checked=%v",
+				want.field, want.value, found, checked, want.checked)
+		}
+	}
+	form = url.Values{
+		"csrf":  {csrfOfPage(t, page)},
+		"shown": {shownField(t, page)},
+		"grant": {healthValue, finesValue},
+		"tool": {
+			healthValue + grantSeparator + "person",
+			healthValue + grantSeparator + "pay",
+			finesValue + grantSeparator + "fine",
+		},
+		"toolwrite": {healthValue + grantSeparator + "pay"},
+	}
+	if rec := fx.postEdit(t, tok.ID, form); rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST edit after re-adding the service option: status %d, want 303", rec.Code)
+	}
+	got, err = fx.store.GrantsOf(tok.ID)
+	if err != nil {
+		t.Fatalf("GrantsOf after the re-added option edit: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("the token has %d rules after the re-added edit, want 2", len(got))
+	}
+	for _, g := range got {
+		switch {
+		case g.Service == "health" && g.Selector == store.GrantSelf:
+			if g.OwnerID != ownerID || !sameTools(g.Tools, []store.ToolAccess{{Name: "pay", Write: true}, {Name: "person"}}) {
+				t.Error("the health rule lost its owner pin or tool limits on resubmission")
+			}
+		case g.Service == "fines" && g.Selector == store.GrantAllRepresented:
+			if g.OwnerID != ownerID || !sameTools(g.Tools, []store.ToolAccess{{Name: "fine"}}) {
+				t.Error("the fines rule lost its owner pin or tool limits on resubmission")
+			}
+		default:
+			t.Error("the resubmission produced a rule that names the wrong service or selector")
+		}
+	}
+}
+
+// renderedInput is one input tag of a rendered grant form, as a browser would
+// consider it for submission. pick is the value of the enclosing scope's
+// grant checkbox, or "" for inputs outside a scope.
+type renderedInput struct {
+	name, value       string
+	kind              string
+	checked, disabled bool
+	pick              string
+}
+
+var (
+	renderedInputTag = regexp.MustCompile(`(?s)<input\b[^>]*>`)
+	renderedAttr     = regexp.MustCompile(`\s([a-zA-Z0-9_-]+)(?:="([^"]*)")?`)
+	renderedPick     = regexp.MustCompile(`<div class="pick(?: saved)?"[^>]*>`)
+)
+
+// renderedInputs reads every input of a rendered page and whether it sits in
+// one scope choice.
+func renderedInputs(page string) []renderedInput {
+	starts := renderedPick.FindAllStringIndex(page, -1)
+	blocks := make([]string, len(starts))
+	for i, at := range starts {
+		end := len(page)
+		if i+1 < len(starts) {
+			end = starts[i+1][0]
+		}
+		blocks[i] = page[at[0]:end]
+	}
+	pickValues := make([]string, len(blocks))
+	for i, block := range blocks {
+		for _, tag := range renderedInputTag.FindAllString(block, -1) {
+			attrs := parsedInputAttrs(tag)
+			if attrs.name == "grant" && attrs.kind == "checkbox" {
+				pickValues[i] = attrs.value
+				break
+			}
+		}
+	}
+
+	var out []renderedInput
+	for _, at := range renderedInputTag.FindAllStringIndex(page, -1) {
+		in := parsedInputAttrs(page[at[0]:at[1]])
+		if in.name == "" {
+			continue
+		}
+		for i, start := range starts {
+			if at[0] >= start[0] && (i+1 == len(starts) || at[0] < starts[i+1][0]) {
+				in.pick = pickValues[i]
+				break
+			}
+		}
+		out = append(out, in)
+	}
+	return out
+}
+
+// parsedInputAttrs reads the attributes of one input tag.
+func parsedInputAttrs(tag string) renderedInput {
+	var in renderedInput
+	for _, m := range renderedAttr.FindAllStringSubmatch(tag, -1) {
+		switch m[1] {
+		case "name":
+			in.name = m[2]
+		case "value":
+			in.value = m[2]
+		case "type":
+			in.kind = m[2]
+		case "checked":
+			in.checked = true
+		case "disabled":
+			in.disabled = true
+		}
+	}
+	return in
+}
+
+// renderedDefaults builds the form fields a browser submits for a rendered
+// page with no user interaction: hidden fields, checked enabled boxes and
+// radios.
+func renderedDefaults(page string) url.Values {
+	form := url.Values{}
+	for _, in := range renderedInputs(page) {
+		if in.disabled || in.kind == "submit" || in.kind == "button" {
+			continue
+		}
+		if in.kind == "hidden" || ((in.kind == "checkbox" || in.kind == "radio") && in.checked) {
+			form.Add(in.name, in.value)
+		}
+	}
+	return form
+}
+
+// renderedDefaultsSelectedScope is the form a browser submits after the owner
+// ticks one scope's grant checkbox: the script enables that scope's controls,
+// so its checked boxes are submitted, while every other unselected scope stays
+// out of the submission.
+func renderedDefaultsSelectedScope(page, scope string) url.Values {
+	form := url.Values{}
+	for _, in := range renderedInputs(page) {
+		if in.kind == "submit" || in.kind == "button" {
+			continue
+		}
+		if in.pick == "" {
+			if !in.disabled && in.kind == "hidden" {
+				form.Add(in.name, in.value)
+			}
+			continue
+		}
+		if in.pick == scope {
+			if in.name == "grant" {
+				form.Add("grant", in.value)
+				continue
+			}
+			if in.checked && in.kind == "checkbox" {
+				form.Add(in.name, in.value)
+			}
+			continue
+		}
+		if !in.disabled && in.checked && in.kind == "checkbox" && in.name != "grant" {
+			form.Add(in.name, in.value)
+		}
+	}
+	return form
+}
+
+// TestGrantFormRenderedDefaults covers E19-T8e rework: submitting the actual
+// rendered checkbox defaults of an untouched edit saves it, an untouched
+// creation asks for a scope, and ticking one scope submits only that scope's
+// default controls, never the unselected scopes' checked All tools boxes.
+func TestGrantFormRenderedDefaults(t *testing.T) {
+	fx := newToolTokensFixture(t, healthProvider())
+	selfVal := ruleValue("health", store.GrantSelf)
+
+	// Untouched creation default: no scope chosen.
+	page := fx.getTokens(t)
+	if !strings.Contains(page, `<script src="/static/grant.js" defer></script>`) {
+		t.Fatal("the tokens page does not load the grant form script that disables unselected scopes")
+	}
+	script := fx.send(t, http.MethodGet, "/static/grant.js", nil)
+	if script.Code != http.StatusOK {
+		t.Fatalf("GET /static/grant.js: status %d, want 200", script.Code)
+	}
+	if body := body(t, script); !strings.Contains(body, "fields[i].disabled = !on") {
+		t.Error("the served grant form script does not toggle the nested controls")
+	}
+	form := renderedDefaults(page)
+	form.Set("label", tokenLabel)
+	rec := fx.send(t, http.MethodPost, "/tokens", form)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /tokens with untouched rendered defaults: status %d, want 400", rec.Code)
+	}
+	if got := body(t, rec); !strings.Contains(got, grantRequiredText) {
+		t.Errorf("the form with no scope chosen does not say %q", grantRequiredText)
+	}
+	if n := tokenCount(t, fx.store); n != 0 {
+		t.Fatalf("the store holds %d tokens after untouched defaults, want 0", n)
+	}
+
+	// Ticking the SELF scope and submitting the browser's rendered controls
+	// creates a self-only token.
+	page = fx.getTokens(t)
+	form = renderedDefaultsSelectedScope(page, selfVal)
+	form.Set("label", tokenLabel)
+	rec = fx.send(t, http.MethodPost, "/tokens", form)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /tokens with the rendered defaults of the selected self scope: status %d, want 200", rec.Code)
+	}
+	tok, err := fx.store.FindToken(tara.HashAgentToken(tokenFromPage(t, body(t, rec))))
+	if err != nil {
+		t.Fatalf("FindToken: %v", err)
+	}
+	wantGrants(t, fx.store, tok.ID, []store.Grant{{Service: "health", Selector: store.GrantSelf}})
+
+	// Saving the untouched edit form of a saved scope keeps it unchanged.
+	edit := fx.editPage(t, tok.ID)
+	if !strings.Contains(edit, `<script src="/static/grant.js" defer></script>`) {
+		t.Error("the edit page does not load the grant form script")
+	}
+	if got := renderedDefaults(edit); len(got["alltools"]) != 1 || got["alltools"][0] != selfVal {
+		t.Errorf("the untouched edit defaults carry %d All tools values, want only the saved scope's", len(got["alltools"]))
+	}
+	rec = fx.postEdit(t, tok.ID, renderedDefaults(edit))
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /tokens/%d/edit with untouched rendered defaults: status %d, want 303", tok.ID, rec.Code)
+	}
+	wantGrants(t, fx.store, tok.ID, []store.Grant{{Service: "health", Selector: store.GrantSelf}})
+}
+
+// TestCreatedTokenShownWhenReloadFails covers the E19-T8e rework: once the
+// token creation commits, a failing summary reload must not lose the only copy
+// of the plaintext token; the confirmation still shows it without the summary.
+func TestCreatedTokenShownWhenReloadFails(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	fx := openTokensFixture(t, stateDir)
+	selfVal := ruleValue("health", store.GrantSelf)
+	page := fx.getTokens(t)
+	form := url.Values{
+		"csrf":     {csrfOfPage(t, page)},
+		"shown":    {shownField(t, page)},
+		"label":    {tokenLabel},
+		"grant":    {selfVal},
+		"alltools": {selfVal},
+	}
+	fx.d.SetAfterTokenCreate(func() {
+		fx.d.SetAfterTokenCreate(nil)
+		_ = fx.store.Close()
+	})
+	rec := fx.send(t, http.MethodPost, "/tokens", form)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /tokens when the post-commit summary reload fails: status %d, want 200", rec.Code)
+	}
+	answer := body(t, rec)
+	token := tokenFromPage(t, answer)
+
+	reopened, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatalf("reopening the store after token creation: %v", err)
+	}
+	t.Cleanup(func() { reopened.Close() })
+	if _, err := reopened.FindToken(tara.HashAgentToken(token)); err != nil {
+		t.Errorf("the shown token is not the token the committed transaction stored: %v", err)
+	}
+	if strings.Contains(answer, ruleSelfLabel) {
+		t.Error("the confirmation still renders a rule summary when its reload failed")
+	}
+}
+
+// TestUnavailableRuleExplicitRemoval covers the E19-T8e rework: a saved
+// selector whose catalog service is gone gets an explicit removal checkbox,
+// forged removals are refused and an unchecked removal preserves the rule.
+func TestUnavailableRuleExplicitRemoval(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	broker := taratest.NewFakeBroker(taratest.FakeService{
+		Name: "health", Title: "Terviseportaal", State: tara.StateConnected,
+		Principal: &tara.Actor{ID: tokenPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
+	})
+	fx := openTokensFixtureWithServices(t, stateDir, broker, nil)
+	ownerID := seedGrantOwner(t, fx.store, "eesti", grantFormOwnerCode, "MARI TAMM", testStart.Unix())
+	healthVal := ruleValue("health", store.GrantSelf)
+	finesVal := ruleValue("fines", store.GrantAllRepresented)
+	tok, _ := seedToken(t, fx.store, tokenLabel,
+		store.Grant{Service: "health", Selector: store.GrantSelf, OwnerID: ownerID},
+		store.Grant{Service: "fines", Selector: store.GrantAllRepresented, OwnerID: ownerID},
+	)
+	both := []store.Grant{
+		{Service: "fines", Selector: store.GrantAllRepresented, OwnerID: ownerID},
+		{Service: "health", Selector: store.GrantSelf, OwnerID: ownerID},
+	}
+
+	page := fx.editPage(t, tok.ID)
+	found, checked := checkboxIn(t, page, "remove", finesVal)
+	if !found {
+		t.Fatal("the edit page offers no explicit removal checkbox for the unavailable saved selector")
+	}
+	if checked {
+		t.Error("a fresh removal checkbox for an unavailable selector is ticked")
+	}
+	if strings.Contains(page, `name="grant" value="`+finesVal+`"`) {
+		t.Error("the edit form still offers the unavailable selector as a normal grant choice")
+	}
+
+	// A removal of a rule that is not an unavailable saved selector is refused.
+	for _, forged := range []string{healthVal, "bogus|" + store.GrantSelf, ""} {
+		form := url.Values{
+			"csrf":     {csrfOfPage(t, page)},
+			"shown":    {shownField(t, page)},
+			"grant":    {healthVal},
+			"alltools": {healthVal},
+			"remove":   {forged},
+		}
+		rec := fx.postEdit(t, tok.ID, form)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("POST edit with a forged removal: status %d, want 400", rec.Code)
+			continue
+		}
+		if got := body(t, rec); !strings.Contains(got, "A rule to remove is not one of the unavailable rules of the token. Reload the page.") {
+			t.Error("the refused forged removal does not carry the fixed removal sentence")
+		}
+		wantGrants(t, fx.store, tok.ID, both)
+	}
+
+	// An unchecked removal preserves the unavailable rule.
+	form := url.Values{
+		"csrf":     {csrfOfPage(t, page)},
+		"shown":    {shownField(t, page)},
+		"grant":    {healthVal},
+		"alltools": {healthVal},
+	}
+	if rec := fx.postEdit(t, tok.ID, form); rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST edit with the unavailable removal left unchecked: status %d, want 303", rec.Code)
+	}
+	wantGrants(t, fx.store, tok.ID, both)
+
+	// The explicit checkbox removes the unavailable rule.
+	page = fx.editPage(t, tok.ID)
+	form = url.Values{
+		"csrf":     {csrfOfPage(t, page)},
+		"shown":    {shownField(t, page)},
+		"grant":    {healthVal},
+		"alltools": {healthVal},
+		"remove":   {finesVal},
+	}
+	if rec := fx.postEdit(t, tok.ID, form); rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST edit with the unavailable rule checked for removal: status %d, want 303", rec.Code)
+	}
+	wantGrants(t, fx.store, tok.ID, []store.Grant{
+		{Service: "health", Selector: store.GrantSelf, OwnerID: ownerID},
+	})
+}
+
+// TestRuleListPerToolAccess covers the E19-T8e rework: a limited rule shows
+// each limited tool's own read or write permission on the created page, the
+// token list and the edit summary.
+func TestRuleListPerToolAccess(t *testing.T) {
+	fx := newToolTokensFixture(t, healthProvider())
+	grant := ruleValue("health", store.GrantSelf)
+	form := fx.tokensForm(t, tokenLabel, grant)
+	form.Add("tool", toolRuleValue(grant, "person"))
+	pay := toolRuleValue(grant, "pay")
+	form.Add("tool", pay)
+	form.Add("toolwrite", pay)
+	rec := fx.send(t, http.MethodPost, "/tokens", form)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /tokens with a mixed limited tool list: status %d, want 200", rec.Code)
+	}
+	created := body(t, rec)
+	const want = `health: pay (write), person (read)`
+	if !strings.Contains(created, want) {
+		t.Errorf("the creation confirmation does not show each limited tool's permission as %q", want)
+	}
+	if strings.Contains(created, `health: pay, person · write`) {
+		t.Error("the creation confirmation still collapses the limited rule to one aggregate write marker")
+	}
+
+	tok, err := fx.store.FindToken(tara.HashAgentToken(tokenFromPage(t, created)))
+	if err != nil {
+		t.Fatalf("FindToken: %v", err)
+	}
+	row := tokenRow(t, fx.getTokens(t), tokenLabel)
+	if !strings.Contains(row, want) {
+		t.Errorf("the token list does not show each limited tool's permission as %q", want)
+	}
+	if edit := fx.editPage(t, tok.ID); !strings.Contains(edit, want) {
+		t.Errorf("the edit summary does not show each limited tool's permission as %q", want)
+	}
 }

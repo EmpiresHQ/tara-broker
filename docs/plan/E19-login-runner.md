@@ -152,7 +152,7 @@ The v1 selector change in T7 supersedes the original E16 Mobile-ID wire input. S
 
 **Goal** — Display a fresh QR or comparison code on the owner dashboard.
 
-**Files:** `internal/loginqr/render.go`, `internal/loginqr/render_test.go`, `internal/loginqr/terminal.go`, `internal/loginqr/terminal_test.go`, `dashboard/login_flow.go`, `dashboard/login_flow_test.go`, `dashboard/dashboard.go`, `dashboard/dashboard_test.go`, `dashboard/templates/service_login.html`, `dashboard/static/login.js`.
+**Files:** `internal/loginqr/render.go`, `internal/loginqr/render_test.go`, `internal/loginqr/terminal.go`, `internal/loginqr/terminal_test.go`, `dashboard/login_flow.go`, `dashboard/login_flow_test.go`, `dashboard/dashboard.go`, `dashboard/dashboard_test.go`, `dashboard/templates/service_login.html`, `dashboard/static/login.js`, `daemon/e2e_test.go`.
 
 **Do**
 
@@ -169,7 +169,7 @@ The v1 selector change in T7 supersedes the original E16 Mobile-ID wire input. S
 
 **Goal** — Carry method and binding over the owner socket without contact data.
 
-**Files:** `daemon/control.go`, `daemon/control_test.go`, `docs/control-socket.md`, `tara/broker.go`, `tara/broker_test.go`, `tara/login.go`, `tara/login_test.go`.
+**Files:** `daemon/control.go`, `daemon/control_test.go`, `docs/control-socket.md`, `tara/broker.go`, `tara/broker_test.go`, `tara/login.go`, `tara/login_test.go`, `tara/login_continue.go`.
 
 **Do**
 
@@ -776,3 +776,13 @@ E18-T4 put the ported accept boundary in `providers/govsso/accept.go` (`acceptHo
 - Add `providers/govsso/qr.go` and `providers/govsso/bind.go` to E19-T4's files, next to the already listed `qr_test.go`.
 - Update the QR request-sequence assertions (`TestQRFirstNull`, `TestSessionTokenRotation`, `TestQRConformance`) to include the accept and the landing.
 - Add `TestQRLandsOnPortal`.
+
+
+## Additions (senior, 2026-12-17): E19-T8b may hold pending suppression in the store
+
+- Add `store/store.go` to E19-T8b's files, only for the in-memory set of actors whose grants are suppressed while a recovery reset is pending (guarded by the store mutex, cleared only after the reset transaction commits).
+
+
+## Additions (senior, 2026-12-17): E19-T8e may update the daemon dashboard test
+
+- Add `daemon/daemon_test.go` to E19-T8e's files, only to move `TestDaemonPassesProvidersToDashboard` to the selector-form values (`<service>|self`, `<service>|self|<tool>`) while keeping its purpose: the daemon hands the dashboard the same providers it compiles.

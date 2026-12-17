@@ -71,7 +71,7 @@ const (
 					"type": "object",
 					"properties": {
 						"time": {"type": "string"},
-						"receiver": {"type": "string"},
+						"receiver": {"type": "string", "description": "Who asked for the data; empty when the portal does not say."},
 						"register": {"type": "string"},
 						"register_name": {"type": "string"},
 						"action": {"type": "string"}
@@ -347,7 +347,9 @@ func parseUsages(body []byte) (*usagesAnswer, error) {
 		Partial: partial,
 	}
 	for _, row := range rows {
-		if row.Receiver == "" || row.InfoSystemCode == "" || row.Action == "" {
+		// The portal leaves receiver null on some rows; such a row is kept with
+		// an empty receiver instead of failing the whole answer.
+		if row.InfoSystemCode == "" || row.Action == "" {
 			return nil, errUnreadableUsages
 		}
 		when, err := time.Parse(logTimeLayout, row.LogTime)

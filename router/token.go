@@ -37,18 +37,44 @@ func validTokenShape(token string) bool {
 }
 
 // agentByHash reads the token with this hash, which the store returns only
-// while it is not revoked, and its grants.
+// while it is not revoked, and its effective grants. Effective grants carry
+// only exact local triples the token may use right now: selector rules that are
+// dormant or unconfirmed are absent, and an expansion is recomputed on every
+// resolution and reload.
 func (r *Router) agentByHash(hash []byte) (agent, bool, error) {
-	tok, err := r.opt.Store.FindToken(hash)
+	return agentByHashWith(hash, r.opt.Store.FindToken, r.opt.Store.EffectiveGrants)
+}
+
+// agentByHashWith is agentByHash over the two store lookups. Keeping the
+// lookups injectable lets a test interleave a revocation between them.
+func agentByHashWith(hash []byte,
+	findToken func([]byte) (store.Token, error),
+	effectiveGrants func(int64) ([]store.Grant, error),
+) (agent, bool, error) {
+	tok, err := findToken(hash)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return agent{}, false, nil
 		}
 		return agent{}, false, err
 	}
-	grants, err := r.opt.Store.GrantsOf(tok.ID)
+	grants, err := effectiveGrants(tok.ID)
 	if err != nil {
 		return agent{}, false, err
+	}
+	// The token read and the grants read are separate store transactions. A
+	// revocation, or a roster change for a revoked token, between them must not
+	// let the caller keep the grants that were just expanded: read the token
+	// again and reject it unless the same live token is still there.
+	current, err := findToken(hash)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return agent{}, false, nil
+		}
+		return agent{}, false, err
+	}
+	if current.ID != tok.ID {
+		return agent{}, false, nil
 	}
 	return agent{tokenID: tok.ID, label: tok.Label, hash: hash, grants: grants}, true, nil
 }

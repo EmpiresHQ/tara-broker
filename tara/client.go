@@ -53,8 +53,9 @@ func isCloudflareBlockPage(status int, header http.Header, body []byte) bool {
 	if len(body) > cloudflareBlockBodyLimit {
 		body = body[:cloudflareBlockBodyLimit]
 	}
-	return bytes.Contains(body, []byte("challenge-platform")) ||
-		bytes.Contains(body, []byte("cf-error-details"))
+	// Not "challenge-platform": Cloudflare's JavaScript Detections put that
+	// script on a site's own pages; real challenge pages carry cf-mitigated.
+	return bytes.Contains(body, []byte("cf-error-details"))
 }
 
 // isCloudflareBlock reports whether an answer is a Cloudflare block by either

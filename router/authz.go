@@ -26,25 +26,69 @@ func (a agent) mayUse(service, principalID string) bool {
 // mayActAs reports whether the agent may act as actorID. actorID "" means the
 // principal, so it needs a grant whose actor is the principal itself.
 func (a agent) mayActAs(service, principalID, actorID string) bool {
-	return a.hasGrant(service, principalID, actorID, false)
+	if principalID == "" {
+		return false
+	}
+	if actorID == "" {
+		actorID = principalID
+	}
+	for _, g := range a.grants {
+		if g.Service == service && g.PrincipalID == principalID && g.ActorID == actorID {
+			return true
+		}
+	}
+	return false
 }
 
-// mayWriteAs reports whether the agent may act as actorID with write access.
-// actorID "" means the principal, so it needs a grant whose actor is the
-// principal itself.
+// mayWriteAs reports whether the agent may act as actorID with write access:
+// at least one matching grant must independently carry it. actorID "" means
+// the principal, so it needs a grant whose actor is the principal itself.
 func (a agent) mayWriteAs(service, principalID, actorID string) bool {
-	return a.hasGrant(service, principalID, actorID, true)
+	if principalID == "" {
+		return false
+	}
+	if actorID == "" {
+		actorID = principalID
+	}
+	for _, g := range a.grants {
+		if g.Service != service || g.PrincipalID != principalID || g.ActorID != actorID {
+			continue
+		}
+		if g.Write {
+			return true
+		}
+	}
+	return false
 }
 
 // mayCall reports whether the agent may call tool as actorID under principalID.
-// A grant without a tool list allows every read tool and a write tool only
-// when it carries write access. A limited grant allows only the named tools,
-// and a write tool only when its entry carries write access.
+// Every exact grant for this service, principal and actor is considered on its
+// own: a tool is permitted when at least one matching grant permits it, so a
+// broad read grant and a narrow write grant combine to allow the read and that
+// one named write, never a broad write. A grant without a tool list allows
+// every read tool and a write tool only when it carries write access. A
+// limited grant allows only the named tools, and a write tool only when its
+// entry carries write access.
 func (a agent) mayCall(serviceName, principalID, actorID string, tool service.Tool) bool {
-	g, ok := matchingGrant(a, serviceName, principalID, actorID)
-	if !ok {
+	if principalID == "" {
 		return false
 	}
+	if actorID == "" {
+		actorID = principalID
+	}
+	for _, g := range a.grants {
+		if g.Service != serviceName || g.PrincipalID != principalID || g.ActorID != actorID {
+			continue
+		}
+		if grantAllowsTool(g, tool) {
+			return true
+		}
+	}
+	return false
+}
+
+// grantAllowsTool reports whether one grant independently permits tool.
+func grantAllowsTool(g store.Grant, tool service.Tool) bool {
 	if g.Tools == nil {
 		if tool.Write {
 			return g.Write
@@ -63,45 +107,55 @@ func (a agent) mayCall(serviceName, principalID, actorID string, tool service.To
 	return false
 }
 
-// matchingGrant finds the grant for this service, principal and actor. actorID
-// "" means the principal, as it does for mayActAs. An empty principal matches
-// nothing.
-func matchingGrant(a agent, serviceName, principalID, actorID string) (store.Grant, bool) {
-	if principalID == "" {
-		return store.Grant{}, false
+// grantReadsTool reports whether one grant would let the agent read a tool of
+// this name, ignoring any write permission.
+func grantReadsTool(g store.Grant, name string) bool {
+	if g.Tools == nil {
+		return true
 	}
-	if actorID == "" {
-		actorID = principalID
-	}
-	for _, g := range a.grants {
-		if g.Service == serviceName && g.PrincipalID == principalID && g.ActorID == actorID {
-			return g, true
+	for _, entry := range g.Tools {
+		if entry.Name == name {
+			return true
 		}
 	}
-	return store.Grant{}, false
+	return false
 }
 
 // toolDenial explains a mayCall refusal: a tool missing from a limited list,
 // or a write refused for lack of write access. It is called only after mayCall
-// returned false.
+// returned false, so it checks every matching grant to see whether the refusal
+// is only the write permission.
 func toolDenial(a agent, serviceName, principalID, actorID string, tool service.Tool) string {
-	g, ok := matchingGrant(a, serviceName, principalID, actorID)
-	if !ok {
+	if principalID == "" {
 		return "this token may not use this tool"
 	}
-	if g.Tools == nil {
-		return "this token may only read here"
+	if actorID == "" {
+		actorID = principalID
 	}
-	for _, entry := range g.Tools {
-		if entry.Name == tool.Name {
-			return "this token may only read here"
+	matched := false
+	readable := false
+	for _, g := range a.grants {
+		if g.Service != serviceName || g.PrincipalID != principalID || g.ActorID != actorID {
+			continue
 		}
+		matched = true
+		if grantReadsTool(g, tool.Name) {
+			readable = true
+		}
+	}
+	if !matched {
+		return "this token may not use this tool"
+	}
+	if readable {
+		return "this token may only read here"
 	}
 	return "this token may not use this tool"
 }
 
 // anyGrantMayCall reports whether at least one identity the token is granted
-// under this principal may call tool.
+// under this principal may call tool. It walks only the exact effective grants
+// the agent carries; a dormant selector is not among them and cannot grant a
+// service-wide permission.
 func anyGrantMayCall(a agent, serviceName, principalID string, tool service.Tool) bool {
 	if principalID == "" {
 		return false
@@ -115,13 +169,6 @@ func anyGrantMayCall(a agent, serviceName, principalID string, tool service.Tool
 		}
 	}
 	return false
-}
-
-// hasGrant reports whether the agent has a matching grant, optionally one that
-// carries write access.
-func (a agent) hasGrant(service, principalID, actorID string, needWrite bool) bool {
-	g, ok := matchingGrant(a, service, principalID, actorID)
-	return ok && (!needWrite || g.Write)
 }
 
 // visibleActors filters all down to the ones the agent is granted, keeping the
