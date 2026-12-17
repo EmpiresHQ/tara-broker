@@ -10,18 +10,12 @@ import (
 	"github.com/EmpiresHQ/tara-broker/store"
 )
 
-// completePortal proves the session the attempt's jar holds on the portal
-// itself and publishes it once inside loginUpdate. It reports whether the
-// session was published.
-func (c *Core) completePortal(ctx context.Context, s *svc, a *loginAttempt, jar *Jar, deadline time.Time) bool {
-	published, _ := c.completePortalAttempt(ctx, s, a, jar, deadline)
-	return published
-}
-
-// completePortalAttempt is completePortal and also returns the loggable detail
-// of a failure: the proof client's last request path and status when the proof
-// failed, or a timeout detail when no HTTP answer was awaited. It is the one
-// publication path of both the old driver and the attempt runtime: a replaced,
+// completePortalAttempt proves the session the attempt's jar holds on the
+// portal itself and publishes it once inside loginUpdate. It reports whether
+// the session was published and returns the loggable detail of a failure: the
+// proof client's last request path and status when the proof failed, or a
+// timeout detail when no HTTP answer was awaited. It is the one publication
+// path of both the old driver and the attempt runtime: a replaced,
 // cancelled or disabled attempt, a stale generation and a shutdown store
 // nothing. On success discovery is armed and the worker signalled, and on
 // failure the attempt's view carries the fixed error.

@@ -157,11 +157,10 @@ type loginRuntime struct {
 	firstRequestSent bool
 	lastStep         string
 	lastStatus       int
-	// safePaths and safeSegments hold the declared static route paths, the
-	// known static login-chain paths and their literal segments: only those
-	// may appear in a log line; any other path segment, including a segment of
-	// the approved start path, is redacted.
-	safePaths    map[string]bool
+	// safeSegments holds the literal segments of the declared static route
+	// paths and the known static login-chain paths: only those may appear in a
+	// log line; any other path segment, including a segment of the approved
+	// start path, is redacted.
 	safeSegments map[string]bool
 
 	// frameMu serializes prompt publication and frame expiry: the revision
@@ -213,7 +212,6 @@ func newLoginRuntime(parent context.Context, cfg loginRuntimeConfig) (*loginRunt
 		rules:            make(map[string]issuerRule),
 		frame:            make(map[string]bool),
 		redirects:        make(map[string]*authorizedTarget),
-		safePaths:        make(map[string]bool),
 		safeSegments:     make(map[string]bool),
 		browserOrigins:   make(map[string]bool),
 		aliases:          make(map[string]string),
@@ -1140,7 +1138,7 @@ func (rt *loginRuntime) blockIfMatched(target *url.URL, resp *http.Response, bod
 		path = rt.safePathLocked(target)
 		rt.mu.Unlock()
 	}
-	logPortalBlock(rt.logger, rt.service, host, path, resp.StatusCode, headerValue(resp.Header, "cf-ray"))
+	logPortalBlock(rt.logger, rt.service, host, path, resp.StatusCode, strings.TrimSpace(resp.Header.Get("cf-ray")))
 	return errLoginRuntimeBlocked
 }
 
@@ -1166,13 +1164,9 @@ func (rt *loginRuntime) addSafePathLocked(path string) {
 	if path == "" || !strings.HasPrefix(path, "/") {
 		return
 	}
-	if rt.safePaths == nil {
-		rt.safePaths = make(map[string]bool)
-	}
 	if rt.safeSegments == nil {
 		rt.safeSegments = make(map[string]bool)
 	}
-	rt.safePaths[path] = true
 	for _, segment := range strings.Split(path, "/") {
 		if segment != "" {
 			rt.safeSegments[segment] = true
@@ -1202,9 +1196,6 @@ func (rt *loginRuntime) safePathLocked(target *url.URL) string {
 	path := target.EscapedPath()
 	if path == "" {
 		path = "/"
-	}
-	if rt.safePaths[path] {
-		return path
 	}
 	parts := strings.Split(path, "/")
 	for i, part := range parts {
@@ -1329,15 +1320,6 @@ func runtimeBodyReader(resp *http.Response) (io.Reader, func(), error) {
 	}
 }
 
-// cloudflareBlockPrefix returns the bounded decoded prefix scanned for the
-// Cloudflare page markers.
-func cloudflareBlockPrefix(body []byte) []byte {
-	if len(body) > cloudflareBlockBodyLimit {
-		return body[:cloudflareBlockBodyLimit]
-	}
-	return body
-}
-
 // readRuntimePrefix reads at most limit decoded bytes of resp without
 // consuming the response beyond that prefix.
 func readRuntimePrefix(resp *http.Response, limit int64) []byte {
@@ -1371,7 +1353,7 @@ func readRuntimeBody(resp *http.Response, limit int64) (body, prefix []byte, err
 	if rerr != nil {
 		return nil, nil, errLoginRuntimeTransport
 	}
-	prefix = cloudflareBlockPrefix(data)
+	prefix = data
 	if int64(len(data)) > limit {
 		return nil, prefix, errLoginRuntimeBody
 	}
