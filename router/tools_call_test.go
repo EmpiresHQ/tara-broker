@@ -51,6 +51,16 @@ func newCallFixtureOver(t *testing.T, broker tara.Broker, providers []service.Pr
 	return &callFixture{metaFixture: newMetaFixtureWith(t, broker, providers, grants)}
 }
 
+// newCallFixtureWithSetup builds a call fixture whose store is prepared before
+// its token is created, for tests with selector rules.
+func newCallFixtureWithSetup(t *testing.T, broker *taratest.FakeBroker, providers []service.Provider, setup func(*store.Store) []store.Grant) *callFixture {
+	t.Helper()
+	return &callFixture{
+		metaFixture: newMetaFixtureWithSetup(t, broker, providers, setup),
+		broker:      broker,
+	}
+}
+
 // callPayload is the argument object of call: service and tool always, args and
 // as only when the test sets them.
 func callPayload(serviceName, toolName string, args any, as string) map[string]any {
@@ -1395,5 +1405,80 @@ func TestToolListCheckedAgainAtExecution(t *testing.T) {
 	}
 	if row.Tool != "echo" {
 		t.Errorf("tool = %q, want %q", row.Tool, "echo")
+	}
+}
+
+// TestRemovedActorWhileQueued: a named-person grant resolves only while the
+// child is on the accepted roster. When the actor is removed while the call is
+// queued, the execution-time reload sees no matching grant and denies the call
+// before the handler runs, leaving one opaque denied audit row.
+func TestRemovedActorWhileQueued(t *testing.T) {
+	p := &recordProvider{}
+	var childID int64
+	setup := func(s *store.Store) []store.Grant {
+		seedRuleLogin(t, s)
+		seedRuleRoster(t, s, ruleActorRows())
+		childID = rulePersonID(t, s, ruleChildCode)
+		return []store.Grant{{
+			Service: testProviderName, Selector: store.GrantPerson, PersonID: childID,
+		}}
+	}
+	f := newCallFixtureWithSetup(t, ruleBroker(), []service.Provider{p}, setup)
+
+	a, ok, err := f.r.resolve(f.token)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if !ok {
+		t.Fatal("resolve returned no agent for a live token")
+	}
+	if len(a.grants) != 1 {
+		t.Fatalf("resolved agent has %d grants, want 1 named-person grant for the child", len(a.grants))
+	}
+	if a.grants[0].PrincipalID != ruleOwnerCode || a.grants[0].ActorID != ruleChildCode || a.grants[0].Selector != "" {
+		t.Fatal("resolved grant is not the expanded exact child triple")
+	}
+	expectResolvedGrant(t, "child grant", a.grants[0], ruleChildCode, false, nil)
+
+	release := f.broker.BlockRun()
+	done := f.callInBackground(context.Background(),
+		callPayload(testProviderName, "echo", map[string]any{"text": "hi"}, ruleChildCode))
+	waitFor(t, "the queued operation", func() bool { return runCalls(f.broker) == 1 })
+
+	// Remove the child from the accepted roster while the operation waits.
+	seedRuleRoster(t, f.s, []store.ActorRow{ruleOwnerRow()})
+	release()
+
+	got := <-done
+	if got.err != nil {
+		t.Fatalf("the call failed in the protocol: %v", got.err)
+	}
+	if got.res == nil || !got.res.IsError {
+		t.Fatal("the call succeeded after its actor left the roster")
+	}
+	if text, want := resultText(t, got.res), "denied: not allowed to act as this identity"; text != want {
+		t.Errorf("the answer = %q, want %q", text, want)
+	}
+	if n := p.ran.Load(); n != 0 {
+		t.Errorf("the tool handler ran %d times, want 0: the actor left the roster", n)
+	}
+	if n := runCalls(f.broker); n != 1 {
+		t.Errorf("the broker ran %d operations, want 1: the operation was queued once", n)
+	}
+
+	row := requireOneAuditRow(t, f.auditRows())
+	if row.Kind != "denied" || row.Outcome != "denied" {
+		t.Errorf("audit row = kind %q outcome %q, want kind %q outcome %q",
+			row.Kind, row.Outcome, "denied", "denied")
+	}
+	if row.Service != testProviderName || row.Tool != "echo" {
+		t.Errorf("service and tool = {%q, %q}, want {%q, %q}",
+			row.Service, row.Tool, testProviderName, "echo")
+	}
+	if wantRef := fmt.Sprintf("person:%d", childID); row.RequestedActor != wantRef {
+		t.Error("requested_actor is not the opaque person reference of the known child")
+	}
+	if row.VerifiedActor != "" {
+		t.Error("verified_actor is set on a call denied before execution")
 	}
 }

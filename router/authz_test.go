@@ -1,12 +1,16 @@
 package router
 
 import (
+	"context"
+	"encoding/json"
 	"reflect"
+	"sync/atomic"
 	"testing"
 
 	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
+	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 )
 
 // The identities and services the authorisation tables use. The ids are
@@ -669,4 +673,353 @@ func TestVisibleActorsEmptyInput(t *testing.T) {
 			t.Errorf("visibleActors of an empty list returned %v, want nothing", actorIDs(got))
 		}
 	}
+}
+
+// The selector-rule fixtures use synthetic, valid-shaped Estonian person codes.
+// They are compared but never printed by a failure message.
+const (
+	ruleOwnerCode = "60001019906"
+	ruleChildCode = "51203011234"
+)
+
+// expectIdentityMatch compares two identity keys without printing either.
+func expectIdentityMatch(t *testing.T, what, got, want string) {
+	t.Helper()
+	if got != want {
+		t.Errorf("%s does not match the expected identity", what)
+	}
+}
+
+// expectResolvedGrant checks one exact grant the router resolved from effective
+// grants. Failure messages name fields only and never print identity values.
+func expectResolvedGrant(t *testing.T, what string, g store.Grant, actorID string, write bool, tools []store.ToolAccess) {
+	t.Helper()
+	if g.Service != testProviderName {
+		t.Errorf("%s: service does not match the expected service", what)
+	}
+	expectIdentityMatch(t, what+" principal", g.PrincipalID, ruleOwnerCode)
+	expectIdentityMatch(t, what+" actor", g.ActorID, actorID)
+	if g.Write != write {
+		t.Errorf("%s: Write = %v, want %v", what, g.Write, write)
+	}
+	if g.Selector != "" || g.PersonID != 0 || g.OwnerID != 0 {
+		t.Errorf("%s: unexpanded selector configuration leaked into agent data", what)
+	}
+	if tools == nil {
+		if g.Tools != nil {
+			t.Errorf("%s: Tools has %d entries, want the nil all-tools list", what, len(g.Tools))
+		}
+		return
+	}
+	if len(g.Tools) != len(tools) {
+		t.Fatalf("%s: Tools has %d entries, want %d", what, len(g.Tools), len(tools))
+	}
+	for i, want := range tools {
+		if g.Tools[i] != want {
+			t.Errorf("%s: Tools[%d] = {%q, %v}, want {%q, %v}", what, i,
+				g.Tools[i].Name, g.Tools[i].Write, want.Name, want.Write)
+		}
+	}
+}
+
+// ruleBroker is the fake broker whose connected principal and actor list match
+// the verified login and roster the selector-rule fixtures seed in the store.
+func ruleBroker() *taratest.FakeBroker {
+	return taratest.NewFakeBroker(taratest.FakeService{
+		Name:      testProviderName,
+		Title:     "Terviseportaal",
+		State:     tara.StateConnected,
+		Principal: &tara.Actor{ID: ruleOwnerCode, Name: "Mari", Kind: "person", Relation: "SELF"},
+		Actors: []tara.KnownActor{
+			{Actor: tara.Actor{ID: ruleOwnerCode, Name: "Mari", Kind: "person", Relation: "SELF"}, Switchable: tara.SwitchYes},
+			{Actor: tara.Actor{ID: ruleChildCode, Name: "Jaan", Kind: "person", Relation: "CHILD1"}, Switchable: tara.SwitchYes},
+		},
+	})
+}
+
+// seedRuleLogin enables the test service and stores one verified owner login,
+// which merges the owner identity and confirms the owner scope. It returns the
+// owner's registry reference.
+func seedRuleLogin(t *testing.T, s *store.Store) int64 {
+	t.Helper()
+	if err := s.SetServiceEnabled(testProviderName, true, nil); err != nil {
+		t.Fatalf("SetServiceEnabled: %v", err)
+	}
+	at := tokenTestNow.Unix()
+	err := s.SaveLogin(store.Principal{ID: ruleOwnerCode, Name: "Mari"}, store.Session{
+		Service:     testProviderName,
+		UserAgent:   "router-test",
+		ExpiresAt:   at + 3600,
+		RefreshedAt: at,
+		CreatedAt:   at,
+		LoginPerson: true,
+	})
+	if err != nil {
+		t.Fatalf("SaveLogin: %v", err)
+	}
+	return rulePersonID(t, s, ruleOwnerCode)
+}
+
+// ruleOwnerRow is the cached roster row of the owner alone.
+func ruleOwnerRow() store.ActorRow {
+	return store.ActorRow{
+		ID: ruleOwnerCode, Name: "Mari", Kind: "person", Relation: "SELF",
+		Switchable: "yes", CheckedAt: tokenTestNow.Unix(),
+	}
+}
+
+// ruleActorRows is the accepted roster of the owner and one represented child.
+func ruleActorRows() []store.ActorRow {
+	child := store.ActorRow{
+		ID: ruleChildCode, Name: "Jaan", Kind: "person", Relation: "CHILD1",
+		Switchable: "yes", CheckedAt: tokenTestNow.Unix(),
+	}
+	return []store.ActorRow{ruleOwnerRow(), child}
+}
+
+// seedRuleRoster replaces the cached roster of the owner.
+func seedRuleRoster(t *testing.T, s *store.Store, rows []store.ActorRow) {
+	t.Helper()
+	if err := s.ReplaceActors(testProviderName, ruleOwnerCode, rows); err != nil {
+		t.Fatalf("ReplaceActors: %v", err)
+	}
+}
+
+// rulePersonID returns the registry reference of one known fixture code.
+func rulePersonID(t *testing.T, s *store.Store, code string) int64 {
+	t.Helper()
+	id, err := s.KnownIdentity(code)
+	if err != nil {
+		t.Fatalf("KnownIdentity: %v", err)
+	}
+	if id.PersonID <= 0 {
+		t.Fatal("KnownIdentity returned a non-positive person reference")
+	}
+	return id.PersonID
+}
+
+// overlapProvider has one read tool and two write tools, so that an overlapping
+// grant can be shown to allow only the named write and not its sibling.
+type overlapProvider struct {
+	testProvider
+	reads, writes, destroys atomic.Int64
+}
+
+func (p *overlapProvider) Tools() []service.Tool {
+	schema := json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)
+	return []service.Tool{
+		{
+			Name:        "read",
+			Description: "reads nothing",
+			InputSchema: schema,
+			Handler: func(context.Context, *tara.Op, json.RawMessage) (any, error) {
+				p.reads.Add(1)
+				return map[string]any{"kind": "read"}, nil
+			},
+		},
+		{
+			Name:        "write",
+			Description: "writes nothing",
+			InputSchema: schema,
+			Write:       true,
+			Handler: func(context.Context, *tara.Op, json.RawMessage) (any, error) {
+				p.writes.Add(1)
+				return map[string]any{"kind": "write"}, nil
+			},
+		},
+		{
+			Name:        "destroy",
+			Description: "destroys nothing",
+			InputSchema: schema,
+			Write:       true,
+			Handler: func(context.Context, *tara.Op, json.RawMessage) (any, error) {
+				p.destroys.Add(1)
+				return map[string]any{"kind": "destroy"}, nil
+			},
+		},
+	}
+}
+
+// TestRuleOverlapNoWriteEscalation combines an all-read rule with one named
+// write rule for the same exact actor. The union permits the read and the named
+// write independently, never escalates the broad read into a broad write, and
+// keeps the same answer for discovery and execution.
+func TestRuleOverlapNoWriteEscalation(t *testing.T) {
+	allRead := store.Grant{Service: authzService, PrincipalID: authzPrincipal, ActorID: authzPrincipal}
+	namedWrite := store.Grant{
+		Service: authzService, PrincipalID: authzPrincipal, ActorID: authzPrincipal,
+		Write: true, Tools: []store.ToolAccess{{Name: "write", Write: true}},
+	}
+	readTool := service.Tool{Name: "read"}
+	writeTool := service.Tool{Name: "write", Write: true}
+	otherTool := service.Tool{Name: "destroy", Write: true}
+
+	for _, order := range []struct {
+		name   string
+		grants []store.Grant
+	}{
+		{"broad read first", []store.Grant{allRead, namedWrite}},
+		{"named write first", []store.Grant{namedWrite, allRead}},
+	} {
+		t.Run(order.name, func(t *testing.T) {
+			a := agentWithGrants(order.grants...)
+			if !a.mayCall(authzService, authzPrincipal, "", readTool) {
+				t.Error("mayCall refused a read allowed by the all-read rule")
+			}
+			if !a.mayCall(authzService, authzPrincipal, "", writeTool) {
+				t.Error("mayCall refused the named write independently allowed by one matching rule")
+			}
+			if a.mayCall(authzService, authzPrincipal, "", otherTool) {
+				t.Error("mayCall let the broad read and narrow write combine into broad write")
+			}
+			if !a.mayWriteAs(authzService, authzPrincipal, "") {
+				t.Error("mayWriteAs refused write access carried by one matching rule")
+			}
+			if !anyGrantMayCall(a, authzService, authzPrincipal, writeTool) {
+				t.Error("anyGrantMayCall refused the independently allowed named write")
+			}
+			if got := toolDenial(a, authzService, authzPrincipal, "", otherTool); got != "this token may only read here" {
+				t.Errorf("toolDenial for an unpermitted write = %q, want the read-only message", got)
+			}
+		})
+	}
+
+	t.Run("through MCP with stored selector rules", func(t *testing.T) {
+		p := &overlapProvider{}
+		setup := func(s *store.Store) []store.Grant {
+			seedRuleLogin(t, s)
+			seedRuleRoster(t, s, ruleActorRows())
+			ownerID := rulePersonID(t, s, ruleOwnerCode)
+			return []store.Grant{
+				{Service: testProviderName, Selector: store.GrantSelf},
+				{
+					Service: testProviderName, Selector: store.GrantPerson, PersonID: ownerID,
+					Tools: []store.ToolAccess{{Name: "write", Write: true}},
+				},
+			}
+		}
+		f := newCallFixtureWithSetup(t, ruleBroker(), []service.Provider{p}, setup)
+
+		a, ok, err := f.r.resolve(f.token)
+		if err != nil {
+			t.Fatalf("resolve: %v", err)
+		}
+		if !ok {
+			t.Fatal("resolve returned no agent for a live token")
+		}
+		if len(a.grants) != 2 {
+			t.Fatalf("resolved agent has %d grants, want both overlapping exact grants", len(a.grants))
+		}
+		var broad, narrow bool
+		for _, g := range a.grants {
+			switch {
+			case g.Tools == nil && !g.Write:
+				broad = true
+				expectResolvedGrant(t, "all-read grant", g, ruleOwnerCode, false, nil)
+			case len(g.Tools) == 1 && g.Tools[0] == (store.ToolAccess{Name: "write", Write: true}) && g.Write:
+				narrow = true
+				expectResolvedGrant(t, "named write grant", g, ruleOwnerCode, true,
+					[]store.ToolAccess{{Name: "write", Write: true}})
+			default:
+				t.Error("effective grants returned an unexpected grant shape")
+			}
+		}
+		if !broad || !narrow {
+			t.Fatalf("effective grants kept broad=%v narrow=%v of the overlapping rules, want both", broad, narrow)
+		}
+
+		res := f.call(toolListServices, nil)
+		if res.IsError {
+			t.Fatal("list_services answered an error")
+		}
+		var listed struct {
+			Services []struct {
+				Name   string `json:"name"`
+				Actors []struct {
+					ID       string `json:"id"`
+					Name     string `json:"name"`
+					Relation string `json:"relation"`
+					Write    bool   `json:"write"`
+				} `json:"actors"`
+			} `json:"services"`
+		}
+		if err := json.Unmarshal([]byte(resultText(t, res)), &listed); err != nil {
+			t.Fatalf("list_services answer is not JSON: %v", err)
+		}
+		if len(listed.Services) != 1 || listed.Services[0].Name != testProviderName {
+			t.Fatalf("list_services returned %d services, want the granted one", len(listed.Services))
+		}
+		if len(listed.Services[0].Actors) != 1 {
+			t.Fatalf("list_services returned %d actors, want 1", len(listed.Services[0].Actors))
+		}
+		actor := listed.Services[0].Actors[0]
+		expectIdentityMatch(t, "listed actor", actor.ID, ruleOwnerCode)
+		if actor.Name != "Mari" || actor.Relation != "SELF" || !actor.Write {
+			t.Errorf("listed actor fields = {%q, %q, %v}, want {Mari, SELF, true}",
+				actor.Name, actor.Relation, actor.Write)
+		}
+
+		res = f.call(toolDescribeService, map[string]any{"service": testProviderName})
+		if res.IsError {
+			t.Fatal("describe_service answered an error")
+		}
+		var described struct {
+			Tools []struct {
+				Name string `json:"name"`
+			} `json:"tools"`
+		}
+		if err := json.Unmarshal([]byte(resultText(t, res)), &described); err != nil {
+			t.Fatalf("describe_service answer is not JSON: %v", err)
+		}
+		toolNames := make([]string, 0, len(described.Tools))
+		for _, tool := range described.Tools {
+			toolNames = append(toolNames, tool.Name)
+		}
+		if want := []string{"read", "write"}; !reflect.DeepEqual(toolNames, want) {
+			t.Errorf("describe_service tools = %v, want %v", toolNames, want)
+		}
+
+		res = f.call(toolCall, callPayload(testProviderName, "read", nil, ""))
+		if res.IsError {
+			t.Fatal("read was refused although the all-read rule grants it")
+		}
+		if p.reads.Load() != 1 || p.writes.Load() != 0 || p.destroys.Load() != 0 {
+			t.Errorf("handler counts after read = %d/%d/%d, want 1/0/0",
+				p.reads.Load(), p.writes.Load(), p.destroys.Load())
+		}
+
+		res = f.call(toolCall, callPayload(testProviderName, "write", nil, ""))
+		if res.IsError {
+			t.Fatal("the named write was refused although one rule allows exactly that tool")
+		}
+		var out struct {
+			Subject struct {
+				ID string `json:"id"`
+			} `json:"subject"`
+			Data struct {
+				Kind string `json:"kind"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(resultText(t, res)), &out); err != nil {
+			t.Fatalf("the write answer is not JSON: %v", err)
+		}
+		expectIdentityMatch(t, "write subject", out.Subject.ID, ruleOwnerCode)
+		if out.Data.Kind != "write" {
+			t.Errorf("write data.kind = %q, want %q", out.Data.Kind, "write")
+		}
+		if p.writes.Load() != 1 || p.destroys.Load() != 0 {
+			t.Errorf("handler counts after write = %d/%d, want 1/0", p.writes.Load(), p.destroys.Load())
+		}
+
+		res = f.call(toolCall, callPayload(testProviderName, "destroy", nil, ""))
+		if !res.IsError {
+			t.Fatal("the destroy write ran although no matching rule permits it")
+		}
+		if got, want := resultText(t, res), "denied: this token may only read here"; got != want {
+			t.Errorf("destroy answer = %q, want %q", got, want)
+		}
+		if p.destroys.Load() != 0 {
+			t.Error("the destroy handler ran although no matching rule permits it")
+		}
+	})
 }
