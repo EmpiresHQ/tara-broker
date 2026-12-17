@@ -1,30 +1,23 @@
 package dashboard
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"time"
 
-	"github.com/skip2/go-qrcode"
-
+	"github.com/EmpiresHQ/tara-broker/authn"
+	"github.com/EmpiresHQ/tara-broker/internal/loginqr"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 )
 
-// The login flow of one service: the connect page with its two forms, the
-// POSTs that start and cancel an attempt, and the JSON the progress area
-// polls. Nothing here starts a login by itself: a page load is a page load, and
-// the owner is the only one who starts an attempt.
+// The login flow of one service: the connect page built from the service's
+// effective offers, the POSTs that start and cancel an attempt, and the JSON
+// the progress area polls. Nothing here starts a login by itself: a page load
+// is a page load, and the owner is the only one who starts an attempt.
 
 const (
-	// qrSize is the side of the QR image in pixels: big enough for a phone held
-	// at arm's length.
-	qrSize = 320
-	// qrPrefix makes the QR image a data: URL. The page then needs no second
-	// request for it, and the content security policy may keep img-src at
-	// 'self' data:.
-	qrPrefix = "data:image/png;base64,"
 	// loginBeginTool is the tool name of the audit row a started attempt
 	// writes.
 	loginBeginTool = "login-begin"
@@ -42,24 +35,46 @@ const (
 	mobileIDHint = "Check that your phone shows the same code, then enter PIN1"
 
 	// Refusals of a POST that does not say what the broker needs. They are
-	// written by us and quote nothing the owner typed.
-	chooseMethodText  = "Choose a login method."
-	mobileIDNeedsText = "Mobile-ID needs a phone number and an identity code."
+	// written by us and quote nothing the owner typed or saved.
+	chooseMethodText      = "Choose a login method."
+	attemptMissingText    = "No login attempt was named."
+	contactFieldsText     = "Login details are set on the Login details page."
+	loginSetupMissingText = "Set up the login details first."
+	loginOfferSetupText   = "Set up login details"
+	loginOfferPhoneSetup  = "Add the Mobile-ID phone"
+	loginExpiredText      = "The login timed out. Start it again."
+	smartIDCodeOfferLabel = "Smart-ID (code)"
+	smartIDQROfferLabel   = "Smart-ID (QR code)"
+	mobileIDOfferLabel    = "Mobile-ID"
 
-	// qrFailedText is what an attempt ends with when its device link cannot be
-	// drawn. A pending answer with an empty picture would leave the owner
+	// qrFailedText is what an attempt ends with when its picture cannot be
+	// rendered. A pending answer with an empty picture would leave the owner
 	// waiting for a code that never comes; the link itself is never shown.
 	qrFailedText = "The QR code could not be drawn. Start the login again."
 )
 
 // loginStatus is the JSON the progress area polls for. The device link is not
 // in it: the link is the attempt's own secret, and the page only ever receives
-// the picture of it.
+// the rendered picture of it.
 type loginStatus struct {
-	State       string `json:"state"`
-	QR          string `json:"qr"`
-	ControlCode string `json:"control_code"`
-	Error       string `json:"error"`
+	AttemptID           string `json:"attempt_id"`
+	State               string `json:"state"`
+	QR                  string `json:"qr"`
+	ControlCode         string `json:"control_code"`
+	Error               string `json:"error"`
+	FrameRemainingMS    int64  `json:"frame_remaining_ms"`
+	DeadlineRemainingMS int64  `json:"deadline_remaining_ms"`
+}
+
+// loginOfferView is one effective offer the dashboard can render. A stored
+// push whose saved details are missing is not a button but a link to the
+// owner's setup page.
+type loginOfferView struct {
+	Binding    string
+	Method     string
+	Label      string
+	NeedsSetup bool
+	SetupText  string
 }
 
 // serviceLoginPage is what service_login.html renders.
@@ -67,10 +82,16 @@ type serviceLoginPage struct {
 	Name  string
 	Title string
 
+	// Offers are the supported effective offers of the service, in order.
+	Offers []loginOfferView
+
 	// Progress is true while an attempt is in flight: the page shows the
 	// progress area and the cancel button instead of the forms.
-	Progress bool
-	Hint     string
+	Progress            bool
+	AttemptID           string
+	DeadlineRemainingMS int64
+	FrameRemainingMS    int64
+	Hint                string
 	// ShowQR and ShowControlCode say which parts of the progress area this
 	// method fills in. Each element is rendered even while it is still empty:
 	// the script fills it as soon as the portal has something to show.
@@ -84,42 +105,52 @@ type serviceLoginPage struct {
 	Error string
 }
 
-// getServiceLogin shows the connect page of one service: both forms, or the
-// progress area of the attempt that is already under way.
+// getServiceLogin shows the connect page of one service: the forms built from
+// its effective offers, or the progress area of the attempt that is already
+// under way.
 func (d *Dashboard) getServiceLogin(w http.ResponseWriter, r *http.Request) {
 	st, ok := d.loginService(w, r)
 	if !ok {
 		return
 	}
-	d.render(w, r, http.StatusOK, "service_login", newServiceLoginPage(st, d.broker.Login(st.Service)))
+	view := d.broker.Login(st.Service)
+	d.render(w, r, http.StatusOK, "service_login",
+		newServiceLoginPage(st, view, d.clock.Now(), d.loginOffers(st)))
 }
 
-// postServiceLogin starts one login. The two Mobile-ID fields are handed to the
-// broker and to nothing else: they are not audited, not logged and not stored,
-// which is why nothing here passes them on.
+// postServiceLogin starts one login from a selector alone. The saved contact
+// details are read by the broker, never posted through this page; the removed
+// raw contact fields are refused even when empty.
 func (d *Dashboard) postServiceLogin(w http.ResponseWriter, r *http.Request) {
 	st, ok := d.loginService(w, r)
 	if !ok {
 		return
 	}
-
-	opt := tara.LoginOptions{Method: tara.LoginMethod(r.PostFormValue("method"))}
-	switch opt.Method {
-	case tara.LoginSmartIDQR:
-		// The Smart-ID app finds the attempt through the code, so there is
-		// nothing else to ask the owner for.
-	case tara.LoginMobileID:
-		opt.Phone = r.PostFormValue("phone")
-		opt.IDCode = r.PostFormValue("id_code")
-		if opt.Phone == "" || opt.IDCode == "" {
-			writeText(w, http.StatusBadRequest, mobileIDNeedsText)
-			return
-		}
-	default:
+	if err := r.ParseForm(); err != nil {
 		writeText(w, http.StatusBadRequest, chooseMethodText)
 		return
 	}
+	if hasContactFields(r.PostForm) {
+		writeText(w, http.StatusBadRequest, contactFieldsText)
+		return
+	}
+	if len(r.PostForm["method"]) > 1 || len(r.PostForm["binding"]) > 1 {
+		writeText(w, http.StatusBadRequest, chooseMethodText)
+		return
+	}
+	method := tara.LoginMethod(r.PostFormValue("method"))
+	binding := r.PostFormValue("binding")
+	offer, found := chooseLoginOffer(d.loginOffers(st), binding, method)
+	if !found {
+		writeText(w, http.StatusBadRequest, chooseMethodText)
+		return
+	}
+	if offer.NeedsSetup {
+		writeText(w, http.StatusBadRequest, loginSetupMissingText)
+		return
+	}
 
+	opt := tara.LoginOptions{Binding: offer.Binding, Method: method}
 	_, err := d.broker.BeginLogin(st.Service, opt)
 	if err != nil {
 		d.flashCode(r, tara.CodeOf(err))
@@ -128,42 +159,110 @@ func (d *Dashboard) postServiceLogin(w http.ResponseWriter, r *http.Request) {
 	redirect(w, loginPagePath(st.Service))
 }
 
-// postServiceLoginCancel abandons the attempt of one service and goes back to
-// the services page, where the connect link is again.
+// hasContactFields reports whether a submitted form still carries one of the
+// removed raw contact fields, even when its value is empty.
+func hasContactFields(form url.Values) bool {
+	for _, key := range []string{"phone", "id_code"} {
+		if _, present := form[key]; present {
+			return true
+		}
+	}
+	return false
+}
+
+// chooseLoginOffer resolves one submitted selector against the rendered offers.
+func chooseLoginOffer(offers []loginOfferView, binding string, method tara.LoginMethod) (loginOfferView, bool) {
+	var matches []loginOfferView
+	for _, offer := range offers {
+		if offer.Method != string(method) {
+			continue
+		}
+		if binding != "" && offer.Binding != binding {
+			continue
+		}
+		matches = append(matches, offer)
+	}
+	if len(matches) != 1 {
+		return loginOfferView{}, false
+	}
+	return matches[0], true
+}
+
+// postServiceLoginCancel abandons one exact attempt of one service and goes
+// back to the services page. An old tab's attempt id cannot cancel a
+// replacement attempt.
 func (d *Dashboard) postServiceLoginCancel(w http.ResponseWriter, r *http.Request) {
 	st, ok := d.loginService(w, r)
 	if !ok {
 		return
 	}
-	d.broker.CancelLogin(st.Service)
+	if err := r.ParseForm(); err != nil {
+		writeText(w, http.StatusBadRequest, attemptMissingText)
+		return
+	}
+	values := r.PostForm["attempt_id"]
+	if len(values) != 1 || values[0] == "" {
+		writeText(w, http.StatusBadRequest, attemptMissingText)
+		return
+	}
+	d.broker.CancelAttempt(st.Service, values[0])
 	redirect(w, "/")
 }
 
-// getServiceLoginStatus answers what became of the attempt: the state, the QR
-// image of the current device link, the Mobile-ID control code, and our own
-// sentence when it failed.
+// getServiceLoginStatus answers what became of one exact attempt: the state,
+// the rendered picture of the current device link or provider frame, the
+// comparison code, and our own sentence when it failed. A different attempt
+// id gets an empty state and never sees the replacement's credentials.
 func (d *Dashboard) getServiceLoginStatus(w http.ResponseWriter, r *http.Request) {
 	st, ok := d.loginService(w, r)
 	if !ok {
 		return
 	}
+	values := r.URL.Query()["attempt_id"]
+	if len(values) != 1 || values[0] == "" {
+		writeText(w, http.StatusBadRequest, attemptMissingText)
+		return
+	}
+	attemptID := values[0]
 
 	view := d.broker.Login(st.Service)
+	out := loginStatus{AttemptID: attemptID}
+	if view.AttemptID != attemptID {
+		d.writeJSON(w, http.StatusOK, out)
+		return
+	}
+	if view.State == loginDone || view.State == loginStateFailed {
+		out.State = view.State
+		out.Error = view.Error
+		d.writeJSON(w, http.StatusOK, out)
+		return
+	}
+	now := d.clock.Now()
+	if loginExpired(view, now) {
+		out.State = loginStateFailed
+		out.Error = loginExpiredText
+		d.writeJSON(w, http.StatusOK, out)
+		return
+	}
 
-	// A login that is over keeps no credentials: there is nothing left to scan
-	// and nothing left to compare, and whatever the attempt left behind is a
-	// code for an attempt that no longer exists. The state and our sentence are
-	// answered; the QR image and the control code are not, and a stale link that
-	// cannot even be drawn must not turn a finished login into a failure.
-	out := loginStatus{State: view.State, Error: view.Error}
-	if view.State != loginDone && view.State != loginStateFailed {
-		out.ControlCode = view.ControlCode
-		if view.DeviceLink != "" {
-			qr, err := qrDataURL(view.DeviceLink)
+	out.State = view.State
+	out.DeadlineRemainingMS = remainingMS(view.Deadline, now)
+	frameExpired := frameExpired(view, now)
+	if !frameExpired {
+		out.FrameRemainingMS = remainingMS(view.FrameUntil, now)
+	}
+	switch view.Method {
+	case tara.LoginMobileID, tara.LoginSmartIDCode:
+		if !frameExpired {
+			out.ControlCode = view.ControlCode
+		}
+	default:
+		if !frameExpired && (view.DeviceLink != "" || view.QRPNG != "") {
+			qr, err := loginqr.Image(view.DeviceLink, view.QRPNG)
 			if err != nil {
 				// The link is the attempt's secret: it is not in the log either.
-				d.logger.Error("dashboard: cannot render a device link as a QR image", "service", st.Service)
-				out = loginStatus{State: loginStateFailed, Error: qrFailedText}
+				d.logger.Error("dashboard: cannot render a login picture", "service", st.Service)
+				out = loginStatus{AttemptID: attemptID, State: loginStateFailed, Error: qrFailedText}
 			} else {
 				out.QR = qr
 			}
@@ -192,6 +291,71 @@ func (d *Dashboard) loginService(w http.ResponseWriter, r *http.Request) (tara.S
 	return tara.Status{Service: name}, true
 }
 
+// loginOffers maps a service's effective offers to the ones this page can
+// render: QR links and stored pushes through saved details. Card, browser-only
+// and malformed offers stay hidden, and no offer ever renders a contact input.
+func (d *Dashboard) loginOffers(st tara.Status) []loginOfferView {
+	contact := store.OwnerContact{}
+	if d.store != nil {
+		if got, err := d.store.OwnerContact(); err == nil {
+			contact = got
+		}
+	}
+	var out []loginOfferView
+	for _, offer := range st.Offers {
+		if offer.LocalCard {
+			continue
+		}
+		switch offer.Method {
+		case tara.LoginSmartIDQR:
+			if offer.Input != authn.InputNone ||
+				(offer.Surface != authn.SurfaceQRLink && offer.Surface != authn.SurfaceQRPNG) {
+				continue
+			}
+			out = append(out, loginOfferView{
+				Binding: offer.Binding,
+				Method:  string(offer.Method),
+				Label:   smartIDQROfferLabel,
+			})
+		case tara.LoginSmartIDCode:
+			if !offer.StoredPush || offer.Surface != authn.SurfaceCompare ||
+				offer.Input != authn.InputPersonalCode {
+				continue
+			}
+			view := loginOfferView{
+				Binding: offer.Binding,
+				Method:  string(offer.Method),
+				Label:   smartIDCodeOfferLabel,
+			}
+			if contact.IDCode == "" {
+				view.NeedsSetup = true
+				view.SetupText = loginOfferSetupText
+			}
+			out = append(out, view)
+		case tara.LoginMobileID:
+			if !offer.StoredPush || offer.Surface != authn.SurfaceCompare ||
+				offer.Input != authn.InputPhoneAndCode {
+				continue
+			}
+			view := loginOfferView{
+				Binding: offer.Binding,
+				Method:  string(offer.Method),
+				Label:   mobileIDOfferLabel,
+			}
+			switch {
+			case contact.IDCode == "":
+				view.NeedsSetup = true
+				view.SetupText = loginOfferSetupText
+			case contact.Phone == "":
+				view.NeedsSetup = true
+				view.SetupText = loginOfferPhoneSetup
+			}
+			out = append(out, view)
+		}
+	}
+	return out
+}
+
 // auditLoginBegin records one started attempt. The row names the tool and the
 // service; what the owner typed at the login is not audit data and never
 // reaches the store.
@@ -213,11 +377,34 @@ func (d *Dashboard) auditLoginBegin(service string, beginErr error) {
 	}
 }
 
+// loginExpired reports whether an attempt's deadline has passed.
+func loginExpired(view tara.LoginView, now time.Time) bool {
+	return !view.Deadline.IsZero() && !now.Before(view.Deadline)
+}
+
+// frameExpired reports whether the current frame's lifetime has passed.
+func frameExpired(view tara.LoginView, now time.Time) bool {
+	return !view.FrameUntil.IsZero() && !now.Before(view.FrameUntil)
+}
+
+// remainingMS returns how many milliseconds are left until until, or zero when
+// the lifetime is unset or already over.
+func remainingMS(until, now time.Time) int64 {
+	if until.IsZero() {
+		return 0
+	}
+	left := until.Sub(now)
+	if left <= 0 {
+		return 0
+	}
+	return left.Milliseconds()
+}
+
 // newServiceLoginPage turns a status and a login view into the page. Only the
-// two states of an attempt in flight show the progress area: a finished or
-// failed attempt means the owner may start another one.
-func newServiceLoginPage(st tara.Status, view tara.LoginView) serviceLoginPage {
-	p := serviceLoginPage{Name: st.Service, Title: st.Title}
+// two states of an attempt in flight show the progress area: a finished,
+// failed or expired attempt means the owner may start another one.
+func newServiceLoginPage(st tara.Status, view tara.LoginView, now time.Time, offers []loginOfferView) serviceLoginPage {
+	p := serviceLoginPage{Name: st.Service, Title: st.Title, Offers: offers}
 	if view.State == loginStateFailed {
 		// The attempt ended while the progress page was polling. The owner gets
 		// the forms again and the reason above them; a failure nobody can read
@@ -228,12 +415,27 @@ func newServiceLoginPage(st tara.Status, view tara.LoginView) serviceLoginPage {
 	if view.State != loginPending && view.State != loginVerifying {
 		return p
 	}
+	if loginExpired(view, now) {
+		p.Error = loginExpiredText
+		return p
+	}
+	if view.AttemptID == "" {
+		return p
+	}
 	p.Progress = true
-	p.StatusURL = loginStatusPath(st.Service)
+	p.AttemptID = view.AttemptID
+	p.StatusURL = loginStatusPath(st.Service, view.AttemptID)
+	p.DeadlineRemainingMS = remainingMS(view.Deadline, now)
+	expiredFrame := frameExpired(view, now)
+	if !expiredFrame {
+		p.FrameRemainingMS = remainingMS(view.FrameUntil, now)
+	}
 	switch view.Method {
-	case tara.LoginMobileID:
+	case tara.LoginMobileID, tara.LoginSmartIDCode:
 		p.Hint = mobileIDHint
-		p.ControlCode = view.ControlCode
+		if !expiredFrame {
+			p.ControlCode = view.ControlCode
+		}
 		p.ShowControlCode = true
 	default:
 		p.Hint = smartIDHint
@@ -248,18 +450,9 @@ func loginPagePath(service string) string {
 	return "/services/" + url.PathEscape(service) + "/login"
 }
 
-// loginStatusPath is the status the progress area polls.
-func loginStatusPath(service string) string {
-	return loginPagePath(service) + "/status"
-}
-
-// qrDataURL renders a device link as the QR image the page shows.
-func qrDataURL(link string) (string, error) {
-	image, err := qrcode.Encode(link, qrcode.Medium, qrSize)
-	if err != nil {
-		return "", err
-	}
-	return qrPrefix + base64.StdEncoding.EncodeToString(image), nil
+// loginStatusPath is the status the progress area polls for one exact attempt.
+func loginStatusPath(service, attemptID string) string {
+	return loginPagePath(service) + "/status?attempt_id=" + url.QueryEscape(attemptID)
 }
 
 // writeJSON answers one JSON value. It is encoded before the status line goes

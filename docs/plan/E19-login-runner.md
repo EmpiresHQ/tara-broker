@@ -152,7 +152,7 @@ The v1 selector change in T7 supersedes the original E16 Mobile-ID wire input. S
 
 **Goal** — Display a fresh QR or comparison code on the owner dashboard.
 
-**Files:** `internal/loginqr/render.go`, `internal/loginqr/render_test.go`, `internal/loginqr/terminal.go`, `internal/loginqr/terminal_test.go`, `dashboard/login_flow.go`, `dashboard/login_flow_test.go`, `dashboard/dashboard.go`, `dashboard/dashboard_test.go`, `dashboard/templates/service_login.html`, `dashboard/static/login.js`.
+**Files:** `internal/loginqr/render.go`, `internal/loginqr/render_test.go`, `internal/loginqr/terminal.go`, `internal/loginqr/terminal_test.go`, `dashboard/login_flow.go`, `dashboard/login_flow_test.go`, `dashboard/dashboard.go`, `dashboard/dashboard_test.go`, `dashboard/templates/service_login.html`, `dashboard/static/login.js`, `daemon/e2e_test.go`.
 
 **Do**
 

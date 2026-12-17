@@ -49,21 +49,23 @@ const (
 // The fields of the pages this test reads. The dashboard writes them itself, so
 // their shape is the dashboard's contract with the browser this test plays.
 var (
-	e2eCSRFField  = regexp.MustCompile(`name="csrf" value="([^"]*)"`)
-	e2eGrantField = regexp.MustCompile(`name="grant" value="([^"]*)"`)
-	e2eTokenCell  = regexp.MustCompile(`<p class="token"><code>([^<]+)</code></p>`)
-	e2eTableCell  = regexp.MustCompile(`(?s)<td>(.*?)</td>`)
+	e2eCSRFField     = regexp.MustCompile(`name="csrf" value="([^"]*)"`)
+	e2eGrantField    = regexp.MustCompile(`name="grant" value="([^"]*)"`)
+	e2eTokenCell     = regexp.MustCompile(`<p class="token"><code>([^<]+)</code></p>`)
+	e2eTableCell     = regexp.MustCompile(`(?s)<td>(.*?)</td>`)
+	e2eAttemptIDCell = regexp.MustCompile(`data-attempt-id="([^"]+)"`)
 )
 
 // e2eDashboard is one browser at the dashboard: a cookie jar, the Host it
 // reaches the daemon on, and the CSRF token of its session. It follows no
 // redirect, so that every POST is judged by its own answer.
 type e2eDashboard struct {
-	t    *testing.T
-	base string
-	host string
-	csrf string
-	http *http.Client
+	t         *testing.T
+	base      string
+	host      string
+	csrf      string
+	attemptID string
+	http      *http.Client
 }
 
 // newE2EDashboard builds the browser for the URL the daemon reported.
@@ -171,11 +173,20 @@ type e2eLoginStatus struct {
 	Error       string `json:"error"`
 }
 
-// loginStatus reads the progress of the service's login attempt.
+// loginStatus reads the progress of the service's login attempt under the
+// exact attempt id the connect page carries.
 func (d *e2eDashboard) loginStatus() e2eLoginStatus {
 	d.t.Helper()
+	if d.attemptID == "" {
+		m := e2eAttemptIDCell.FindStringSubmatch(d.page("/services/" + e2eService + "/login"))
+		if m == nil {
+			d.t.Fatal("the connect page carries no login attempt id")
+		}
+		d.attemptID = m[1]
+	}
+	target := "/services/" + e2eService + "/login/status?attempt_id=" + url.QueryEscape(d.attemptID)
 	var st e2eLoginStatus
-	if err := json.Unmarshal([]byte(d.page("/services/"+e2eService+"/login/status")), &st); err != nil {
+	if err := json.Unmarshal([]byte(d.page(target)), &st); err != nil {
 		d.t.Fatalf("the login status is not JSON: %v", err)
 	}
 	return st
