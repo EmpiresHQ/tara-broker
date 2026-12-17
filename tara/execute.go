@@ -102,7 +102,14 @@ func (c *Core) execute(s *svc, j *job) {
 		}
 	}
 
-	subject, result, err := c.handle(s, sess, gen, j, opCtx, principal, now, st)
+	cl := &client{
+		sess:   sess,
+		def:    s.def,
+		agent:  true,
+		closed: new(atomic.Bool),
+		opCtx:  opCtx,
+	}
+	subject, result, err := c.handle(s, sess, gen, j, opCtx, principal, now, st, cl)
 	if wasUnsettled && s.ident != nil {
 		if err == nil {
 			// The switch we could not read may have landed while the handler ran.
@@ -111,6 +118,14 @@ func (c *Core) execute(s *svc, j *job) {
 			// The handler failed, so the session cannot be checked for it: the
 			// half of someone's data it may have read leaves with nothing.
 			result = nil
+		}
+	}
+	if err == nil && principal.ID != "" && sameSelfID(name, principal.ID, subject.ID) {
+		// A verified self report belongs only to an operation that was proven
+		// to act as the principal, after the final identity validation passed.
+		if cerr := c.consumeToolSelf(opCtx, s, sess, gen, principal, cl); cerr != nil {
+			result = nil
+			err = cerr
 		}
 	}
 	if err != nil {
@@ -142,14 +157,7 @@ func (c *Core) execute(s *svc, j *job) {
 // function with the agent-mode client it may use. The client stops working in
 // every case, a panic in the handler included, and such a panic becomes
 // CodeUpstream.
-func (c *Core) handle(s *svc, sess *session, gen uint64, j *job, opCtx context.Context, principal Actor, now time.Time, st *refusalState) (subject Actor, result any, err error) {
-	cl := &client{
-		sess:   sess,
-		def:    s.def,
-		agent:  true,
-		closed: new(atomic.Bool),
-		opCtx:  opCtx,
-	}
+func (c *Core) handle(s *svc, sess *session, gen uint64, j *job, opCtx context.Context, principal Actor, now time.Time, st *refusalState, cl *client) (subject Actor, result any, err error) {
 	st.cl = cl
 	defer func() {
 		cl.closed.Store(true)

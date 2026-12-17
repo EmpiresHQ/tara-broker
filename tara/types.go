@@ -65,6 +65,14 @@ type Client interface {
 	Do(ctx context.Context, req Request) (*Response, error)
 }
 
+// SelfReporter is optional on a scoped Client: a plugin that has already
+// verified the logged-in person reports that evidence here instead of losing
+// it when a service method returns only a time. Do remains the only required
+// method of Client.
+type SelfReporter interface {
+	ReportSelf(actor Actor, phoneHint string) error
+}
+
 // Service is everything a portal plugin declares and does.
 type Service interface {
 	Name() string   // "health"

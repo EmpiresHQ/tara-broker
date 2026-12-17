@@ -3,6 +3,7 @@ package tara
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/store"
@@ -79,13 +80,74 @@ func (c *Core) recover(s *svc, sess *session, gen uint64) {
 	ctx, cancel := context.WithTimeout(c.workCtx, RequestTimeout)
 	defer cancel()
 
-	cl := &client{sess: sess, def: s.def}
-	exp, err := sessionCheck(ctx, s.def, cl)
+	name := s.def.Name()
+	principal, hasPrincipal := s.selfPrincipal()
+	closed := &atomic.Bool{}
+	cl := &client{sess: sess, def: s.def, closed: closed}
+	exp, err := func() (time.Time, error) {
+		defer closed.Store(true)
+		return sessionCheck(ctx, s.def, cl)
+	}()
+	report, hasReport, reportConflict := cl.takeSelf()
 	now := c.clock.Now()
 
 	switch {
-	case err == nil:
+	case reportConflict:
+		err = selfConflictError()
+		hasReport = false
+	case err == nil && hasReport && ctx.Err() != nil:
+		err = selfCanceledError()
+		hasReport = false
+	case err == nil && hasReport:
+		if !hasPrincipal {
+			hasReport = false
+		} else if verr := validateSelfReport(name, principal, report); verr != nil {
+			// An unexpected principal is an identity failure: the session check
+			// must not be accepted as recovery.
+			err = verr
+			hasReport = false
+		}
+	}
+
+	retry := func() {
+		s.mu.Lock()
+		expiresAt := sess.expiresAt
+		s.mu.Unlock()
+		if !now.Before(expiresAt) {
+			c.expire(s, gen, "expired")
+			return
+		}
 		_, _ = s.publish(gen, func() error {
+			s.recoverBackoff = backoff(s.recoverBackoff)
+			retryAt := now.Add(s.recoverBackoff)
+			if sess.expiresAt.Before(retryAt) {
+				// No attempt past the stored expiry: there would be nothing
+				// left to keep.
+				retryAt = sess.expiresAt
+			}
+			s.recoverRetryAt = retryAt
+			s.lastErr = CodeUpstream
+			return nil
+		})
+	}
+
+	switch {
+	case err == nil:
+		var writeErr error
+		_, _ = s.publish(gen, func() error {
+			if hasReport && ctx.Err() != nil {
+				writeErr = selfCanceledError()
+				return nil
+			}
+			if s.sess != sess {
+				return nil
+			}
+			if hasReport {
+				if rerr := c.recordSelf(name, principal, report, now); rerr != nil {
+					writeErr = rerr
+					return nil
+				}
+			}
 			sess.setExpiry(exp, now)
 			s.expiryDirty = true
 			s.state = StateConnected
@@ -104,28 +166,13 @@ func (c *Core) recover(s *svc, sess *session, gen uint64) {
 			s.lastErr = ""
 			return nil
 		})
+		if writeErr != nil {
+			retry()
+		}
 	case errors.Is(err, ErrExpired):
 		c.expire(s, gen, "expired")
 	default:
-		s.mu.Lock()
-		expiresAt := sess.expiresAt
-		s.mu.Unlock()
-		if !now.Before(expiresAt) {
-			c.expire(s, gen, "expired")
-		} else {
-			_, _ = s.publish(gen, func() error {
-				s.recoverBackoff = backoff(s.recoverBackoff)
-				retryAt := now.Add(s.recoverBackoff)
-				if sess.expiresAt.Before(retryAt) {
-					// No attempt past the stored expiry: there would be nothing
-					// left to keep.
-					retryAt = sess.expiresAt
-				}
-				s.recoverRetryAt = retryAt
-				s.lastErr = CodeUpstream
-				return nil
-			})
-		}
+		retry()
 	}
 	c.persist(s, sess, gen)
 }

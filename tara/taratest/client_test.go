@@ -594,3 +594,115 @@ func TestNewOpPanicsOnServiceMode(t *testing.T) {
 		t.Fatalf("the panic carried no message")
 	}
 }
+
+// FakeClient must implement the optional self reporter as well as Client.
+var _ tara.SelfReporter = (*FakeClient)(nil)
+
+// legacyClient is a test client written before the optional self reporter
+// existed: it implements only tara.Client.
+type legacyClient struct{}
+
+func (legacyClient) Do(context.Context, tara.Request) (*tara.Response, error) {
+	return &tara.Response{Status: http.StatusOK}, nil
+}
+
+// TestReportFakeParity checks that the fake client stages one consistent self
+// report like the real scoped client, rejects contradictions and a closed
+// client, and that the helper ignores a client without the optional interface.
+func TestReportFakeParity(t *testing.T) {
+	actor := tara.Actor{ID: "SYNTHETIC-SELF-1", Name: "Mari Maasikas", Kind: "person", Relation: "SELF"}
+
+	t.Run("stages and merges", func(t *testing.T) {
+		c := NewFakeClient(stubDef(), true)
+		if err := c.ReportSelf(actor, "+37250000000"); err != nil {
+			t.Fatal("ReportSelf on a fresh fake returned an error")
+		}
+		if !c.hasSelf || c.selfActor.ID != actor.ID || c.selfActor.Kind != "person" ||
+			c.selfActor.Relation != "SELF" || c.selfPhone != "+37250000000" {
+			t.Fatal("the fake did not stage the normalized self report")
+		}
+		merged := actor
+		merged.Name = "Mari"
+		if err := c.ReportSelf(merged, ""); err != nil {
+			t.Fatal("a duplicate report with the same code returned an error")
+		}
+		if c.selfActor.Name != "Mari" {
+			t.Fatal("merged self name does not match the lexicographically smaller nonblank name")
+		}
+		if c.selfPhone != "+37250000000" {
+			t.Fatal("a duplicate report without a phone dropped the staged hint")
+		}
+	})
+
+	t.Run("contradictions", func(t *testing.T) {
+		c := NewFakeClient(stubDef(), false)
+		if err := c.ReportSelf(actor, "+37250000000"); err != nil {
+			t.Fatal("ReportSelf on a fresh fake returned an error")
+		}
+		other := actor
+		other.ID = "SYNTHETIC-SELF-2"
+		if err := c.ReportSelf(other, ""); err == nil || err.Error() != "bad_request: conflicting self report" {
+			t.Fatal("a report for another person did not give the conflict error")
+		}
+		if c.selfActor.ID != actor.ID {
+			t.Fatal("a conflicting report replaced the staged person")
+		}
+		if !c.selfConflict {
+			t.Fatal("a contradictory report did not latch the conflict")
+		}
+
+		// A fresh fake seeded with the same actor and phone exercises the phone
+		// merge itself, not the latched conflict of the code contradiction above.
+		phoneFake := NewFakeClient(stubDef(), false)
+		if err := phoneFake.ReportSelf(actor, "+37250000000"); err != nil {
+			t.Fatal("ReportSelf on a fresh fake returned an error")
+		}
+		renamed := actor
+		renamed.Name = "Mari"
+		if err := phoneFake.ReportSelf(renamed, "+37250000001"); err == nil || err.Error() != "bad_request: conflicting self report" {
+			t.Fatal("a contradictory phone hint did not give the conflict error")
+		}
+		if phoneFake.selfActor.Name != actor.Name {
+			t.Fatal("a contradictory phone hint changed the staged name before rejection")
+		}
+		if phoneFake.selfPhone != "+37250000000" {
+			t.Fatal("a contradictory phone hint replaced the staged hint")
+		}
+		if !phoneFake.selfConflict {
+			t.Fatal("a contradictory phone hint did not latch the conflict")
+		}
+		empty := actor
+		empty.ID = ""
+		if err := c.ReportSelf(empty, ""); err == nil || err.Error() != "bad_request: self report needs an actor id" {
+			t.Fatal("a report without an actor id did not give the missing-id error")
+		}
+		company := actor
+		company.Kind = "company"
+		if err := c.ReportSelf(company, ""); err == nil || err.Error() != "bad_request: self report is not a person" {
+			t.Fatal("a report of a company did not give the not-a-person error")
+		}
+		if err := c.ReportSelf(actor, "12345"); err == nil || err.Error() != "bad_request: phone hint is not a phone number" {
+			t.Fatal("a malformed phone hint did not give the invalid-phone error")
+		}
+	})
+
+	t.Run("closed client", func(t *testing.T) {
+		c := NewFakeClient(stubDef(), true)
+		c.Close()
+		if err := c.ReportSelf(actor, ""); err == nil || err.Error() != "bad_request: operation is over" {
+			t.Fatal("ReportSelf after Close did not give the operation-over error")
+		}
+		if _, err := c.Do(context.Background(), tara.Request{Endpoint: "data"}); err == nil || err.Error() != "bad_request: operation is over" {
+			t.Fatal("Do after Close did not give the operation-over error")
+		}
+		if got := len(c.Requests()); got != 0 {
+			t.Fatalf("a closed fake recorded %d request(s), want none", got)
+		}
+	})
+
+	t.Run("legacy client", func(t *testing.T) {
+		if err := tara.ReportSelf(legacyClient{}, actor, "+37250000000"); err != nil {
+			t.Fatal("ReportSelf on a client without the optional interface returned an error")
+		}
+	})
+}

@@ -167,11 +167,16 @@ func (c *Core) completePortal(ctx context.Context, s *svc, a *loginAttempt, jar 
 		defer closed.Store(true)
 		return s.def.CompleteLogin(cctx, proved)
 	}()
+	report, hasReport, reportConflict := proved.takeSelf()
 	// The proof scope ends with the callback; a proof that came back after the
 	// scope expired is late and not ours to believe.
 	expired := cctx.Err() != nil
 	cancel()
 	if err != nil || expired || principal.ID == "" {
+		c.loginFail(s, a, loginMsgNotCompleted)
+		return false
+	}
+	if reportConflict {
 		c.loginFail(s, a, loginMsgNotCompleted)
 		return false
 	}
@@ -184,10 +189,21 @@ func (c *Core) completePortal(ctx context.Context, s *svc, a *loginAttempt, jar 
 		c.loginFail(s, a, loginMsgNotCompleted)
 		return false
 	}
+	// A staged self report must agree with the proof before the unpublished
+	// candidate carries it: a contradiction rejects the login.
+	if hasReport {
+		if verr := validateSelfReport(s.def.Name(), principal, report); verr != nil {
+			c.loginFail(s, a, loginMsgNotCompleted)
+			return false
+		}
+		if report.actor.Name != "" && (principal.Name == "" || report.actor.Name < principal.Name) {
+			principal.Name = report.actor.Name
+		}
+	}
 	sess.setExpiry(exp, now)
 	sess.refreshedAt = now
 
-	published := c.publishLogin(ctx, s, a, sess, principal, exp, now, deadline)
+	published := c.publishLogin(ctx, s, a, sess, principal, exp, now, deadline, report, hasReport)
 	if published {
 		s.signal()
 	}
@@ -199,7 +215,7 @@ func (c *Core) completePortal(ctx context.Context, s *svc, a *loginAttempt, jar 
 // a disabled service and a daemon that is shutting down store nothing; and the
 // store write happens before the memory changes, so a failure leaves the
 // service where it was. It reports whether a session was published.
-func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *session, principal Actor, exp, now, deadline time.Time) bool {
+func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *session, principal Actor, exp, now, deadline time.Time, report selfReport, hasReport bool) bool {
 	// The plugin's own string is read before the mutex is taken: a plugin
 	// method is never called under it, and the call itself may take long enough
 	// for the attempt to expire.
@@ -224,6 +240,10 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 			s.state = StateNotConnected
 			return
 		}
+		phoneHint := ""
+		if hasReport {
+			phoneHint = report.phoneHint
+		}
 		if err := c.opts.Store.SaveLogin(
 			store.Principal{ID: principal.ID, Name: principal.Name},
 			store.Session{
@@ -235,9 +255,11 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 				CreatedAt:      now.Unix(),
 				UnsettledSince: 0,
 				// CompleteLogin proved this principal: carry the typed person
-				// observation into the same publication transaction. Only a person
-				// is a registry observation, never a company.
+				// observation and the optional self phone suggestion into the
+				// same publication transaction. Only a person is a registry
+				// observation, never a company.
 				LoginPerson: principal.Kind == "person",
+				PhoneHint:   phoneHint,
 			}); err != nil {
 			a.view.State = loginStateFailed
 			a.view.Error = loginMsgNotSaved
