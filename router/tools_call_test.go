@@ -302,8 +302,8 @@ func TestCallUngrantedActorDenied(t *testing.T) {
 	if row.Service != testProviderName || row.Tool != "echo" {
 		t.Errorf("service and tool = {%q, %q}, want {%q, %q}", row.Service, row.Tool, testProviderName, "echo")
 	}
-	if row.RequestedActor != metaChildB {
-		t.Errorf("requested_actor = %q, want %q", row.RequestedActor, metaChildB)
+	if row.RequestedActor != unresolvedAuditActor {
+		t.Errorf("requested_actor = %q, want %q", row.RequestedActor, unresolvedAuditActor)
 	}
 }
 
@@ -442,11 +442,11 @@ func TestCallWritesAuditBeginAndFinish(t *testing.T) {
 	if row.Tool != "echo" {
 		t.Errorf("tool = %q, want the tool that ran %q", row.Tool, "echo")
 	}
-	if row.RequestedActor != metaChildA {
-		t.Errorf("requested_actor = %q, want %q", row.RequestedActor, metaChildA)
+	if row.RequestedActor != unresolvedAuditActor {
+		t.Errorf("requested_actor = %q, want %q", row.RequestedActor, unresolvedAuditActor)
 	}
-	if row.VerifiedActor != metaChildA {
-		t.Errorf("verified_actor = %q, want %q", row.VerifiedActor, metaChildA)
+	if row.VerifiedActor != unresolvedAuditActor {
+		t.Errorf("verified_actor = %q, want %q", row.VerifiedActor, unresolvedAuditActor)
 	}
 	if row.Outcome != "ok" {
 		t.Errorf("outcome = %q, want %q", row.Outcome, "ok")
@@ -704,6 +704,10 @@ func TestExactlyOneAuditRowPerCall(t *testing.T) {
 // unknownActor is an identity the token can be granted while the fake service
 // does not know it: a grant is the owner's word, the actor list is the portal's.
 const unknownActor = "Z"
+
+// unresolvedAuditActor is the opaque value new audit rows carry for an actor
+// id that is not a proven registry person.
+const unresolvedAuditActor = "unresolved"
 
 // closingRunBroker is the fake broker whose Run closes the store before it
 // answers: the one way a refused operation cannot be audited.
@@ -983,9 +987,9 @@ func TestWriteGrantIsPerActor(t *testing.T) {
 		t.Errorf("the write handler ran %d times for the child, want 0", n)
 	}
 	first := requireOneAuditRow(t, f.auditRows())
-	if first.Kind != "denied" || first.Outcome != "denied" || first.RequestedActor != metaChildA {
+	if first.Kind != "denied" || first.Outcome != "denied" || first.RequestedActor != unresolvedAuditActor {
 		t.Errorf("audit row = kind %q outcome %q requested_actor %q, want denied/denied/%q",
-			first.Kind, first.Outcome, first.RequestedActor, metaChildA)
+			first.Kind, first.Outcome, first.RequestedActor, unresolvedAuditActor)
 	}
 
 	principal := f.call(toolCall, callPayload(testProviderName, "write", nil, ""))
@@ -1341,9 +1345,9 @@ func TestToolListIsPerActor(t *testing.T) {
 	}
 	denied := rows[1]
 	if denied.Kind != "denied" || denied.Outcome != "denied" ||
-		denied.Tool != "echo" || denied.RequestedActor != metaChildA {
+		denied.Tool != "echo" || denied.RequestedActor != unresolvedAuditActor {
 		t.Errorf("denied row = kind %q outcome %q tool %q requested_actor %q, want denied/denied/echo/%q",
-			denied.Kind, denied.Outcome, denied.Tool, denied.RequestedActor, metaChildA)
+			denied.Kind, denied.Outcome, denied.Tool, denied.RequestedActor, unresolvedAuditActor)
 	}
 }
 

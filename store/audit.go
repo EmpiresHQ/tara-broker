@@ -2,8 +2,35 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
+	"strconv"
 )
+
+// auditRefCutoffKey is the meta key holding the highest audit row id that
+// predates the first reference write. Rows above it are reference rows.
+const auditRefCutoffKey = "audit_ref_cutoff"
+
+// ensureAuditRefCutoff records the historical audit id cutoff once, inside the
+// caller's transaction, before the first row is written with references. A row
+// inserted afterwards gets a higher id; every older row stays historical.
+func ensureAuditRefCutoff(tx *sql.Tx) error {
+	var value string
+	err := tx.QueryRow(`SELECT value FROM meta WHERE key = ?`, auditRefCutoffKey).Scan(&value)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	var maxID int64
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(id), 0) FROM audit`).Scan(&maxID); err != nil {
+		return err
+	}
+	_, err = tx.Exec(`INSERT INTO meta(key, value) VALUES(?, ?)`,
+		auditRefCutoffKey, strconv.FormatInt(maxID, 10))
+	return err
+}
 
 // AuditBegin inserts an open row: the kind is "call", the outcome is
 // "pending" and finished_at is NULL, whatever the caller put in r. It returns
@@ -11,10 +38,21 @@ import (
 func (s *Store) AuditBegin(r AuditRow) (int64, error) {
 	var id int64
 	err := s.write(func(tx *sql.Tx) error {
+		if err := ensureAuditRefCutoff(tx); err != nil {
+			return err
+		}
+		requested, err := auditActorValue(tx, "call", r.Service, r.Tool, true, r.RequestedActor)
+		if err != nil {
+			return err
+		}
+		verified, err := auditActorValue(tx, "call", r.Service, r.Tool, false, r.VerifiedActor)
+		if err != nil {
+			return err
+		}
 		res, err := tx.Exec(
 			`INSERT INTO audit(at, kind, agent, service, tool, requested_actor, verified_actor, outcome, finished_at)
 			 VALUES(?, 'call', ?, ?, ?, ?, ?, 'pending', NULL)`,
-			r.At, r.Agent, r.Service, r.Tool, r.RequestedActor, r.VerifiedActor)
+			r.At, r.Agent, r.Service, r.Tool, requested, verified)
 		if err != nil {
 			return err
 		}
@@ -36,10 +74,27 @@ func (s *Store) AuditFinish(id int64, outcome, verifiedActor string, at int64) e
 		return userError(err)
 	}
 	return s.write(func(tx *sql.Tx) error {
+		if err := ensureAuditRefCutoff(tx); err != nil {
+			return err
+		}
+		var kind, service, tool, current string
+		err := tx.QueryRow(
+			`SELECT kind, service, tool, outcome FROM audit WHERE id = ?`, id).
+			Scan(&kind, &service, &tool, &current)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && current != "pending") {
+			return userError(ErrNotFound)
+		}
+		if err != nil {
+			return err
+		}
+		verified, err := auditActorValue(tx, kind, service, tool, false, verifiedActor)
+		if err != nil {
+			return err
+		}
 		res, err := tx.Exec(
 			`UPDATE audit SET outcome = ?, verified_actor = ?, finished_at = ?
 			 WHERE id = ? AND outcome = 'pending'`,
-			outcome, verifiedActor, at, id)
+			outcome, verified, at, id)
 		if err != nil {
 			return err
 		}
@@ -55,10 +110,21 @@ func (s *Store) AuditEvent(r AuditRow) error {
 		return userError(err)
 	}
 	return s.write(func(tx *sql.Tx) error {
-		_, err := tx.Exec(
+		if err := ensureAuditRefCutoff(tx); err != nil {
+			return err
+		}
+		requested, err := auditActorValue(tx, r.Kind, r.Service, r.Tool, true, r.RequestedActor)
+		if err != nil {
+			return err
+		}
+		verified, err := auditActorValue(tx, r.Kind, r.Service, r.Tool, false, r.VerifiedActor)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(
 			`INSERT INTO audit(at, kind, agent, service, tool, requested_actor, verified_actor, outcome, finished_at)
 			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			r.At, r.Kind, r.Agent, r.Service, r.Tool, r.RequestedActor, r.VerifiedActor, r.Outcome, r.At)
+			r.At, r.Kind, r.Agent, r.Service, r.Tool, requested, verified, r.Outcome, r.At)
 		return err
 	})
 }
@@ -215,3 +281,30 @@ func (s *Store) AuditTrim(olderThan int64, maxRows int) (int64, error) {
 
 // auditTrimBatch is the most rows one AuditTrim call deletes.
 const auditTrimBatch = 500
+
+// AuditReferenceCutoff reports the persisted highest audit id written before
+// the first reference row. recorded is false when no reference write has
+// happened yet, in which case every existing row is historical.
+func (s *Store) AuditReferenceCutoff() (cutoff int64, recorded bool, err error) {
+	err = s.read(func(tx *sql.Tx) error {
+		var raw string
+		err := tx.QueryRow(`SELECT value FROM meta WHERE key = ?`, auditRefCutoffKey).Scan(&raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		id, perr := strconv.ParseInt(raw, 10, 64)
+		if perr != nil || id < 0 {
+			return errors.New("the audit reference cutoff is unreadable")
+		}
+		cutoff = id
+		recorded = true
+		return nil
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	return cutoff, recorded, nil
+}

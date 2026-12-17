@@ -4,12 +4,20 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
 	"strings"
 )
 
 const (
 	rolePrincipal   = "principal"
 	roleRepresented = "represented"
+
+	// auditPersonRefPrefix starts an opaque reference to one internal registry
+	// person. It is written only by the store, never trusted from a caller.
+	auditPersonRefPrefix = "person:"
+	// auditUnresolvedRef is what a new audit row carries for a non-empty raw
+	// actor value that is not a proven registry person.
+	auditUnresolvedRef = "unresolved"
 )
 
 // IdentitySource is one portal's evidence for a known person.
@@ -62,6 +70,58 @@ func canonicalPersonCode(service, raw string) (string, bool) {
 		return "", false
 	}
 	return code, true
+}
+
+// auditTokenLabelTool reports whether an administrative row is one of the
+// token-management rows whose requested actor is a token label, not an
+// identity.
+func auditTokenLabelTool(tool string) bool {
+	switch tool {
+	case "token-create", "token-revoke", "edit-token":
+		return true
+	default:
+		return false
+	}
+}
+
+// auditRefsActors reports whether an audit row actor column stores an identity
+// reference rather than an administrative label. Call and denied rows are
+// always identity rows. Administrative rows translate both actor columns except
+// the requested label of the three token-management tools; every other
+// administrative actor value is identity-bearing, service or not.
+func auditRefsActors(kind, tool string, requested bool) bool {
+	switch kind {
+	case "call", "denied":
+		return true
+	case "admin":
+		return !(requested && auditTokenLabelTool(tool))
+	default:
+		return false
+	}
+}
+
+// auditActorValue translates one actor column before it is bound to SQL. An
+// empty implicit field stays empty, a raw code of a proven known person becomes
+// its opaque person reference, and anything else becomes unresolved. It never
+// creates an identity and never accepts a caller-written reference string.
+func auditActorValue(tx identityTx, kind, service, tool string, requested bool, raw string) (string, error) {
+	if !auditRefsActors(kind, tool, requested) || raw == "" {
+		return raw, nil
+	}
+	code, ok := canonicalPersonCode(service, raw)
+	if !ok {
+		return auditUnresolvedRef, nil
+	}
+	var personID int64
+	err := tx.QueryRowContext(context.Background(),
+		`SELECT person_id FROM known_identities WHERE personal_code = ?`, code).Scan(&personID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return auditUnresolvedRef, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return auditPersonRefPrefix + strconv.FormatInt(personID, 10), nil
 }
 
 // validPhone reports whether phone is an E.164 number: a plus, then eight to

@@ -3,6 +3,7 @@ package dashboard
 import (
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/store"
@@ -21,6 +22,12 @@ const (
 	// badRequestText is the body of a request whose argument this package
 	// refuses: the page is not rendered from a guess.
 	badRequestText = "Bad Request"
+	// personRefPrefix starts an opaque reference new audit rows store instead
+	// of a raw actor id.
+	personRefPrefix = "person:"
+	// actorUnavailableText is the fixed label for a reference the registry
+	// cannot resolve.
+	actorUnavailableText = "unavailable"
 )
 
 // auditPage is what audit.html renders.
@@ -64,8 +71,13 @@ func (d *Dashboard) getAudit(w http.ResponseWriter, r *http.Request) {
 		writeText(w, http.StatusServiceUnavailable, storageFailureText)
 		return
 	}
+	cutoff, recorded, err := d.store.AuditReferenceCutoff()
+	if err != nil {
+		d.logger.Error("dashboard: cannot read the audit reference cutoff")
+		cutoff, recorded = 0, false
+	}
 	d.render(w, r, http.StatusOK, "audit", auditPage{
-		Rows:        d.auditRows(rows),
+		Rows:        d.auditRows(rows, cutoff, recorded),
 		OlderBefore: olderBefore(rows),
 	})
 }
@@ -99,8 +111,9 @@ func olderBefore(rows []store.AuditRow) int64 {
 }
 
 // auditRows turns the rows of one page into what the table shows. The
-// identities of each service are read once for the whole page.
-func (d *Dashboard) auditRows(rows []store.AuditRow) []auditRowView {
+// identities of each service are read once for the whole page. Opaque person
+// references resolve only above the persisted historical id cutoff.
+func (d *Dashboard) auditRows(rows []store.AuditRow, cutoff int64, cutoffRecorded bool) []auditRowView {
 	names := make(map[string]map[string]string)
 	views := make([]auditRowView, 0, len(rows))
 	for _, row := range rows {
@@ -115,10 +128,19 @@ func (d *Dashboard) auditRows(rows []store.AuditRow) []auditRowView {
 			VerifiedActor:  row.VerifiedActor,
 			Outcome:        row.Outcome,
 		}
-		// An administrative row names a label, not an identity, and it names no
-		// service either: there is nothing to look the value up under.
-		if row.Service != "" {
+		// A new identity-bearing row above the historical cutoff carries an
+		// opaque person reference; resolve it from the registry. A historical
+		// row carries literal text and keeps the legacy service lookup, even if
+		// it happens to look like a reference. Administrative token labels and
+		// other historic plaintext also stay literal.
+		if auditRefsPersons(row, cutoff, cutoffRecorded, true, row.RequestedActor) {
+			view.RequestedActor = d.personActorName(row.RequestedActor)
+		} else if row.Service != "" {
 			view.RequestedActor = d.actorName(row.Service, row.RequestedActor, names)
+		}
+		if auditRefsPersons(row, cutoff, cutoffRecorded, false, row.VerifiedActor) {
+			view.VerifiedActor = d.personActorName(row.VerifiedActor)
+		} else if row.Service != "" {
 			view.VerifiedActor = d.actorName(row.Service, row.VerifiedActor, names)
 		}
 		views = append(views, view)
@@ -160,4 +182,71 @@ func (d *Dashboard) serviceActorNames(service string) map[string]string {
 		known[a.ID] = a.Name
 	}
 	return known
+}
+
+// personActorName resolves one opaque registry reference to the person's
+// current display name and code. A reference that does not parse or has no
+// registry row gets the fixed unavailable label.
+func (d *Dashboard) personActorName(ref string) string {
+	rest, ok := strings.CutPrefix(ref, personRefPrefix)
+	if !ok || rest == "" {
+		return actorUnavailableText
+	}
+	for i := 0; i < len(rest); i++ {
+		if rest[i] < '0' || rest[i] > '9' {
+			return actorUnavailableText
+		}
+	}
+	id, err := strconv.ParseInt(rest, 10, 64)
+	if err != nil || id <= 0 {
+		return actorUnavailableText
+	}
+	identities, err := d.store.KnownIdentities()
+	if err != nil {
+		d.logger.Error("dashboard: cannot read the known identities")
+		return actorUnavailableText
+	}
+	for _, identity := range identities {
+		if identity.PersonID != id {
+			continue
+		}
+		if identity.Name != "" {
+			return identity.Name + " (" + identity.IDCode + ")"
+		}
+		return identity.IDCode
+	}
+	return actorUnavailableText
+}
+
+// auditRefsPersons reports whether a cell is an opaque person reference that
+// should resolve to a registry identity. It mirrors the write boundary and the
+// historical cutoff: no row at or below the cutoff is a reference, call and
+// denied rows are references, administrative rows are references in both
+// columns except the requested label of the three token-management tools.
+func auditRefsPersons(row store.AuditRow, cutoff int64, cutoffRecorded, requested bool, value string) bool {
+	if !cutoffRecorded || row.ID <= cutoff {
+		return false
+	}
+	if !strings.HasPrefix(value, personRefPrefix) {
+		return false
+	}
+	switch row.Kind {
+	case "call", "denied":
+		return true
+	case "admin":
+		return !(requested && auditTokenLabelTool(row.Tool))
+	default:
+		return false
+	}
+}
+
+// auditTokenLabelTool mirrors the store's token-management exemption: those
+// rows keep their requested token label instead of an identity reference.
+func auditTokenLabelTool(tool string) bool {
+	switch tool {
+	case "token-create", "token-revoke", "edit-token":
+		return true
+	default:
+		return false
+	}
 }
