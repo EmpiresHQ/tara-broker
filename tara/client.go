@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sync"
 	"sync/atomic"
 )
@@ -29,6 +30,10 @@ type client struct {
 	refusedMu       sync.Mutex // guards the two fields below
 	refusedEndpoint string     // endpoint of the last refusal, "" when none
 	refusedStatus   int        // HTTP status of the last refusal, 0 when none
+
+	stepMu     sync.Mutex // guards the two fields below
+	lastStep   string     // host and declared path of the last request, "" when none
+	lastStatus int        // HTTP status of the last request, 0 without an answer
 
 	obsMu       sync.Mutex // guards the staged verified self observation
 	hasObs      bool
@@ -59,6 +64,9 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Record the loggable step before anything can fail: the origin's host and
+	// the declared endpoint path, never a path argument value or a query.
+	c.noteRequest(ep.Path)
 
 	// A handler must not escape the operation's deadline by passing another
 	// context: the request ends when either context does.
@@ -83,6 +91,7 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	if err != nil {
 		return nil, requestError(rctx, err)
 	}
+	c.recordAnswer(resp.StatusCode)
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return nil, Errf(CodeUpstream, "unexpected redirect")
@@ -123,6 +132,40 @@ func (c *client) lastRefusal() (string, int) {
 	c.refusedMu.Lock()
 	defer c.refusedMu.Unlock()
 	return c.refusedEndpoint, c.refusedStatus
+}
+
+// noteRequest records the host and declared endpoint path of the request
+// about to go out and clears the recorded answer status.
+func (c *client) noteRequest(path string) {
+	step := path
+	if c.def != nil {
+		if u, err := url.Parse(c.def.Origin()); err == nil && u.Host != "" {
+			step = u.Host + path
+		}
+	}
+	c.stepMu.Lock()
+	c.lastStep = step
+	c.lastStatus = 0
+	c.stepMu.Unlock()
+}
+
+// recordAnswer records the HTTP status of the last request.
+func (c *client) recordAnswer(status int) {
+	c.stepMu.Lock()
+	c.lastStatus = status
+	c.stepMu.Unlock()
+}
+
+// lastRequest returns the loggable step and answer status of the client's last
+// request; the status is 0 when no HTTP answer arrived. It never carries a
+// query, a path argument value, a body or a header value.
+func (c *client) lastRequest() (string, int) {
+	if c == nil {
+		return "", 0
+	}
+	c.stepMu.Lock()
+	defer c.stepMu.Unlock()
+	return c.lastStep, c.lastStatus
 }
 
 // buildRequest turns a checked Request into the HTTP request that goes to the

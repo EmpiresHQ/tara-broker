@@ -28,6 +28,10 @@ const (
 	loginSmallJSONBodyLimit = 64 << 10
 	loginFrameJSONBodyLimit = 256 << 10
 	loginPNGBodyLimit       = 128 << 10
+
+	// loginFirstHopRetryWait is how long the runtime waits before repeating
+	// an attempt's first request that answered 403 with an HTML page.
+	loginFirstHopRetryWait = time.Second
 )
 
 // The fixed failures of the attempt runtime. Every message is written here:
@@ -140,6 +144,20 @@ type loginRuntime struct {
 	redirects    map[string]*authorizedTarget // redirect targets the runtime approved
 	portalLanded bool                         // a successful landing on the portal was observed
 
+	// firstRequestSent marks that the attempt's first request went out: only
+	// that request is ever repeated after an HTML 403. lastStep and lastStatus
+	// are the loggable host and path of the last request and its answer status
+	// (0 while no HTTP answer has arrived), for the failure log line.
+	firstRequestSent bool
+	lastStep         string
+	lastStatus       int
+	// safePaths and safeSegments hold the declared static route paths, the
+	// known static login-chain paths and their literal segments: only those
+	// may appear in a log line; any other path segment, including a segment of
+	// the approved start path, is redacted.
+	safePaths    map[string]bool
+	safeSegments map[string]bool
+
 	// frameMu serializes prompt publication and frame expiry: the revision
 	// tells a stale expiry timer that a newer frame has replaced its own.
 	frameMu    sync.Mutex
@@ -187,10 +205,45 @@ func newLoginRuntime(parent context.Context, cfg loginRuntimeConfig) (*loginRunt
 		rules:            make(map[string]issuerRule),
 		frame:            make(map[string]bool),
 		redirects:        make(map[string]*authorizedTarget),
+		safePaths:        make(map[string]bool),
+		safeSegments:     make(map[string]bool),
 		browserOrigins:   make(map[string]bool),
 		aliases:          make(map[string]string),
 		reverseAliases:   make(map[string]string),
 		show:             cfg.Show,
+	}
+	// The measured static paths of the login chains the broker walks: the
+	// portal login starts, their returns and the GovSSO, SMIT and TARA hops
+	// that are not declared provider routes. They are logging metadata only:
+	// the runtime logs their literal path segments unredacted and replaces
+	// every other path segment with the fixed word "redacted", so a dynamic
+	// segment (a token, a ticket, a code) of a redirect or of a service's
+	// approved start path never reaches the log. The list is local to each
+	// runtime, so no package-level mutable state exists.
+	staticLoginPaths := [...]string{
+		// Portal login starts.
+		"/timur/oauth2/authorization/govsso", // eesti.ee
+		"/sso/login",                         // Terviseportaal
+		"/autentimisele",                     // hoiatustrahvid
+		// Portal returns and landings.
+		"/timur/authenticate",
+		"/sso/callback",
+		"/toolaud/et/",
+		"/tagasi",
+		// GovSSO and SMIT chain hops.
+		"/oauth2/auth",
+		"/login/init",
+		"/login/taracallback",
+		"/consent/init",
+		"/oauth/authorize",
+		"/login",
+		"/login/callback/tara",
+		// TARA entry points that are not declared provider routes.
+		"/oidc/authorize",
+		"/auth/consent",
+	}
+	for _, path := range staticLoginPaths {
+		rt.addSafePathLocked(path)
 	}
 	if rt.transport == nil {
 		rt.transport = http.DefaultTransport
@@ -218,6 +271,7 @@ func newLoginRuntime(parent context.Context, cfg loginRuntimeConfig) (*loginRunt
 			return nil, errLoginRuntimeArgs
 		}
 		rt.portal[r.Key] = r
+		rt.addSafePathLocked(r.Path)
 	}
 	for _, rule := range cfg.ProviderRoutes {
 		origin, err := declaredRuntimeOrigin(rule.Origin, cfg.AllowInsecure)
@@ -244,6 +298,7 @@ func newLoginRuntime(parent context.Context, cfg loginRuntimeConfig) (*loginRunt
 				return nil, errLoginRuntimeArgs
 			}
 			rt.issuer[r.Key] = issuerRoute{origin: origin, route: r}
+			rt.addSafePathLocked(r.Path)
 		}
 	}
 	for _, key := range cfg.FrameRoutes {
@@ -1023,7 +1078,126 @@ func (rt *loginRuntime) recordLanding(at *url.URL, status int) {
 // injected-clock deadline and the attempt scope before and after the transport,
 // copies only allowed headers, sets the default user agent, and refuses to
 // follow redirects (the caller walks approved chains itself).
+//
+// The attempt's very first request is repeated once, after one second on the
+// injected clock, when it answers 403 with an HTML page: a portal's first hop
+// sometimes refuses the first attempt that way and serves the next one. No
+// other request is ever repeated.
 func (rt *loginRuntime) doOnce(opCtx context.Context, method string, target *url.URL, header http.Header, body []byte) (*http.Response, error) {
+	first := rt.noteRequest(target)
+	resp, err := rt.sendOnce(opCtx, method, target, header, body)
+	if err != nil {
+		return nil, err
+	}
+	if first && loginFirstHopDenied(resp) {
+		resp.Body.Close()
+		if err := rt.Wait(opCtx, loginFirstHopRetryWait); err != nil {
+			return nil, err
+		}
+		rt.noteRequest(target)
+		return rt.sendOnce(opCtx, method, target, header, body)
+	}
+	return resp, nil
+}
+
+// noteRequest records the loggable host and path of the request about to go
+// out, resets the recorded answer status, and reports whether this is the
+// attempt's very first request.
+func (rt *loginRuntime) noteRequest(target *url.URL) (first bool) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	first = !rt.firstRequestSent
+	rt.firstRequestSent = true
+	rt.lastStep = rt.safeStepLocked(target)
+	rt.lastStatus = 0
+	return first
+}
+
+// addSafePathLocked records one known static path (a declared route path or a
+// measured chain path seeded by newLoginRuntime) whose literal segments may
+// appear in the failure log line. The approved start path is not added: a
+// service picks it and it may carry dynamic segments. Call it with rt.mu
+// held, or during construction.
+func (rt *loginRuntime) addSafePathLocked(path string) {
+	if path == "" || !strings.HasPrefix(path, "/") {
+		return
+	}
+	if rt.safePaths == nil {
+		rt.safePaths = make(map[string]bool)
+	}
+	if rt.safeSegments == nil {
+		rt.safeSegments = make(map[string]bool)
+	}
+	rt.safePaths[path] = true
+	for _, segment := range strings.Split(path, "/") {
+		if segment != "" {
+			rt.safeSegments[segment] = true
+		}
+	}
+}
+
+// safeStepLocked builds the loggable step of a request target: the host and
+// the escaped path, with every path segment that is not a literal segment of
+// a declared static route replaced by the fixed word "redacted". A dynamic
+// path segment (a token, a ticket, a code), of a redirect or of the start
+// path, therefore never reaches the log. Call it with rt.mu held.
+func (rt *loginRuntime) safeStepLocked(target *url.URL) string {
+	if target == nil {
+		return ""
+	}
+	path := target.EscapedPath()
+	if path == "" {
+		path = "/"
+	}
+	if rt.safePaths[path] {
+		return target.Host + path
+	}
+	parts := strings.Split(path, "/")
+	for i, part := range parts {
+		if part == "" || rt.safeSegments[part] {
+			continue
+		}
+		parts[i] = "redacted"
+	}
+	return target.Host + strings.Join(parts, "/")
+}
+
+// recordAnswer records the HTTP status of the last request.
+func (rt *loginRuntime) recordAnswer(status int) {
+	rt.mu.Lock()
+	rt.lastStatus = status
+	rt.mu.Unlock()
+}
+
+// lastHTTPStep reports the host and path of the attempt's last request and the
+// status of its answer, 0 when no HTTP answer arrived. It feeds the failure
+// log line and never carries a query, body or header value.
+func (rt *loginRuntime) lastHTTPStep() (step string, status int) {
+	if rt == nil {
+		return "", 0
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.lastStep, rt.lastStatus
+}
+
+// loginFirstHopDenied reports whether a response is the one retryable first-hop
+// answer: 403 with an HTML page.
+func loginFirstHopDenied(resp *http.Response) bool {
+	if resp == nil || resp.StatusCode != http.StatusForbidden {
+		return false
+	}
+	media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil {
+		media = strings.TrimSpace(resp.Header.Get("Content-Type"))
+	}
+	return strings.EqualFold(strings.TrimSpace(media), "text/html")
+}
+
+// sendOnce builds one fresh HTTP request and sends it inside opCtx. Every call
+// builds a new request object and reader, so a repeated request is never a
+// replay of the first one.
+func (rt *loginRuntime) sendOnce(opCtx context.Context, method string, target *url.URL, header http.Header, body []byte) (*http.Response, error) {
 	if !rt.clock.Now().Before(rt.deadline) || rt.ctx.Err() != nil {
 		return nil, errLoginRuntimeExpired
 	}
@@ -1079,6 +1253,7 @@ func (rt *loginRuntime) doOnce(opCtx context.Context, method string, target *url
 		}
 		return nil, errLoginRuntimeExpired
 	}
+	rt.recordAnswer(resp.StatusCode)
 	return resp, nil
 }
 
