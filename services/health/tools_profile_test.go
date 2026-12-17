@@ -378,6 +378,48 @@ func TestProfileUnreadableAnswer(t *testing.T) {
 	}
 }
 
+// TestProfileReportsWithoutExtraGET checks that profile reports the verified
+// practitioner observation without adding a request or changing its result.
+func TestProfileReportsWithoutExtraGET(t *testing.T) {
+	fc := newToolClient(t)
+	fc.On("practitioner", 200, practitionerBody)
+	fc.On("contact-details", 200, contactDetailsBody)
+	fc.On("ehic", 200, ehicBody)
+	rec := &careRecorder{Client: fc}
+	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+	op.Client = rec
+
+	got, err := callTool(t, op, "profile", "")
+	if err != nil {
+		t.Fatalf("profile returned an error (code %q)", tara.CodeOf(err))
+	}
+	requireJSON(t, "profile", got, profileWant)
+
+	reqs := fc.Requests()
+	wantEndpoints := []string{"practitioner", "contact-details", "ehic"}
+	if len(reqs) != len(wantEndpoints) {
+		t.Fatalf("profile made %d request(s), want %d", len(reqs), len(wantEndpoints))
+	}
+	for i, endpoint := range wantEndpoints {
+		if reqs[i].Endpoint != endpoint {
+			t.Errorf("profile request %d asked for %q, want %q", i, reqs[i].Endpoint, endpoint)
+		}
+	}
+	if len(rec.reports) != 1 {
+		t.Fatalf("profile reported %d care observation(s), want 1", len(rec.reports))
+	}
+	requireCareFields(t, "profile care report", rec.reports[0], tara.CareData{
+		GPCode:       "P66607",
+		GPName:       "MARI MAASIKAS",
+		GPList:       "Q8244",
+		PracticeReg:  "92402380",
+		PracticeName: "Lorem ipsum dolor",
+		PlatformCode: "WA139",
+		PlatformName: "Lorem ipsum",
+		PlatformHost: "min.qbbvnqms76.jp",
+	})
+}
+
 // TestProfileHasPracticeCodes checks the practice identifiers and the platform
 // code of the practitioner projection through the real core and fake portal.
 func TestProfileHasPracticeCodes(t *testing.T) {

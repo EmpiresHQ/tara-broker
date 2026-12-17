@@ -76,14 +76,73 @@ func checkOp(op *tara.Op) error {
 
 // fetch GETs an endpoint as the operation's subject and decodes the JSON into v.
 func fetch(ctx context.Context, op *tara.Op, endpoint string, pathArgs map[string]string, q url.Values, v any) error {
-	if err := checkOp(op); err != nil {
-		return err
-	}
-	body, err := get(ctx, op.Client, endpoint, pathArgs, q, op.Subject.ID)
+	body, err := fetchRaw(ctx, op, endpoint, pathArgs, q)
 	if err != nil {
 		return err
 	}
 	return decodeOne(body, v)
+}
+
+// fetchRaw GETs an endpoint as the operation's subject and returns the
+// answer body without decoding it.
+func fetchRaw(ctx context.Context, op *tara.Op, endpoint string, pathArgs map[string]string, q url.Values) ([]byte, error) {
+	if err := checkOp(op); err != nil {
+		return nil, err
+	}
+	return get(ctx, op.Client, endpoint, pathArgs, q, op.Subject.ID)
+}
+
+// hasDuplicateJSONKeys reports whether body contains a JSON object with a
+// key repeated within that object. encoding/json turns an object into a map
+// by silently keeping the last value, so ambiguous evidence has to be seen in
+// the token stream before that conversion. A malformed body reports false:
+// the ordinary decoder is the one that refuses it.
+func hasDuplicateJSONKeys(body []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	// Keep numbers as written, like decodeOne: a float64 overflow must not
+	// stop the token walk before a later duplicate key is seen.
+	dec.UseNumber()
+	type objectKeys struct {
+		seen      map[string]struct{}
+		expectKey bool
+	}
+	var stack []*objectKeys // nil entries mark arrays
+	for {
+		token, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		if delim, ok := token.(json.Delim); ok {
+			switch delim {
+			case '{':
+				stack = append(stack, &objectKeys{seen: map[string]struct{}{}, expectKey: true})
+			case '[':
+				stack = append(stack, nil)
+			case '}', ']':
+				stack = stack[:len(stack)-1]
+				if n := len(stack); n > 0 && stack[n-1] != nil {
+					stack[n-1].expectKey = true
+				}
+			}
+			continue
+		}
+		if n := len(stack); n > 0 && stack[n-1] != nil {
+			top := stack[n-1]
+			if top.expectKey {
+				key, ok := token.(string)
+				if !ok {
+					continue
+				}
+				if _, duplicate := top.seen[key]; duplicate {
+					return true
+				}
+				top.seen[key] = struct{}{}
+				top.expectKey = false
+				continue
+			}
+			top.expectKey = true
+		}
+	}
 }
 
 // decodeOne decodes one JSON value from the portal into v and refuses a
@@ -131,6 +190,9 @@ type portalCall struct {
 	// perItem, when not nil, maps every element of a list answer; the call's
 	// shape must be shapeList.
 	perItem func(any) any
+	// observe, when not nil, receives the validated result of this call as a
+	// side channel for verified evidence; it never changes the result.
+	observe func(*tara.Op, any)
 }
 
 // collectResults runs the portal calls of one tool and returns one object with
@@ -148,8 +210,11 @@ func collectResults(ctx context.Context, op *tara.Op, calls ...portalCall) (any,
 		var value any
 		var present bool
 		var err error
+		var ambiguous bool
 		if call.whole {
 			value, present, err = fetchBody(ctx, op, call.endpoint, call.query)
+		} else if call.observe != nil {
+			value, present, ambiguous, err = fetchResultRaw(ctx, op, call.endpoint, call.query)
 		} else {
 			value, present, err = fetchResult(ctx, op, call.endpoint, call.query)
 		}
@@ -165,6 +230,9 @@ func collectResults(ctx context.Context, op *tara.Op, calls ...portalCall) (any,
 			// Projecting an answer of the wrong shape would hand the agent an
 			// empty object or list the portal never sent.
 			return nil, errUnreadableAnswer()
+		}
+		if call.observe != nil && !ambiguous {
+			call.observe(op, value)
 		}
 		if call.perItem != nil {
 			list, ok := value.([]any)
@@ -223,12 +291,26 @@ func errUnreadableAnswer() error {
 // that is there and null is a value the portal chose to send. Numbers keep the
 // digits the portal wrote.
 func fetchResult(ctx context.Context, op *tara.Op, endpoint string, q url.Values) (any, bool, error) {
-	var answer map[string]any
-	if err := fetch(ctx, op, endpoint, nil, q, &answer); err != nil {
-		return nil, false, err
+	value, present, _, err := fetchResultRaw(ctx, op, endpoint, q)
+	return value, present, err
+}
+
+// fetchResultRaw is fetchResult plus whether the raw answer repeats a JSON
+// object key anywhere, checked before the body is decoded into a map. The
+// decoded value is still the last value the portal wrote, so projections stay
+// unchanged; callers that need trustworthy evidence refuse or skip it.
+func fetchResultRaw(ctx context.Context, op *tara.Op, endpoint string, q url.Values) (value any, present, ambiguous bool, err error) {
+	body, err := fetchRaw(ctx, op, endpoint, nil, q)
+	if err != nil {
+		return nil, false, false, err
 	}
-	value, present := answer["result"]
-	return value, present, nil
+	ambiguous = hasDuplicateJSONKeys(body)
+	var answer map[string]any
+	if err := decodeOne(body, &answer); err != nil {
+		return nil, false, false, err
+	}
+	value, present = answer["result"]
+	return value, present, ambiguous, nil
 }
 
 // fetchBody GETs a declared endpoint as the operation's subject and returns the

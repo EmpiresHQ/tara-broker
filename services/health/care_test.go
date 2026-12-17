@@ -1,0 +1,870 @@
+package health
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/EmpiresHQ/tara-broker/store"
+	"github.com/EmpiresHQ/tara-broker/tara"
+	"github.com/EmpiresHQ/tara-broker/tara/taratest"
+	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+)
+
+// Synthetic practitioner answers and identities for the care observation
+// tests. None is a real person, doctor, clinic or platform.
+const (
+	careChildGPCode      = "G1"
+	careChildGPName      = "Doctor One"
+	careChildGPList      = "List One"
+	careChildPracticeReg = "00123456"
+	careChildClinicName  = "Clinic One"
+	careChildPlatform    = "Platform One"
+	careChildHost        = "clinic.example"
+)
+
+// careChildPractitionerBody is a valid practitioner answer for a represented
+// child: a missing platform code and a bare platform host.
+const careChildPractitionerBody = `{"result":{"insured":true,"insuredUntil":"2027-01-01",` +
+	`"practitionerCode":"G1","practitionerName":"Doctor One",` +
+	`"practitionerListName":"List One","organizationName":"Clinic One",` +
+	`"organizationRegCode":"00123456",` +
+	`"platform":{"name":"Platform One","url":"clinic.example"},` +
+	`"contacts":[{"phone":"123"}]}}`
+
+// careChildPractitionerProfileWant is the HF1 profile projection of
+// careChildPractitionerBody.
+const careChildPractitionerProfileWant = `{"insured":true,"insuredUntil":"2027-01-01",` +
+	`"practitionerCode":"G1","practitionerName":"Doctor One",` +
+	`"practitionerListName":"List One","organizationName":"Clinic One",` +
+	`"organizationRegCode":"00123456",` +
+	`"platform":{"name":"Platform One","url":"clinic.example"},` +
+	`"contacts":[{"phone":"123"}]}`
+
+// careChildPractitionerOverviewWant is the HF1 overview projection of
+// careChildPractitionerBody: the contacts are not projected there.
+const careChildPractitionerOverviewWant = `{"insured":true,"insuredUntil":"2027-01-01",` +
+	`"practitionerCode":"G1","practitionerName":"Doctor One",` +
+	`"practitionerListName":"List One","organizationName":"Clinic One",` +
+	`"organizationRegCode":"00123456",` +
+	`"platform":{"name":"Platform One","url":"clinic.example"}}`
+
+// careChildExpected is the observation careChildPractitionerBody must yield.
+func careChildExpected() tara.CareData {
+	return tara.CareData{
+		GPCode:       careChildGPCode,
+		GPName:       careChildGPName,
+		GPList:       careChildGPList,
+		PracticeReg:  careChildPracticeReg,
+		PracticeName: careChildClinicName,
+		PlatformCode: "",
+		PlatformName: careChildPlatform,
+		PlatformHost: careChildHost,
+	}
+}
+
+// careRecorder wraps a client and records the care observations a handler
+// reports through tara.ReportCare. It never prints what it records.
+type careRecorder struct {
+	tara.Client
+	reports []tara.CareData
+	err     error
+}
+
+func (r *careRecorder) ReportCare(data tara.CareData) error {
+	r.reports = append(r.reports, data)
+	return r.err
+}
+
+// requireCareFields compares every observation field of one CareData value
+// without printing a whole struct.
+func requireCareFields(t *testing.T, what string, got, want tara.CareData) {
+	t.Helper()
+	fields := []struct{ name, got, want string }{
+		{"gp code", got.GPCode, want.GPCode},
+		{"gp name", got.GPName, want.GPName},
+		{"gp list", got.GPList, want.GPList},
+		{"practice registration", got.PracticeReg, want.PracticeReg},
+		{"practice name", got.PracticeName, want.PracticeName},
+		{"platform code", got.PlatformCode, want.PlatformCode},
+		{"platform name", got.PlatformName, want.PlatformName},
+		{"platform host", got.PlatformHost, want.PlatformHost},
+	}
+	for _, f := range fields {
+		if f.got != f.want {
+			t.Errorf("%s: %s = %q, want %q", what, f.name, f.got, f.want)
+		}
+	}
+}
+
+// healthCarePage reads the first stored care history page of one person.
+func healthCarePage(t *testing.T, st *store.Store, personID int64) store.CarePage {
+	t.Helper()
+	page, err := st.CareHistory(personID, integrationService, 0, 5)
+	if err != nil {
+		t.Fatalf("CareHistory returned an error")
+	}
+	return page
+}
+
+// careHealthCurrent returns the current stored care record, failing the test
+// when the person has none.
+func careHealthCurrent(t *testing.T, what string, page store.CarePage) store.CareRecord {
+	t.Helper()
+	if page.Current == nil {
+		t.Fatalf("%s: no stored care record", what)
+	}
+	return *page.Current
+}
+
+// checkHealthCareRecord asserts one stored care record field by field without
+// printing a whole struct or an identity code.
+func checkHealthCareRecord(t *testing.T, what string, got store.CareRecord, personID, at, checkSeq int64, want tara.CareData) {
+	t.Helper()
+	if got.Source != integrationService {
+		t.Errorf("%s: stored care source = %q, want %q", what, got.Source, integrationService)
+	}
+	if got.PersonID != personID {
+		t.Errorf("%s: stored care record is not bound to the expected person", what)
+	}
+	requireCareFields(t, what, tara.CareData{
+		GPCode:       got.GPCode,
+		GPName:       got.GPName,
+		GPList:       got.GPList,
+		PracticeReg:  got.PracticeReg,
+		PracticeName: got.PracticeName,
+		PlatformCode: got.PlatformCode,
+		PlatformName: got.PlatformName,
+		PlatformHost: got.PlatformHost,
+	}, want)
+	if got.ValidFrom != at || got.LastCheckedAt != at || got.FirstSeen != at || got.LastSeen != at {
+		t.Errorf("%s: stored care times = %d/%d/%d/%d, want all %d",
+			what, got.ValidFrom, got.LastCheckedAt, got.FirstSeen, got.LastSeen, at)
+	}
+	if got.CheckSeq != checkSeq {
+		t.Errorf("%s: stored check sequence = %d, want %d", what, got.CheckSeq, checkSeq)
+	}
+	if got.ValidTo != nil {
+		t.Errorf("%s: stored care assignment is closed, want it open", what)
+	}
+	if got.ChangedAt != nil {
+		t.Errorf("%s: stored care assignment has a change notice, want none", what)
+	}
+	if got.StaleHint {
+		t.Errorf("%s: stored care route has a stale hint, want none", what)
+	}
+}
+
+// requireSameCareRecord asserts that two stored care records are identical in
+// every field.
+func requireSameCareRecord(t *testing.T, what string, before, after store.CareRecord) {
+	t.Helper()
+	if after.AssignmentID != before.AssignmentID {
+		t.Errorf("%s: stored assignment id changed", what)
+	}
+	if after.RouteID != before.RouteID {
+		t.Errorf("%s: stored route id changed", what)
+	}
+	if after.PersonID != before.PersonID {
+		t.Errorf("%s: stored person reference changed", what)
+	}
+	if after.CheckSeq != before.CheckSeq {
+		t.Errorf("%s: stored check sequence changed, want unchanged", what)
+	}
+	if after.Source != before.Source {
+		t.Errorf("%s: stored source changed", what)
+	}
+	if after.GPCode != before.GPCode || after.GPName != before.GPName || after.GPList != before.GPList {
+		t.Errorf("%s: stored GP fields changed", what)
+	}
+	if after.PracticeReg != before.PracticeReg || after.PracticeName != before.PracticeName {
+		t.Errorf("%s: stored practice fields changed", what)
+	}
+	if after.PlatformCode != before.PlatformCode || after.PlatformName != before.PlatformName ||
+		after.PlatformHost != before.PlatformHost {
+		t.Errorf("%s: stored platform fields changed", what)
+	}
+	if after.ValidFrom != before.ValidFrom || after.LastCheckedAt != before.LastCheckedAt ||
+		after.FirstSeen != before.FirstSeen || after.LastSeen != before.LastSeen {
+		t.Errorf("%s: stored care times changed, want unchanged", what)
+	}
+	if (after.ValidTo == nil) != (before.ValidTo == nil) ||
+		(after.ValidTo != nil && *after.ValidTo != *before.ValidTo) {
+		t.Errorf("%s: stored valid_to changed", what)
+	}
+	if (after.ChangedAt == nil) != (before.ChangedAt == nil) ||
+		(after.ChangedAt != nil && *after.ChangedAt != *before.ChangedAt) {
+		t.Errorf("%s: stored changed_at changed", what)
+	}
+	if after.StaleHint != before.StaleHint {
+		t.Errorf("%s: stored stale hint changed", what)
+	}
+}
+
+// childCareEnv is one connected registry-backed health core with the owner and
+// one represented child.
+type childCareEnv struct {
+	c           *tara.Core
+	p           *fakeportal.Portal
+	svc         *Service
+	st          *store.Store
+	childPerson int64
+	ownerPerson int64
+	at          int64
+}
+
+func newChildCareEnv(t *testing.T) *childCareEnv {
+	t.Helper()
+	c, p, svc, st := newRegistryIntegrationCore(t)
+	completeRegistryLogin(t, c, p)
+	fakeportal.Eventually(t, func() bool {
+		actors, err := c.Actors(integrationService)
+		return err == nil && len(actors) == 2
+	})
+	child, err := st.KnownIdentity(integrationRegistryChildID)
+	if err != nil {
+		t.Fatalf("the registry holds no identity for the represented child")
+	}
+	owner, err := st.KnownIdentity(integrationRegistryPrincipalID)
+	if err != nil {
+		t.Fatalf("the registry holds no identity for the owner")
+	}
+	return &childCareEnv{
+		c: c, p: p, svc: svc, st: st,
+		childPerson: child.PersonID,
+		ownerPerson: owner.PersonID,
+		at:          p.Clock.Now().Unix(),
+	}
+}
+
+// TestPractitionerObservation checks that the private practitioner decoder
+// reads every HF1 field, normalizes the platform host and drops contacts.
+func TestPractitionerObservation(t *testing.T) {
+	t.Run("all HF1 fields and dropped contacts", func(t *testing.T) {
+		answer, ok := decodeJSON(t, testdata(t, "practitioner.json")).(map[string]any)
+		if !ok {
+			t.Fatalf("the practitioner fixture is not an object")
+		}
+		result, ok := answer["result"]
+		if !ok {
+			t.Fatalf("the practitioner fixture has no result")
+		}
+		got, ok := decodePractitioner(result)
+		if !ok {
+			t.Fatalf("decodePractitioner refused the practitioner fixture")
+		}
+		want := tara.CareData{
+			GPCode:       "P66607",
+			GPName:       "MARI MAASIKAS",
+			GPList:       "Q8244",
+			PracticeReg:  "92402380",
+			PracticeName: "Lorem ipsum dolor",
+			PlatformCode: "WA139",
+			PlatformName: "Lorem ipsum",
+			PlatformHost: "min.qbbvnqms76.jp",
+		}
+		requireCareFields(t, "decoded practitioner", got, want)
+
+		fc := newToolClient(t)
+		fc.On("practitioner", 200, testdata(t, "practitioner.json"))
+		fc.On("contact-details", 200, testdata(t, "contact-details.json"))
+		fc.On("ehic", 200, testdata(t, "ehic.json"))
+		rec := &careRecorder{Client: fc}
+		op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+		op.Client = rec
+		if _, err := callTool(t, op, "profile", ""); err != nil {
+			t.Fatalf("profile returned an error (code %q)", tara.CodeOf(err))
+		}
+		if len(rec.reports) != 1 {
+			t.Fatalf("profile reported %d care observation(s), want 1", len(rec.reports))
+		}
+		requireCareFields(t, "profile care report", rec.reports[0], want)
+		encoded, err := json.Marshal(rec.reports[0])
+		if err != nil {
+			t.Fatalf("the reported care observation does not marshal to JSON")
+		}
+		for _, contactMarker := range []string{"3771812", "Lorem ipsum dolor sit amet"} {
+			if strings.Contains(string(encoded), contactMarker) {
+				t.Errorf("the care report carries contact data from the portal answer")
+			}
+		}
+	})
+
+	t.Run("missing optional platform is unknown", func(t *testing.T) {
+		result := decodeJSON(t, `{"practitionerCode":"G1","practitionerName":"Doctor One",`+
+			`"practitionerListName":"List One","organizationName":"Clinic One",`+
+			`"organizationRegCode":"00123456","contacts":[{"phone":"123"}]}`)
+		got, ok := decodePractitioner(result)
+		if !ok {
+			t.Fatalf("decodePractitioner refused an answer without a platform")
+		}
+		requireCareFields(t, "practitioner without platform", got, tara.CareData{
+			GPCode:       "G1",
+			GPName:       "Doctor One",
+			GPList:       "List One",
+			PracticeReg:  "00123456",
+			PracticeName: "Clinic One",
+		})
+	})
+
+	t.Run("platform url is normalized to its host", func(t *testing.T) {
+		result := decodeJSON(t, `{"practitionerCode":"G1","practitionerName":"Doctor One",`+
+			`"practitionerListName":"List One","organizationName":"Clinic One",`+
+			`"organizationRegCode":"00123456","platform":{"code":"PC1","name":"Platform One",`+
+			`"url":"https://Care.Example:443/info?x=1#frag"}}`)
+		got, ok := decodePractitioner(result)
+		if !ok {
+			t.Fatalf("decodePractitioner refused an HTTPS platform URL")
+		}
+		requireCareFields(t, "practitioner with HTTPS platform url", got, tara.CareData{
+			GPCode:       "G1",
+			GPName:       "Doctor One",
+			GPList:       "List One",
+			PracticeReg:  "00123456",
+			PracticeName: "Clinic One",
+			PlatformCode: "PC1",
+			PlatformName: "Platform One",
+			PlatformHost: "care.example",
+		})
+	})
+}
+
+// TestChildPractitionerBothTools checks that profile and overview as a
+// represented child store a valid practitioner observation under the child
+// even when a sibling part is refused, with a missing platform code and a bare
+// host.
+func TestChildPractitionerBothTools(t *testing.T) {
+	t.Run("profile child with denied ehic", func(t *testing.T) {
+		env := newChildCareEnv(t)
+		env.p.SetData("/api/settings/practitioner", integrationRegistryChildID, careChildPractitionerBody)
+		env.p.SetData("/api/settings/contact-details", integrationRegistryChildID, testdata(t, "contact-details.json"))
+		env.p.FailAlways(http.MethodGet, "/api/settings/european-health-insurance-card", http.StatusForbidden, "TOPSECRET")
+		env.p.ResetRequests()
+
+		profile := integrationTool(t, env.svc, "profile")
+		result, subject, err := env.c.Run(context.Background(), integrationService, integrationRegistryChildID,
+			tara.RunHooks{},
+			func(ctx context.Context, op *tara.Op) (any, error) {
+				return profile.Handler(ctx, op, json.RawMessage(`{}`))
+			})
+		if err != nil {
+			t.Fatalf("profile as the child returned an error (code %q)", tara.CodeOf(err))
+		}
+		if subject.ID != integrationRegistryChildID {
+			t.Fatalf("profile did not act as the child")
+		}
+		want := `{"practitioner":` + careChildPractitionerProfileWant +
+			`,"contact-details":` + contactDetailsWant + `,"ehic":{"error":"resource_denied"}}`
+		requireJSON(t, "profile as the child with ehic denied", result, want)
+		if got := requestCount(env.p, http.MethodGet, "/api/settings/practitioner"); got != 1 {
+			t.Errorf("profile as the child made %d practitioner GET(s), want 1", got)
+		}
+
+		record := careHealthCurrent(t, "profile child", healthCarePage(t, env.st, env.childPerson))
+		checkHealthCareRecord(t, "profile child", record, env.childPerson, env.at, 1, careChildExpected())
+		if page := healthCarePage(t, env.st, env.ownerPerson); page.Current != nil {
+			t.Errorf("the child practitioner observation was stored under the owner")
+		}
+	})
+
+	t.Run("profile child with denied contact-details", func(t *testing.T) {
+		env := newChildCareEnv(t)
+		env.p.SetData("/api/settings/practitioner", integrationRegistryChildID, careChildPractitionerBody)
+		env.p.SetData("/api/settings/european-health-insurance-card", integrationRegistryChildID, ehicBody)
+		env.p.FailAlways(http.MethodGet, "/api/settings/contact-details", http.StatusForbidden, "TOPSECRET")
+		env.p.ResetRequests()
+
+		profile := integrationTool(t, env.svc, "profile")
+		result, subject, err := env.c.Run(context.Background(), integrationService, integrationRegistryChildID,
+			tara.RunHooks{},
+			func(ctx context.Context, op *tara.Op) (any, error) {
+				return profile.Handler(ctx, op, json.RawMessage(`{}`))
+			})
+		if err != nil {
+			t.Fatalf("profile as the child returned an error (code %q)", tara.CodeOf(err))
+		}
+		if subject.ID != integrationRegistryChildID {
+			t.Fatalf("profile did not act as the child")
+		}
+		want := `{"practitioner":` + careChildPractitionerProfileWant +
+			`,"contact-details":{"error":"resource_denied"},"ehic":` + ehicWant + `}`
+		requireJSON(t, "profile as the child with contact-details denied", result, want)
+		if got := requestCount(env.p, http.MethodGet, "/api/settings/practitioner"); got != 1 {
+			t.Errorf("profile as the child made %d practitioner GET(s), want 1", got)
+		}
+
+		record := careHealthCurrent(t, "profile child", healthCarePage(t, env.st, env.childPerson))
+		checkHealthCareRecord(t, "profile child", record, env.childPerson, env.at, 1, careChildExpected())
+		if page := healthCarePage(t, env.st, env.ownerPerson); page.Current != nil {
+			t.Errorf("the child practitioner observation was stored under the owner")
+		}
+	})
+
+	t.Run("overview child with denied sibling", func(t *testing.T) {
+		env := newChildCareEnv(t)
+		env.p.SetData("/api/settings/practitioner", integrationRegistryChildID, careChildPractitionerBody)
+		env.p.SetData("/api/benefits/dental-benefit", integrationRegistryChildID, testdata(t, "dental-benefit.json"))
+		env.p.SetData("/api/appointments", integrationRegistryChildID, testdata(t, "appointments.json"))
+		env.p.SetData("/api/referrals", integrationRegistryChildID, testdata(t, "referrals.json"))
+		env.p.SetData("/api/prescriptions", integrationRegistryChildID, testdata(t, "prescriptions.json"))
+		env.p.FailAlways(http.MethodGet, "/api/benefits/dental-benefit", http.StatusForbidden, "TOPSECRET")
+		env.p.ResetRequests()
+
+		overview := integrationTool(t, env.svc, "overview")
+		result, subject, err := env.c.Run(context.Background(), integrationService, integrationRegistryChildID,
+			tara.RunHooks{},
+			func(ctx context.Context, op *tara.Op) (any, error) {
+				return overview.Handler(ctx, op, json.RawMessage(`{}`))
+			})
+		if err != nil {
+			t.Fatalf("overview as the child returned an error (code %q)", tara.CodeOf(err))
+		}
+		if subject.ID != integrationRegistryChildID {
+			t.Fatalf("overview did not act as the child")
+		}
+		output, ok := result.(map[string]any)
+		if !ok {
+			t.Fatalf("overview did not return an object")
+		}
+		if !reflect.DeepEqual(output["practitioner"], decodeJSON(t, careChildPractitionerOverviewWant)) {
+			t.Errorf("overview practitioner does not match the expected projection")
+		}
+		if !reflect.DeepEqual(output["dental-benefit"], decodeJSON(t, `{"error":"resource_denied"}`)) {
+			t.Errorf("overview dental-benefit is not the resource_denied placeholder")
+		}
+		if got := requestCount(env.p, http.MethodGet, "/api/settings/practitioner"); got != 1 {
+			t.Errorf("overview as the child made %d practitioner GET(s), want 1", got)
+		}
+
+		record := careHealthCurrent(t, "overview child", healthCarePage(t, env.st, env.childPerson))
+		checkHealthCareRecord(t, "overview child", record, env.childPerson, env.at, 1, careChildExpected())
+		if page := healthCarePage(t, env.st, env.ownerPerson); page.Current != nil {
+			t.Errorf("the child practitioner observation was stored under the owner")
+		}
+	})
+}
+
+// TestMalformedPractitionerNoChange checks that a null, wrong-typed,
+// incomplete or denied practitioner answer reports nothing and leaves a stored
+// assignment untouched.
+func TestMalformedPractitionerNoChange(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		wantErr tara.Code
+	}{
+		{name: "null result", body: `{"result":null}`, wantErr: tara.CodeUpstream},
+		{name: "missing result", body: `{}`, wantErr: tara.CodeUpstream},
+		{name: "array result", body: `{"result":[]}`, wantErr: tara.CodeUpstream},
+		{
+			name: "null practitioner code",
+			body: `{"result":{"practitionerCode":null,"organizationRegCode":"12345678"}}`,
+		},
+		{
+			name: "missing practitioner code",
+			body: `{"result":{"practitionerName":"Doctor One","organizationRegCode":"12345678"}}`,
+		},
+		{
+			name: "blank practitioner code",
+			body: `{"result":{"practitionerCode":"  ","organizationRegCode":"12345678"}}`,
+		},
+		{
+			name: "numeric practitioner code",
+			body: `{"result":{"practitionerCode":5,"organizationRegCode":"12345678"}}`,
+		},
+		{
+			name: "missing organization registration",
+			body: `{"result":{"practitionerCode":"G1"}}`,
+		},
+		{
+			name: "short organization registration",
+			body: `{"result":{"practitionerCode":"G1","organizationRegCode":"1234567"}}`,
+		},
+		{
+			name: "long organization registration",
+			body: `{"result":{"practitionerCode":"G1","organizationRegCode":"123456789"}}`,
+		},
+		{
+			name: "non-digit organization registration",
+			body: `{"result":{"practitionerCode":"G1","organizationRegCode":"1234567x"}}`,
+		},
+		{
+			name: "null organization registration",
+			body: `{"result":{"practitionerCode":"G1","organizationRegCode":null}}`,
+		},
+		{
+			name: "numeric organization registration",
+			body: `{"result":{"practitionerCode":"G1","organizationRegCode":12345678}}`,
+		},
+		{
+			name: "wrong-type practitioner name",
+			body: `{"result":{"practitionerCode":"G1","practitionerName":5,"organizationRegCode":"12345678"}}`,
+		},
+		{
+			name: "wrong-type practitioner list name",
+			body: `{"result":{"practitionerCode":"G1","practitionerListName":5,"organizationRegCode":"12345678"}}`,
+		},
+		{
+			name: "wrong-type organization name",
+			body: `{"result":{"practitionerCode":"G1","organizationName":5,"organizationRegCode":"12345678"}}`,
+		},
+		{
+			name: "wrong-type platform",
+			body: `{"result":{"practitionerCode":"G1","organizationRegCode":"12345678","platform":"x"}}`,
+		},
+		{
+			name: "wrong-type platform code",
+			body: `{"result":{"practitionerCode":"G1","organizationRegCode":"12345678",` +
+				`"platform":{"code":5,"url":"clinic.example"}}}`,
+		},
+		{
+			name: "wrong-type platform name",
+			body: `{"result":{"practitionerCode":"G1","organizationRegCode":"12345678",` +
+				`"platform":{"name":5,"url":"clinic.example"}}}`,
+		},
+		{
+			name: "wrong-type platform url",
+			body: `{"result":{"practitionerCode":"G1","organizationRegCode":"12345678",` +
+				`"platform":{"url":5}}}`,
+		},
+		{
+			name: "platform url with credentials",
+			body: `{"result":{"practitionerCode":"G1","organizationRegCode":"12345678",` +
+				`"platform":{"url":"https://user:pass@clinic.example"}}}`,
+		},
+		{
+			name: "platform url with ip literal",
+			body: `{"result":{"practitionerCode":"G1","organizationRegCode":"12345678",` +
+				`"platform":{"url":"https://127.0.0.1"}}}`,
+		},
+		{
+			name: "duplicate practitioner code",
+			body: `{"result":{"practitionerCode":"G1","organizationRegCode":"12345678",` +
+				`"practitionerCode":"G2"}}`,
+		},
+		{
+			name: "duplicate practice registration",
+			body: `{"result":{"practitionerCode":"G1","organizationRegCode":"12345678",` +
+				`"organizationRegCode":"00123456"}}`,
+		},
+		{
+			name: "duplicate platform object",
+			body: `{"result":{"practitionerCode":"G1","organizationRegCode":"12345678",` +
+				`"platform":{"name":"A","url":"a.example"},` +
+				`"platform":{"name":"B","url":"b.example"}}}`,
+		},
+		{
+			name: "duplicate result key",
+			body: `{"result":{"practitionerCode":"G1","organizationRegCode":"12345678"},` +
+				`"result":{"practitionerCode":"G2","organizationRegCode":"00123456"}}`,
+		},
+		{
+			name: "duplicate practitioner code after a large number",
+			body: `{"result":{"metadata":1e400,"practitionerCode":"G1",` +
+				`"organizationRegCode":"12345678","practitionerCode":"G2"}}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := newToolClient(t)
+			fc.On("practitioner", 200, tc.body)
+			fc.On("contact-details", 200, contactDetailsBody)
+			fc.On("ehic", 200, ehicBody)
+			rec := &careRecorder{Client: fc}
+			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+			op.Client = rec
+			got, err := callTool(t, op, "profile", "")
+			if tc.wantErr != "" {
+				if tara.CodeOf(err) != tc.wantErr {
+					t.Fatalf("profile with %s gave code %q, want %q",
+						tc.name, tara.CodeOf(err), tc.wantErr)
+				}
+				if got != nil {
+					t.Errorf("profile with %s returned a result together with an error", tc.name)
+				}
+			} else if err != nil {
+				t.Fatalf("profile with %s returned an error (code %q)", tc.name, tara.CodeOf(err))
+			} else if got == nil {
+				t.Errorf("profile with %s returned no result", tc.name)
+			}
+			if len(rec.reports) != 0 {
+				t.Errorf("profile with %s reported %d care observation(s), want 0",
+					tc.name, len(rec.reports))
+			}
+		})
+	}
+
+	t.Run("duplicate keys keep projection but report nothing", func(t *testing.T) {
+		const duplicateBody = `{"result":{"metadata":1e400,"practitionerCode":"G1",` +
+			`"organizationRegCode":"12345678","practitionerCode":"G2",` +
+			`"platform":{"name":"Platform","url":"clinic.example"}}}`
+
+		t.Run("profile", func(t *testing.T) {
+			fc := newToolClient(t)
+			fc.On("practitioner", 200, duplicateBody)
+			fc.On("contact-details", 200, contactDetailsBody)
+			fc.On("ehic", 200, ehicBody)
+			rec := &careRecorder{Client: fc}
+			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+			op.Client = rec
+			got, err := callTool(t, op, "profile", "")
+			if err != nil {
+				t.Fatalf("profile with duplicate keys returned an error (code %q)", tara.CodeOf(err))
+			}
+			output, ok := got.(map[string]any)
+			if !ok {
+				t.Fatalf("profile with duplicate keys did not return an object")
+			}
+			practitioner, ok := output["practitioner"].(map[string]any)
+			if !ok {
+				t.Fatalf("profile practitioner is not an object")
+			}
+			if practitioner["practitionerCode"] != "G2" {
+				t.Errorf("profile practitioner code = %v, want the projected last value G2",
+					practitioner["practitionerCode"])
+			}
+			if len(rec.reports) != 0 {
+				t.Errorf("profile with duplicate keys reported %d care observation(s), want 0",
+					len(rec.reports))
+			}
+		})
+
+		t.Run("overview", func(t *testing.T) {
+			fc := newToolClient(t)
+			overviewOKBodies(fc)
+			fc.On("practitioner", 200, duplicateBody)
+			rec := &careRecorder{Client: fc}
+			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+			op.Now = time.Date(2026, time.March, 15, 12, 0, 0, 0, time.UTC)
+			op.Client = rec
+			got, err := callTool(t, op, "overview", "")
+			if err != nil {
+				t.Fatalf("overview with duplicate keys returned an error (code %q)", tara.CodeOf(err))
+			}
+			output, ok := got.(map[string]any)
+			if !ok {
+				t.Fatalf("overview with duplicate keys did not return an object")
+			}
+			practitioner, ok := output["practitioner"].(map[string]any)
+			if !ok {
+				t.Fatalf("overview practitioner is not an object")
+			}
+			if practitioner["practitionerCode"] != "G2" {
+				t.Errorf("overview practitioner code = %v, want the projected last value G2",
+					practitioner["practitionerCode"])
+			}
+			if len(rec.reports) != 0 {
+				t.Errorf("overview with duplicate keys reported %d care observation(s), want 0",
+					len(rec.reports))
+			}
+		})
+	})
+
+	t.Run("denial reports no observation", func(t *testing.T) {
+		fc := newToolClient(t)
+		fc.On("practitioner", 404, "TOPSECRET")
+		fc.On("contact-details", 200, contactDetailsBody)
+		fc.On("ehic", 200, ehicBody)
+		rec := &careRecorder{Client: fc}
+		op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+		op.Client = rec
+		got, err := callTool(t, op, "profile", "")
+		if err != nil {
+			t.Fatalf("profile with a denied practitioner returned an error (code %q)", tara.CodeOf(err))
+		}
+		output, ok := got.(map[string]any)
+		if !ok {
+			t.Fatalf("profile with a denied practitioner did not return an object")
+		}
+		if !reflect.DeepEqual(output["practitioner"], decodeJSON(t, `{"error":"resource_denied"}`)) {
+			t.Errorf("profile practitioner is not the resource_denied placeholder")
+		}
+		if len(rec.reports) != 0 {
+			t.Errorf("a denied practitioner reported %d care observation(s), want 0", len(rec.reports))
+		}
+	})
+
+	t.Run("stored assignment unchanged by malformed practitioner", func(t *testing.T) {
+		env := newChildCareEnv(t)
+		env.p.SetData("/api/settings/practitioner", integrationRegistryPrincipalID, careChildPractitionerBody)
+		env.p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, testdata(t, "contact-details.json"))
+		env.p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, testdata(t, "ehic.json"))
+		env.p.ResetRequests()
+
+		profile := integrationTool(t, env.svc, "profile")
+		runProfile := func() error {
+			_, _, err := env.c.Run(context.Background(), integrationService, "", tara.RunHooks{},
+				func(ctx context.Context, op *tara.Op) (any, error) {
+					return profile.Handler(ctx, op, json.RawMessage(`{}`))
+				})
+			return err
+		}
+		if err := runProfile(); err != nil {
+			t.Fatalf("profile returned an error (code %q)", tara.CodeOf(err))
+		}
+		before := careHealthCurrent(t, "valid observation", healthCarePage(t, env.st, env.ownerPerson))
+		checkHealthCareRecord(t, "valid observation", before, env.ownerPerson, env.at, 1, careChildExpected())
+
+		env.p.Clock.Advance(time.Minute)
+		env.p.SetData("/api/settings/practitioner", integrationRegistryPrincipalID,
+			`{"result":{"practitionerCode":null,"organizationRegCode":"12345678"}}`)
+		if err := runProfile(); err != nil {
+			t.Fatalf("profile with a malformed practitioner returned an error (code %q)", tara.CodeOf(err))
+		}
+		after := careHealthCurrent(t, "malformed observation", healthCarePage(t, env.st, env.ownerPerson))
+		requireSameCareRecord(t, "malformed practitioner", before, after)
+	})
+
+	t.Run("stored assignment unchanged by denial", func(t *testing.T) {
+		env := newChildCareEnv(t)
+		env.p.SetData("/api/settings/practitioner", integrationRegistryPrincipalID, careChildPractitionerBody)
+		env.p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, testdata(t, "contact-details.json"))
+		env.p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, testdata(t, "ehic.json"))
+		env.p.ResetRequests()
+
+		profile := integrationTool(t, env.svc, "profile")
+		runProfile := func() error {
+			_, _, err := env.c.Run(context.Background(), integrationService, "", tara.RunHooks{},
+				func(ctx context.Context, op *tara.Op) (any, error) {
+					return profile.Handler(ctx, op, json.RawMessage(`{}`))
+				})
+			return err
+		}
+		if err := runProfile(); err != nil {
+			t.Fatalf("profile returned an error (code %q)", tara.CodeOf(err))
+		}
+		before := careHealthCurrent(t, "valid observation", healthCarePage(t, env.st, env.ownerPerson))
+		checkHealthCareRecord(t, "valid observation", before, env.ownerPerson, env.at, 1, careChildExpected())
+
+		env.p.Clock.Advance(time.Minute)
+		env.p.FailAlways(http.MethodGet, "/api/settings/practitioner", http.StatusNotFound, "TOPSECRET")
+		if err := runProfile(); err != nil {
+			t.Fatalf("profile with a denied practitioner returned an error (code %q)", tara.CodeOf(err))
+		}
+		after := careHealthCurrent(t, "denied practitioner", healthCarePage(t, env.st, env.ownerPerson))
+		requireSameCareRecord(t, "denied practitioner", before, after)
+	})
+
+	t.Run("stored assignment unchanged by ambiguous practitioner", func(t *testing.T) {
+		env := newChildCareEnv(t)
+		env.p.SetData("/api/settings/practitioner", integrationRegistryPrincipalID, careChildPractitionerBody)
+		env.p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, testdata(t, "contact-details.json"))
+		env.p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, ehicBody)
+		env.p.ResetRequests()
+
+		profile := integrationTool(t, env.svc, "profile")
+		runProfile := func() error {
+			_, _, err := env.c.Run(context.Background(), integrationService, "", tara.RunHooks{},
+				func(ctx context.Context, op *tara.Op) (any, error) {
+					return profile.Handler(ctx, op, json.RawMessage(`{}`))
+				})
+			return err
+		}
+		if err := runProfile(); err != nil {
+			t.Fatalf("profile returned an error (code %q)", tara.CodeOf(err))
+		}
+		before := careHealthCurrent(t, "valid observation", healthCarePage(t, env.st, env.ownerPerson))
+		checkHealthCareRecord(t, "valid observation", before, env.ownerPerson, env.at, 1, careChildExpected())
+
+		env.p.Clock.Advance(time.Minute)
+		env.p.SetData("/api/settings/practitioner", integrationRegistryPrincipalID,
+			`{"result":{"practitionerCode":"G1","organizationName":"Clinic One",`+
+				`"practitionerName":"Doctor One","practitionerListName":"List One",`+
+				`"organizationRegCode":"00123456","practitionerCode":"G2"}}`)
+		if err := runProfile(); err != nil {
+			t.Fatalf("profile with an ambiguous practitioner returned an error (code %q)", tara.CodeOf(err))
+		}
+		after := careHealthCurrent(t, "ambiguous observation", healthCarePage(t, env.st, env.ownerPerson))
+		requireSameCareRecord(t, "ambiguous practitioner", before, after)
+	})
+
+	t.Run("ReadCare refuses malformed answers", func(t *testing.T) {
+		cases := []struct{ name, body string }{
+			{"null result", `{"result":null}`},
+			{"missing result", `{}`},
+			{"incomplete", `{"result":{"practitionerCode":"G1"}}`},
+			{"wrong type", `{"result":{"practitionerCode":5,"organizationRegCode":"12345678"}}`},
+			{"duplicate keys", `{"result":{"practitionerCode":"G1","organizationRegCode":"12345678",` +
+				`"practitionerCode":"G2"}}`},
+			{"duplicate keys after a large number", `{"result":{"metadata":1e400,` +
+				`"practitionerCode":"G1","organizationRegCode":"12345678",` +
+				`"practitionerCode":"G2"}}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fc := newToolClient(t)
+				fc.On("practitioner", 200, tc.body)
+				op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+				data, err := newTestService().ReadCare(context.Background(), op)
+				if tara.CodeOf(err) != tara.CodeUpstream {
+					t.Fatalf("ReadCare on malformed data gave code %q, want %q",
+						tara.CodeOf(err), tara.CodeUpstream)
+				}
+				if data != (tara.CareData{}) {
+					t.Errorf("ReadCare returned data together with an error")
+				}
+			})
+		}
+	})
+}
+
+// TestCareReadOneGET checks that ReadCare fetches only the practitioner of the
+// verified child with the endpoint path, media type and subject header.
+func TestCareReadOneGET(t *testing.T) {
+	c, p, svc, _ := newRegistryIntegrationCore(t)
+	completeRegistryLogin(t, c, p)
+	fakeportal.Eventually(t, func() bool {
+		actors, err := c.Actors(integrationService)
+		return err == nil && len(actors) == 2
+	})
+	p.SetData("/api/settings/practitioner", integrationRegistryChildID, careChildPractitionerBody)
+	p.ResetRequests()
+
+	var got tara.CareData
+	var gotErr error
+	var around []fakeportal.Recorded
+	_, subject, err := c.Run(context.Background(), integrationService, integrationRegistryChildID,
+		tara.RunHooks{},
+		func(ctx context.Context, op *tara.Op) (any, error) {
+			before := len(p.Requests())
+			got, gotErr = svc.ReadCare(ctx, op)
+			requests := p.Requests()
+			around = append([]fakeportal.Recorded(nil), requests[before:]...)
+			return got, gotErr
+		})
+	if err != nil {
+		t.Fatalf("the ReadCare operation returned an error (code %q)", tara.CodeOf(err))
+	}
+	if gotErr != nil {
+		t.Fatalf("ReadCare returned an error (code %q)", tara.CodeOf(gotErr))
+	}
+	if subject.ID != integrationRegistryChildID {
+		t.Fatalf("the ReadCare operation did not act as the child")
+	}
+	requireCareFields(t, "ReadCare child observation", got, careChildExpected())
+
+	if len(around) != 1 {
+		t.Fatalf("ReadCare made %d request(s), want exactly 1", len(around))
+	}
+	rec := around[0]
+	if rec.Path != "/api/settings/practitioner" {
+		t.Errorf("ReadCare request path = %q, want %q", rec.Path, "/api/settings/practitioner")
+	}
+	if rec.Method != http.MethodGet {
+		t.Errorf("ReadCare practitioner method = %q, want GET", rec.Method)
+	}
+	if rec.Header.Get("Accept") != acceptPractitioner {
+		t.Errorf("ReadCare practitioner Accept = %q, want %q",
+			rec.Header.Get("Accept"), acceptPractitioner)
+	}
+	if rec.Header.Get(personalCodeHeader) != integrationRegistryChildID {
+		t.Errorf("ReadCare did not carry the code of the verified child")
+	}
+	if rec.RawQuery != "" {
+		t.Errorf("ReadCare sent a query, want none")
+	}
+}
