@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -485,5 +487,372 @@ func TestLatePublicationIsNotStored(t *testing.T) {
 	}
 	if _, ok := storedRow(t, st); ok {
 		t.Fatalf("a login that was published after the deadline stored a session")
+	}
+}
+
+// nameGateService is the test plugin with a seam in Name, the plugin call the
+// publication makes after the proof and before loginUpdate: while the gate is
+// closed, the attempt stands exactly between proof and save. The seam lets a
+// test cancel the attempt there.
+type nameGateService struct {
+	*testService
+	armed   atomic.Bool   // true once the test wants Name to wait at the gate
+	gate    chan struct{} // the test closes it to let Name return
+	reached chan struct{} // one value per Name call that waits at the gate
+}
+
+func (s *nameGateService) Name() string {
+	if s.armed.Load() {
+		select {
+		case s.reached <- struct{}{}:
+		default:
+		}
+		<-s.gate
+	}
+	return s.testService.Name()
+}
+
+// portalJar returns an attempt jar holding the fake portal's session cookie
+// and one issuer cookie that must not survive promotion, as an attempt that
+// just returned from the chain holds them.
+func portalJar(t *testing.T, p *fakeportal.Portal, session string) *Jar {
+	t.Helper()
+	jar := NewJar(p.Clock.Now, false)
+	portalURL, err := url.Parse(p.URL)
+	if err != nil {
+		t.Fatalf("parsing the portal URL: %v", err)
+	}
+	jar.SetCookies(portalURL, []*http.Cookie{{
+		Name: "__Host-SESSION", Value: session, Path: "/", Secure: true,
+	}})
+	taraURL, err := url.Parse(p.TARAURL)
+	if err != nil {
+		t.Fatalf("parsing the TARA URL: %v", err)
+	}
+	jar.SetCookies(taraURL, []*http.Cookie{{
+		Name: "SESSION", Value: "issuer-only", Path: "/", Secure: true,
+	}})
+	return jar
+}
+
+// startAttempt puts the service into one live login attempt of the current
+// generation, as BeginLogin would, and returns the attempt.
+func startAttempt(t *testing.T, s *svc, id string, deadline time.Time) *loginAttempt {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := &loginAttempt{
+		id:     id,
+		gen:    s.gen,
+		cancel: func() {},
+		view:   LoginView{AttemptID: id, State: loginStatePending, Revision: 1, Deadline: deadline},
+	}
+	s.login = a
+	s.state = StateLoggingIn
+	return a
+}
+
+// TestLateReplyCannotPublish checks the shared completion: a proof that
+// arrives after the attempt was cancelled between proof and save publishes
+// nothing, a stale attempt changes nothing, and a live attempt publishes once
+// inside loginUpdate with discovery armed afterwards.
+func TestLateReplyCannotPublish(t *testing.T) {
+	p := fakeportal.New(t)
+	p.AddPerson(testPrincipalID, runPrincipalName)
+	p.AddPerson(finishOtherID, finishOtherName)
+
+	// A second core logs the other person in, so that a fresh portal session
+	// exists for the late attempt's jar.
+	other := newTestCore(t, testStore(t), p, newTestService(p))
+	if err := other.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service: %v", err)
+	}
+	completeLogin(t, other, p, finishOtherID)
+	lateSession := p.LastSession()
+	if lateSession == "" {
+		t.Fatalf("the login created no portal session")
+	}
+
+	// The core under test carries a prior published session row that a failed
+	// completion must leave exactly as it was.
+	p.Clock.Advance(time.Minute)
+	priorCookie := "prior-session"
+	st := testStore(t)
+	now := p.Clock.Now()
+	seedStoredService(t, st, runService, testPrincipalID, runPrincipalName, []store.Cookie{{
+		Name: "__Host-SESSION", Value: priorCookie, Domain: "portal.test",
+		HostOnly: true, Path: "/", Secure: true,
+	}}, now)
+	svc := &nameGateService{testService: newTestService(p), gate: make(chan struct{}), reached: make(chan struct{}, 8)}
+	c, err := New(testCoreOptions(st, p, svc))
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	if err := c.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service: %v", err)
+	}
+	s := testSvc(t, c)
+	deadline := p.Clock.Now().Add(LoginTimeout)
+	genBefore := s.gen
+
+	// Cancelled between the proof and the save: no publication, and the prior
+	// stored session stays intact.
+	attempt := startAttempt(t, s, "late-attempt", deadline)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	svc.armed.Store(true)
+	result := make(chan bool, 1)
+	go func() {
+		result <- c.completePortal(ctx, s, attempt, portalJar(t, p, lateSession), deadline)
+	}()
+	select {
+	case <-svc.reached:
+	case <-time.After(2 * time.Second):
+		t.Fatal("completePortal did not reach the save step after the proof")
+	}
+	cancel()
+	close(svc.gate)
+	select {
+	case published := <-result:
+		if published {
+			t.Fatal("completePortal published a session cancelled between proof and save")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("completePortal did not return after the attempt was cancelled")
+	}
+	if s.state != StateNotConnected {
+		t.Fatalf("a cancelled completion left the service in state %q, want %q", s.state, StateNotConnected)
+	}
+	if attempt.view.State != loginStateFailed || attempt.view.Error != loginMsgNotCompleted {
+		t.Fatalf("a cancelled completion left the view in state %q with error %q, want %q and %q",
+			attempt.view.State, attempt.view.Error, loginStateFailed, loginMsgNotCompleted)
+	}
+	row, ok := storedRow(t, st)
+	if !ok {
+		t.Fatal("a cancelled completion deleted the prior stored session")
+	}
+	if len(row.Cookies) != 1 || row.Cookies[0].Value != priorCookie {
+		t.Fatal("a cancelled completion changed the prior stored session")
+	}
+	if s.gen != genBefore {
+		t.Fatalf("a cancelled completion moved the generation to %d, want it left at %d", s.gen, genBefore)
+	}
+
+	// A stale attempt of another generation changes nothing at all.
+	stale := startAttempt(t, s, "stale-attempt", deadline)
+	stale.gen = s.gen + 7
+	if c.completePortal(context.Background(), s, stale, portalJar(t, p, lateSession), deadline) {
+		t.Fatal("completePortal published a session for an attempt of another generation")
+	}
+	if s.state != StateLoggingIn {
+		t.Fatalf("a stale attempt changed the service state to %q, want it left in %q", s.state, StateLoggingIn)
+	}
+	if stale.view.State != loginStatePending {
+		t.Fatalf("a stale attempt changed its view to %q, want it left %q", stale.view.State, loginStatePending)
+	}
+	row, _ = storedRow(t, st)
+	if len(row.Cookies) != 1 || row.Cookies[0].Value != priorCookie {
+		t.Fatal("a stale attempt changed the stored session")
+	}
+
+	// A live attempt publishes once, keeps only the portal's cookie, replaces
+	// the prior row and arms post-commit discovery.
+	live := startAttempt(t, s, "live-attempt", deadline)
+	if !c.completePortal(context.Background(), s, live, portalJar(t, p, lateSession), deadline) {
+		t.Fatal("completePortal did not publish a live attempt")
+	}
+	if s.state != StateConnected {
+		t.Fatalf("a completed login left the service in state %q, want %q", s.state, StateConnected)
+	}
+	if live.view.State != loginStateDone {
+		t.Fatalf("a completed login left the view in state %q, want %q", live.view.State, loginStateDone)
+	}
+	if s.gen != genBefore+1 {
+		t.Fatalf("a completed login moved the generation to %d, want %d", s.gen, genBefore+1)
+	}
+	if !s.needDiscover {
+		t.Fatal("a completed login did not arm actor discovery")
+	}
+	if s.principal == nil || s.principal.ID != finishOtherID || s.principal.Name != finishOtherName {
+		t.Fatal("a completed login did not publish the principal who proved the session")
+	}
+	if s.sess == nil {
+		t.Fatal("a completed login published no session in memory")
+	}
+	row, ok = storedRow(t, st)
+	if !ok {
+		t.Fatal("a completed login stored no session")
+	}
+	if len(row.Cookies) != 1 {
+		t.Fatalf("the stored session holds %d cookies, want only the portal's one", len(row.Cookies))
+	}
+	if row.Cookies[0].Name != "__Host-SESSION" || row.Cookies[0].Value != lateSession {
+		t.Fatal("the stored session is not the portal cookie the attempt proved")
+	}
+	principal, err := st.LoadPrincipal(runService)
+	if err != nil {
+		t.Fatalf("LoadPrincipal returned an error: %v", err)
+	}
+	if principal.ID != finishOtherID || principal.Name != finishOtherName {
+		t.Fatal("the stored principal is not the person who proved the session")
+	}
+}
+
+// captureClientService is the test plugin that keeps the client CompleteLogin
+// was handed, so that a test can try to use it after the proof ended.
+type captureClientService struct {
+	*testService
+	captured Client
+}
+
+func (s *captureClientService) CompleteLogin(ctx context.Context, c Client) (Actor, time.Time, error) {
+	s.captured = c
+	return s.testService.CompleteLogin(ctx, c)
+}
+
+// panicProofService panics inside CompleteLogin, keeping the context and
+// client it was handed, so a test can check that both were released on a panic.
+type panicProofService struct {
+	*testService
+	proofCtx context.Context
+	captured Client
+}
+
+func (s *panicProofService) CompleteLogin(ctx context.Context, c Client) (Actor, time.Time, error) {
+	s.proofCtx = ctx
+	s.captured = c
+	panic("proof panic")
+}
+
+// lateProofService returns a valid proof only after its proof scope ended.
+type lateProofService struct {
+	*testService
+}
+
+func (s *lateProofService) CompleteLogin(ctx context.Context, c Client) (Actor, time.Time, error) {
+	principal, exp, err := s.testService.CompleteLogin(ctx, c)
+	if err != nil {
+		return Actor{}, time.Time{}, err
+	}
+	<-ctx.Done()
+	return principal, exp, nil
+}
+
+// TestCompleteLoginClientScoped checks that the client handed to CompleteLogin
+// is scoped to the proof: it cannot send anything after the callback returns,
+// and a proof that comes back after its scope expired is not published.
+func TestCompleteLoginClientScoped(t *testing.T) {
+	p := fakeportal.New(t)
+	p.AddPerson(testPrincipalID, runPrincipalName)
+
+	other := newTestCore(t, testStore(t), p, newTestService(p))
+	if err := other.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service: %v", err)
+	}
+	completeLogin(t, other, p, testPrincipalID)
+	session := p.LastSession()
+	if session == "" {
+		t.Fatal("the login created no portal session")
+	}
+
+	svc := &captureClientService{testService: newTestService(p)}
+	st := testStore(t)
+	c, err := New(testCoreOptions(st, p, svc))
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	if err := c.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service: %v", err)
+	}
+	s := testSvc(t, c)
+	deadline := p.Clock.Now().Add(LoginTimeout)
+	attempt := startAttempt(t, s, "scoped-attempt", deadline)
+	if !c.completePortal(context.Background(), s, attempt, portalJar(t, p, session), deadline) {
+		t.Fatal("completePortal did not publish a live attempt")
+	}
+	if svc.captured == nil {
+		t.Fatal("CompleteLogin received no client")
+	}
+	before := countRequests(p, http.MethodGet, "/api/auth/current-user")
+	_, err = svc.captured.Do(context.Background(), Request{Endpoint: "current-user"})
+	if err == nil {
+		t.Fatal("the client handed to CompleteLogin kept working after publication")
+	}
+	if code := CodeOf(err); code != CodeBadRequest {
+		t.Fatalf("a client used after publication returned code %q, want %q", code, CodeBadRequest)
+	}
+	if err.Error() != "bad_request: operation is over" {
+		t.Fatalf("a client used after publication returned %q, want %q", err.Error(), "bad_request: operation is over")
+	}
+	if got := countRequests(p, http.MethodGet, "/api/auth/current-user"); got != before {
+		t.Fatalf("a client used after publication sent %d request(s), want none", got-before)
+	}
+
+	// A proof that arrives after the proof scope expired is not published.
+	late := &lateProofService{testService: newTestService(p)}
+	st2 := testStore(t)
+	c2, err := New(testCoreOptions(st2, p, late))
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	t.Cleanup(c2.Close)
+	if err := c2.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service: %v", err)
+	}
+	s2 := testSvc(t, c2)
+	deadline2 := p.Clock.Now().Add(LoginTimeout)
+	attempt2 := startAttempt(t, s2, "late-proof", deadline2)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if c2.completePortal(ctx, s2, attempt2, portalJar(t, p, session), deadline2) {
+		t.Fatal("completePortal published a proof that arrived after its scope expired")
+	}
+	if s2.state != StateNotConnected {
+		t.Fatalf("a late proof left the service in state %q, want %q", s2.state, StateNotConnected)
+	}
+	if attempt2.view.State != loginStateFailed || attempt2.view.Error != loginMsgNotCompleted {
+		t.Fatalf("a late proof left the view in state %q with error %q, want %q and %q",
+			attempt2.view.State, attempt2.view.Error, loginStateFailed, loginMsgNotCompleted)
+	}
+	if _, ok := storedRow(t, st2); ok {
+		t.Fatal("a proof that arrived after its scope expired stored a session")
+	}
+
+	// A panic in CompleteLogin still cancels the proof scope and closes the
+	// client it was handed.
+	panicking := &panicProofService{testService: newTestService(p)}
+	st3 := testStore(t)
+	c3, err := New(testCoreOptions(st3, p, panicking))
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	t.Cleanup(c3.Close)
+	if err := c3.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service: %v", err)
+	}
+	s3 := testSvc(t, c3)
+	deadline3 := p.Clock.Now().Add(LoginTimeout)
+	attempt3 := startAttempt(t, s3, "panic-proof", deadline3)
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("completePortal swallowed the plugin panic")
+			}
+		}()
+		c3.completePortal(context.Background(), s3, attempt3, portalJar(t, p, session), deadline3)
+	}()
+	if panicking.proofCtx == nil {
+		t.Fatal("CompleteLogin received no context")
+	}
+	if panicking.proofCtx.Err() == nil {
+		t.Fatal("a panic in CompleteLogin left the proof context alive")
+	}
+	if panicking.captured == nil {
+		t.Fatal("CompleteLogin received no client")
+	}
+	if _, err := panicking.captured.Do(context.Background(), Request{Endpoint: "current-user"}); err == nil {
+		t.Fatal("a client handed to a panicking CompleteLogin kept working")
 	}
 }

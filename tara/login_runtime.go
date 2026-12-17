@@ -1,0 +1,925 @@
+package tara
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/EmpiresHQ/tara-broker/authn"
+)
+
+// The decoded body bounds of one attempt (contracts section 6): HTML pages,
+// the small authentication JSON, frame JSON and PNG images.
+const (
+	loginHTMLBodyLimit      = 1 << 20
+	loginSmallJSONBodyLimit = 64 << 10
+	loginFrameJSONBodyLimit = 256 << 10
+	loginPNGBodyLimit       = 128 << 10
+)
+
+// The fixed failures of the attempt runtime. Every message is written here:
+// no URL, body, token or cookie ever stands in one.
+var (
+	errLoginRuntimeArgs      = errors.New("login runtime: invalid configuration")
+	errLoginRuntimeContext   = errors.New("login runtime: operation without a context")
+	errLoginRuntimeOver      = errors.New("login runtime: the attempt is over")
+	errLoginRuntimeExpired   = errors.New("login runtime: the attempt deadline passed")
+	errLoginRuntimeKey       = errors.New("login runtime: unknown route key")
+	errLoginRuntimeURL       = errors.New("login runtime: url is not on a declared origin")
+	errLoginRuntimeRoute     = errors.New("login runtime: url does not match the declared route")
+	errLoginRuntimeRedirects = errors.New("login runtime: too many redirects")
+	errLoginRuntimeBody      = errors.New("login runtime: response body too large")
+	errLoginRuntimeEncoding  = errors.New("login runtime: unsupported content encoding")
+	errLoginRuntimeImage     = errors.New("login runtime: unsupported image type")
+	errLoginRuntimeStatus    = errors.New("login runtime: unexpected answer status")
+	errLoginRuntimeDecode    = errors.New("login runtime: could not read the answer")
+	errLoginRuntimeRequest   = errors.New("login runtime: could not build the request")
+	errLoginRuntimeTransport = errors.New("login runtime: the request failed")
+)
+
+// loginRuntimeConfig is what one attempt hands the runtime transport: the
+// attempt's jar and clock, the portal origin and the declared portal and
+// issuer routes of the selected binding. FrameRoutes names the route keys whose
+// replies are QR frames and therefore carry the 256 KiB frame allowance.
+type loginRuntimeConfig struct {
+	Clock          Clock
+	Jar            *Jar
+	Transport      http.RoundTripper
+	AllowInsecure  bool
+	PortalOrigin   string
+	Routes         []authn.Route      // portal routes, addressed by JSON
+	ProviderRoutes []authn.OriginRule // issuer origins and keyed routes, addressed by Request
+	FrameRoutes    []string           // route keys whose replies are frames (256 KiB)
+	// AllowHTTPLanding permits the one measured fines/SMIT plain http landing
+	// redirect back to the portal root. It is off by default.
+	AllowHTTPLanding bool
+	Deadline         time.Time // zero means now + LoginTimeout
+}
+
+// issuerRoute is one keyed operation of a provider origin rule.
+type issuerRoute struct {
+	origin string
+	route  authn.Route
+}
+
+// issuerRule is one approved provider origin of the binding and whether GET
+// redirect chains may travel on it.
+type issuerRule struct {
+	origin           string
+	allowRedirectGET bool
+}
+
+// authorizedTarget is one redirect target the runtime itself approved. The
+// raw Location form and the upgraded https form of an http landing redirect
+// point at the same record, which may be used once.
+type authorizedTarget struct {
+	target *url.URL
+}
+
+// loginRuntime is the transport of one login attempt (contracts section 6): it
+// sends the attempt's declared portal (JSON) and issuer (Request) operations
+// over the attempt jar, on exact origins only, with bounded GET redirects and
+// bounded decoded bodies, and it owns the attempt's cancelling scope: Close
+// cancels the runtime context and joins the injected-clock deadline watcher.
+type loginRuntime struct {
+	clock            Clock
+	jar              *Jar
+	transport        http.RoundTripper
+	allowInsecure    bool
+	allowHTTPLanding bool
+	httpc            *http.Client
+
+	portalOrigin string
+	portal       map[string]authn.Route // portal keys only
+	issuer       map[string]issuerRoute // issuer keys only; disjoint from portal
+	rules        map[string]issuerRule  // canonical issuer origin -> rule
+	frame        map[string]bool        // route keys whose replies are frames
+
+	mu        sync.Mutex
+	start     string                       // the one approved start URL, "" when none
+	redirects map[string]*authorizedTarget // redirect targets the runtime approved
+
+	ctx       context.Context
+	cancel    context.CancelFunc
+	deadline  time.Time
+	watchDone chan struct{}
+	closed    atomic.Bool
+	closeOnce sync.Once
+}
+
+var _ authn.PortalIO = (*loginRuntime)(nil)
+
+// newLoginRuntime builds the transport of one attempt. It validates the
+// declaration: the portal origin and every provider origin are exact origins
+// (https, or loopback http only under the test override), route keys are
+// disjoint between the portal and issuer namespaces, no provider rule stands on
+// the portal origin, and every frame key names a declared route. The
+// five-minute cancellation timer is registered on the injected clock before the
+// runtime is returned; the caller must Close the runtime on every exit of the
+// attempt.
+func newLoginRuntime(parent context.Context, cfg loginRuntimeConfig) (*loginRuntime, error) {
+	if parent == nil || cfg.Clock == nil || cfg.Jar == nil {
+		return nil, errLoginRuntimeArgs
+	}
+	portalOrigin, err := declaredRuntimeOrigin(cfg.PortalOrigin, cfg.AllowInsecure)
+	if err != nil {
+		return nil, errLoginRuntimeArgs
+	}
+	rt := &loginRuntime{
+		clock:            cfg.Clock,
+		jar:              cfg.Jar,
+		transport:        cfg.Transport,
+		allowInsecure:    cfg.AllowInsecure,
+		allowHTTPLanding: cfg.AllowHTTPLanding,
+		portalOrigin:     portalOrigin,
+		portal:           make(map[string]authn.Route),
+		issuer:           make(map[string]issuerRoute),
+		rules:            make(map[string]issuerRule),
+		frame:            make(map[string]bool),
+		redirects:        make(map[string]*authorizedTarget),
+	}
+	if rt.transport == nil {
+		rt.transport = http.DefaultTransport
+	}
+	for _, r := range cfg.Routes {
+		if !validRuntimeRoute(r) {
+			return nil, errLoginRuntimeArgs
+		}
+		if _, dup := rt.portal[r.Key]; dup {
+			return nil, errLoginRuntimeArgs
+		}
+		rt.portal[r.Key] = r
+	}
+	for _, rule := range cfg.ProviderRoutes {
+		origin, err := declaredRuntimeOrigin(rule.Origin, cfg.AllowInsecure)
+		if err != nil {
+			return nil, errLoginRuntimeArgs
+		}
+		if origin == portalOrigin {
+			return nil, errLoginRuntimeArgs
+		}
+		if _, dup := rt.rules[origin]; dup {
+			return nil, errLoginRuntimeArgs
+		}
+		rt.rules[origin] = issuerRule{origin: origin, allowRedirectGET: rule.AllowRedirectGET}
+		for _, r := range rule.Routes {
+			if !validRuntimeRoute(r) {
+				return nil, errLoginRuntimeArgs
+			}
+			// The portal and issuer key namespaces are disjoint: one key names
+			// exactly one operation on exactly one origin.
+			if _, dup := rt.portal[r.Key]; dup {
+				return nil, errLoginRuntimeArgs
+			}
+			if _, dup := rt.issuer[r.Key]; dup {
+				return nil, errLoginRuntimeArgs
+			}
+			rt.issuer[r.Key] = issuerRoute{origin: origin, route: r}
+		}
+	}
+	for _, key := range cfg.FrameRoutes {
+		if key == "" {
+			return nil, errLoginRuntimeArgs
+		}
+		if _, ok := rt.portal[key]; !ok {
+			if _, ok := rt.issuer[key]; !ok {
+				return nil, errLoginRuntimeArgs
+			}
+		}
+		rt.frame[key] = true
+	}
+	rt.deadline = cfg.Deadline
+	if rt.deadline.IsZero() {
+		rt.deadline = rt.clock.Now().Add(LoginTimeout)
+	}
+	rt.httpc = &http.Client{
+		Transport:     rt.transport,
+		Jar:           rt.jar,
+		Timeout:       RequestTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	rt.ctx, rt.cancel = context.WithCancel(parent)
+	rt.watchDone = make(chan struct{})
+	if timer := rt.armDeadlineWatcher(); timer == nil {
+		close(rt.watchDone)
+	} else {
+		go rt.watch(timer)
+	}
+	return rt, nil
+}
+
+// maxDeadlineRegistrations bounds how often the watcher registers its timer
+// when the injected clock moves between reading the time and registering the
+// wait. A real clock moves by microseconds on every read, so the loop must
+// stop after a few attempts with the last registered timer instead of
+// re-registering for ever.
+const maxDeadlineRegistrations = 4
+
+// armDeadlineWatcher registers the deadline timer on the injected clock before
+// the runtime is returned, so no clock advance can slip between reading the
+// time and registering the wait. It rechecks the expiry after every
+// registration: an advance that happened meanwhile either cancels at once or
+// makes it register a new timer from the new instant, so cancellation is never
+// postponed past the deadline. Registration is retried at most
+// maxDeadlineRegistrations times. It returns nil when the runtime is already
+// expired (and has been cancelled).
+func (rt *loginRuntime) armDeadlineWatcher() <-chan time.Time {
+	var timer <-chan time.Time
+	for attempt := 0; attempt < maxDeadlineRegistrations; attempt++ {
+		remaining := rt.deadline.Sub(rt.clock.Now())
+		if remaining <= 0 {
+			rt.cancel()
+			return nil
+		}
+		timer = rt.clock.After(remaining)
+		after := rt.clock.Now()
+		if !after.Before(rt.deadline) {
+			rt.cancel()
+			return nil
+		}
+		if remaining2 := rt.deadline.Sub(after); remaining2 >= remaining {
+			return timer
+		}
+	}
+	// The clock kept moving while we registered: keep the last timer, with
+	// one final expiry check, and let the per-operation clock checks guard
+	// the rest.
+	if !rt.clock.Now().Before(rt.deadline) {
+		rt.cancel()
+		return nil
+	}
+	return timer
+}
+
+// watch cancels the attempt scope when the registered deadline timer fires. It
+// ends as soon as the scope is closed either way, so Close can join it.
+func (rt *loginRuntime) watch(timer <-chan time.Time) {
+	defer close(rt.watchDone)
+	select {
+	case <-rt.ctx.Done():
+	case <-timer:
+		rt.cancel()
+	}
+}
+
+// Close ends the attempt's scope: it marks the runtime closed, cancels its
+// context, stops the deadline watcher and waits until the watcher has exited.
+// It is safe to call more than once.
+func (rt *loginRuntime) Close() {
+	if rt == nil {
+		return
+	}
+	rt.closeOnce.Do(func() {
+		rt.closed.Store(true)
+		if rt.cancel != nil {
+			rt.cancel()
+		}
+		if rt.watchDone != nil {
+			<-rt.watchDone
+		}
+	})
+}
+
+// scope opens the cancelling scope of one runtime operation: a child of both
+// the caller's context and the attempt scope, bounded by the per-request
+// timeout. The returned close function releases every resource of the scope
+// (its timer, its parent hooks and its context) and every caller closes it on
+// every exit, error paths included.
+func (rt *loginRuntime) scope(ctx context.Context) (context.Context, func(), error) {
+	if ctx == nil {
+		return nil, nil, errLoginRuntimeContext
+	}
+	if rt == nil || rt.closed.Load() || rt.ctx == nil {
+		return nil, nil, errLoginRuntimeOver
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, errLoginRuntimeOver
+	}
+	if rt.ctx.Err() != nil || !rt.clock.Now().Before(rt.deadline) {
+		return nil, nil, errLoginRuntimeExpired
+	}
+	base, cancelBase := context.WithCancel(ctx)
+	stop := context.AfterFunc(rt.ctx, cancelBase)
+	opCtx, cancelTimeout := context.WithTimeout(base, RequestTimeout)
+	close := func() {
+		cancelTimeout()
+		stop()
+		cancelBase()
+	}
+	return opCtx, close, nil
+}
+
+// approveStart records the start URL the binding's Prepare handed the provider:
+// the one unkeyed URL the attempt may open besides the redirect targets the
+// runtime itself authorised. The start must sit on an approved origin and is
+// never upgraded from http.
+func (rt *loginRuntime) approveStart(raw string) error {
+	if rt == nil || raw == "" {
+		return errLoginRuntimeArgs
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return errLoginRuntimeURL
+	}
+	if err := rt.checkBareURL(u); err != nil {
+		return err
+	}
+	if err := rt.checkApprovedTarget(u, false); err != nil {
+		return err
+	}
+	rt.mu.Lock()
+	rt.start = u.String()
+	rt.mu.Unlock()
+	return nil
+}
+
+// JSON performs one declared portal operation of the attempt (contracts
+// section 6): key names a portal route only, nil input sends no body, and out
+// receives the decoded answer. An ordinary authentication answer is bounded by
+// the small JSON limit whatever its content type says; only a route declared in
+// FrameRoutes gets the frame allowance. A non-2xx answer is refused.
+func (rt *loginRuntime) JSON(ctx context.Context, key string, in, out any) error {
+	if rt == nil {
+		return errLoginRuntimeArgs
+	}
+	if out == nil {
+		return errLoginRuntimeRequest
+	}
+	route, ok := rt.portal[key]
+	if key == "" || !ok {
+		return errLoginRuntimeKey
+	}
+	opCtx, closeScope, err := rt.scope(ctx)
+	if err != nil {
+		return err
+	}
+	defer closeScope()
+
+	var body []byte
+	if in != nil {
+		body, err = json.Marshal(in)
+		if err != nil {
+			return errLoginRuntimeRequest
+		}
+	}
+	target, err := url.Parse(rt.portalOrigin + route.Path)
+	if err != nil {
+		return errLoginRuntimeRequest
+	}
+	header := http.Header{}
+	header.Set("Accept", "application/json")
+	header.Set("Content-Type", "application/json")
+	header.Set("Origin", rt.portalOrigin)
+	if !rt.clock.Now().Before(rt.deadline) || rt.ctx.Err() != nil {
+		return errLoginRuntimeExpired
+	}
+	resp, err := rt.doOnce(opCtx, route.Method, target, header, body)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	limit := int64(loginSmallJSONBodyLimit)
+	if rt.frame[key] {
+		limit = loginFrameJSONBodyLimit
+	}
+	answer, err := readRuntimeBody(resp, limit)
+	if err != nil {
+		return err
+	}
+	if !rt.clock.Now().Before(rt.deadline) || rt.ctx.Err() != nil {
+		return errLoginRuntimeExpired
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return errLoginRuntimeStatus
+	}
+	if err := json.Unmarshal(answer, out); err != nil {
+		return errLoginRuntimeDecode
+	}
+	return nil
+}
+
+// Request performs one pre-authentication HTTP request of the attempt
+// (contracts section 6). A keyed request uses only a declared provider route
+// on its exact origin, path and method. An unkeyed request is allowed only for
+// the approved start or for a redirect target the runtime itself authorised;
+// Follow walks a bounded chain of GET redirects on approved origins only. A
+// body is never forwarded across an origin and a redirect is never a repost.
+func (rt *loginRuntime) Request(ctx context.Context, q authn.Request) (authn.Reply, error) {
+	if rt == nil {
+		return authn.Reply{}, errLoginRuntimeArgs
+	}
+	opCtx, closeScope, err := rt.scope(ctx)
+	if err != nil {
+		return authn.Reply{}, err
+	}
+	defer closeScope()
+
+	if q.URL == "" {
+		return authn.Reply{}, errLoginRuntimeURL
+	}
+	target, err := url.Parse(q.URL)
+	if err != nil || target.Host == "" {
+		return authn.Reply{}, errLoginRuntimeURL
+	}
+
+	method := http.MethodGet
+	follow := q.Follow
+	// An unkeyed request walks the login chain, which returns HTML pages; a
+	// keyed request is an ordinary authentication answer unless its route is
+	// declared as a frame operation.
+	op := opHTML
+	if q.Route != "" {
+		ir, ok := rt.issuer[q.Route]
+		if !ok {
+			return authn.Reply{}, errLoginRuntimeKey
+		}
+		if err := rt.matchRoute(target, ir); err != nil {
+			return authn.Reply{}, err
+		}
+		method = ir.route.Method
+		op = opAuth
+		if rt.frame[q.Route] {
+			op = opFrame
+		}
+		// Only a GET follows redirects: a posted body is never repeated to the
+		// place a redirect points at.
+		follow = q.Follow && method == http.MethodGet
+	} else {
+		approved, ok := rt.unkeyedTarget(target)
+		if !ok {
+			return authn.Reply{}, errLoginRuntimeURL
+		}
+		target = approved
+	}
+
+	var payload []byte
+	if len(q.Body) > 0 {
+		if method == http.MethodGet {
+			return authn.Reply{}, errLoginRuntimeRequest
+		}
+		payload = append([]byte(nil), q.Body...)
+	}
+
+	current := target
+	requests := 0
+	for {
+		requests++
+		if requests > MaxLoginHops {
+			return authn.Reply{}, errLoginRuntimeRedirects
+		}
+		header := http.Header{}
+		if requests == 1 {
+			for name, value := range q.Header {
+				header.Set(name, value)
+			}
+		}
+		// A redirect hop is a bare GET: the form headers and the body stay
+		// with the first request of their own origin.
+		if requests > 1 {
+			payload = nil
+		}
+		resp, err := rt.doOnce(opCtx, method, current, header, payload)
+		if err != nil {
+			return authn.Reply{}, err
+		}
+		limit, err := requestBodyLimit(op, resp.Header.Get("Content-Type"))
+		if err != nil {
+			resp.Body.Close()
+			return authn.Reply{}, err
+		}
+		body, err := readRuntimeBody(resp, limit)
+		resp.Body.Close()
+		if err != nil {
+			return authn.Reply{}, err
+		}
+		if !rt.clock.Now().Before(rt.deadline) || rt.ctx.Err() != nil {
+			return authn.Reply{}, errLoginRuntimeExpired
+		}
+		reply := authn.Reply{Status: resp.StatusCode, URL: current.String(), Body: body}
+		if !runtimeRedirect(resp.StatusCode) {
+			return reply, nil
+		}
+		reply.Location = resp.Header.Get("Location")
+		next, raw, rerr := rt.resolveRedirect(current, reply.Location)
+		if rerr != nil {
+			if follow {
+				return authn.Reply{}, rerr
+			}
+			return reply, nil
+		}
+		if !follow {
+			// The provider will ask for the redirect target next: authorise
+			// exactly that URL once instead of leaving unkeyed GETs open.
+			rt.recordRedirect(raw, next)
+			return reply, nil
+		}
+		current = next
+		method = http.MethodGet
+	}
+}
+
+// doOnce sends one HTTP request of the attempt inside opCtx: it checks the
+// injected-clock deadline and the attempt scope before and after the transport,
+// copies only allowed headers, sets the default user agent, and refuses to
+// follow redirects (the caller walks approved chains itself).
+func (rt *loginRuntime) doOnce(opCtx context.Context, method string, target *url.URL, header http.Header, body []byte) (*http.Response, error) {
+	if !rt.clock.Now().Before(rt.deadline) || rt.ctx.Err() != nil {
+		return nil, errLoginRuntimeExpired
+	}
+	var rdr io.Reader
+	if len(body) > 0 {
+		rdr = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(opCtx, method, target.String(), rdr)
+	if err != nil {
+		return nil, errLoginRuntimeRequest
+	}
+	for name, values := range header {
+		if !runtimeHeaderAllowed(name) {
+			return nil, errLoginRuntimeRequest
+		}
+		for _, value := range values {
+			req.Header.Add(name, value)
+		}
+	}
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", DefaultUserAgent)
+	}
+	resp, err := rt.httpc.Do(req)
+	if err != nil {
+		switch {
+		case !rt.clock.Now().Before(rt.deadline) || rt.ctx.Err() != nil:
+			return nil, errLoginRuntimeExpired
+		case opCtx.Err() != nil:
+			return nil, errLoginRuntimeOver
+		default:
+			return nil, errLoginRuntimeTransport
+		}
+	}
+	// An answer that arrives after the attempt ended is not the attempt's to
+	// believe.
+	if !rt.clock.Now().Before(rt.deadline) || rt.ctx.Err() != nil {
+		resp.Body.Close()
+		return nil, errLoginRuntimeExpired
+	}
+	return resp, nil
+}
+
+// readRuntimeBody reads a response body with its decoded size bounded by
+// limit: a gzip-encoded answer is decompressed first and bounded after
+// decompression, so a small compressed body cannot expand past the limit. Any
+// other content encoding is refused.
+func readRuntimeBody(resp *http.Response, limit int64) ([]byte, error) {
+	encoding := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	reader := io.Reader(resp.Body)
+	switch encoding {
+	case "", "identity":
+	case "gzip":
+		zr, err := gzip.NewReader(resp.Body)
+		if err != nil {
+			return nil, errLoginRuntimeEncoding
+		}
+		defer zr.Close()
+		reader = zr
+	default:
+		return nil, errLoginRuntimeEncoding
+	}
+	// One byte past the limit tells us the body does not fit, without reading
+	// the rest of it.
+	body, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if err != nil {
+		return nil, errLoginRuntimeTransport
+	}
+	if int64(len(body)) > limit {
+		return nil, errLoginRuntimeBody
+	}
+	return body, nil
+}
+
+// runtimeOperation is what kind of reply an attempt operation expects: an
+// ordinary authentication answer (64 KiB whatever its content type says), an
+// HTML page of the login chain (1 MiB), or a frame reply (256 KiB JSON, 128 KiB
+// PNG). The allowance belongs to the declared operation, not to the label a
+// server puts on its body.
+type runtimeOperation uint8
+
+const (
+	opAuth runtimeOperation = iota
+	opHTML
+	opFrame
+)
+
+// requestBodyLimit returns the most decoded bytes one reply of this operation
+// may carry (contracts section 6). Any image type other than PNG is refused
+// everywhere. A PNG earns the 128 KiB PNG allowance only on an operation that
+// expects frames; elsewhere it stays under the operation's own limit. An
+// ordinary authentication operation keeps 64 KiB whether the server labels its
+// reply text/html, image/png or anything else.
+func requestBodyLimit(op runtimeOperation, contentType string) (int64, error) {
+	media, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		media = strings.TrimSpace(contentType)
+	}
+	media = strings.ToLower(media)
+	if strings.HasPrefix(media, "image/") {
+		if media != "image/png" {
+			return 0, errLoginRuntimeImage
+		}
+		if op == opFrame {
+			return loginPNGBodyLimit, nil
+		}
+	}
+	switch op {
+	case opHTML:
+		return loginHTMLBodyLimit, nil
+	case opFrame:
+		return loginFrameJSONBodyLimit, nil
+	default:
+		return loginSmallJSONBodyLimit, nil
+	}
+}
+
+// runtimeHeaderAllowed reports whether a provider may set this header on an
+// attempt request. Headers that choose the peer, replay the jar or frame the
+// body belong to the transport, not the provider.
+func runtimeHeaderAllowed(name string) bool {
+	if name == "" {
+		return false
+	}
+	switch strings.ToLower(name) {
+	case "host", "cookie", "set-cookie", "content-length", "transfer-encoding",
+		"connection", "keep-alive", "proxy-authorization", "proxy-connection",
+		"te", "trailer", "upgrade", "authorization":
+		return false
+	}
+	return true
+}
+
+// runtimeRedirect reports whether status starts a redirect chain.
+func runtimeRedirect(status int) bool { return status >= 300 && status < 400 }
+
+// matchRoute checks a keyed provider request against its declared route: the
+// URL must sit on exactly the route's origin (scheme, host and effective port,
+// port included), carry no userinfo or fragment, and have exactly the declared
+// path. Its query is free. A keyed request is never upgraded from http.
+func (rt *loginRuntime) matchRoute(u *url.URL, ir issuerRoute) error {
+	if err := rt.checkBareURL(u); err != nil {
+		return err
+	}
+	origin, err := runtimeOriginOf(u, rt.allowInsecure)
+	if err != nil || origin != ir.origin {
+		return errLoginRuntimeURL
+	}
+	if u.EscapedPath() != ir.route.Path {
+		return errLoginRuntimeRoute
+	}
+	return nil
+}
+
+// checkApprovedTarget checks a request or redirect target: a bare URL on the
+// portal origin or on one of the declared provider origins. A redirect target
+// on a provider origin is allowed only when that origin's rule permits redirect
+// GET chains. Plain http is refused here; the one http landing redirect is
+// lifted before this check in resolveRedirect.
+func (rt *loginRuntime) checkApprovedTarget(u *url.URL, redirectTarget bool) error {
+	if err := rt.checkBareURL(u); err != nil {
+		return err
+	}
+	origin, err := runtimeOriginOf(u, rt.allowInsecure)
+	if err != nil {
+		return errLoginRuntimeURL
+	}
+	if origin == rt.portalOrigin {
+		return nil
+	}
+	rule, ok := rt.rules[origin]
+	if !ok {
+		return errLoginRuntimeURL
+	}
+	if redirectTarget && !rule.allowRedirectGET {
+		return errLoginRuntimeURL
+	}
+	return nil
+}
+
+// checkRedirectOrigin checks that the origin answering with a redirect may be
+// part of a redirect chain: the portal itself, or a provider origin whose rule
+// permits redirect GET chains.
+func (rt *loginRuntime) checkRedirectOrigin(from *url.URL) error {
+	origin, err := runtimeOriginOf(from, rt.allowInsecure)
+	if err != nil {
+		return errLoginRuntimeURL
+	}
+	if origin == rt.portalOrigin {
+		return nil
+	}
+	rule, ok := rt.rules[origin]
+	if !ok || !rule.allowRedirectGET {
+		return errLoginRuntimeURL
+	}
+	return nil
+}
+
+// resolveRedirect turns a Location from current into the target the runtime
+// requests: only when the runtime was explicitly created for a portal that
+// needs it (AllowHTTPLanding, the fines/SMIT route) is the one measured plain
+// http landing redirect — back to the portal origin's root, without a query —
+// lifted to https before transport. Every other http target, including a plain
+// http root redirect on a runtime without that setting, is refused, and the
+// result must sit on an approved origin that may be reached by a redirect.
+// raw is the resolved Location before the upgrade, so the provider's own
+// absolute form of the same redirect can be authorised later.
+func (rt *loginRuntime) resolveRedirect(current *url.URL, location string) (*url.URL, *url.URL, error) {
+	if strings.TrimSpace(location) == "" {
+		return nil, nil, errLoginRuntimeURL
+	}
+	if err := rt.checkRedirectOrigin(current); err != nil {
+		return nil, nil, err
+	}
+	raw, err := current.Parse(location)
+	if err != nil || raw.Host == "" {
+		return nil, nil, errLoginRuntimeURL
+	}
+	if err := rt.checkBareURL(raw); err != nil {
+		return nil, nil, err
+	}
+	next := *raw
+	if strings.EqualFold(raw.Scheme, "http") && !rt.allowInsecure {
+		if !rt.allowHTTPLanding {
+			return nil, nil, errLoginRuntimeURL
+		}
+		if next.Path != "" && next.Path != "/" {
+			return nil, nil, errLoginRuntimeURL
+		}
+		if next.RawQuery != "" || next.ForceQuery {
+			return nil, nil, errLoginRuntimeURL
+		}
+		upgradeHopToHTTPS(&next)
+		origin, oerr := runtimeOriginOf(&next, false)
+		if oerr != nil || origin != rt.portalOrigin {
+			return nil, nil, errLoginRuntimeURL
+		}
+	}
+	if err := rt.checkApprovedTarget(&next, true); err != nil {
+		return nil, nil, err
+	}
+	return &next, raw, nil
+}
+
+// recordRedirect authorises one redirect target the runtime approved: the raw
+// Location form and the upgraded form both lead to the same one-use record.
+func (rt *loginRuntime) recordRedirect(raw, next *url.URL) {
+	rec := &authorizedTarget{target: next}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	rt.redirects[raw.String()] = rec
+	rt.redirects[next.String()] = rec
+}
+
+// unkeyedTarget reports whether an unkeyed request may be sent: it must be the
+// approved start or a redirect target the runtime itself authorised, and an
+// authorisation is spent by the request it lets through.
+func (rt *loginRuntime) unkeyedTarget(u *url.URL) (*url.URL, bool) {
+	if err := rt.checkBareURL(u); err != nil {
+		return nil, false
+	}
+	key := u.String()
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.start != "" && key == rt.start {
+		return u, true
+	}
+	rec, ok := rt.redirects[key]
+	if !ok {
+		return nil, false
+	}
+	for k, v := range rt.redirects {
+		if v == rec {
+			delete(rt.redirects, k)
+		}
+	}
+	return rec.target, true
+}
+
+// checkBareURL rejects what no attempt request may carry: userinfo, an opaque
+// URL, a fragment or an empty host. A plain http URL is not upgraded here.
+func (rt *loginRuntime) checkBareURL(u *url.URL) error {
+	if u == nil || u.Host == "" || u.Hostname() == "" || u.User != nil || u.Opaque != "" {
+		return errLoginRuntimeURL
+	}
+	if u.Fragment != "" || u.RawFragment != "" {
+		return errLoginRuntimeURL
+	}
+	return nil
+}
+
+// validRuntimeRoute checks a declared route: a key, a closed method and an
+// exact absolute path with no query, fragment, brace or traversal.
+func validRuntimeRoute(r authn.Route) bool {
+	if r.Key == "" {
+		return false
+	}
+	switch r.Method {
+	case http.MethodGet, http.MethodPost, http.MethodPut:
+	default:
+		return false
+	}
+	if r.Path == "" || !strings.HasPrefix(r.Path, "/") || strings.HasPrefix(r.Path, "//") {
+		return false
+	}
+	if strings.ContainsAny(r.Path, "?#{}") {
+		return false
+	}
+	for _, segment := range strings.Split(r.Path, "/") {
+		if segment == "." || segment == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// declaredRuntimeOrigin parses a declared origin: an exact origin with no
+// userinfo, path, query or fragment, https (or loopback http only under the
+// test override) and the effective port of its scheme at most. The canonical
+// form is lower-cased and drops the default port.
+func declaredRuntimeOrigin(raw string, allowInsecure bool) (string, error) {
+	if raw == "" {
+		return "", errLoginRuntimeArgs
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.Hostname() == "" {
+		return "", errLoginRuntimeArgs
+	}
+	if u.User != nil || u.Opaque != "" || u.Path != "" || u.RawQuery != "" || u.ForceQuery ||
+		u.Fragment != "" || u.RawFragment != "" || strings.Contains(raw, "#") {
+		return "", errLoginRuntimeArgs
+	}
+	return runtimeOriginOf(u, allowInsecure)
+}
+
+// runtimeOriginOf returns the canonical origin of a bare URL: lower-case
+// scheme and host, the explicit port kept unless it is the effective port of
+// the scheme. Only https (or loopback http under the test override) is
+// accepted.
+func runtimeOriginOf(u *url.URL, allowInsecure bool) (string, error) {
+	if u == nil || u.Host == "" || u.Hostname() == "" {
+		return "", errLoginRuntimeURL
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", errLoginRuntimeURL
+	}
+	defaultPort := ""
+	switch scheme {
+	case "https":
+		defaultPort = "443"
+	case "http":
+		if !allowInsecure || !loopbackHost(host) {
+			return "", errLoginRuntimeURL
+		}
+		defaultPort = "80"
+	default:
+		return "", errLoginRuntimeURL
+	}
+	port := u.Port()
+	if port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return "", errLoginRuntimeURL
+		}
+		port = strconv.Itoa(n)
+		if port == defaultPort {
+			port = ""
+		}
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	return scheme + "://" + host, nil
+}
+
+// loopbackHost reports whether host is a loopback address or localhost, the
+// only hosts an http origin may name under the test override.
+func loopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
