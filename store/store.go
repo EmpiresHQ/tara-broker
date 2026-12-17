@@ -212,9 +212,10 @@ func (s *Store) checkPragmas() error {
 // from version from to version to. Each step runs in one transaction together
 // with the new schema_version.
 type schemaStep struct {
-	from int
-	to   int
-	sql  string
+	from  int
+	to    int
+	sql   string
+	after func(identityTx) error
 }
 
 // migrate brings the schema up to the latest step, or refuses a newer
@@ -239,6 +240,7 @@ func (s *Store) migrate() error {
 		{from: 0, to: 1, sql: schemaV1},
 		{from: 1, to: 2, sql: schemaV2},
 		{from: 2, to: 3, sql: schemaV3},
+		{from: 3, to: 4, sql: schemaV4, after: seedKnownIdentities},
 	}
 	latest := steps[len(steps)-1].to
 	if version > latest {
@@ -263,11 +265,16 @@ func (s *Store) migrate() error {
 	return nil
 }
 
-// applySchemaStep runs the two statements of one schema step's transaction:
-// the step's SQL and the new schema_version.
+// applySchemaStep runs one schema step's transaction: the step's SQL, its
+// optional seed on the same connection and the new schema_version.
 func (s *Store) applySchemaStep(ctx context.Context, step schemaStep) error {
 	if _, err := s.conn.ExecContext(ctx, step.sql); err != nil {
 		return err
+	}
+	if step.after != nil {
+		if err := step.after(s.conn); err != nil {
+			return err
+		}
 	}
 	_, err := s.conn.ExecContext(ctx,
 		`INSERT INTO meta(key, value) VALUES('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
