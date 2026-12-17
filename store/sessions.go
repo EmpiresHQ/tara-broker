@@ -89,6 +89,39 @@ func upsertService(tx *sql.Tx, name string, enabled bool) error {
 	return err
 }
 
+// SaveOwnerLogin stores a principal and session together, only while the
+// owner contact is still the revision the stored push pinned and its resolved
+// identity is the logging-in person. A cleared, edited or differently
+// resolved owner contact refuses the save and nothing is written.
+func (s *Store) SaveOwnerLogin(p Principal, sess Session, contactRevision int64) error {
+	if contactRevision <= 0 {
+		return userError(errors.New("owner login needs a positive contact revision"))
+	}
+	if sess.Service == "" {
+		return userError(errors.New("owner login has no service"))
+	}
+	if !sess.LoginPerson {
+		return userError(errors.New("owner login needs a verified person"))
+	}
+	if sess.PhoneHint != "" && !validPhone(sess.PhoneHint) {
+		return userError(errors.New("owner login has an invalid phone suggestion"))
+	}
+	return s.write(func(tx *sql.Tx) error {
+		contact, _, _, err := resolvedContacts(tx)
+		if err != nil {
+			return err
+		}
+		if contact.Revision != contactRevision {
+			return userError(errors.New("owner login details changed"))
+		}
+		code, ok := canonicalPersonCode(sess.Service, p.ID)
+		if !ok || contact.IDCode == "" || code != contact.IDCode {
+			return userError(errors.New("owner login does not match the owner contact"))
+		}
+		return saveLoginTx(tx, p, sess)
+	})
+}
+
 // SaveLogin stores the principal and the session in one transaction. The
 // principal's updated_at is the session's creation time.
 func (s *Store) SaveLogin(p Principal, sess Session) error {

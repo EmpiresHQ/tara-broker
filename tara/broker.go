@@ -24,6 +24,8 @@ type Broker interface {
 	Login(service string) LoginView
 	CancelLogin(service string)
 	CancelAttempt(service, attemptID string) bool
+	ClaimBrowser(service, attemptID, viewerID string) (authn.BrowserLaunch, error)
+	SubmitBrowser(service, attemptID, viewerID string, result authn.BrowserResult) error
 
 	Run(ctx context.Context, service, actorID string, hooks RunHooks,
 		fn func(ctx context.Context, op *Op) (any, error),

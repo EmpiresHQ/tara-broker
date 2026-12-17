@@ -65,7 +65,13 @@ type loginRuntimeConfig struct {
 	// AllowHTTPLanding permits the one measured fines/SMIT plain http landing
 	// redirect back to the portal root. It is off by default.
 	AllowHTTPLanding bool
-	Deadline         time.Time // zero means now + LoginTimeout
+	// Inputs pins the owner push inputs of a stored push, if any.
+	Inputs *loginPushInputs
+	// Browser is the attempt's browser controller, nil when it has none.
+	Browser *browserController
+	// BrowserOrigins are the separately approved browser integration origins.
+	BrowserOrigins []string
+	Deadline       time.Time // zero means now + LoginTimeout
 }
 
 // issuerRoute is one keyed operation of a provider origin rule.
@@ -101,11 +107,15 @@ type loginRuntime struct {
 	allowHTTPLanding bool
 	httpc            *http.Client
 
-	portalOrigin string
-	portal       map[string]authn.Route // portal keys only
-	issuer       map[string]issuerRoute // issuer keys only; disjoint from portal
-	rules        map[string]issuerRule  // canonical issuer origin -> rule
-	frame        map[string]bool        // route keys whose replies are frames
+	portalOrigin   string
+	portal         map[string]authn.Route // portal keys only
+	issuer         map[string]issuerRoute // issuer keys only; disjoint from portal
+	rules          map[string]issuerRule  // canonical issuer origin -> rule
+	frame          map[string]bool        // route keys whose replies are frames
+	inputs         *loginPushInputs       // pinned owner push inputs, nil when none
+	inputsSeen     atomic.Bool            // Inputs has handed personal data once
+	browser        *browserController     // one browser controller per attempt
+	browserOrigins map[string]bool        // separately approved browser integration origins
 
 	mu        sync.Mutex
 	start     string                       // the one approved start URL, "" when none
@@ -149,9 +159,25 @@ func newLoginRuntime(parent context.Context, cfg loginRuntimeConfig) (*loginRunt
 		rules:            make(map[string]issuerRule),
 		frame:            make(map[string]bool),
 		redirects:        make(map[string]*authorizedTarget),
+		browserOrigins:   make(map[string]bool),
 	}
 	if rt.transport == nil {
 		rt.transport = http.DefaultTransport
+	}
+	if cfg.Inputs != nil {
+		inputs := *cfg.Inputs
+		rt.inputs = &inputs
+	}
+	rt.browser = cfg.Browser
+	for _, raw := range cfg.BrowserOrigins {
+		origin, err := declaredRuntimeOrigin(raw, cfg.AllowInsecure)
+		if err != nil {
+			return nil, errLoginRuntimeArgs
+		}
+		if rt.browserOrigins[origin] {
+			return nil, errLoginRuntimeArgs
+		}
+		rt.browserOrigins[origin] = true
 	}
 	for _, r := range cfg.Routes {
 		if !validRuntimeRoute(r) {
@@ -283,6 +309,9 @@ func (rt *loginRuntime) Close() {
 	}
 	rt.closeOnce.Do(func() {
 		rt.closed.Store(true)
+		if rt.browser != nil {
+			rt.browser.retire()
+		}
 		if rt.cancel != nil {
 			rt.cancel()
 		}
@@ -385,6 +414,9 @@ func (rt *loginRuntime) JSON(ctx context.Context, key string, in, out any) error
 	if !rt.clock.Now().Before(rt.deadline) || rt.ctx.Err() != nil {
 		return errLoginRuntimeExpired
 	}
+	if err := rt.recheckInputs(opCtx); err != nil {
+		return err
+	}
 	resp, err := rt.doOnce(opCtx, route.Method, target, header, body)
 	if err != nil {
 		return err
@@ -470,6 +502,9 @@ func (rt *loginRuntime) Request(ctx context.Context, q authn.Request) (authn.Rep
 			return authn.Reply{}, errLoginRuntimeRequest
 		}
 		payload = append([]byte(nil), q.Body...)
+	}
+	if err := rt.recheckInputs(opCtx); err != nil {
+		return authn.Reply{}, err
 	}
 
 	current := target
@@ -922,4 +957,146 @@ func loopbackHost(host string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// recheckInputs rechecks the pinned owner contact before a transmission of
+// personal data: once Inputs has handed personal data to the provider, every
+// request of the attempt rechecks the contact first.
+func (rt *loginRuntime) recheckInputs(ctx context.Context) error {
+	if rt == nil || rt.inputs == nil || !rt.inputsSeen.Load() {
+		return nil
+	}
+	return rt.inputs.recheck(ctx)
+}
+
+// Inputs serves the pinned inputs of the selected push, rechecking the owner
+// contact before handing personal data to the provider. A QR push receives
+// neither value and never reads the owner record.
+func (rt *loginRuntime) Inputs(ctx context.Context) (authn.Input, error) {
+	if rt == nil || rt.inputs == nil {
+		return authn.Input{}, errLoginRuntimeArgs
+	}
+	if ctx == nil {
+		return authn.Input{}, errLoginRuntimeContext
+	}
+	opCtx, closeScope, err := rt.scope(ctx)
+	if err != nil {
+		return authn.Input{}, err
+	}
+	defer closeScope()
+	if rt.inputs.method != LoginSmartIDQR {
+		if err := rt.inputs.recheck(opCtx); err != nil {
+			return authn.Input{}, err
+		}
+		// The store lookup may have taken time: recheck the deadline and
+		// cancellation before delivering anything.
+		if !rt.clock.Now().Before(rt.deadline) {
+			return authn.Input{}, errLoginRuntimeExpired
+		}
+		if rt.closed.Load() || rt.ctx == nil || rt.ctx.Err() != nil || opCtx.Err() != nil {
+			return authn.Input{}, errLoginRuntimeOver
+		}
+	}
+	in, err := rt.inputs.input()
+	if err != nil {
+		return authn.Input{}, err
+	}
+	if !rt.inputsSeen.CompareAndSwap(false, true) {
+		return authn.Input{}, errLoginRuntimeUsed
+	}
+	return in, nil
+}
+
+// checkBrowserLaunch validates one provider's browser launch against the
+// attempt's approved origins, the selected method and the value bounds. The
+// challenge is always generated by the controller, never by the provider.
+func (rt *loginRuntime) checkBrowserLaunch(launch *authn.BrowserLaunch) error {
+	if launch == nil || rt.browser == nil {
+		return errBrowserArgs
+	}
+	if launch.Origin == "" || !boundedBrowserText(launch.Origin) {
+		return errBrowserArgs
+	}
+	origin, err := declaredRuntimeOrigin(launch.Origin, rt.allowInsecure)
+	if err != nil {
+		return errBrowserArgs
+	}
+	if !rt.browserOrigins[origin] {
+		return errBrowserArgs
+	}
+	if !validBrowserPath(launch.Path) {
+		return errBrowserArgs
+	}
+	if !validBrowserToken(launch.SessionToken) || !boundedBrowserText(launch.State) {
+		return errBrowserArgs
+	}
+	if !validLoginMethod(launch.Method) || launch.Method != rt.browser.method {
+		return errBrowserArgs
+	}
+	launch.Origin = origin
+	return nil
+}
+
+// Browser runs one approved browser interaction and waits for its one result,
+// the launch deadline or cancellation of the attempt.
+func (rt *loginRuntime) Browser(ctx context.Context, launch authn.BrowserLaunch) (authn.BrowserResult, error) {
+	if rt == nil {
+		return authn.BrowserResult{}, errLoginRuntimeArgs
+	}
+	if ctx == nil {
+		return authn.BrowserResult{}, errLoginRuntimeContext
+	}
+	if ctx.Err() != nil {
+		return authn.BrowserResult{}, errLoginRuntimeOver
+	}
+	if rt.browser == nil {
+		return authn.BrowserResult{}, errLoginRuntimeBrowser
+	}
+	if rt.closed.Load() || rt.ctx == nil || rt.ctx.Err() != nil {
+		return authn.BrowserResult{}, errLoginRuntimeOver
+	}
+	if !rt.clock.Now().Before(rt.deadline) {
+		return authn.BrowserResult{}, errLoginRuntimeExpired
+	}
+	if err := rt.checkBrowserLaunch(&launch); err != nil {
+		return authn.BrowserResult{}, err
+	}
+	until := launch.Until
+	if until.IsZero() || until.After(rt.browser.deadline) {
+		until = rt.browser.deadline
+	}
+	if until.After(rt.deadline) {
+		until = rt.deadline
+	}
+	now := rt.clock.Now()
+	if ctx.Err() != nil || rt.closed.Load() || rt.ctx.Err() != nil {
+		return authn.BrowserResult{}, errLoginRuntimeOver
+	}
+	if !now.Before(rt.deadline) || until.IsZero() || !now.Before(until) {
+		return authn.BrowserResult{}, errBrowserExpired
+	}
+	ready, err := rt.browser.begin(launch, until)
+	if err != nil {
+		return authn.BrowserResult{}, err
+	}
+	timer := rt.clock.After(until.Sub(now))
+	select {
+	case <-ready:
+		return rt.browser.take(), nil
+	case <-ctx.Done():
+		rt.browser.retire()
+		return authn.BrowserResult{}, errLoginRuntimeOver
+	case <-rt.ctx.Done():
+		rt.browser.retire()
+		return authn.BrowserResult{}, errLoginRuntimeOver
+	case <-rt.browser.stopped():
+		rt.browser.retire()
+		return authn.BrowserResult{}, errBrowserClosed
+	case <-timer:
+		if res := rt.browser.take(); res.Challenge != "" {
+			return res, nil
+		}
+		rt.browser.retire()
+		return authn.BrowserResult{}, errBrowserExpired
+	}
 }

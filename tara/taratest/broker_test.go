@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1866,4 +1867,181 @@ func TestFakeOfferParity(t *testing.T) {
 			t.Fatalf("mutating the returned status changed the fake's offers")
 		}
 	})
+}
+
+// expectFakePanic fails the test unless fn panics, the way the fake controls
+// refuse an invalid call.
+func expectFakePanic(t *testing.T, what string, fn func()) {
+	t.Helper()
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		fn()
+	}()
+	if !panicked {
+		t.Fatalf("%s: the fake accepted the invalid call", what)
+	}
+}
+
+// TestFakeBrowserBehaviour covers E19-T3c's fake mirror: the fake reserves one
+// browser controller, issues a fresh bounded challenge, consumes one bounded
+// result and refuses stale attempts and foreign viewers without touching the
+// ordinary login view.
+func TestFakeBrowserBehaviour(t *testing.T) {
+	const launchState = "state-1"
+	clock := fakeportal.NewFakeClock(time.Date(2026, 3, 3, 9, 0, 0, 0, time.UTC))
+	offers := parityOffers("govsso", "govsso", authn.MethodSmartIDQR)
+	b := NewFakeBroker(FakeService{
+		Name: "parity", Title: "Parity", State: tara.StateNotConnected, Offers: offers, Clock: clock,
+	})
+	id, err := b.BeginLogin("parity", tara.LoginOptions{Method: tara.LoginSmartIDQR})
+	if err != nil {
+		t.Fatalf("FakeBroker.BeginLogin returned an error: %v", err)
+	}
+	if id == "" {
+		t.Fatal("FakeBroker.BeginLogin returned an empty attempt id")
+	}
+	if _, err := b.ClaimBrowser("parity", id, "viewer-1"); err == nil {
+		t.Fatal("the fake accepted a browser claim without a pending launch")
+	} else if err.Error() != "bad_request: no browser interaction is waiting" || tara.CodeOf(err) != tara.CodeBadRequest {
+		t.Fatalf("a claim without a launch returned %v, want the fixed refusal", err)
+	}
+	launch := authn.BrowserLaunch{
+		Origin:       "https://id.example",
+		Path:         "/bridge",
+		SessionToken: "session-token",
+		State:        launchState,
+		Method:       tara.LoginSmartIDQR,
+		Until:        clock.Now().Add(time.Minute),
+	}
+	expectFakePanic(t, "oversized session token", func() {
+		l := launch
+		l.SessionToken = strings.Repeat("s", fakeBrowserValueLimit+1)
+		b.SetBrowserLaunch("parity", l)
+	})
+	expectFakePanic(t, "oversized path", func() {
+		l := launch
+		l.Path = "/" + strings.Repeat("p", 2048)
+		b.SetBrowserLaunch("parity", l)
+	})
+	expectFakePanic(t, "method mismatch", func() {
+		l := launch
+		l.Method = tara.LoginMobileID
+		b.SetBrowserLaunch("parity", l)
+	})
+	expectFakePanic(t, "origin with path", func() {
+		l := launch
+		l.Origin = "https://id.example/bridge"
+		b.SetBrowserLaunch("parity", l)
+	})
+	expectFakePanic(t, "past launch deadline", func() {
+		l := launch
+		l.Until = clock.Now().Add(-time.Second)
+		b.SetBrowserLaunch("parity", l)
+	})
+	if _, err := b.ClaimBrowser("parity", id, "viewer-invalid"); err == nil {
+		t.Fatal("a refused invalid launch left a claimable launch behind")
+	}
+
+	b.SetBrowserLaunch("parity", launch)
+	expectFakePanic(t, "second interaction on the same attempt", func() {
+		l := launch
+		l.State = "state-other"
+		b.SetBrowserLaunch("parity", l)
+	})
+	before := b.Login("parity")
+	won, err := b.ClaimBrowser("parity", id, "viewer-1")
+	if err != nil {
+		t.Fatalf("the fake refused a valid browser claim: %v", err)
+	}
+	if won.Challenge == "" {
+		t.Fatal("the fake issued no challenge")
+	}
+	if won.Origin != launch.Origin || won.Path != launch.Path || won.State != launch.State || won.Method != launch.Method {
+		t.Fatal("the fake's launch does not match the armed interaction")
+	}
+	expectFakePanic(t, "rearming after a claim", func() {
+		b.SetBrowserLaunch("parity", launch)
+	})
+	if got := b.Login("parity"); got != before {
+		t.Fatal("the fake's ordinary login view changed on a browser claim")
+	}
+	if _, err := b.ClaimBrowser("parity", id, "viewer-2"); err == nil {
+		t.Fatal("the fake allowed a second browser controller")
+	} else if err.Error() != "bad_request: the login attempt already has a controller" {
+		t.Fatalf("a second fake claim returned %v, want the fixed refusal", err)
+	}
+	good := authn.BrowserResult{Challenge: won.Challenge, ReturnToken: "return-token", State: launchState}
+	if err := b.SubmitBrowser("parity", id, "viewer-2", good); err == nil {
+		t.Fatal("the fake accepted a foreign viewer's browser result")
+	} else if err.Error() != "bad_request: not the browser controller of this login" {
+		t.Fatalf("a foreign viewer result returned %v, want the fixed refusal", err)
+	}
+	wrong := good
+	wrong.Challenge = "wrong-challenge"
+	if err := b.SubmitBrowser("parity", id, "viewer-1", wrong); err == nil {
+		t.Fatal("the fake accepted a wrong browser challenge")
+	} else if err.Error() != "bad_request: the browser result does not match the launch" {
+		t.Fatalf("a wrong challenge returned %v, want the fixed refusal", err)
+	}
+	empty := good
+	empty.ReturnToken = ""
+	if err := b.SubmitBrowser("parity", id, "viewer-1", empty); err == nil || tara.CodeOf(err) != tara.CodeBadRequest {
+		t.Fatal("the fake accepted an empty return token")
+	}
+	big := good
+	big.ReturnToken = strings.Repeat("r", 4097)
+	if err := b.SubmitBrowser("parity", id, "viewer-1", big); err == nil || tara.CodeOf(err) != tara.CodeBadRequest {
+		t.Fatal("the fake accepted an oversized return token")
+	}
+	if err := b.SubmitBrowser("parity", id, "viewer-1", good); err != nil {
+		t.Fatalf("the fake refused a valid browser result: %v", err)
+	}
+	if got, ok := b.BrowserResult("parity"); !ok || got != good {
+		t.Fatal("the fake did not keep the submitted browser result")
+	}
+	expectFakePanic(t, "rearming after a consumed result", func() {
+		b.SetBrowserLaunch("parity", launch)
+	})
+	if got, ok := b.BrowserResult("parity"); !ok || got != good {
+		t.Fatal("rearming a consumed attempt erased the submitted browser result")
+	}
+	if err := b.SubmitBrowser("parity", id, "viewer-1", good); err == nil {
+		t.Fatal("the fake accepted the same browser result twice")
+	} else if err.Error() != "bad_request: the browser result was already submitted" {
+		t.Fatalf("a duplicate result returned %v, want the fixed refusal", err)
+	}
+	if got := b.Login("parity"); got != before {
+		t.Fatal("the fake's ordinary login view changed on a browser result")
+	}
+
+	id2, err := b.BeginLogin("parity", tara.LoginOptions{Method: tara.LoginSmartIDQR})
+	if err != nil || id2 == "" || id2 == id {
+		t.Fatalf("the fake did not start a replacement attempt")
+	}
+	b.SetBrowserLaunch("parity", launch)
+	if _, err := b.ClaimBrowser("parity", id, "viewer-1"); err == nil {
+		t.Fatal("the fake accepted a browser claim on a replaced attempt")
+	} else if err.Error() != "bad_request: no such login attempt" {
+		t.Fatalf("a replaced attempt claim returned %v, want the fixed refusal", err)
+	}
+
+	b2 := NewFakeBroker(FakeService{
+		Name: "parity", Title: "Parity", State: tara.StateNotConnected, Offers: offers, Clock: clock,
+	})
+	idD, err := b2.BeginLogin("parity", tara.LoginOptions{Method: tara.LoginSmartIDQR})
+	if err != nil {
+		t.Fatalf("FakeBroker.BeginLogin on the deadline broker returned an error: %v", err)
+	}
+	b2.SetBrowserLaunch("parity", launch)
+	clock.Advance(tara.LoginTimeout + time.Second)
+	if _, err := b2.ClaimBrowser("parity", idD, "viewer-deadline"); err == nil {
+		t.Fatal("the fake accepted a browser claim after the attempt deadline")
+	} else if err.Error() != "timeout: the browser login timed out" || tara.CodeOf(err) != tara.CodeTimeout {
+		t.Fatalf("an expired fake claim returned %v, want the fixed timeout", err)
+	}
 }

@@ -244,23 +244,29 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 		if hasReport {
 			phoneHint = report.phoneHint
 		}
-		if err := c.opts.Store.SaveLogin(
-			store.Principal{ID: principal.ID, Name: principal.Name},
-			store.Session{
-				Service:        name,
-				UserAgent:      sess.userAgent,
-				Cookies:        sess.jar.Snapshot(),
-				ExpiresAt:      sess.expiresAt.Unix(),
-				RefreshedAt:    now.Unix(),
-				CreatedAt:      now.Unix(),
-				UnsettledSince: 0,
-				// CompleteLogin proved this principal: carry the typed person
-				// observation and the optional self phone suggestion into the
-				// same publication transaction. Only a person is a registry
-				// observation, never a company.
-				LoginPerson: principal.Kind == "person",
-				PhoneHint:   phoneHint,
-			}); err != nil {
+		row := store.Session{
+			Service:        name,
+			UserAgent:      sess.userAgent,
+			Cookies:        sess.jar.Snapshot(),
+			ExpiresAt:      sess.expiresAt.Unix(),
+			RefreshedAt:    now.Unix(),
+			CreatedAt:      now.Unix(),
+			UnsettledSince: 0,
+			// CompleteLogin proved this principal: carry the typed person
+			// observation and the optional self phone suggestion into the
+			// same publication transaction. Only a person is a registry
+			// observation, never a company.
+			LoginPerson: principal.Kind == "person",
+			PhoneHint:   phoneHint,
+		}
+		principalRow := store.Principal{ID: principal.ID, Name: principal.Name}
+		var saveErr error
+		if a.push != nil && a.push.push.stored {
+			saveErr = c.opts.Store.SaveOwnerLogin(principalRow, row, a.push.push.revision)
+		} else {
+			saveErr = c.opts.Store.SaveLogin(principalRow, row)
+		}
+		if saveErr != nil {
 			a.view.State = loginStateFailed
 			a.view.Error = loginMsgNotSaved
 			s.state = StateNotConnected

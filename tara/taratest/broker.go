@@ -2,7 +2,11 @@ package taratest
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"fmt"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,7 +40,8 @@ type Call struct {
 	By        string            // Enable and Disable only
 	ActorID   string            // Run only
 	Login     tara.LoginOptions // BeginLogin only
-	AttemptID string            // CancelAttempt only
+	AttemptID string            // CancelAttempt and the browser methods only
+	ViewerID  string            // ClaimBrowser and SubmitBrowser only
 }
 
 // serviceState is everything the fake remembers about one service.
@@ -55,6 +60,14 @@ type serviceState struct {
 	// legacy test-fixture login methods.
 	offersConfigured bool
 	clock            tara.Clock
+
+	// Browser controller state of the current attempt, mirroring the core.
+	browserLaunch     authn.BrowserLaunch
+	browserHasLaunch  bool
+	browserController string
+	browserChallenge  string
+	browserResult     authn.BrowserResult
+	browserDelivered  bool
 }
 
 // now reads the service clock; NewFakeBroker always installs one.
@@ -166,6 +179,7 @@ func (b *FakeBroker) FinishLogin(service string, principal tara.Actor) {
 	svc.status.State = tara.StateConnected
 	svc.status.Reason = ""
 	svc.status.Principal = copyActor(&principal)
+	resetFakeBrowser(svc)
 	advanceLoginView(&svc.login, "done", "")
 }
 
@@ -178,6 +192,7 @@ func (b *FakeBroker) FailLogin(service, msg string) {
 	svc := b.serviceLocked(service, "FailLogin")
 	svc.status.State = tara.StateNotConnected
 	svc.status.Reason = svc.notConnectedReason
+	resetFakeBrowser(svc)
 	advanceLoginView(&svc.login, "failed", msg)
 }
 
@@ -187,7 +202,7 @@ func (b *FakeBroker) FailLogin(service, msg string) {
 // a typo cannot leave the injection silently unarmed.
 func (b *FakeBroker) FailNext(method string, err error) {
 	switch method {
-	case "Enable", "Disable", "BeginLogin", "Run", "Rediscover", "Actors", "Status":
+	case "Enable", "Disable", "BeginLogin", "Run", "Rediscover", "Actors", "Status", "ClaimBrowser", "SubmitBrowser":
 	default:
 		panic(fmt.Sprintf("taratest.FakeBroker.FailNext: no method named %q can fail", method))
 	}
@@ -283,6 +298,7 @@ func (b *FakeBroker) Disable(service, by string) error {
 	svc.status.State = tara.StateDisabled
 	svc.status.Reason = ""
 	svc.login = tara.LoginView{}
+	resetFakeBrowser(svc)
 	return nil
 }
 
@@ -324,6 +340,7 @@ func (b *FakeBroker) BeginLogin(service string, opt tara.LoginOptions) (attemptI
 	svc.attempts++
 	svc.status.State = tara.StateLoggingIn
 	svc.status.Reason = ""
+	resetFakeBrowser(svc)
 	svc.login = tara.LoginView{
 		AttemptID: fmt.Sprintf("attempt-%d", svc.attempts),
 		Binding:   offer.Binding,
@@ -382,6 +399,7 @@ func (b *FakeBroker) cancelLocked(svc *serviceState) {
 	svc.status.State = tara.StateNotConnected
 	svc.status.Reason = svc.notConnectedReason
 	svc.login = tara.LoginView{}
+	resetFakeBrowser(svc)
 }
 
 func (b *FakeBroker) CancelLogin(service string) {
@@ -398,6 +416,242 @@ func (b *FakeBroker) CancelLogin(service string) {
 	// Cancelling a login says nothing about why the previous session ended, so
 	// the reason it had before the attempt comes back.
 	b.cancelLocked(svc)
+}
+
+// SetBrowserLaunch arms the one browser launch the next browser controller
+// claim hands out for service. It refuses a second interaction on the same
+// attempt and any launch outside the real controller's bounds.
+func (b *FakeBroker) SetBrowserLaunch(service string, launch authn.BrowserLaunch) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	svc := b.serviceLocked(service, "SetBrowserLaunch")
+	if svc.status.State != tara.StateLoggingIn {
+		panic("taratest.FakeBroker.SetBrowserLaunch: no login attempt is active")
+	}
+	if svc.browserHasLaunch || svc.browserDelivered || svc.browserController != "" || svc.browserChallenge != "" {
+		panic("taratest.FakeBroker.SetBrowserLaunch: the attempt already has a browser interaction")
+	}
+	checked, ok := validFakeBrowserLaunch(svc, launch)
+	if !ok {
+		panic("taratest.FakeBroker.SetBrowserLaunch: invalid browser launch")
+	}
+	svc.browserLaunch = checked
+	svc.browserHasLaunch = true
+}
+
+// BrowserResult returns the browser result consumed for the service's current
+// attempt, if any.
+func (b *FakeBroker) BrowserResult(service string) (authn.BrowserResult, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	svc := b.serviceLocked(service, "BrowserResult")
+	if !svc.browserDelivered {
+		return authn.BrowserResult{}, false
+	}
+	return svc.browserResult, true
+}
+
+// resetFakeBrowser forgets the browser interaction of one attempt.
+func resetFakeBrowser(svc *serviceState) {
+	svc.browserLaunch = authn.BrowserLaunch{}
+	svc.browserHasLaunch = false
+	svc.browserController = ""
+	svc.browserChallenge = ""
+	svc.browserResult = authn.BrowserResult{}
+	svc.browserDelivered = false
+}
+
+const (
+	fakeBrowserValueLimit = 4096
+	fakeBrowserPathLimit  = 2048
+)
+
+func fakeBrowserText(s string) bool {
+	if len(s) > fakeBrowserValueLimit {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func fakeBrowserToken(s string) bool { return s != "" && fakeBrowserText(s) }
+
+func validFakeBrowserResult(r authn.BrowserResult) bool {
+	return fakeBrowserToken(r.Challenge) && fakeBrowserToken(r.ReturnToken) && fakeBrowserText(r.State)
+}
+
+func validFakeBrowserPath(path string) bool {
+	if path == "" {
+		return true
+	}
+	if len(path) > fakeBrowserPathLimit || !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") {
+		return false
+	}
+	if strings.ContainsAny(path, "?#\\ ") {
+		return false
+	}
+	for i := 0; i < len(path); i++ {
+		if path[i] < 0x20 || path[i] == 0x7f {
+			return false
+		}
+	}
+	for _, segment := range strings.Split(path, "/") {
+		if segment == "." || segment == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func validFakeBrowserOrigin(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.Hostname() == "" || u.User != nil ||
+		u.Opaque != "" || u.Path != "" || u.RawQuery != "" || u.ForceQuery ||
+		u.Fragment != "" || u.RawFragment != "" {
+		return false
+	}
+	return !strings.ContainsAny(raw, "#? ")
+}
+
+// validFakeBrowserLaunch mirrors the real controller's launch bounds and
+// method checks and clamps the launch deadline to the attempt's deadline.
+func validFakeBrowserLaunch(svc *serviceState, launch authn.BrowserLaunch) (authn.BrowserLaunch, bool) {
+	switch launch.Method {
+	case tara.LoginSmartIDQR, tara.LoginSmartIDCode, tara.LoginMobileID, tara.LoginIDCard:
+	default:
+		return authn.BrowserLaunch{}, false
+	}
+	if launch.Method != svc.login.Method {
+		return authn.BrowserLaunch{}, false
+	}
+	if !fakeBrowserText(launch.Origin) || !validFakeBrowserOrigin(launch.Origin) {
+		return authn.BrowserLaunch{}, false
+	}
+	if !validFakeBrowserPath(launch.Path) {
+		return authn.BrowserLaunch{}, false
+	}
+	if !fakeBrowserToken(launch.SessionToken) || !fakeBrowserText(launch.State) {
+		return authn.BrowserLaunch{}, false
+	}
+	now := svc.now()
+	if !svc.login.Deadline.IsZero() && !now.Before(svc.login.Deadline) {
+		return authn.BrowserLaunch{}, false
+	}
+	if launch.Until.IsZero() || launch.Until.After(svc.login.Deadline) {
+		launch.Until = svc.login.Deadline
+	}
+	if !launch.Until.IsZero() && !now.Before(launch.Until) {
+		return authn.BrowserLaunch{}, false
+	}
+	return launch, true
+}
+
+func fakeBrowserChallenge() (string, error) {
+	var buf [32]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf[:]), nil
+}
+
+// ClaimBrowser reserves the one browser controller of the named attempt.
+func (b *FakeBroker) ClaimBrowser(service, attemptID, viewerID string) (authn.BrowserLaunch, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.calls = append(b.calls, Call{Method: "ClaimBrowser", Service: service, AttemptID: attemptID, ViewerID: viewerID})
+	if !fakeBrowserToken(viewerID) || attemptID == "" || service == "" {
+		return authn.BrowserLaunch{}, tara.Errf(tara.CodeBadRequest, "invalid browser login arguments")
+	}
+	svc, ok := b.state[service]
+	if !ok {
+		return authn.BrowserLaunch{}, tara.Errf(tara.CodeBadRequest, "unknown service")
+	}
+	if err := b.takeFailureLocked("ClaimBrowser"); err != nil {
+		return authn.BrowserLaunch{}, err
+	}
+	if svc.status.State != tara.StateLoggingIn || svc.login.AttemptID != attemptID {
+		return authn.BrowserLaunch{}, tara.Errf(tara.CodeBadRequest, "no such login attempt")
+	}
+	if svc.login.Source != tara.Owner {
+		return authn.BrowserLaunch{}, tara.Errf(tara.CodeBadRequest, "this login may not use a browser")
+	}
+	now := svc.now()
+	if !svc.login.Deadline.IsZero() && !now.Before(svc.login.Deadline) {
+		return authn.BrowserLaunch{}, tara.Errf(tara.CodeTimeout, "the browser login timed out")
+	}
+	if svc.browserHasLaunch && !svc.browserLaunch.Until.IsZero() && !now.Before(svc.browserLaunch.Until) {
+		return authn.BrowserLaunch{}, tara.Errf(tara.CodeTimeout, "the browser login timed out")
+	}
+	if svc.browserDelivered {
+		return authn.BrowserLaunch{}, tara.Errf(tara.CodeBadRequest, "the browser result was already submitted")
+	}
+	if !svc.browserHasLaunch {
+		return authn.BrowserLaunch{}, tara.Errf(tara.CodeBadRequest, "no browser interaction is waiting")
+	}
+	if svc.browserController != "" {
+		return authn.BrowserLaunch{}, tara.Errf(tara.CodeBadRequest, "the login attempt already has a controller")
+	}
+	challenge, err := fakeBrowserChallenge()
+	if err != nil {
+		return authn.BrowserLaunch{}, tara.Errf(tara.CodeUpstream, "could not start a browser login")
+	}
+	launch := svc.browserLaunch
+	launch.Challenge = challenge
+	svc.browserController = viewerID
+	svc.browserChallenge = challenge
+	return launch, nil
+}
+
+// SubmitBrowser consumes the controller's browser result once.
+func (b *FakeBroker) SubmitBrowser(service, attemptID, viewerID string, result authn.BrowserResult) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.calls = append(b.calls, Call{Method: "SubmitBrowser", Service: service, AttemptID: attemptID, ViewerID: viewerID})
+	if !fakeBrowserToken(viewerID) || !validFakeBrowserResult(result) || attemptID == "" || service == "" {
+		return tara.Errf(tara.CodeBadRequest, "invalid browser login arguments")
+	}
+	svc, ok := b.state[service]
+	if !ok {
+		return tara.Errf(tara.CodeBadRequest, "unknown service")
+	}
+	if err := b.takeFailureLocked("SubmitBrowser"); err != nil {
+		return err
+	}
+	if svc.status.State != tara.StateLoggingIn || svc.login.AttemptID != attemptID {
+		return tara.Errf(tara.CodeBadRequest, "no such login attempt")
+	}
+	if svc.login.Source != tara.Owner {
+		return tara.Errf(tara.CodeBadRequest, "this login may not use a browser")
+	}
+	now := svc.now()
+	if !svc.login.Deadline.IsZero() && !now.Before(svc.login.Deadline) {
+		return tara.Errf(tara.CodeTimeout, "the browser login timed out")
+	}
+	if !svc.browserHasLaunch {
+		return tara.Errf(tara.CodeBadRequest, "no browser interaction is waiting")
+	}
+	if !svc.browserLaunch.Until.IsZero() && !now.Before(svc.browserLaunch.Until) {
+		return tara.Errf(tara.CodeTimeout, "the browser login timed out")
+	}
+	if svc.browserDelivered {
+		return tara.Errf(tara.CodeBadRequest, "the browser result was already submitted")
+	}
+	if svc.browserController == "" || svc.browserController != viewerID {
+		return tara.Errf(tara.CodeBadRequest, "not the browser controller of this login")
+	}
+	if result.Challenge != svc.browserChallenge || result.State != svc.browserLaunch.State {
+		return tara.Errf(tara.CodeBadRequest, "the browser result does not match the launch")
+	}
+	svc.browserResult = result
+	svc.browserDelivered = true
+	return nil
 }
 
 // Run follows the order of events the real core documents: Reject or

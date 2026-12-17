@@ -2,8 +2,12 @@ package tara
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
@@ -325,5 +329,650 @@ func TestLoginSelectionReadsProviderOutsideLock(t *testing.T) {
 	}
 	if underLock {
 		t.Fatalf("login selection called provider methods while holding the service mutex")
+	}
+}
+
+// browserOutcome is what the browser runner returns from one launch.
+type browserOutcome struct {
+	res authn.BrowserResult
+	err error
+}
+
+// newBrowserAttempt starts an owner QR attempt on a started core and returns
+// the core, the fake portal and the attempt id.
+func newBrowserAttempt(t *testing.T) (*Core, *fakeportal.Portal, string) {
+	t.Helper()
+	p := fakeportal.New(t)
+	c := newTestCore(t, testStore(t), p, newTestService(p))
+	if err := c.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service: %v", err)
+	}
+	id, err := c.BeginLogin(runService, LoginOptions{Method: LoginSmartIDQR})
+	if err != nil {
+		t.Fatalf("BeginLogin returned an error: %v", err)
+	}
+	if id == "" {
+		t.Fatal("BeginLogin returned an empty attempt id")
+	}
+	return c, p, id
+}
+
+// attemptBrowserOf returns the current attempt's browser controller.
+func attemptBrowserOf(t *testing.T, c *Core, id string) *browserController {
+	t.Helper()
+	s := testSvc(t, c)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.login == nil || s.login.id != id {
+		t.Fatal("the service no longer holds the expected login attempt")
+	}
+	return s.login.browser
+}
+
+// newAttemptBrowserRuntime builds a login runtime carrying the attempt's
+// browser controller, with one separately approved browser origin.
+func newAttemptBrowserRuntime(t *testing.T, c *Core, p *fakeportal.Portal, ctrl *browserController) *loginRuntime {
+	t.Helper()
+	rt, err := newLoginRuntime(context.Background(), loginRuntimeConfig{
+		Clock:          p.Clock,
+		Jar:            NewJar(p.Clock.Now, false),
+		Transport:      p.Transport(),
+		PortalOrigin:   p.URL,
+		ProviderRoutes: []authn.OriginRule{{Origin: "https://id.example"}},
+		BrowserOrigins: []string{"https://id.example"},
+		Browser:        ctrl,
+		Deadline:       loginOf(c).Deadline,
+	})
+	if err != nil {
+		t.Fatalf("newLoginRuntime returned an error: %v", err)
+	}
+	t.Cleanup(rt.Close)
+	return rt
+}
+
+// testBrowserLaunch is one valid browser launch for an owner QR attempt.
+func testBrowserLaunch(clock Clock, state string) authn.BrowserLaunch {
+	return authn.BrowserLaunch{
+		Origin:       "https://id.example",
+		Path:         "/bridge",
+		SessionToken: "browser-session-token",
+		State:        state,
+		Method:       LoginSmartIDQR,
+		Until:        clock.Now().Add(time.Minute),
+	}
+}
+
+// TestConcurrentClaim covers E19-T3c: one controller per attempt, bounded
+// launch and result values, a fresh challenge, and a result consumed once and
+// delivered to the waiting runner without touching the ordinary login view.
+func TestConcurrentClaim(t *testing.T) {
+	t.Run("invalid launch", func(t *testing.T) {
+		c, p, id := newBrowserAttempt(t)
+		ctrl := attemptBrowserOf(t, c, id)
+		rt := newAttemptBrowserRuntime(t, c, p, ctrl)
+		valid := testBrowserLaunch(p.Clock, "state-valid")
+		cases := []struct {
+			name   string
+			launch authn.BrowserLaunch
+		}{
+			{"oversized session token", func() authn.BrowserLaunch {
+				l := valid
+				l.SessionToken = strings.Repeat("s", browserValueLimit+1)
+				return l
+			}()},
+			{"oversized state", func() authn.BrowserLaunch {
+				l := valid
+				l.State = strings.Repeat("t", browserValueLimit+1)
+				return l
+			}()},
+			{"foreign origin", func() authn.BrowserLaunch {
+				l := valid
+				l.Origin = "https://evil.example"
+				return l
+			}()},
+			{"origin with path", func() authn.BrowserLaunch {
+				l := valid
+				l.Origin = "https://id.example/path"
+				return l
+			}()},
+			{"path traversal", func() authn.BrowserLaunch {
+				l := valid
+				l.Path = "/a/../b"
+				return l
+			}()},
+			{"oversized path", func() authn.BrowserLaunch {
+				l := valid
+				l.Path = "/" + strings.Repeat("p", browserPathLimit)
+				return l
+			}()},
+			{"wrong method", func() authn.BrowserLaunch {
+				l := valid
+				l.Method = LoginMobileID
+				return l
+			}()},
+			{"past deadline", func() authn.BrowserLaunch {
+				l := valid
+				l.Until = p.Clock.Now().Add(-time.Second)
+				return l
+			}()},
+		}
+		for _, tc := range cases {
+			if _, err := rt.Browser(context.Background(), tc.launch); err == nil {
+				t.Fatalf("%s: rt.Browser accepted an invalid launch", tc.name)
+			}
+			if ctrl != nil && ctrl.pending() {
+				t.Fatalf("%s: an invalid launch was registered", tc.name)
+			}
+		}
+		if _, err := rt.Browser(nil, valid); err == nil {
+			t.Fatal("rt.Browser accepted a nil context")
+		}
+		if ctrl != nil && ctrl.pending() {
+			t.Fatal("a nil context registered a browser launch")
+		}
+		if _, err := c.ClaimBrowser(runService, id, "viewer-1"); err == nil {
+			t.Fatal("ClaimBrowser succeeded without a pending launch")
+		} else if err.Error() != "bad_request: no browser interaction is waiting" {
+			t.Fatalf("ClaimBrowser without a launch returned %q, want the fixed refusal", err.Error())
+		}
+	})
+
+	t.Run("one winner", func(t *testing.T) {
+		c, p, id := newBrowserAttempt(t)
+		ctrl := attemptBrowserOf(t, c, id)
+		rt := newAttemptBrowserRuntime(t, c, p, ctrl)
+		launch := testBrowserLaunch(p.Clock, "state-one")
+		outcome := make(chan browserOutcome, 1)
+		go func() {
+			res, err := rt.Browser(context.Background(), launch)
+			outcome <- browserOutcome{res: res, err: err}
+		}()
+		if ctrl != nil {
+			eventually(t, "the browser launch did not become pending", func() bool { return ctrl.pending() })
+		}
+		before := loginOf(c)
+		const contenders = 8
+		type claimResult struct {
+			launch authn.BrowserLaunch
+			err    error
+			viewer string
+		}
+		results := make(chan claimResult, contenders)
+		for i := 0; i < contenders; i++ {
+			viewer := fmt.Sprintf("viewer-%d", i)
+			go func() {
+				l, err := c.ClaimBrowser(runService, id, viewer)
+				results <- claimResult{launch: l, err: err, viewer: viewer}
+			}()
+		}
+		var winners []claimResult
+		for i := 0; i < contenders; i++ {
+			r := <-results
+			if r.err == nil {
+				winners = append(winners, r)
+				continue
+			}
+			if code := CodeOf(r.err); code != CodeBadRequest {
+				t.Fatalf("a losing browser claim gave code %q, want %q", code, CodeBadRequest)
+			}
+		}
+		if len(winners) != 1 {
+			t.Fatalf("concurrent browser claims produced %d winners, want 1", len(winners))
+		}
+		winner := winners[0]
+		if winner.launch.Origin != launch.Origin || winner.launch.Path != launch.Path ||
+			winner.launch.State != launch.State || winner.launch.Method != launch.Method {
+			t.Fatal("the claimed launch does not carry the requested interaction")
+		}
+		if winner.launch.Challenge == "" || len(winner.launch.Challenge) > browserValueLimit {
+			t.Fatal("the claimed launch carries no bounded fresh challenge")
+		}
+		if got := loginOf(c); got != before {
+			t.Fatal("claiming a browser controller changed the ordinary login view")
+		}
+		if _, err := c.ClaimBrowser(runService, id, winner.viewer); err == nil {
+			t.Fatal("a second browser claim succeeded")
+		} else if err.Error() != "bad_request: the login attempt already has a controller" {
+			t.Fatalf("a second claim returned %q, want the fixed refusal", err.Error())
+		}
+
+		good := authn.BrowserResult{
+			Challenge:   winner.launch.Challenge,
+			ReturnToken: "return-token",
+			State:       launch.State,
+		}
+		if err := c.SubmitBrowser(runService, id, "not-the-controller", good); err == nil {
+			t.Fatal("SubmitBrowser accepted a foreign viewer")
+		} else if err.Error() != "bad_request: not the browser controller of this login" {
+			t.Fatalf("a foreign viewer result returned %q, want the fixed refusal", err.Error())
+		}
+		wrongChallenge := good
+		wrongChallenge.Challenge = "wrong-challenge"
+		if err := c.SubmitBrowser(runService, id, winner.viewer, wrongChallenge); err == nil {
+			t.Fatal("SubmitBrowser accepted a wrong challenge")
+		} else if err.Error() != "bad_request: the browser result does not match the launch" {
+			t.Fatalf("a wrong challenge returned %q, want the fixed refusal", err.Error())
+		}
+		wrongState := good
+		wrongState.State = "other-state"
+		if err := c.SubmitBrowser(runService, id, winner.viewer, wrongState); err == nil {
+			t.Fatal("SubmitBrowser accepted a wrong state")
+		} else if err.Error() != "bad_request: the browser result does not match the launch" {
+			t.Fatalf("a wrong state returned %q, want the fixed refusal", err.Error())
+		}
+		emptyToken := good
+		emptyToken.ReturnToken = ""
+		if err := c.SubmitBrowser(runService, id, winner.viewer, emptyToken); err == nil {
+			t.Fatal("SubmitBrowser accepted an empty return token")
+		} else if CodeOf(err) != CodeBadRequest {
+			t.Fatalf("an empty return token gave code %q, want %q", CodeOf(err), CodeBadRequest)
+		}
+		bigToken := good
+		bigToken.ReturnToken = strings.Repeat("r", browserValueLimit+1)
+		if err := c.SubmitBrowser(runService, id, winner.viewer, bigToken); err == nil {
+			t.Fatal("SubmitBrowser accepted an oversized return token")
+		} else if CodeOf(err) != CodeBadRequest {
+			t.Fatalf("an oversized return token gave code %q, want %q", CodeOf(err), CodeBadRequest)
+		}
+
+		if err := c.SubmitBrowser(runService, id, winner.viewer, good); err != nil {
+			t.Fatalf("SubmitBrowser refused the controller's valid result: %v", err)
+		}
+		select {
+		case out := <-outcome:
+			if out.err != nil {
+				t.Fatalf("the browser runner returned an error after a valid result: %v", out.err)
+			}
+			if out.res != good {
+				t.Fatal("the browser runner did not receive the submitted result")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("the browser runner did not wake on the submitted result")
+		}
+		if err := c.SubmitBrowser(runService, id, winner.viewer, good); err == nil {
+			t.Fatal("SubmitBrowser accepted the same result twice")
+		} else if err.Error() != "bad_request: the browser result was already submitted" {
+			t.Fatalf("a duplicate result returned %q, want the fixed refusal", err.Error())
+		}
+		if got := loginOf(c); got != before {
+			t.Fatal("a browser result changed the ordinary login view")
+		}
+	})
+}
+
+// TestOldViewerBlocked covers E19-T3c: after a replacement attempt the old
+// viewer, attempt and nonce are refused, and the replacement has its own
+// fresh challenge and controller.
+func TestOldViewerBlocked(t *testing.T) {
+	c, p, idA := newBrowserAttempt(t)
+	ctrlA := attemptBrowserOf(t, c, idA)
+	rtA := newAttemptBrowserRuntime(t, c, p, ctrlA)
+	launchA := testBrowserLaunch(p.Clock, "state-A")
+	outcomeA := make(chan browserOutcome, 1)
+	go func() {
+		res, err := rtA.Browser(context.Background(), launchA)
+		outcomeA <- browserOutcome{res: res, err: err}
+	}()
+	if ctrlA != nil {
+		eventually(t, "the first browser launch did not become pending", func() bool { return ctrlA.pending() })
+	}
+	claimedA, err := c.ClaimBrowser(runService, idA, "viewer-A")
+	if err != nil {
+		t.Fatalf("ClaimBrowser on the live attempt returned an error: %v", err)
+	}
+	if claimedA.Challenge == "" {
+		t.Fatal("the claimed launch carries no challenge")
+	}
+	idB, err := c.BeginLogin(runService, LoginOptions{Method: LoginSmartIDQR})
+	if err != nil {
+		t.Fatalf("the replacement BeginLogin returned an error: %v", err)
+	}
+	if idB == "" || idB == idA {
+		t.Fatal("the replacement attempt did not get a fresh id")
+	}
+	if ctrlA != nil {
+		select {
+		case out := <-outcomeA:
+			if out.err == nil {
+				t.Fatal("the first attempt's browser runner returned success after replacement")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("replacing the attempt did not release its browser runner")
+		}
+	}
+	old := authn.BrowserResult{
+		Challenge:   claimedA.Challenge,
+		ReturnToken: "old-return-token",
+		State:       launchA.State,
+	}
+	if err := c.SubmitBrowser(runService, idA, "viewer-A", old); err == nil {
+		t.Fatal("SubmitBrowser accepted a result for a replaced attempt")
+	}
+	if _, err := c.ClaimBrowser(runService, idA, "viewer-A"); err == nil {
+		t.Fatal("ClaimBrowser succeeded for a replaced attempt")
+	}
+
+	ctrlB := attemptBrowserOf(t, c, idB)
+	rtB := newAttemptBrowserRuntime(t, c, p, ctrlB)
+	launchB := testBrowserLaunch(p.Clock, "state-B")
+	outcomeB := make(chan browserOutcome, 1)
+	go func() {
+		res, err := rtB.Browser(context.Background(), launchB)
+		outcomeB <- browserOutcome{res: res, err: err}
+	}()
+	if ctrlB != nil {
+		eventually(t, "the replacement browser launch did not become pending", func() bool { return ctrlB.pending() })
+	}
+	claimedB, err := c.ClaimBrowser(runService, idB, "viewer-B")
+	if err != nil {
+		t.Fatalf("ClaimBrowser on the replacement attempt returned an error: %v", err)
+	}
+	if claimedB.Challenge == "" || claimedB.Challenge == claimedA.Challenge {
+		t.Fatal("the replacement attempt did not issue a fresh challenge")
+	}
+	if err := c.SubmitBrowser(runService, idB, "viewer-A", old); err == nil {
+		t.Fatal("SubmitBrowser accepted the old viewer on the replacement attempt")
+	}
+	stale := authn.BrowserResult{
+		Challenge:   claimedA.Challenge,
+		ReturnToken: "old-return-token",
+		State:       launchB.State,
+	}
+	if err := c.SubmitBrowser(runService, idB, "viewer-B", stale); err == nil {
+		t.Fatal("SubmitBrowser accepted a stale nonce after replacement")
+	} else if CodeOf(err) != CodeBadRequest {
+		t.Fatalf("a stale nonce gave code %q, want %q", CodeOf(err), CodeBadRequest)
+	}
+	fresh := authn.BrowserResult{
+		Challenge:   claimedB.Challenge,
+		ReturnToken: "new-return-token",
+		State:       launchB.State,
+	}
+	if err := c.SubmitBrowser(runService, idB, "viewer-B", fresh); err != nil {
+		t.Fatalf("SubmitBrowser refused the replacement controller's fresh result: %v", err)
+	}
+	select {
+	case out := <-outcomeB:
+		if out.err != nil || out.res != fresh {
+			t.Fatal("the replacement browser runner did not receive its fresh result")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the replacement browser runner did not wake")
+	}
+
+	agent := newBrowserController(context.Background(), p.Clock, runService, "agent-attempt", 1,
+		Agent, LoginSmartIDQR, p.Clock.Now().Add(LoginTimeout))
+	if agent == nil {
+		t.Fatal("the test browser controller was not created")
+	}
+	agentRT := newAttemptBrowserRuntime(t, c, p, agent)
+	if _, err := agentRT.Browser(context.Background(), testBrowserLaunch(p.Clock, "state-agent")); err == nil {
+		t.Fatal("an agent source started a browser interaction")
+	}
+	if agent.pending() {
+		t.Fatal("a refused source registered a browser launch")
+	}
+}
+
+// TestCancelDuringBrowser covers E19-T3c: cancelling the attempt and the
+// launch deadline each release the waiting runner and refuse a late result.
+func TestCancelDuringBrowser(t *testing.T) {
+	t.Run("cancel releases the waiter", func(t *testing.T) {
+		c, p, id := newBrowserAttempt(t)
+		ctrl := attemptBrowserOf(t, c, id)
+		rt := newAttemptBrowserRuntime(t, c, p, ctrl)
+		launch := testBrowserLaunch(p.Clock, "state-cancel")
+		outcome := make(chan browserOutcome, 1)
+		go func() {
+			res, err := rt.Browser(context.Background(), launch)
+			outcome <- browserOutcome{res: res, err: err}
+		}()
+		if ctrl != nil {
+			eventually(t, "the browser launch did not become pending", func() bool { return ctrl.pending() })
+		}
+		claimed, err := c.ClaimBrowser(runService, id, "viewer-cancel")
+		if err != nil {
+			t.Fatalf("ClaimBrowser returned an error: %v", err)
+		}
+		select {
+		case out := <-outcome:
+			t.Fatalf("the browser runner returned before cancellation (err %v)", out.err)
+		default:
+		}
+		if !c.CancelAttempt(runService, id) {
+			t.Fatal("CancelAttempt refused the live attempt")
+		}
+		select {
+		case out := <-outcome:
+			if out.err == nil {
+				t.Fatal("a cancelled browser interaction returned success")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("cancelling the attempt did not release the browser runner")
+		}
+		late := authn.BrowserResult{
+			Challenge:   claimed.Challenge,
+			ReturnToken: "late-return-token",
+			State:       launch.State,
+		}
+		if err := c.SubmitBrowser(runService, id, "viewer-cancel", late); err == nil {
+			t.Fatal("a cancelled attempt accepted a browser result")
+		}
+		if _, err := c.ClaimBrowser(runService, id, "viewer-other"); err == nil {
+			t.Fatal("a cancelled attempt accepted a browser claim")
+		}
+	})
+
+	t.Run("deadline releases the waiter", func(t *testing.T) {
+		c, p, id := newBrowserAttempt(t)
+		ctrl := attemptBrowserOf(t, c, id)
+		rt := newAttemptBrowserRuntime(t, c, p, ctrl)
+		launch := testBrowserLaunch(p.Clock, "state-deadline")
+		launch.Until = p.Clock.Now().Add(30 * time.Second)
+		outcome := make(chan browserOutcome, 1)
+		go func() {
+			res, err := rt.Browser(context.Background(), launch)
+			outcome <- browserOutcome{res: res, err: err}
+		}()
+		if ctrl != nil {
+			eventually(t, "the browser launch did not become pending", func() bool { return ctrl.pending() })
+		}
+		claimed, err := c.ClaimBrowser(runService, id, "viewer-deadline")
+		if err != nil {
+			t.Fatalf("ClaimBrowser returned an error: %v", err)
+		}
+		var out browserOutcome
+		p.Clock.AdvanceUntil(t, time.Second, func() bool {
+			select {
+			case out = <-outcome:
+				return true
+			default:
+				return false
+			}
+		})
+		if out.err == nil {
+			t.Fatal("an expired browser interaction returned success")
+		}
+		if !errors.Is(out.err, errBrowserExpired) {
+			t.Fatalf("an expired browser interaction returned %v, want the fixed expiry error", out.err)
+		}
+		late := authn.BrowserResult{
+			Challenge:   claimed.Challenge,
+			ReturnToken: "late-return-token",
+			State:       launch.State,
+		}
+		if err := c.SubmitBrowser(runService, id, "viewer-deadline", late); err == nil {
+			t.Fatal("an expired browser interaction accepted a late result")
+		} else if CodeOf(err) != CodeTimeout {
+			t.Fatalf("a late result gave code %q, want %q", CodeOf(err), CodeTimeout)
+		}
+	})
+
+	t.Run("caller cancellation retires an unclaimed launch", func(t *testing.T) {
+		c, p, id := newBrowserAttempt(t)
+		ctrl := attemptBrowserOf(t, c, id)
+		rt := newAttemptBrowserRuntime(t, c, p, ctrl)
+		launch := testBrowserLaunch(p.Clock, "state-caller-cancel")
+		ctx, cancel := context.WithCancel(context.Background())
+		outcome := make(chan browserOutcome, 1)
+		go func() {
+			res, err := rt.Browser(ctx, launch)
+			outcome <- browserOutcome{res: res, err: err}
+		}()
+		eventually(t, "the browser launch did not become pending", func() bool { return ctrl.pending() })
+		cancel()
+		select {
+		case out := <-outcome:
+			if out.err == nil {
+				t.Fatal("a browser interaction with a canceled caller context returned success")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("canceling the caller context did not release the browser runner")
+		}
+		if _, err := c.ClaimBrowser(runService, id, "viewer-after-cancel"); err == nil {
+			t.Fatal("a canceled browser interaction still accepted a claim")
+		} else if err.Error() != "bad_request: the browser interaction is over" {
+			t.Fatalf("a claim after caller cancellation returned %q, want the fixed refusal", err.Error())
+		}
+	})
+
+	t.Run("caller cancellation retires a claimed launch", func(t *testing.T) {
+		c, p, id := newBrowserAttempt(t)
+		ctrl := attemptBrowserOf(t, c, id)
+		rt := newAttemptBrowserRuntime(t, c, p, ctrl)
+		launch := testBrowserLaunch(p.Clock, "state-caller-cancel-claimed")
+		ctx, cancel := context.WithCancel(context.Background())
+		outcome := make(chan browserOutcome, 1)
+		go func() {
+			res, err := rt.Browser(ctx, launch)
+			outcome <- browserOutcome{res: res, err: err}
+		}()
+		eventually(t, "the browser launch did not become pending", func() bool { return ctrl.pending() })
+		claimed, err := c.ClaimBrowser(runService, id, "viewer-caller-cancel")
+		if err != nil {
+			t.Fatalf("ClaimBrowser returned an error: %v", err)
+		}
+		cancel()
+		select {
+		case out := <-outcome:
+			if out.err == nil {
+				t.Fatal("a claimed browser interaction with a canceled caller context returned success")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("canceling the caller context did not release the claimed browser runner")
+		}
+		late := authn.BrowserResult{
+			Challenge:   claimed.Challenge,
+			ReturnToken: "late-return-token",
+			State:       launch.State,
+		}
+		if err := c.SubmitBrowser(runService, id, "viewer-caller-cancel", late); err == nil {
+			t.Fatal("a canceled browser interaction still accepted a result")
+		} else if err.Error() != "bad_request: the browser interaction is over" {
+			t.Fatalf("a result after caller cancellation returned %q, want the fixed refusal", err.Error())
+		}
+	})
+
+	t.Run("already canceled context is refused", func(t *testing.T) {
+		c, p, id := newBrowserAttempt(t)
+		ctrl := attemptBrowserOf(t, c, id)
+		rt := newAttemptBrowserRuntime(t, c, p, ctrl)
+		launch := testBrowserLaunch(p.Clock, "state-already-canceled")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		res, err := rt.Browser(ctx, launch)
+		if err == nil || res != (authn.BrowserResult{}) {
+			t.Fatal("rt.Browser accepted an already canceled context")
+		}
+		if ctrl.pending() {
+			t.Fatal("an already canceled context registered a browser launch")
+		}
+		if _, err := c.ClaimBrowser(runService, id, "viewer-already-canceled"); err == nil {
+			t.Fatal("an already canceled browser call left a claimable launch")
+		}
+	})
+
+	t.Run("runtime closure retires the interaction", func(t *testing.T) {
+		c, p, id := newBrowserAttempt(t)
+		ctrl := attemptBrowserOf(t, c, id)
+		rt := newAttemptBrowserRuntime(t, c, p, ctrl)
+		launch := testBrowserLaunch(p.Clock, "state-close")
+		outcome := make(chan browserOutcome, 1)
+		go func() {
+			res, err := rt.Browser(context.Background(), launch)
+			outcome <- browserOutcome{res: res, err: err}
+		}()
+		eventually(t, "the browser launch did not become pending", func() bool { return ctrl.pending() })
+		claimed, err := c.ClaimBrowser(runService, id, "viewer-close")
+		if err != nil {
+			t.Fatalf("ClaimBrowser returned an error: %v", err)
+		}
+		rt.Close()
+		select {
+		case out := <-outcome:
+			if out.err == nil {
+				t.Fatal("a browser interaction in a closed runtime returned success")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("closing the runtime did not release the browser runner")
+		}
+		late := authn.BrowserResult{
+			Challenge:   claimed.Challenge,
+			ReturnToken: "late-return-token",
+			State:       launch.State,
+		}
+		if err := c.SubmitBrowser(runService, id, "viewer-close", late); err == nil {
+			t.Fatal("a closed runtime's browser interaction still accepted a result")
+		} else if err.Error() != "bad_request: the browser interaction is over" {
+			t.Fatalf("a result after runtime closure returned %q, want the fixed refusal", err.Error())
+		}
+	})
+}
+
+// TestBrowserOriginApproval checks that a browser launch needs a separately
+// approved browser integration origin, not the portal itself or a transport
+// provider origin.
+func TestBrowserOriginApproval(t *testing.T) {
+	c, p, id := newBrowserAttempt(t)
+	ctrl := attemptBrowserOf(t, c, id)
+	rt, err := newLoginRuntime(context.Background(), loginRuntimeConfig{
+		Clock:          p.Clock,
+		Jar:            NewJar(p.Clock.Now, false),
+		Transport:      p.Transport(),
+		PortalOrigin:   p.URL,
+		ProviderRoutes: []authn.OriginRule{{Origin: "https://transport.example"}},
+		BrowserOrigins: []string{"https://id.example"},
+		Browser:        ctrl,
+		Deadline:       loginOf(c).Deadline,
+	})
+	if err != nil {
+		t.Fatalf("newLoginRuntime returned an error: %v", err)
+	}
+	t.Cleanup(rt.Close)
+	approved := testBrowserLaunch(p.Clock, "state-approved")
+	approved.Origin = "https://id.example"
+	if err := rt.checkBrowserLaunch(&approved); err != nil {
+		t.Fatalf("an approved browser integration origin was refused: %v", err)
+	}
+	cases := []struct {
+		name   string
+		origin string
+	}{
+		{"transport origin without browser approval", "https://transport.example"},
+		{"portal origin is not a browser integration origin", p.URL},
+		{"foreign origin", "https://evil.example"},
+	}
+	for _, tc := range cases {
+		launch := testBrowserLaunch(p.Clock, "state-origin")
+		launch.Origin = tc.origin
+		if err := rt.checkBrowserLaunch(&launch); err == nil {
+			t.Fatalf("%s: a browser launch origin without approval was accepted", tc.name)
+		}
+		if _, err := rt.Browser(context.Background(), launch); err == nil {
+			t.Fatalf("%s: rt.Browser accepted an unapproved launch origin", tc.name)
+		}
+		if ctrl.pending() {
+			t.Fatalf("%s: an unapproved launch was registered", tc.name)
+		}
 	}
 }
