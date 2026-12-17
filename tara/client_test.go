@@ -432,7 +432,7 @@ const (
 
 // Two synthetic Cloudflare block pages, one for each body marker.
 const (
-	blockChallengePage = `<html><head><title>Just a moment...</title></head><body><script src="/cdn-cgi/challenge-platform/h/b/orchestrate"></script></body></html>`
+	blockChallengePage = `<html><head><title>Just a moment...</title></head><body><div id="cf-error-details">Sorry, you have been blocked</div></body></html>`
 	blockErrorPage     = `<html><body><div id="cf-error-details">blocked</div></body></html>`
 )
 
@@ -583,7 +583,6 @@ func TestCloudflareBlockByPage(t *testing.T) {
 		status int
 		body   string
 	}{
-		{name: "challenge-platform", status: http.StatusForbidden, body: blockChallengePage},
 		{name: "cf-error-details", status: http.StatusServiceUnavailable, body: blockErrorPage},
 	}
 	for _, tc := range blocked {
@@ -608,7 +607,7 @@ func TestCloudflareBlockByPage(t *testing.T) {
 		p := fakeportal.New(t)
 		h := http.Header{}
 		h.Set("Content-Type", "text/html; charset=utf-8")
-		late := append(bytes.Repeat([]byte("a"), 64<<10), []byte("challenge-platform")...)
+		late := append(bytes.Repeat([]byte("a"), 64<<10), []byte("cf-error-details")...)
 		tr := &cloudflareReplyTransport{
 			base:   p.Transport(),
 			match:  func(r *http.Request) bool { return r.URL.Hostname() == "portal.test" && r.URL.Path == "/api/data" },
@@ -661,6 +660,8 @@ func TestPortal403NotABlock(t *testing.T) {
 	}{
 		{name: "json", contentType: "application/json", body: `{"error":"forbidden","note":"challenge-platform"}`},
 		{name: "html without markers", contentType: "text/html; charset=utf-8", body: `<html><body>denied</body></html>`},
+		// A portal page with Cloudflare's JavaScript Detections script is still the portal's.
+		{name: "html with js detections", contentType: "text/html; charset=utf-8", body: `<html><body>denied<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script></body></html>`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
