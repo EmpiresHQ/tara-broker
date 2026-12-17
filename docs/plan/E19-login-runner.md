@@ -169,7 +169,7 @@ The v1 selector change in T7 supersedes the original E16 Mobile-ID wire input. S
 
 **Goal** — Carry method and binding over the owner socket without contact data.
 
-**Files:** `daemon/control.go`, `daemon/control_test.go`, `docs/control-socket.md`, `tara/broker.go`, `tara/broker_test.go`, `tara/login.go`, `tara/login_test.go`.
+**Files:** `daemon/control.go`, `daemon/control_test.go`, `docs/control-socket.md`, `tara/broker.go`, `tara/broker_test.go`, `tara/login.go`, `tara/login_test.go`, `tara/login_continue.go`.
 
 **Do**
 

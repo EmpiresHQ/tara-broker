@@ -20,25 +20,50 @@ The socket is closed and removed at shutdown.
 Every route speaks JSON (`Content-Type: application/json`), except the events
 stream, which is `application/x-ndjson`. Request bodies may be at most 4 KiB.
 A refused request answers `{"error":"<message>"}`; the message is written by
-the daemon and never contains portal response text.
+the daemon and never contains portal response text or a saved contact value.
+Unknown or repeated query parameters are refused with `400`.
+
+## Paired upgrade (v1 selector change, E19-T7)
+
+The socket and `tara-brokerd login` changed together:
+
+- `POST /v1/login/{service}` accepts only `method` and optional `binding`. The
+  former `phone` and `id_code` keys are refused with `400`, even when present
+  with empty values. The stored owner details are resolved inside the broker
+  and never travel over the socket.
+- `DELETE /v1/login/{service}` requires `attempt_id` and cancels that exact
+  attempt. A request without it is refused with `400`.
+- Scoped event reads take `?attempt_id=`. A legacy read without it still gets
+  all the old fields, bound to the attempt it started with.
+
+An old `tara-brokerd login` that still posts `phone`/`id_code` or deletes
+without an attempt id fails against the new daemon; update the CLI with the
+daemon. An old tray-style events reader that ignores unknown fields keeps
+working on the legacy read without `attempt_id`.
 
 ## GET /v1/services
 
 Returns one entry per service, in the daemon's service order. `expires_at` is
 RFC 3339 in UTC, or empty when the service has no expiry; `last_error` is empty
-when the last refresh or recovery step succeeded.
+when the last refresh or recovery step succeeded. `offers` holds the service's
+effective login offers in order; each offer names only its selector and
+rendering shape, never a contact value.
 
 ```
 GET /v1/services
 
 200
-[{"service":"health","title":"Terviseportaal","state":"connected","expires_at":"2026-12-15T12:00:00Z","last_error":""}]
+[{"service":"health","title":"Terviseportaal","state":"connected","expires_at":"2026-12-15T12:00:00Z","last_error":"","offers":[{"binding":"govsso","provider":"govsso","method":"smartid-qr","input":"none","surface":"qr-link"},{"binding":"govsso","provider":"govsso","method":"mobile-id","input":"phone-and-code","surface":"compare","stored_push":true}]}]
 ```
+
+`stored_push` is omitted when false. Browser-only offers and the local card
+stay hidden.
 
 ## POST /v1/login/{service}
 
 Starts a login attempt, the same attempt the dashboard starts, and answers the
-attempt id. The body is either the Smart-ID method:
+attempt id. The body is a selector only: `method` (optional when the broker can
+resolve one unambiguous supported offer) and `binding` (optional).
 
 ```
 POST /v1/login/health
@@ -48,21 +73,33 @@ POST /v1/login/health
 {"attempt_id":"3f2a1c9e"}
 ```
 
-or Mobile-ID with the phone number and personal code:
-
 ```
 POST /v1/login/health
-{"method":"mobile-id","phone":"+3725000000","id_code":"PX9999"}
+{"method":"smartid-code","binding":"native"}
 
 202
 {"attempt_id":"3f2a1c9e"}
 ```
 
-Refusals: `404` for an unknown or disabled service, `400` for a bad body, `409`
-with the broker's message when the service is already connected or otherwise
-cannot start a login. Starting a login is audited like the dashboard's begin:
-kind `admin`, agent `admin`, tool `login-begin`. Nothing the owner typed is
-logged, audited or stored.
+The saved owner contact supplies the personal code for classic Smart-ID and
+both the code and confirmed phone for Mobile-ID. Missing saved details are a
+fixed setup error from the broker, never a request for raw inputs. The removed
+raw fields are refused even when empty:
+
+```
+POST /v1/login/health
+{"method":"mobile-id","phone":"","id_code":""}
+
+400
+{"error":"bad request body"}
+```
+
+Refusals: `404` for an unknown or disabled service, `400` for a bad body or
+removed field, `409` with the broker's fixed message when the service is
+already connected, the selection is unsupported or ambiguous, or the saved
+setup is incomplete. Starting a login is audited like the dashboard's begin:
+kind `admin`, agent `admin`, tool `login-begin`. No contact value is logged,
+audited or returned.
 
 ## GET /v1/login/{service}/events
 
@@ -70,29 +107,65 @@ Streams one JSON line per change of the service's login view, checked every
 250 ms and flushed at once. Empty fields are omitted; `state` is always
 present. The first line is sent immediately.
 
-```
-GET /v1/login/health/events
+A scoped read names one attempt with `?attempt_id=`:
 
-200 Content-Type: application/x-ndjson
-{"attempt_id":"3f2a1c9e","method":"smartid-qr","state":"pending","device_link":"smart-id://..."}
-{"attempt_id":"3f2a1c9e","method":"smartid-qr","state":"pending","device_link":"smart-id://..."}
-{"attempt_id":"3f2a1c9e","method":"smartid-qr","state":"pending","device_link":"smart-id://...","control_code":"1234"}
-{"attempt_id":"3f2a1c9e","method":"smartid-qr","state":"done"}
 ```
+GET /v1/login/health/events?attempt_id=3f2a1c9e
+```
+
+A legacy read without `attempt_id` is bound to the attempt that was current
+when the stream started. If that attempt ends, disappears or is replaced, the
+stream sends `{"state":""}` and ends without streaming the replacement. A
+scoped read whose attempt is not current sends `{"state":""}` and ends.
+
+```
+200 Content-Type: application/x-ndjson
+{"attempt_id":"3f2a1c9e","binding":"govsso","provider":"govsso","method":"smartid-qr","state":"pending","surface":"qr-link","revision":1,"deadline":"2026-12-15T12:05:00Z","frame_until":"2026-12-15T12:01:00Z","device_link":"smart-id://..."}
+{"attempt_id":"3f2a1c9e","binding":"govsso","provider":"govsso","method":"smartid-qr","state":"pending","surface":"qr-link","revision":1,"deadline":"2026-12-15T12:05:00Z","frame_until":"2026-12-15T12:01:00Z","device_link":"smart-id://..."}
+{"attempt_id":"3f2a1c9e","binding":"govsso","provider":"govsso","method":"smartid-qr","state":"done","surface":"qr-link","revision":2,"deadline":"2026-12-15T12:05:00Z"}
+```
+
+Fields are additive: the old `attempt_id`, `method`, `state`, `device_link`,
+`control_code` and `error` remain, and each line also carries `binding`,
+`provider`, `surface`, `revision`, `deadline`, `frame_until`, one of
+`device_link`, `qr_png` or `control_code` matching the offer's surface, and
+the fixed `code` on failure when one is set. Times are RFC 3339 in UTC.
+
+`surface` names which prompt field is present. `qr-link` fills `device_link`;
+`compare` fills `control_code`; and `qr-png` fills `qr_png` with the standard
+Base64 encoding of the PNG bytes, without a `data:` URI prefix:
+
+```
+{"attempt_id":"3f2a1c9e","binding":"native","provider":"direct","method":"smartid-qr","state":"pending","surface":"qr-png","revision":1,"deadline":"2026-12-15T12:05:00Z","frame_until":"2026-12-15T12:01:00Z","qr_png":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAEklEQVR4nAAFAPr/AgAAAAADAAAPAANCp/UOAAAAAElFTkSuQmCC"}
+```
+
+Every line is at most 256 KiB; an oversized prompt payload is dropped rather
+than truncated. Terminal states omit every prompt credential, and the
+internal source, token and person fields are never serialized.
 
 The stream ends after a line whose state is `done` or `failed`, when there is
 no attempt (the one line is `{"state":""}`), or when the client goes away.
-**The tray app must redraw the QR code on every new `device_link`**: the
-Smart-ID server rejects stale links, so a picture drawn once is useless a
+**The tray app must redraw the QR code on every new `device_link` or `qr_png`**:
+the Smart-ID server rejects stale links, so a picture drawn once is useless a
 second later. The device link is a login secret: never log it and never write
 it to disk.
 
 ## DELETE /v1/login/{service}
 
-Cancels the current attempt. Nothing else happens when there is no attempt.
+Cancels one exact attempt, named by `attempt_id`. It answers `204` even when
+that attempt is already gone; a stale id never cancels a replacement.
+
+```
+DELETE /v1/login/health?attempt_id=3f2a1c9e
+
+204
+```
+
+A request without `attempt_id` is refused and cancels nothing:
 
 ```
 DELETE /v1/login/health
 
-204
+400
+{"error":"attempt_id is required"}
 ```

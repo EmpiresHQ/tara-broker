@@ -8,11 +8,13 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 )
@@ -26,6 +28,18 @@ const (
 	controlBodyLimit = 4 << 10
 	// controlPollInterval is how often the events stream reads the login view.
 	controlPollInterval = 250 * time.Millisecond
+	// controlEventLimit is the most one NDJSON events line may hold.
+	controlEventLimit = 256 << 10
+
+	// The fixed refusals of the control socket. They quote nothing the caller
+	// sent and carry no contact value.
+	controlErrBadBody     = "bad request body"
+	controlErrBadQuery    = "bad request query"
+	controlErrAttemptID   = "attempt_id is required"
+	controlErrUnknown     = "unknown service"
+	controlErrCannotRead  = "cannot read the service"
+	controlErrCannotStart = "the login could not start"
+	controlErrNoStream    = "streaming is not available"
 
 	// controlLoginBeginTool and controlAdminAgent are the audit row's tool and
 	// agent, the same ones the dashboard's login begin writes.
@@ -110,11 +124,23 @@ func newControl(b tara.Broker, st *store.Store, clock tara.Clock, logger *slog.L
 
 // controlService is one service in the answer of GET /v1/services.
 type controlService struct {
-	Service   string `json:"service"`
-	Title     string `json:"title"`
-	State     string `json:"state"`
-	ExpiresAt string `json:"expires_at"`
-	LastError string `json:"last_error"`
+	Service   string         `json:"service"`
+	Title     string         `json:"title"`
+	State     string         `json:"state"`
+	ExpiresAt string         `json:"expires_at"`
+	LastError string         `json:"last_error"`
+	Offers    []controlOffer `json:"offers"`
+}
+
+// controlOffer is one effective login offer of a service. It names only the
+// selector and rendering shape: no contact value and no credential.
+type controlOffer struct {
+	Binding    string `json:"binding"`
+	Provider   string `json:"provider"`
+	Method     string `json:"method"`
+	Input      string `json:"input"`
+	Surface    string `json:"surface"`
+	StoredPush bool   `json:"stored_push,omitempty"`
 }
 
 // controlTime formats a status time as RFC 3339 in UTC, or the empty string
@@ -126,76 +152,173 @@ func controlTime(t time.Time) string {
 	return t.UTC().Format(time.RFC3339)
 }
 
+// controlNoQuery refuses any query parameter on a route that takes none.
+func controlNoQuery(r *http.Request) error {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return err
+	}
+	if len(query) != 0 {
+		return errors.New("unexpected query parameter")
+	}
+	return nil
+}
+
+// controlQueryAttemptID reads the optional attempt_id query parameter. It
+// refuses repeated, empty, malformed or unknown query parameters explicitly.
+func controlQueryAttemptID(r *http.Request) (id string, present bool, err error) {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return "", false, err
+	}
+	for key, values := range query {
+		if key != "attempt_id" {
+			return "", false, errors.New("unexpected query parameter")
+		}
+		if len(values) != 1 || values[0] == "" {
+			return "", false, errors.New("empty or repeated attempt_id")
+		}
+	}
+	values, ok := query["attempt_id"]
+	if !ok {
+		return "", false, nil
+	}
+	return values[0], true, nil
+}
+
 func (c *control) getServices(w http.ResponseWriter, r *http.Request) {
+	if err := controlNoQuery(r); err != nil {
+		c.writeError(w, http.StatusBadRequest, controlErrBadQuery)
+		return
+	}
 	statuses := c.broker.Statuses()
 	out := make([]controlService, 0, len(statuses))
 	for _, st := range statuses {
+		offers := make([]controlOffer, 0, len(st.Offers))
+		for _, offer := range st.Offers {
+			offers = append(offers, controlOffer{
+				Binding:    offer.Binding,
+				Provider:   offer.Provider,
+				Method:     string(offer.Method),
+				Input:      string(offer.Input),
+				Surface:    string(offer.Surface),
+				StoredPush: offer.StoredPush,
+			})
+		}
 		out = append(out, controlService{
 			Service:   st.Service,
 			Title:     st.Title,
 			State:     string(st.State),
 			ExpiresAt: controlTime(st.ExpiresAt),
 			LastError: string(st.LastError),
+			Offers:    offers,
 		})
 	}
 	c.writeJSON(w, http.StatusOK, out)
 }
 
-// controlLoginRequest is the body of POST /v1/login/{service}.
+// controlLoginRequest is the selector-only body of POST /v1/login/{service}.
 type controlLoginRequest struct {
-	Method string `json:"method"`
-	Phone  string `json:"phone"`
-	IDCode string `json:"id_code"`
+	Method  string `json:"method"`
+	Binding string `json:"binding"`
 }
 
-// controlLoginOptions validates the login request and turns it into the
-// broker's options. It rejects a missing method, a wrong method, and Mobile-ID
-// without both a phone number and an identity code.
-func controlLoginOptions(req controlLoginRequest) (tara.LoginOptions, bool) {
-	switch tara.LoginMethod(req.Method) {
-	case tara.LoginSmartIDQR:
-		if req.Phone != "" || req.IDCode != "" {
-			return tara.LoginOptions{}, false
-		}
-		return tara.LoginOptions{Method: tara.LoginSmartIDQR}, true
-	case tara.LoginMobileID:
-		if req.Phone == "" || req.IDCode == "" {
-			return tara.LoginOptions{}, false
-		}
-		return tara.LoginOptions{
-			Method: tara.LoginMobileID,
-			Phone:  req.Phone,
-			IDCode: req.IDCode,
-		}, true
-	default:
-		return tara.LoginOptions{}, false
+// validControlMethod reports whether m is one of the declared method names; an
+// empty string lets the core resolve an unambiguous offered method.
+func validControlMethod(m string) bool {
+	switch tara.LoginMethod(m) {
+	case "", tara.LoginSmartIDQR, tara.LoginSmartIDCode, tara.LoginMobileID, tara.LoginIDCard:
+		return true
 	}
+	return false
+}
+
+// decodeControlLogin reads the 4 KiB bounded selector object explicitly: only
+// method and binding are allowed, each a single JSON string, duplicates are
+// refused and the removed phone and id_code keys are refused even when empty.
+func decodeControlLogin(w http.ResponseWriter, r *http.Request) (controlLoginRequest, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, controlBodyLimit)
+	dec := json.NewDecoder(r.Body)
+	tok, err := dec.Token()
+	if err != nil {
+		return controlLoginRequest{}, err
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return controlLoginRequest{}, errors.New("the login body is not a JSON object")
+	}
+	var req controlLoginRequest
+	seen := make(map[string]bool, 2)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return controlLoginRequest{}, err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return controlLoginRequest{}, errors.New("the login body has a non-string key")
+		}
+		// The selector allowlist also rejects the removed phone and id_code
+		// keys, even when their value is empty.
+		if key != "method" && key != "binding" {
+			return controlLoginRequest{}, errors.New("the login body carries an unknown field")
+		}
+		if seen[key] {
+			return controlLoginRequest{}, errors.New("the login body repeats a field")
+		}
+		seen[key] = true
+		valueTok, err := dec.Token()
+		if err != nil {
+			return controlLoginRequest{}, err
+		}
+		value, ok := valueTok.(string)
+		if !ok {
+			return controlLoginRequest{}, errors.New("the login selector value is not a string")
+		}
+		if key == "method" {
+			req.Method = value
+		} else {
+			req.Binding = value
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return controlLoginRequest{}, err
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return controlLoginRequest{}, errors.New("the login body is not closed")
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return controlLoginRequest{}, errors.New("trailing data after the login body")
+	}
+	return req, nil
 }
 
 func (c *control) postLogin(w http.ResponseWriter, r *http.Request) {
+	if err := controlNoQuery(r); err != nil {
+		c.writeError(w, http.StatusBadRequest, controlErrBadQuery)
+		return
+	}
 	name := r.PathValue("service")
 	status, err := c.broker.Status(name)
 	if err != nil {
 		if tara.CodeOf(err) == tara.CodeBadRequest {
-			c.writeError(w, http.StatusNotFound, "unknown service")
+			c.writeError(w, http.StatusNotFound, controlErrUnknown)
 			return
 		}
 		c.logger.Error("control socket: cannot read a service status",
 			"service", name, "code", string(tara.CodeOf(err)))
-		c.writeError(w, http.StatusInternalServerError, "cannot read the service")
+		c.writeError(w, http.StatusInternalServerError, controlErrCannotRead)
 		return
 	}
 
-	var req controlLoginRequest
-	if err := decodeControlBody(w, r, &req); err != nil {
-		c.writeError(w, http.StatusBadRequest, "bad request body")
+	req, err := decodeControlLogin(w, r)
+	if err != nil || !validControlMethod(req.Method) {
+		c.writeError(w, http.StatusBadRequest, controlErrBadBody)
 		return
 	}
-	opt, ok := controlLoginOptions(req)
-	if !ok {
-		c.writeError(w, http.StatusBadRequest, "bad request body")
-		return
-	}
+	// Only the selector reaches the core: the saved push details are resolved
+	// there and never travel over the socket.
+	opt := tara.LoginOptions{Binding: req.Binding, Method: tara.LoginMethod(req.Method)}
 
 	attemptID, beginErr := c.broker.BeginLogin(name, opt)
 	c.auditLoginBegin(name, beginErr)
@@ -223,7 +346,7 @@ func controlBrokerMessage(err error) string {
 	if errors.As(err, &te) && te.Msg != "" {
 		return te.Msg
 	}
-	return "the login could not start"
+	return controlErrCannotStart
 }
 
 // auditLoginBegin records one attempted login begin, with the same kind, agent,
@@ -248,75 +371,168 @@ func (c *control) auditLoginBegin(service string, beginErr error) {
 	}
 }
 
-// decodeControlBody reads at most 4 KiB of JSON from r into v, rejecting
-// unknown fields and anything after the one JSON value.
-func decodeControlBody(w http.ResponseWriter, r *http.Request, v any) error {
-	r.Body = http.MaxBytesReader(w, r.Body, controlBodyLimit)
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil {
-		return err
-	}
-	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return errors.New("trailing data after the JSON body")
-	}
-	return nil
-}
-
 // controlEvent is one line of the events stream. Every field but state is
 // omitted when empty; state is always present, so that no attempt is exactly
 // {"state":""}.
 type controlEvent struct {
 	AttemptID   string `json:"attempt_id,omitempty"`
+	Binding     string `json:"binding,omitempty"`
+	Provider    string `json:"provider,omitempty"`
 	Method      string `json:"method,omitempty"`
 	State       string `json:"state"`
+	Surface     string `json:"surface,omitempty"`
+	Revision    uint64 `json:"revision,omitempty"`
+	Deadline    string `json:"deadline,omitempty"`
+	FrameUntil  string `json:"frame_until,omitempty"`
 	DeviceLink  string `json:"device_link,omitempty"`
+	QRPNG       string `json:"qr_png,omitempty"`
 	ControlCode string `json:"control_code,omitempty"`
+	Code        string `json:"code,omitempty"`
 	Error       string `json:"error,omitempty"`
+}
+
+// controlEventFromView turns one broker view into its additive event line.
+// Terminal states and expired frames carry no prompt credentials, and only the
+// field the offer's surface renders is included.
+func controlEventFromView(view tara.LoginView, now time.Time) controlEvent {
+	ev := controlEvent{
+		AttemptID:  view.AttemptID,
+		Binding:    view.Binding,
+		Provider:   view.Provider,
+		Method:     string(view.Method),
+		State:      view.State,
+		Surface:    string(view.Surface),
+		Revision:   view.Revision,
+		Deadline:   controlTime(view.Deadline),
+		FrameUntil: controlTime(view.FrameUntil),
+		Code:       view.Code,
+		Error:      view.Error,
+	}
+	if view.State == "" || view.State == "done" || view.State == "failed" {
+		return ev
+	}
+	if !view.Deadline.IsZero() && !now.Before(view.Deadline) {
+		return ev
+	}
+	if !view.FrameUntil.IsZero() && !now.Before(view.FrameUntil) {
+		return ev
+	}
+	switch view.Surface {
+	case authn.SurfaceQRLink:
+		ev.DeviceLink = view.DeviceLink
+	case authn.SurfaceQRPNG:
+		ev.QRPNG = view.QRPNG
+	case authn.SurfaceCompare:
+		ev.ControlCode = view.ControlCode
+	default:
+		// Older fixtures from before the surface field carry the prompt value
+		// directly. At most one of them is ever forwarded.
+		switch {
+		case view.QRPNG != "":
+			ev.QRPNG = view.QRPNG
+		case view.DeviceLink != "":
+			ev.DeviceLink = view.DeviceLink
+		case view.ControlCode != "":
+			ev.ControlCode = view.ControlCode
+		}
+	}
+	return ev
+}
+
+// encodeControlEvent encodes one event line within the 256 KiB NDJSON bound.
+// When the prompt payload alone would exceed the bound, the payload fields are
+// dropped rather than streaming an oversized or truncated value.
+func encodeControlEvent(ev controlEvent) ([]byte, error) {
+	line, err := json.Marshal(ev)
+	if err != nil {
+		return nil, err
+	}
+	if len(line)+1 <= controlEventLimit {
+		return line, nil
+	}
+	ev.DeviceLink = ""
+	ev.QRPNG = ""
+	ev.ControlCode = ""
+	line, err = json.Marshal(ev)
+	if err != nil {
+		return nil, err
+	}
+	if len(line)+1 <= controlEventLimit {
+		return line, nil
+	}
+	return json.Marshal(controlEvent{State: ev.State})
 }
 
 func (c *control) getLoginEvents(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("service")
+	scopedID, scoped, err := controlQueryAttemptID(r)
+	if err != nil {
+		c.writeError(w, http.StatusBadRequest, controlErrBadQuery)
+		return
+	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		c.writeError(w, http.StatusInternalServerError, "streaming is not available")
+		c.writeError(w, http.StatusInternalServerError, controlErrNoStream)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.WriteHeader(http.StatusOK)
 
-	var prev tara.LoginView
-	sent := false
+	writeLine := func(line []byte) bool {
+		out := make([]byte, 0, len(line)+1)
+		out = append(out, line...)
+		out = append(out, '\n')
+		if _, err := w.Write(out); err != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+	sendEmpty := func() {
+		if line, err := encodeControlEvent(controlEvent{}); err == nil {
+			writeLine(line)
+		}
+	}
+
+	bound := ""
+	boundSet := false
+	lastLine := ""
 	for {
 		view := c.broker.Login(name)
-		if view.State == "done" || view.State == "failed" {
-			view.DeviceLink = ""
-			view.ControlCode = ""
+		if !boundSet {
+			if scoped {
+				if view.AttemptID != scopedID {
+					sendEmpty()
+					return
+				}
+			} else if view.AttemptID == "" {
+				sendEmpty()
+				return
+			}
+			bound = view.AttemptID
+			boundSet = true
 		}
-		if !sent || view != prev {
-			line, err := json.Marshal(controlEvent{
-				AttemptID:   view.AttemptID,
-				Method:      string(view.Method),
-				State:       view.State,
-				DeviceLink:  view.DeviceLink,
-				ControlCode: view.ControlCode,
-				Error:       view.Error,
-			})
-			if err != nil {
-				c.logger.Error("control socket: cannot encode a login event", "service", name)
+		if view.AttemptID != bound {
+			// The stream belongs to its initial attempt; never stream the
+			// replacement attempt's fields.
+			sendEmpty()
+			return
+		}
+		ev := controlEventFromView(view, c.clock.Now())
+		line, err := encodeControlEvent(ev)
+		if err != nil {
+			c.logger.Error("control socket: cannot encode a login event", "service", name)
+			return
+		}
+		if string(line) != lastLine {
+			if !writeLine(line) {
 				return
 			}
-			line = append(line, '\n')
-			if _, err := w.Write(line); err != nil {
-				return
-			}
-			flusher.Flush()
-			sent = true
-			prev = view
-			if view.State == "" || view.State == "done" || view.State == "failed" {
-				return
-			}
+			lastLine = string(line)
+		}
+		if view.State == "" || view.State == "done" || view.State == "failed" {
+			return
 		}
 
 		select {
@@ -328,7 +544,12 @@ func (c *control) getLoginEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *control) deleteLogin(w http.ResponseWriter, r *http.Request) {
-	c.broker.CancelLogin(r.PathValue("service"))
+	attemptID, present, err := controlQueryAttemptID(r)
+	if err != nil || !present {
+		c.writeError(w, http.StatusBadRequest, controlErrAttemptID)
+		return
+	}
+	c.broker.CancelAttempt(r.PathValue("service"), attemptID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
