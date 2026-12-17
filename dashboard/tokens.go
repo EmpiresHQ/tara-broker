@@ -102,7 +102,7 @@ type tokenView struct {
 	RevokedAt string
 	// Rules are the token's saved selector rules, with their scope and current
 	// dormant or active state. Grants are its legacy exact triples.
-	Rules  []grantRuleView
+	Rules  []ruleView
 	Grants []grantView
 }
 
@@ -112,11 +112,14 @@ type tokenView struct {
 // its id when it does not, which happens for a grant of a principal the session
 // no longer resolves to.
 type grantView struct {
-	Service  string
-	Actor    string
-	Relation string
-	Write    bool
-	Tools    []store.ToolAccess // nil: every tool
+	Service     string
+	PrincipalID string
+	ActorID     string
+	Actor       string
+	Relation    string
+	PersonID    int64
+	Write       bool
+	Tools       []store.ToolAccess // nil: every tool
 }
 
 // Access is how the page ends the grant: "read" or "read and write".
@@ -151,7 +154,7 @@ type grantFormView struct {
 	Digest       string
 	OwnerChoices []grantPersonChoice
 	Catalog      []grantServiceGroupView
-	Rules        []grantRuleView
+	Rules        []ruleView
 	Unavailable  []grantRuleView
 }
 
@@ -188,7 +191,7 @@ func (d *Dashboard) newGrantFormView(model grantFormModel) grantFormView {
 	view := grantFormView{
 		Digest:       model.Digest,
 		OwnerChoices: model.OwnerChoices,
-		Rules:        model.Rules,
+		Rules:        d.ruleViews(model.Rules),
 		Unavailable:  model.Unavailable,
 	}
 	for _, group := range groupCatalogEntries(entries) {
@@ -210,7 +213,7 @@ type createdTokenPage struct {
 	Token     string
 	Label     string
 	CreatedAt string
-	Rules     []grantRuleView
+	Rules     []ruleView
 	Grants    []grantView
 }
 
@@ -264,13 +267,13 @@ func (d *Dashboard) postTokens(w http.ResponseWriter, r *http.Request) {
 		d.afterTokenCreate()
 	}
 
-	var rules []grantRuleView
+	var rules []ruleView
 	if model, err := d.grantFormModel(created.ID); err != nil {
 		// The token is already committed: the confirmation must still carry
 		// the only copy of its plaintext, only without the optional summary.
 		d.logger.Error("dashboard: cannot read the rule summary of a created token")
 	} else {
-		rules = model.Rules
+		rules = d.ruleViews(model.Rules)
 	}
 	page := createdTokenPage{
 		Token:     token,
@@ -375,6 +378,7 @@ func (d *Dashboard) tokenViews() ([]tokenView, error) {
 	// The identities of one principal of one service are read once for the
 	// whole page.
 	names := make(map[grantKey]map[string]actorName)
+	people := d.registryPeople()
 	views := make([]tokenView, 0, len(tokens))
 	for _, tok := range tokens {
 		grants, err := d.store.GrantsOf(tok.ID)
@@ -393,16 +397,98 @@ func (d *Dashboard) tokenViews() ([]tokenView, error) {
 		if err != nil {
 			return nil, err
 		}
-		v.Rules = model.Rules
+		v.Rules = d.ruleViews(model.Rules)
 		for _, g := range grants {
 			if g.Selector != "" {
 				continue
 			}
-			v.Grants = append(v.Grants, d.grantView(g, names))
+			v.Grants = append(v.Grants, d.grantView(g, names, people))
 		}
 		views = append(views, v)
 	}
 	return views, nil
+}
+
+// ruleViews adds the relation of each active named selector rule, resolved
+// from the verified connected principal and its accepted local actor. A rule
+// that is dormant or symbolic keeps no inferred relation.
+func (d *Dashboard) ruleViews(rules []grantRuleView) []ruleView {
+	views := make([]ruleView, len(rules))
+	needsRelation := false
+	for i, r := range rules {
+		views[i] = ruleView{grantRuleView: r}
+		if r.Active && r.Selector == store.GrantPerson && r.PersonID > 0 {
+			needsRelation = true
+		}
+	}
+	if !needsRelation {
+		return views
+	}
+
+	people := d.registryPeople()
+	codeByPerson := make(map[int64]string, len(people))
+	for _, id := range people {
+		codeByPerson[id.PersonID] = id.IDCode
+	}
+	statuses := make(map[string]tara.Status)
+	for _, st := range d.broker.Statuses() {
+		if st.Service == "" {
+			continue
+		}
+		if _, seen := statuses[st.Service]; !seen {
+			statuses[st.Service] = st
+		}
+	}
+	rowsByPrincipal := make(map[grantKey][]store.ActorRow)
+	for i := range views {
+		v := &views[i]
+		if !v.Active || v.Selector != store.GrantPerson || v.PersonID <= 0 {
+			continue
+		}
+		st, ok := statuses[v.Service]
+		if !ok || st.State != tara.StateConnected || st.Principal == nil || st.Principal.ID == "" {
+			continue
+		}
+		personID, err := d.store.LoginPerson(v.Service, st.Principal.ID)
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			continue
+		case err != nil:
+			d.logger.Error("dashboard: cannot read the login person of a service", "service", v.Service)
+			continue
+		case personID != v.OwnerID:
+			continue
+		}
+		if v.PersonID == personID {
+			v.Relation = st.Principal.Relation
+			continue
+		}
+		code := codeByPerson[v.PersonID]
+		if code == "" {
+			continue
+		}
+		key := grantKey{service: v.Service, principalID: st.Principal.ID}
+		rows, cached := rowsByPrincipal[key]
+		if !cached {
+			rows, err = d.store.ListActors(v.Service, st.Principal.ID)
+			if err != nil {
+				d.logger.Error("dashboard: cannot read the cached identities of a service", "service", v.Service)
+				rows = nil
+			}
+			rowsByPrincipal[key] = rows
+		}
+		for _, row := range rows {
+			if row.Kind != "person" {
+				continue
+			}
+			if grantCanonicalPersonCode(v.Service, row.ID) != code {
+				continue
+			}
+			v.Relation = row.Relation
+			break
+		}
+	}
+	return views
 }
 
 // grantKey names the principal a grant belongs to. The identities of a service
@@ -410,15 +496,18 @@ func (d *Dashboard) tokenViews() ([]tokenView, error) {
 // another principal is another person.
 type grantKey struct{ service, principalID string }
 
-// actorName is how one identity of a grant is shown: its name and relation.
-type actorName struct{ Name, Relation string }
+// actorName is how one identity of a grant is shown: its name, relation and
+// kind.
+type actorName struct{ Name, Relation, Kind string }
 
 // grantView names the actor of a grant. A grant is shown with the identities of
 // the principal it was made for, never with those of whoever is connected now:
 // the current list can give the same actor id another name and another relation.
-// names caches that read for the rest of the page.
-func (d *Dashboard) grantView(g store.Grant, names map[grantKey]map[string]actorName) grantView {
-	v := grantView{Service: g.Service, Actor: g.ActorID, Write: g.Write, Tools: g.Tools}
+// names caches that read for the rest of the page. A verified known person also
+// carries its internal registry reference; unknown, company and unverified
+// actors carry zero and are grouped by their exact triple instead.
+func (d *Dashboard) grantView(g store.Grant, names map[grantKey]map[string]actorName, people map[string]store.KnownIdentity) grantView {
+	v := grantView{Service: g.Service, PrincipalID: g.PrincipalID, ActorID: g.ActorID, Actor: g.ActorID, Write: g.Write, Tools: g.Tools}
 	key := grantKey{service: g.Service, principalID: g.PrincipalID}
 	known, read := names[key]
 	if !read {
@@ -428,6 +517,10 @@ func (d *Dashboard) grantView(g store.Grant, names map[grantKey]map[string]actor
 	if a, ok := known[g.ActorID]; ok {
 		v.Actor = a.Name
 		v.Relation = a.Relation
+		v.Actor, v.PersonID = resolveActorIdentity(g.Service, g.ActorID, a.Kind, a.Name, people)
+		if v.Actor == "" {
+			v.Actor = g.ActorID
+		}
 	}
 	return v
 }
@@ -447,7 +540,7 @@ func (d *Dashboard) grantActors(service, grantPrincipal string) map[string]actor
 	if len(rows) > 0 {
 		known := make(map[string]actorName, len(rows))
 		for _, row := range rows {
-			known[row.ID] = actorName{Name: row.Name, Relation: row.Relation}
+			known[row.ID] = actorName{Name: row.Name, Relation: row.Relation, Kind: row.Kind}
 		}
 		return known
 	}
@@ -473,7 +566,7 @@ func (d *Dashboard) currentActors(service, grantPrincipal string) map[string]act
 	}
 	known := make(map[string]actorName, len(res.Actors))
 	for _, a := range res.Actors {
-		known[a.ID] = actorName{Name: a.Name, Relation: a.Relation}
+		known[a.ID] = actorName{Name: a.Name, Relation: a.Relation, Kind: a.Kind}
 	}
 	return known
 }
@@ -800,12 +893,13 @@ func (d *Dashboard) tokenEditPage(tok store.Token) (tokenEditPage, error) {
 		return tokenEditPage{}, err
 	}
 	names := make(map[grantKey]map[string]actorName)
+	people := d.registryPeople()
 	page := tokenEditPage{ID: tok.ID, Label: tok.Label, Form: d.newGrantFormView(form), PrincipalChanged: d.principalChanged()}
 	for _, g := range current {
 		if g.Selector != "" {
 			continue
 		}
-		page.Kept = append(page.Kept, d.grantView(g, names))
+		page.Kept = append(page.Kept, d.grantView(g, names, people))
 	}
 	return page, nil
 }

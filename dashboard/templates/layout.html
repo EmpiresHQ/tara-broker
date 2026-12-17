@@ -31,10 +31,10 @@
 </body>
 </html>
 {{define "access"}}<ul class="people">
-{{range people .}}<li class="person"><span class="who">{{person .Name}}</span>{{with relation .Relation}}<span class="rel">{{.}}</span>{{end}}<span class="svcs">{{range .Services}}<span class="svc{{if .Write}} write{{end}}">{{.Name}}{{if .Tools}}: {{range $i, $tool := .Tools}}{{if $i}}, {{end}}{{$tool.Name}}{{end}}{{end}}{{if .Write}} · write{{end}}</span>{{end}}</span></li>
+{{range people .}}{{$perService := .PerServiceRelation}}<li class="person"><span class="who">{{person .Name}}</span>{{with relation .Relation}}<span class="rel">{{.}}</span>{{end}}<span class="svcs">{{range .Services}}<span class="svc{{if .Write}} write{{end}}">{{.Name}}{{if $perService}}{{with .Relation}} <span class="svc-rel">{{relation .}}</span>{{end}}{{end}}{{if .Tools}}: {{range $i, $tool := .Tools}}{{if $i}}, {{end}}{{$tool.Name}}{{end}}{{end}}{{if .Write}} · write{{end}}</span>{{end}}</span></li>
 {{end}}</ul>{{end}}
 {{define "rule-list"}}{{if .}}<ul class="grants rules">
-{{range .}}<li class="rule"><span class="rule-label">{{.Label}}</span> <span class="rule-scope">{{.Scope}}</span> <span class="svc{{if .Write}} write{{end}}">{{.Service}}{{if and .Tools (not .AllTools)}}: {{range $i, $tool := .Tools}}{{if $i}}, {{end}}{{$tool.Name}} ({{if $tool.Write}}write{{else}}read{{end}}){{end}}{{else}}{{if .Write}} · write{{end}}{{end}}</span>{{if .Active}} <span class="rule-state active">Active ({{.ActiveMatches}})</span>{{else}} <span class="rule-state dormant">Dormant: {{.DormantReason}}</span>{{end}}</li>
+{{range ruleGroups .}}<li class="rule-group" data-rule-group="{{.Key}}">{{if gt (len .Rules) 1}}<span class="rule-group-label">{{.Label}}</span>{{end}}{{range .Rules}}<div class="rule"><span class="rule-label">{{.Label}}</span> <span class="rule-scope">{{.Scope}}</span> <span class="svc{{if .Write}} write{{end}}">{{.Service}}{{with .Relation}} <span class="svc-rel">{{relation .}}</span>{{end}}{{if and .Tools (not .AllTools)}}: {{range $i, $tool := .Tools}}{{if $i}}, {{end}}{{$tool.Name}} ({{if $tool.Write}}write{{else}}read{{end}}){{end}}{{else}}{{if .Write}} · write{{end}}{{end}}</span>{{if .Active}} <span class="rule-state active">Active ({{.ActiveMatches}})</span>{{else}} <span class="rule-state dormant">Dormant: {{.DormantReason}}</span>{{end}}</div>{{end}}</li>
 {{end}}</ul>{{end}}{{end}}
 {{define "grant-form"}}<input type="hidden" name="shown" value="{{.Digest}}">
 {{template "rule-list" .Rules}}
