@@ -61,6 +61,11 @@ type serviceState struct {
 	offersConfigured bool
 	clock            tara.Clock
 
+	// loginOffer and agentPrincipal pin the active attempt's selection and
+	// expected principal for matching agent joins.
+	loginOffer     authn.Offer
+	agentPrincipal string
+
 	// Browser controller state of the current attempt, mirroring the core.
 	browserLaunch     authn.BrowserLaunch
 	browserHasLaunch  bool
@@ -298,6 +303,8 @@ func (b *FakeBroker) Disable(service, by string) error {
 	svc.status.State = tara.StateDisabled
 	svc.status.Reason = ""
 	svc.login = tara.LoginView{}
+	svc.loginOffer = authn.Offer{}
+	svc.agentPrincipal = ""
 	resetFakeBrowser(svc)
 	return nil
 }
@@ -314,7 +321,20 @@ func (b *FakeBroker) BeginLogin(service string, opt tara.LoginOptions) (attemptI
 	}
 	switch opt.Source {
 	case tara.Owner:
-	case tara.Agent, tara.AutomaticCard:
+		if opt.TokenID != 0 || opt.ExpectedPrincipal != "" {
+			return "", tara.Errf(tara.CodeBadRequest, fakeLoginErrSourceConflict)
+		}
+	case tara.Agent:
+		if opt.TokenID <= 0 || opt.ExpectedPrincipal == "" {
+			return "", tara.Errf(tara.CodeBadRequest, fakeLoginErrAgentArgs)
+		}
+		if opt.Phone != "" || opt.IDCode != "" {
+			return "", tara.Errf(tara.CodeBadRequest, fakeLoginErrSourceInputs)
+		}
+		if opt.Method == tara.LoginIDCard {
+			return "", tara.Errf(tara.CodeBadRequest, fakeLoginErrAgentCard)
+		}
+	case tara.AutomaticCard:
 		return "", tara.Errf(tara.CodeBadRequest, fakeLoginErrSourceUnavailable)
 	default:
 		return "", tara.Errf(tara.CodeBadRequest, fakeLoginErrUnknownSource)
@@ -323,14 +343,37 @@ func (b *FakeBroker) BeginLogin(service string, opt tara.LoginOptions) (attemptI
 	if err != nil {
 		return "", err
 	}
+	if opt.Source == tara.Agent && (offer.LocalCard || offer.Method == tara.LoginIDCard) {
+		return "", tara.Errf(tara.CodeBadRequest, fakeLoginErrAgentCard)
+	}
 	switch offer.Method {
 	case tara.LoginSmartIDQR:
+	case tara.LoginSmartIDCode:
+		if opt.Source != tara.Agent {
+			return "", tara.Errf(tara.CodeBadRequest, fakeLoginErrMethodUnsupported)
+		}
+		if !offer.StoredPush {
+			return "", tara.Errf(tara.CodeBadRequest, fakeLoginErrStoredPushMissing)
+		}
 	case tara.LoginMobileID:
-		if opt.Phone == "" || opt.IDCode == "" {
+		if opt.Source == tara.Agent {
+			if !offer.StoredPush {
+				return "", tara.Errf(tara.CodeBadRequest, fakeLoginErrStoredPushMissing)
+			}
+		} else if opt.Phone == "" || opt.IDCode == "" {
 			return "", tara.Errf(tara.CodeBadRequest, "phone number and personal code are required")
 		}
 	default:
 		return "", tara.Errf(tara.CodeBadRequest, fakeLoginErrMethodUnsupported)
+	}
+	active := svc.status.State == tara.StateLoggingIn && svc.login.AttemptID != "" &&
+		(svc.login.Deadline.IsZero() || svc.now().Before(svc.login.Deadline))
+	if opt.Source == tara.Agent && active {
+		if svc.login.Source == tara.Agent && svc.agentPrincipal == opt.ExpectedPrincipal &&
+			sameFakeLoginOffer(svc.loginOffer, offer) {
+			return svc.login.AttemptID, nil
+		}
+		return "", tara.Errf(tara.CodeBadRequest, fakeLoginErrAttemptConflict)
 	}
 
 	// The reason belongs to not_connected; remember it for when the login ends.
@@ -341,7 +384,9 @@ func (b *FakeBroker) BeginLogin(service string, opt tara.LoginOptions) (attemptI
 	svc.status.State = tara.StateLoggingIn
 	svc.status.Reason = ""
 	resetFakeBrowser(svc)
-	svc.login = tara.LoginView{
+	svc.loginOffer = copyOffer(offer)
+	svc.agentPrincipal = ""
+	view := tara.LoginView{
 		AttemptID: fmt.Sprintf("attempt-%d", svc.attempts),
 		Binding:   offer.Binding,
 		Provider:  offer.Provider,
@@ -353,6 +398,11 @@ func (b *FakeBroker) BeginLogin(service string, opt tara.LoginOptions) (attemptI
 		Deadline:  svc.now().Add(tara.LoginTimeout),
 		Source:    opt.Source,
 	}
+	if opt.Source == tara.Agent {
+		svc.agentPrincipal = opt.ExpectedPrincipal
+		view.StarterID = opt.TokenID
+	}
+	svc.login = view
 	return svc.login.AttemptID, nil
 }
 
@@ -399,6 +449,8 @@ func (b *FakeBroker) cancelLocked(svc *serviceState) {
 	svc.status.State = tara.StateNotConnected
 	svc.status.Reason = svc.notConnectedReason
 	svc.login = tara.LoginView{}
+	svc.loginOffer = authn.Offer{}
+	svc.agentPrincipal = ""
 	resetFakeBrowser(svc)
 }
 
@@ -893,7 +945,28 @@ const (
 	fakeLoginErrSourceUnavailable  = "login source is not available"
 	fakeLoginErrUnknownSource      = "unknown login source"
 	fakeLoginErrMethodUnsupported  = "login method is not supported"
+	fakeLoginErrStoredPushMissing  = "login method does not support stored inputs"
+	fakeLoginErrAgentArgs          = "agent login needs a token and expected principal"
+	fakeLoginErrSourceConflict     = "login options conflict with the login source"
+	fakeLoginErrSourceInputs       = "login details are not accepted for this source"
+	fakeLoginErrAgentCard          = "an agent may not use local signing"
+	fakeLoginErrAttemptConflict    = "another login attempt is in progress"
 )
+
+// sameFakeLoginOffer compares two offers by every capability field.
+func sameFakeLoginOffer(a, b authn.Offer) bool {
+	if a.Binding != b.Binding || a.Provider != b.Provider || a.Method != b.Method ||
+		a.Input != b.Input || a.Surface != b.Surface || a.StoredPush != b.StoredPush ||
+		a.LocalCard != b.LocalCard || len(a.Choices) != len(b.Choices) {
+		return false
+	}
+	for i := range a.Choices {
+		if a.Choices[i] != b.Choices[i] {
+			return false
+		}
+	}
+	return true
+}
 
 // selectFakeOffer resolves a selection like the core does.
 func selectFakeOffer(offers []authn.Offer, configured bool, opt tara.LoginOptions) (authn.Offer, error) {

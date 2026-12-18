@@ -971,6 +971,19 @@ func TestPinSameCodeDifferentName(t *testing.T) {
 			attempt.pin = pin
 			attempt.view.Source = tc.source
 			attempt.view.PinnedPersonID = pin.personID
+			if tc.source == Agent {
+				tok, terr := st.CreateTokenWithAccess(agentLoginLabel, HashAgentToken("tb_pin_agent_token"), store.Access{
+					Grants: []store.Grant{{
+						Service: runService, PrincipalID: registryOwnerCode, ActorID: registryOwnerCode,
+					}},
+					MayLogin: true,
+				}, p.Clock.Now().Unix(), nil)
+				if terr != nil {
+					t.Fatalf("CreateTokenWithAccess for the pinned agent attempt: %v", terr)
+				}
+				attempt.starterID = tok.ID
+				attempt.view.StarterID = tok.ID
+			}
 			if published, _ := c.completePortalAttempt(context.Background(), s, attempt, portalJar(t, p, portalSession), deadline); !published {
 				t.Fatal("a pinned login with the same code and another name was not published")
 			}
@@ -1331,4 +1344,420 @@ func TestFirstOwnerEnrollment(t *testing.T) {
 			t.Fatalf("LoginPerson after the manual login returned %d (err %v)", personID, err)
 		}
 	})
+}
+
+// identitiesSame compares two registry snapshots field by field without
+// printing any identity value.
+func identitiesSame(a, b []store.KnownIdentity) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].PersonID != b[i].PersonID || a[i].IDCode != b[i].IDCode ||
+			a[i].Name != b[i].Name || a[i].FirstSeen != b[i].FirstSeen ||
+			a[i].LastSeen != b[i].LastSeen || len(a[i].Sources) != len(b[i].Sources) {
+			return false
+		}
+		for j := range a[i].Sources {
+			if a[i].Sources[j] != b[i].Sources[j] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// TestLoginDifferentPersonDiscarded checks that an agent login confirmed by a
+// different person is discarded before saving anything: old rows and the actor
+// cache stay untouched, the fixed different-person failure is shown and no
+// discovery runs.
+func TestLoginDifferentPersonDiscarded(t *testing.T) {
+	p := fakeportal.New(t)
+	p.AddPerson(registryOwnerCode, registryOwnerName)
+	p.AddPerson(pinNamesakeCode, registryOwnerName)
+	setup := seedAgentStore(t, p, registryOwnerCode, registryOwnerName, false)
+	now := p.Clock.Now().Unix()
+	if err := setup.st.ReplaceActors(runService, registryOwnerCode, []store.ActorRow{
+		{ID: registryOwnerCode, Name: registryOwnerName, Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: now},
+	}); err != nil {
+		t.Fatalf("ReplaceActors returned an error: %v", err)
+	}
+	beforeIDs, err := setup.st.KnownIdentities()
+	if err != nil {
+		t.Fatalf("KnownIdentities before the login: %v", err)
+	}
+	beforeActors, err := setup.st.ListActors(runService, registryOwnerCode)
+	if err != nil {
+		t.Fatalf("ListActors before the login: %v", err)
+	}
+	beforeGrants, err := setup.st.GrantsOf(setup.tok.ID)
+	if err != nil {
+		t.Fatalf("GrantsOf before the login: %v", err)
+	}
+	beforePrincipal, err := setup.st.LoadPrincipal(runService)
+	if err != nil {
+		t.Fatalf("LoadPrincipal before the login: %v", err)
+	}
+
+	c := newTestCore(t, setup.st, p, newTestService(p))
+	p.ResetRequests()
+	id, err := c.BeginLogin(runService, agentOptions(setup.tok.ID, registryOwnerCode, LoginSmartIDQR))
+	if err != nil || id == "" {
+		t.Fatalf("agent BeginLogin returned an error or empty id: %v", err)
+	}
+	view := loginOf(c)
+	if view.Source != Agent || view.StarterID != setup.tok.ID || view.PinnedPersonID != setup.personID {
+		t.Fatal("the agent attempt did not pin its source, starter and enrolled person")
+	}
+	p.LoginAs(pinNamesakeCode)
+	p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
+	p.Confirm()
+	p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+
+	view = loginOf(c)
+	if view.State != loginStateFailed || view.Error != "the login was confirmed by a different person" {
+		t.Fatalf("the different-person attempt ended in state %q with error %q, want the fixed different-person failure",
+			view.State, view.Error)
+	}
+	if _, err := setup.st.LoadSession(runService); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("a different-person agent login stored a session: %v", err)
+	}
+	principal, err := setup.st.LoadPrincipal(runService)
+	if err != nil {
+		t.Fatalf("LoadPrincipal after the rejected login: %v", err)
+	}
+	if principal.ID != beforePrincipal.ID || principal.Name != beforePrincipal.Name {
+		t.Fatal("a rejected agent login changed the stored principal")
+	}
+	afterIDs, err := setup.st.KnownIdentities()
+	if err != nil {
+		t.Fatalf("KnownIdentities after the rejected login: %v", err)
+	}
+	if !identitiesSame(beforeIDs, afterIDs) {
+		t.Fatal("a rejected agent login changed the identity registry")
+	}
+	if _, ok := registryIdentity(t, setup.st, pinNamesakeCode); ok {
+		t.Fatal("a rejected agent login learned the other person")
+	}
+	afterActors, err := setup.st.ListActors(runService, registryOwnerCode)
+	if err != nil {
+		t.Fatalf("ListActors after the rejected login: %v", err)
+	}
+	if !actorRowsSame(beforeActors, afterActors) {
+		t.Fatal("a rejected agent login changed the actor cache")
+	}
+	afterGrants, err := setup.st.GrantsOf(setup.tok.ID)
+	if err != nil {
+		t.Fatalf("GrantsOf after the rejected login: %v", err)
+	}
+	if len(afterGrants) != len(beforeGrants) || len(afterGrants) == 0 ||
+		afterGrants[0].Service != beforeGrants[0].Service ||
+		afterGrants[0].PrincipalID != beforeGrants[0].PrincipalID ||
+		afterGrants[0].ActorID != beforeGrants[0].ActorID {
+		t.Fatal("a rejected agent login changed the token grants")
+	}
+	if got := countRequests(p, http.MethodGet, "/api/auth/representatives"); got != 0 {
+		t.Fatalf("a rejected agent login ran discovery (%d discovery requests)", got)
+	}
+	if got := countRequests(p, http.MethodGet, "/api/auth/current-user"); got != 1 {
+		t.Fatalf("a rejected agent login made %d current-user requests, want 1", got)
+	}
+	if got := stateOf(testSvc(t, c)); got != StateNotConnected {
+		t.Fatalf("a rejected agent login left the service in state %q, want %q", got, StateNotConnected)
+	}
+	expectAgentAuditClosed(t, setup.st, "denied")
+}
+
+// TestAgentPinRejectsKnownChild checks that an agent attempt pinned to the
+// enrolled owner cannot publish a represented child's verified session even
+// when the child is already known to the registry and actor cache.
+func TestAgentPinRejectsKnownChild(t *testing.T) {
+	p := fakeportal.New(t)
+	p.AddPerson(registryOwnerCode, registryOwnerName)
+	p.AddPerson(agentChildCode, "Laps Lapsik")
+	p.AddChild(registryOwnerCode, agentChildCode)
+	setup := seedAgentStore(t, p, registryOwnerCode, registryOwnerName, false)
+	now := p.Clock.Now().Unix()
+	if err := setup.st.ReplaceActors(runService, registryOwnerCode, []store.ActorRow{
+		{ID: registryOwnerCode, Name: registryOwnerName, Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: now},
+		{ID: agentChildCode, Name: "Laps Lapsik", Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: now},
+	}); err != nil {
+		t.Fatalf("ReplaceActors returned an error: %v", err)
+	}
+	child, ok := registryIdentity(t, setup.st, agentChildCode)
+	if !ok || len(child.Sources) != 1 || child.Sources[0].Role != "represented" {
+		t.Fatal("the fixture did not record the child as a represented person")
+	}
+	beforeIDs, err := setup.st.KnownIdentities()
+	if err != nil {
+		t.Fatalf("KnownIdentities before the login: %v", err)
+	}
+	beforeActors, err := setup.st.ListActors(runService, registryOwnerCode)
+	if err != nil {
+		t.Fatalf("ListActors before the login: %v", err)
+	}
+	c := newTestCore(t, setup.st, p, newTestService(p))
+	p.ResetRequests()
+	id, err := c.BeginLogin(runService, agentOptions(setup.tok.ID, registryOwnerCode, LoginSmartIDQR))
+	if err != nil || id == "" {
+		t.Fatalf("agent BeginLogin returned an error or empty id: %v", err)
+	}
+	p.LoginAs(agentChildCode)
+	p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
+	p.Confirm()
+	p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+
+	view := loginOf(c)
+	if view.State != loginStateFailed || view.Error != "the login was confirmed by a different person" {
+		t.Fatalf("a known-child agent login ended in state %q with error %q, want the fixed different-person failure",
+			view.State, view.Error)
+	}
+	if _, err := setup.st.LoadSession(runService); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("a known-child agent login stored a session: %v", err)
+	}
+	principal, err := setup.st.LoadPrincipal(runService)
+	if err != nil || principal.ID != registryOwnerCode {
+		t.Fatalf("a known-child agent login changed the stored principal: %v", err)
+	}
+	afterIDs, err := setup.st.KnownIdentities()
+	if err != nil {
+		t.Fatalf("KnownIdentities after the rejected login: %v", err)
+	}
+	if !identitiesSame(beforeIDs, afterIDs) {
+		t.Fatal("a known-child agent login changed the identity registry")
+	}
+	childAfter, ok := registryIdentity(t, setup.st, agentChildCode)
+	if !ok || len(childAfter.Sources) != 1 || childAfter.Sources[0].Role != "represented" {
+		t.Fatal("a known-child agent login changed the child's represented role")
+	}
+	afterActors, err := setup.st.ListActors(runService, registryOwnerCode)
+	if err != nil {
+		t.Fatalf("ListActors after the rejected login: %v", err)
+	}
+	if !actorRowsSame(beforeActors, afterActors) {
+		t.Fatal("a known-child agent login changed the actor cache")
+	}
+	if got := countRequests(p, http.MethodGet, "/api/auth/representatives"); got != 0 {
+		t.Fatalf("a rejected known-child login ran discovery (%d requests)", got)
+	}
+	expectAgentAuditClosed(t, setup.st, "denied")
+}
+
+// TestAgentRevokedBeforeIdentityCommit checks that losing the starter token's
+// MayLogin authorization between the portal proof and the save refuses
+// publication without committing the verified identity observation.
+func TestAgentRevokedBeforeIdentityCommit(t *testing.T) {
+	p := fakeportal.New(t)
+	p.AddPerson(registryOwnerCode, registryOwnerName)
+	setup := seedAgentStore(t, p, registryOwnerCode, registryOwnerName, false)
+	gateSvc := &nameGateService{
+		testService: newTestService(p),
+		gate:        make(chan struct{}),
+		reached:     make(chan struct{}, 8),
+	}
+	c := newTestCore(t, setup.st, p, gateSvc)
+	p.ResetRequests()
+	ownerBefore, ok := registryIdentity(t, setup.st, registryOwnerCode)
+	if !ok {
+		t.Fatal("the fixture has no owner identity")
+	}
+	id, err := c.BeginLogin(runService, agentOptions(setup.tok.ID, registryOwnerCode, LoginSmartIDQR))
+	if err != nil || id == "" {
+		t.Fatalf("agent BeginLogin returned an error or empty id: %v", err)
+	}
+	p.LoginAs(registryOwnerCode)
+	p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
+	gateSvc.armed.Store(true)
+	p.Confirm()
+	p.Clock.AdvanceUntil(t, LoginPoll, func() bool {
+		select {
+		case <-gateSvc.reached:
+			return true
+		default:
+			return false
+		}
+	})
+	if err := setup.st.ReplaceAccess(setup.tok.ID, store.Access{
+		Grants: []store.Grant{{
+			Service: runService, PrincipalID: registryOwnerCode, ActorID: registryOwnerCode,
+		}},
+		MayLogin: false,
+	}, p.Clock.Now().Unix(), nil); err != nil {
+		t.Fatalf("ReplaceAccess returned an error: %v", err)
+	}
+	close(gateSvc.gate)
+	eventually(t, "the revoked agent login did not end", func() bool {
+		return loginIsOver(loginOf(c).State)
+	})
+	view := loginOf(c)
+	if view.State != loginStateFailed || view.Error != "the login was confirmed by a different person" {
+		t.Fatalf("a revoked agent login ended in state %q with error %q, want the fixed failure",
+			view.State, view.Error)
+	}
+	if _, err := setup.st.LoadSession(runService); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("a revoked agent login stored a session: %v", err)
+	}
+	principal, err := setup.st.LoadPrincipal(runService)
+	if err != nil || principal.ID != registryOwnerCode {
+		t.Fatalf("a revoked agent login changed the stored principal: %v", err)
+	}
+	ownerAfter, ok := registryIdentity(t, setup.st, registryOwnerCode)
+	if !ok || ownerAfter.FirstSeen != ownerBefore.FirstSeen || ownerAfter.LastSeen != ownerBefore.LastSeen ||
+		len(ownerAfter.Sources) != len(ownerBefore.Sources) ||
+		ownerAfter.Sources[0] != ownerBefore.Sources[0] {
+		t.Fatal("a revoked agent login committed an identity observation")
+	}
+	if got := stateOf(testSvc(t, c)); got != StateNotConnected {
+		t.Fatalf("a revoked agent login left the service in state %q, want %q", got, StateNotConnected)
+	}
+	expectAgentAuditClosed(t, setup.st, "denied")
+}
+
+// TestAgentAuditCloseRetryKeepsOriginalOutcome checks that a failed completion
+// audit write leaves the audit open with its original outcome preserved, so a
+// later retry closes it with that outcome rather than overwriting it.
+func TestAgentAuditCloseRetryKeepsOriginalOutcome(t *testing.T) {
+	p := fakeportal.New(t)
+	p.AddPerson(registryOwnerCode, registryOwnerName)
+	setup := seedAgentStore(t, p, registryOwnerCode, registryOwnerName, false)
+	c := newTestCore(t, setup.st, p, newTestService(p))
+	id, err := c.BeginLogin(runService, agentOptions(setup.tok.ID, registryOwnerCode, LoginSmartIDQR))
+	if err != nil || id == "" {
+		t.Fatalf("agent BeginLogin returned an error or empty id: %v", err)
+	}
+	s := testSvc(t, c)
+	s.mu.Lock()
+	a := s.login
+	s.mu.Unlock()
+	if a == nil || a.auditID <= 0 || a.auditClosed {
+		t.Fatal("the agent attempt did not open a completion audit row")
+	}
+	if err := setup.st.Close(); err != nil {
+		t.Fatalf("closing the store returned an error: %v", err)
+	}
+	c.closeLoginAuditLocked(a, "ok", registryOwnerCode)
+	if a.auditClosed {
+		t.Fatal("a failed audit closure marked the audit closed")
+	}
+	if a.auditOutcome != "ok" {
+		t.Fatalf("the failed audit closure did not keep its original outcome (got %q)", a.auditOutcome)
+	}
+	c.closeLoginAuditLocked(a, "cancelled", "")
+	if a.auditClosed {
+		t.Fatal("a second failed audit closure marked the audit closed")
+	}
+	if a.auditOutcome != "ok" {
+		t.Fatalf("a retry overwrote the original audit outcome (got %q)", a.auditOutcome)
+	}
+}
+
+// TestAgentShutdownRetriesCancelledAudit closes an agent attempt through
+// Core.Close with one transient AuditFinish failure and checks that the
+// deferred cancellation retries with the original outcome before the worker
+// exits, leaving the completion audit row closed as cancelled.
+func TestAgentShutdownRetriesCancelledAudit(t *testing.T) {
+	p := fakeportal.New(t)
+	p.AddPerson(registryOwnerCode, registryOwnerName)
+	setup := seedAgentStore(t, p, registryOwnerCode, registryOwnerName, false)
+	c := newTestCore(t, setup.st, p, newTestService(p))
+	p.ResetRequests()
+	id, err := c.BeginLogin(runService, agentOptions(setup.tok.ID, registryOwnerCode, LoginSmartIDQR))
+	if err != nil || id == "" {
+		t.Fatalf("agent BeginLogin returned an error or empty id: %v", err)
+	}
+	s := testSvc(t, c)
+	var calls atomic.Int32
+	s.mu.Lock()
+	a := s.login
+	if a == nil || a.auditID <= 0 {
+		s.mu.Unlock()
+		t.Fatal("the agent attempt did not open a completion audit row")
+	}
+	finish := setup.st.AuditFinish
+	a.auditFinish = func(auditID int64, outcome, verified string, at int64) error {
+		if calls.Add(1) == 1 {
+			return errors.New("injected transient audit failure")
+		}
+		return finish(auditID, outcome, verified, at)
+	}
+	s.mu.Unlock()
+
+	c.Close()
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("the shutdown cancellation attempted the audit closure %d time(s), want 2", got)
+	}
+	row := expectAgentAuditClosed(t, setup.st, "cancelled")
+	if row.Outcome != "cancelled" || row.FinishedAt == 0 {
+		t.Fatal("the retried completion audit row was not closed as cancelled")
+	}
+}
+
+// TestAgentDisableRetriesCancelledAudit checks that disabling a service while
+// an agent attempt is active closes the completion audit as cancelled even
+// when its first AuditFinish attempt fails transiently.
+func TestAgentDisableRetriesCancelledAudit(t *testing.T) {
+	p := fakeportal.New(t)
+	p.AddPerson(registryOwnerCode, registryOwnerName)
+	setup := seedAgentStore(t, p, registryOwnerCode, registryOwnerName, false)
+	c := newTestCore(t, setup.st, p, newTestService(p))
+	p.ResetRequests()
+	id, err := c.BeginLogin(runService, agentOptions(setup.tok.ID, registryOwnerCode, LoginSmartIDQR))
+	if err != nil || id == "" {
+		t.Fatalf("agent BeginLogin returned an error or empty id: %v", err)
+	}
+	s := testSvc(t, c)
+	var calls atomic.Int32
+	s.mu.Lock()
+	a := s.login
+	if a == nil || a.auditID <= 0 {
+		s.mu.Unlock()
+		t.Fatal("the agent attempt did not open a completion audit row")
+	}
+	finish := setup.st.AuditFinish
+	a.auditFinish = func(auditID int64, outcome, verified string, at int64) error {
+		if calls.Add(1) == 1 {
+			return errors.New("injected transient audit failure")
+		}
+		return finish(auditID, outcome, verified, at)
+	}
+	s.mu.Unlock()
+
+	if err := c.Disable(runService, "admin"); err != nil {
+		t.Fatalf("Disable returned an error: %v", err)
+	}
+	eventually(t, "the disable cancellation did not retry the audit closure", func() bool {
+		return calls.Load() >= 2
+	})
+	row := expectAgentAuditClosed(t, setup.st, "cancelled")
+	if row.Outcome != "cancelled" || row.FinishedAt == 0 {
+		t.Fatal("the retried disable completion audit row was not closed as cancelled")
+	}
+}
+
+// TestAgentPanicAuditOutcomeFailed checks that a plugin panic in an agent
+// login records the failed outcome, not cancelled: panic recovery runs before
+// the deferred audit cleanup and retries.
+func TestAgentPanicAuditOutcomeFailed(t *testing.T) {
+	p := fakeportal.New(t)
+	p.AddPerson(registryOwnerCode, registryOwnerName)
+	setup := seedAgentStore(t, p, registryOwnerCode, registryOwnerName, false)
+	def := panicLoginService{newTestService(p)}
+	c := newTestCore(t, setup.st, p, def)
+	p.ResetRequests()
+	id, err := c.BeginLogin(runService, agentOptions(setup.tok.ID, registryOwnerCode, LoginSmartIDQR))
+	if err != nil || id == "" {
+		t.Fatalf("agent BeginLogin returned an error or empty id: %v", err)
+	}
+	eventually(t, "the panicking agent login did not fail", func() bool {
+		return loginIsOver(loginOf(c).State)
+	})
+	view := loginOf(c)
+	if view.State != loginStateFailed || view.Error != "could not reach the login page" {
+		t.Fatalf("a panicking agent login ended in state %q with error %q, want the fixed unreachable failure",
+			view.State, view.Error)
+	}
+	row := expectAgentAuditClosed(t, setup.st, "failed")
+	if row.Outcome != "failed" || row.FinishedAt == 0 {
+		t.Fatal("the panicking agent login did not record the failed audit outcome")
+	}
 }

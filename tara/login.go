@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/authn"
+	"github.com/EmpiresHQ/tara-broker/store"
 )
 
 // The messages a failed login attempt shows. The dashboard draws them, and none
@@ -47,6 +48,15 @@ const (
 	loginErrUnknownSource      = "unknown login source"
 	loginErrMethodUnsupported  = "login method is not supported"
 	loginErrStoredPushMissing  = "login method does not support stored inputs"
+	loginErrAgentArgs          = "agent login needs a token and expected principal"
+	loginErrSourceConflict     = "login options conflict with the login source"
+	loginErrSourceInputs       = "login details are not accepted for this source"
+	loginErrAgentCard          = "an agent may not use local signing"
+	loginErrAgentDenied        = "login is not allowed for this token"
+	loginErrAttemptConflict    = "another login attempt is in progress"
+	loginErrPushOwner          = "the stored login details do not match the enrolled person"
+
+	loginCompleteTool = "login-complete"
 )
 
 // The production issuer origins whose test base overrides may be aliased.
@@ -96,10 +106,24 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 	if s.state != StateNotConnected && s.state != StateLoggingIn {
 		return "", Errf(CodeBadRequest, "service is not waiting for a login")
 	}
+	serviceName := s.def.Name()
 	switch opt.Source {
 	case Owner:
-	case Agent, AutomaticCard:
-		// Their source guards land with E16-T3c and E17.
+		if opt.TokenID != 0 || opt.ExpectedPrincipal != "" {
+			return "", Errf(CodeBadRequest, loginErrSourceConflict)
+		}
+	case Agent:
+		if opt.TokenID <= 0 || opt.ExpectedPrincipal == "" {
+			return "", Errf(CodeBadRequest, loginErrAgentArgs)
+		}
+		if opt.Phone != "" || opt.IDCode != "" {
+			return "", Errf(CodeBadRequest, loginErrSourceInputs)
+		}
+		if opt.Method == LoginIDCard {
+			return "", Errf(CodeBadRequest, loginErrAgentCard)
+		}
+	case AutomaticCard:
+		// Automatic card login arrives with E17.
 		return "", Errf(CodeBadRequest, loginErrSourceUnavailable)
 	default:
 		return "", Errf(CodeBadRequest, loginErrUnknownSource)
@@ -118,11 +142,43 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 	// The runner drives the method that was actually selected, not whatever
 	// the caller happened to leave in opt.Method.
 	opt.Method = offer.Method
+	if opt.Source == Agent && (offer.LocalCard || offer.Method == LoginIDCard) {
+		return "", Errf(CodeBadRequest, loginErrAgentCard)
+	}
 	switch offer.Method {
 	case LoginSmartIDQR, LoginSmartIDCode, LoginMobileID:
 	default:
 		return "", Errf(CodeBadRequest, loginErrMethodUnsupported)
 	}
+
+	var pin *loginPin
+	if opt.Source == Agent {
+		allowed, cerr := c.opts.Store.CanLogin(opt.TokenID, serviceName, opt.ExpectedPrincipal)
+		if cerr != nil {
+			return "", Errf(CodeStorage, "could not check the login authorization")
+		}
+		if !allowed {
+			return "", Errf(CodeDenied, loginErrAgentDenied)
+		}
+		p, perr := c.pinLoginPerson(serviceName, opt.ExpectedPrincipal)
+		if perr != nil {
+			if errors.Is(perr, store.ErrNotFound) {
+				return "", Errf(CodeDenied, loginErrAgentDenied)
+			}
+			return "", Errf(CodeStorage, "could not check the login authorization")
+		}
+		pin = p
+		if active := c.activeLoginAttemptLocked(s); active != nil {
+			if sameAgentAttempt(active, offer, pin) {
+				if err := c.recheckAgentJoin(serviceName, active); err != nil {
+					return "", err
+				}
+				return active.id, nil
+			}
+			return "", Errf(CodeBadRequest, loginErrAttemptConflict)
+		}
+	}
+
 	if !offer.StoredPush && (offer.Method == LoginSmartIDCode || offer.Method == LoginMobileID) &&
 		opt.Phone == "" && opt.IDCode == "" {
 		return "", Errf(CodeBadRequest, loginErrStoredPushMissing)
@@ -136,6 +192,17 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 			return "", Errf(CodeBadRequest, loginErrPhoneAndCode)
 		}
 	}
+	if opt.Source == Agent && offer.Method != LoginSmartIDQR {
+		if push == nil || !push.push.stored ||
+			!loginCodeMatches(serviceName, opt.ExpectedPrincipal, push.push.idCode) ||
+			(push.push.personID > 0 && push.push.personID != pin.personID) {
+			return "", Errf(CodeBadRequest, loginErrPushOwner)
+		}
+	}
+	var pushRevision int64
+	if push != nil && push.push.stored {
+		pushRevision = push.push.revision
+	}
 
 	id, err := newLoginID()
 	if err != nil {
@@ -144,30 +211,59 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 
 	ctx, cancel := context.WithCancel(c.workCtx)
 	deadline := c.clock.Now().Add(LoginTimeout)
+	view := LoginView{
+		AttemptID: id,
+		Binding:   offer.Binding,
+		Provider:  offer.Provider,
+		Method:    offer.Method,
+		State:     loginStatePending,
+		Surface:   offer.Surface,
+		Need:      offer.Input,
+		Revision:  1,
+		Deadline:  deadline,
+		Source:    opt.Source,
+	}
+	starterID := int64(0)
+	if opt.Source == Agent {
+		starterID = opt.TokenID
+		view.StarterID = opt.TokenID
+		view.PinnedPersonID = pin.personID
+	}
 	a := &loginAttempt{
-		id:     id,
-		gen:    s.gen,
-		cancel: cancel,
-		view: LoginView{
-			AttemptID: id,
-			Binding:   offer.Binding,
-			Provider:  offer.Provider,
-			Method:    offer.Method,
-			State:     loginStatePending,
-			Surface:   offer.Surface,
-			Need:      offer.Input,
-			Revision:  1,
-			Deadline:  deadline,
-			Source:    opt.Source,
-		},
-		push: push,
+		id:           id,
+		gen:          s.gen,
+		cancel:       cancel,
+		view:         view,
+		offer:        copyLoginOffer(offer),
+		pin:          pin,
+		push:         push,
+		pushRevision: pushRevision,
+		starterID:    starterID,
 	}
 	a.browser = newBrowserController(ctx, c.clock, service, id, s.gen, opt.Source, offer.Method, deadline)
 	jar := NewJar(c.clock.Now, c.opts.AllowInsecureHTTP)
+	var recheck func(context.Context) error
+	if opt.Source == Agent {
+		tokenID := opt.TokenID
+		expected := opt.ExpectedPrincipal
+		recheck = func(checkCtx context.Context) error {
+			if checkCtx == nil {
+				return errLoginRuntimeContext
+			}
+			if cerr := checkCtx.Err(); cerr != nil {
+				return errLoginRuntimeOver
+			}
+			ok, cerr := c.opts.Store.CanLogin(tokenID, serviceName, expected)
+			if cerr != nil || !ok {
+				return errLoginRuntimeAuth
+			}
+			return nil
+		}
+	}
 	rt, err := newLoginRuntime(ctx, loginRuntimeConfig{
 		Clock:            c.clock,
 		Logger:           c.opts.Logger,
-		Service:          s.def.Name(),
+		Service:          serviceName,
 		Jar:              jar,
 		Transport:        c.opts.Transport,
 		AllowInsecure:    c.opts.AllowInsecureHTTP,
@@ -176,6 +272,7 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 		ProviderRoutes:   binding.ProviderRoutes,
 		AllowHTTPLanding: true,
 		Inputs:           push,
+		Recheck:          recheck,
 		Browser:          a.browser,
 		Show: func(p authn.Prompt) error {
 			return c.applyLoginPrompt(s, a, p)
@@ -188,7 +285,29 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 		return "", Errf(CodeBadRequest, "could not start a login")
 	}
 
+	if opt.Source == Agent {
+		label, lerr := c.agentTokenLabel(opt.TokenID)
+		if lerr != nil {
+			rt.Close()
+			cancel()
+			return "", Errf(CodeStorage, "could not audit the login")
+		}
+		auditID, aerr := c.opts.Store.AuditBegin(store.AuditRow{
+			At:      c.clock.Now().Unix(),
+			Agent:   label,
+			Service: serviceName,
+			Tool:    loginCompleteTool,
+		})
+		if aerr != nil {
+			rt.Close()
+			cancel()
+			return "", Errf(CodeStorage, "could not audit the login")
+		}
+		a.auditID = auditID
+	}
+
 	if s.login != nil {
+		c.closeLoginAuditLocked(s.login, "cancelled", "")
 		s.login.cancel()
 	}
 	s.login = a
@@ -207,6 +326,154 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 	c.wg.Add(1)
 	go l.run(ctx)
 	return id, nil
+}
+
+// activeLoginAttemptLocked returns the service's live login attempt when it is
+// still logging in, of the current generation and not past its deadline.
+// Call it with the service mutex held.
+func (c *Core) activeLoginAttemptLocked(s *svc) *loginAttempt {
+	if s == nil || s.state != StateLoggingIn || s.login == nil || s.login.gen != s.gen {
+		return nil
+	}
+	deadline := s.login.view.Deadline
+	if !deadline.IsZero() && !c.clock.Now().Before(deadline) {
+		return nil
+	}
+	return s.login
+}
+
+// recheckAgentJoin verifies the original starter token's live authorization
+// and the pinned stored-push contact and revision before a join returns the
+// shared attempt id.
+func (c *Core) recheckAgentJoin(service string, a *loginAttempt) error {
+	if a == nil || a.pin == nil || a.starterID <= 0 {
+		return Errf(CodeDenied, loginErrAgentDenied)
+	}
+	allowed, err := c.opts.Store.CanLogin(a.starterID, service, a.pin.principalID)
+	if err != nil {
+		return Errf(CodeStorage, "could not check the login authorization")
+	}
+	if !allowed {
+		return Errf(CodeDenied, loginErrAgentDenied)
+	}
+	return c.recheckAgentPush(service, a.pin, a.push, a.pushRevision)
+}
+
+// recheckAgentPush verifies that a stored push attempt's pinned owner contact
+// values and revision are still current.
+func (c *Core) recheckAgentPush(service string, pin *loginPin, push *loginPushInputs, pushRevision int64) error {
+	if push == nil || !push.push.stored {
+		return nil
+	}
+	if pin == nil || pushRevision <= 0 {
+		return Errf(CodeBadRequest, loginErrPushOwner)
+	}
+	contact, err := c.opts.Store.OwnerContact()
+	if errors.Is(err, store.ErrNotFound) {
+		return Errf(CodeBadRequest, loginErrPushOwner)
+	}
+	if err != nil {
+		return Errf(CodeStorage, "could not read the owner login details")
+	}
+	if contact.Revision != pushRevision || contact.IDCode != push.push.idCode ||
+		(push.push.phone != "" && contact.Phone != push.push.phone) ||
+		(contact.PersonID > 0 && contact.PersonID != pin.personID) ||
+		(push.push.personID > 0 && contact.PersonID > 0 && contact.PersonID != push.push.personID) ||
+		!loginCodeMatches(service, pin.principalID, contact.IDCode) {
+		return Errf(CodeBadRequest, loginErrPushOwner)
+	}
+	return nil
+}
+
+// sameAgentAttempt reports whether an active attempt is the same agent
+// selection and pinned principal that a new agent login asks for, so the
+// caller joins it instead of replacing it.
+func sameAgentAttempt(a *loginAttempt, offer authn.Offer, pin *loginPin) bool {
+	if a == nil || a.view.Source != Agent || a.pin == nil || pin == nil {
+		return false
+	}
+	if a.pin.personID != pin.personID || a.pin.principalID != pin.principalID {
+		return false
+	}
+	return sameLoginOffer(a.offer, offer)
+}
+
+// sameLoginOffer compares two selected offers by every capability field.
+func sameLoginOffer(a, b authn.Offer) bool {
+	if a.Binding != b.Binding || a.Provider != b.Provider || a.Method != b.Method ||
+		a.Input != b.Input || a.Surface != b.Surface || a.StoredPush != b.StoredPush ||
+		a.LocalCard != b.LocalCard || len(a.Choices) != len(b.Choices) {
+		return false
+	}
+	for i := range a.Choices {
+		if a.Choices[i] != b.Choices[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// agentTokenLabel resolves the label of the starter token for its completion
+// audit row, without ever holding the token string itself.
+func (c *Core) agentTokenLabel(id int64) (string, error) {
+	tokens, err := c.opts.Store.ListTokens()
+	if err != nil {
+		return "", err
+	}
+	for _, tok := range tokens {
+		if tok.ID != id {
+			continue
+		}
+		if tok.Label == "" {
+			return "agent", nil
+		}
+		return tok.Label, nil
+	}
+	return "", errors.New("token not found")
+}
+
+// closeLoginAuditLocked closes the open login-completion audit row of one
+// attempt, marking it closed only after AuditFinish succeeds. A failed closure
+// keeps the original outcome and verified actor so a later call can retry it.
+// Call it with the service mutex held.
+func (c *Core) closeLoginAuditLocked(a *loginAttempt, outcome, verified string) bool {
+	if a == nil || a.auditID <= 0 {
+		return true
+	}
+	if a.auditClosed {
+		return true
+	}
+	if a.auditOutcome == "" {
+		a.auditOutcome = outcome
+		a.auditVerified = verified
+	}
+	if c == nil {
+		return false
+	}
+	finish := a.auditFinish
+	if finish == nil {
+		if c.opts.Store == nil {
+			return false
+		}
+		finish = c.opts.Store.AuditFinish
+	}
+	if err := finish(a.auditID, a.auditOutcome, a.auditVerified, c.clock.Now().Unix()); err != nil {
+		return false
+	}
+	a.auditClosed = true
+	return true
+}
+
+// retryLoginAuditLocked retries a failed completion audit closure a bounded
+// number of times with the attempt's original outcome before the worker
+// exits. Call it with the service mutex held.
+func (c *Core) retryLoginAuditLocked(a *loginAttempt, outcome, verified string) {
+	const attempts = 3
+	for i := 0; i < attempts; i++ {
+		if c.closeLoginAuditLocked(a, outcome, verified) {
+			return
+		}
+	}
 }
 
 // copyOfferList returns a deep copy of an offer snapshot, so a caller can
@@ -360,6 +627,7 @@ func (c *Core) CancelLogin(service string) {
 	if s.state != StateLoggingIn || s.login == nil {
 		return
 	}
+	c.closeLoginAuditLocked(s.login, "cancelled", "")
 	s.login.cancel()
 	s.login = nil
 	s.state = StateNotConnected
@@ -383,6 +651,7 @@ func (c *Core) CancelAttempt(service, attemptID string) bool {
 	if s.login.id != attemptID || s.login.gen != s.gen {
 		return false
 	}
+	c.closeLoginAuditLocked(s.login, "cancelled", "")
 	s.login.cancel()
 	s.login = nil
 	s.state = StateNotConnected
@@ -417,6 +686,13 @@ func (c *Core) loginUpdate(s *svc, a *loginAttempt, fn func()) bool {
 	if after.State != before.State {
 		clearLoginFrame(&after)
 		after.Revision = before.Revision + 1
+		if after.State == loginStateFailed {
+			outcome := "failed"
+			if after.Error == loginMsgDifferentPerson {
+				outcome = "denied"
+			}
+			c.closeLoginAuditLocked(a, outcome, "")
+		}
 	}
 	a.view = after
 	return true
@@ -448,6 +724,20 @@ func newLoginID() (string, error) {
 // attempt with a fixed message and nothing published.
 func (l *loginRun) run(ctx context.Context) {
 	defer l.c.wg.Done()
+	// Register the audit cleanup before the panic recovery defer, so that
+	// unwinding runs recovery first and the audit records the real failure
+	// outcome, then the cleanup retries any still-open closure.
+	defer func() {
+		l.s.mu.Lock()
+		if l.a.auditID > 0 && !l.a.auditClosed {
+			outcome := l.a.auditOutcome
+			if outcome == "" {
+				outcome = "cancelled"
+			}
+			l.c.retryLoginAuditLocked(l.a, outcome, l.a.auditVerified)
+		}
+		l.s.mu.Unlock()
+	}()
 	// A plugin that panics ends its attempt and not the daemon: the worker and
 	// everything else must survive a fault of one plugin.
 	defer func() {
@@ -598,7 +888,7 @@ func (l *loginRun) runtimeFailureDetail(msg string, err error) loginLogDetail {
 // step itself had no HTTP answer.
 func loginFailureWithoutAnswer(class string) bool {
 	switch class {
-	case "transport", "timeout", "cancelled", "url", "request", "prompt", "card", "contact", "input":
+	case "transport", "timeout", "cancelled", "url", "request", "prompt", "card", "contact", "input", "auth":
 		return true
 	}
 	return false
@@ -671,6 +961,8 @@ func loginErrorClass(err error) string {
 		return "request"
 	case errors.Is(err, errLoginRuntimePrompt):
 		return "prompt"
+	case errors.Is(err, errLoginRuntimeAuth):
+		return "auth"
 	case errors.Is(err, errLoginRuntimeNoCard):
 		return "card"
 	case errors.Is(err, errLoginRuntimeContact):
@@ -734,6 +1026,8 @@ func loginFailureMessage(err error) string {
 		return loginMsgFirewallBlocked
 	case errors.Is(err, errLoginRuntimeContact):
 		return loginMsgDetailsChanged
+	case errors.Is(err, errLoginRuntimeAuth):
+		return loginMsgNotCompleted
 	case errors.Is(err, errLoginRuntimeURL):
 		return loginMsgLeftHosts
 	case errors.Is(err, errLoginRuntimeRedirects):

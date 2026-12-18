@@ -55,6 +55,7 @@ var (
 	errLoginRuntimeRequest   = errors.New("login runtime: could not build the request")
 	errLoginRuntimeTransport = errors.New("login runtime: the request failed")
 	errLoginRuntimePrompt    = errors.New("login runtime: invalid prompt")
+	errLoginRuntimeAuth      = errors.New("login runtime: the login is not authorized")
 	errLoginRuntimeNoCard    = errors.New("login runtime: card proof is not available")
 	// errLoginRuntimeLateLanding is the expiry seen after a portal answer
 	// arrived too late: the chain was already home, so the fixed completion
@@ -82,6 +83,9 @@ type loginRuntimeConfig struct {
 	AllowHTTPLanding bool
 	// Inputs pins the owner push inputs of a stored push, if any.
 	Inputs *loginPushInputs
+	// Recheck verifies a guarded agent attempt's live authorization right
+	// before personal inputs are transmitted.
+	Recheck func(context.Context) error
 	// Browser is the attempt's browser controller, nil when it has none.
 	Browser *browserController
 	// BrowserOrigins are the separately approved browser integration origins.
@@ -132,14 +136,15 @@ type loginRuntime struct {
 	httpc            *http.Client
 
 	portalOrigin   string
-	portal         map[string]authn.Route // portal keys only
-	issuer         map[string]issuerRoute // issuer keys only; disjoint from portal
-	rules          map[string]issuerRule  // canonical issuer origin -> rule
-	frame          map[string]bool        // route keys whose replies are frames
-	inputs         *loginPushInputs       // pinned owner push inputs, nil when none
-	inputsSeen     atomic.Bool            // Inputs has handed personal data once
-	browser        *browserController     // one browser controller per attempt
-	browserOrigins map[string]bool        // separately approved browser integration origins
+	portal         map[string]authn.Route      // portal keys only
+	issuer         map[string]issuerRoute      // issuer keys only; disjoint from portal
+	rules          map[string]issuerRule       // canonical issuer origin -> rule
+	frame          map[string]bool             // route keys whose replies are frames
+	inputs         *loginPushInputs            // pinned owner push inputs, nil when none
+	inputsSeen     atomic.Bool                 // Inputs has handed personal data once
+	recheck        func(context.Context) error // guarded attempt authorization recheck
+	browser        *browserController          // one browser controller per attempt
+	browserOrigins map[string]bool             // separately approved browser integration origins
 	show           func(authn.Prompt) error
 
 	aliases        map[string]string // declared issuer origin -> transport origin
@@ -217,6 +222,7 @@ func newLoginRuntime(parent context.Context, cfg loginRuntimeConfig) (*loginRunt
 		aliases:          make(map[string]string),
 		reverseAliases:   make(map[string]string),
 		show:             cfg.Show,
+		recheck:          cfg.Recheck,
 	}
 	// The measured static paths of the login chains the broker walks: the
 	// portal login starts, their returns and the GovSSO, SMIT and TARA hops
@@ -1701,14 +1707,33 @@ func loopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// recheckInputs rechecks the pinned owner contact before a transmission of
-// personal data: once Inputs has handed personal data to the provider, every
-// request of the attempt rechecks the contact first.
+// recheckInputs rechecks the pinned owner contact and the guarded attempt's
+// authorization before a transmission of personal data: once Inputs has
+// handed personal data to the provider, every request of the attempt rechecks
+// them first.
 func (rt *loginRuntime) recheckInputs(ctx context.Context) error {
 	if rt == nil || rt.inputs == nil || !rt.inputsSeen.Load() {
 		return nil
 	}
+	if err := rt.recheckAuth(ctx); err != nil {
+		return err
+	}
 	return rt.inputs.recheck(ctx)
+}
+
+// recheckAuth runs the guarded attempt's authorization recheck, when one was
+// installed.
+func (rt *loginRuntime) recheckAuth(ctx context.Context) error {
+	if rt == nil || rt.recheck == nil {
+		return nil
+	}
+	if ctx == nil {
+		return errLoginRuntimeContext
+	}
+	if err := ctx.Err(); err != nil {
+		return errLoginRuntimeOver
+	}
+	return rt.recheck(ctx)
 }
 
 // Inputs serves the pinned inputs of the selected push, rechecking the owner
@@ -1727,6 +1752,9 @@ func (rt *loginRuntime) Inputs(ctx context.Context) (authn.Input, error) {
 	}
 	defer closeScope()
 	if rt.inputs.method != LoginSmartIDQR {
+		if err := rt.recheckAuth(opCtx); err != nil {
+			return authn.Input{}, err
+		}
 		if err := rt.inputs.recheck(opCtx); err != nil {
 			return authn.Input{}, err
 		}

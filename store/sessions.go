@@ -139,6 +139,68 @@ func (s *Store) SaveOwnerLogin(p Principal, sess Session, contactRevision int64)
 	})
 }
 
+// SaveAgentLogin stores an agent login after rechecking the enabled service,
+// the starter token's live authorization, the expected owner and the pinned
+// contact revision inside the session write transaction. Every refusal is
+// ErrNotFound and changes nothing.
+func (s *Store) SaveAgentLogin(p Principal, sess Session, tokenID, contactRevision int64) error {
+	if tokenID <= 0 {
+		return userError(errors.New("agent login needs a positive token id"))
+	}
+	if contactRevision < 0 {
+		return userError(errors.New("agent login contact revision is invalid"))
+	}
+	if sess.Service == "" {
+		return userError(errors.New("agent login has no service"))
+	}
+	if !sess.LoginPerson {
+		return userError(errors.New("agent login needs a verified person"))
+	}
+	if sess.ExpectedPersonID <= 0 {
+		return userError(errors.New("agent login needs a positive expected person"))
+	}
+	if sess.PhoneHint != "" && !validPhone(sess.PhoneHint) {
+		return userError(errors.New("agent login has an invalid phone suggestion"))
+	}
+	return s.writeClearingRoster(sess.Service, func(tx *sql.Tx) error {
+		var enabled int64
+		err := tx.QueryRow(`SELECT enabled FROM services WHERE name = ?`, sess.Service).Scan(&enabled)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && enabled == 0) {
+			return userError(ErrNotFound)
+		}
+		if err != nil {
+			return err
+		}
+		allowed, err := canLoginTx(tx, tokenID, sess.Service, p.ID, s.suppressed)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return userError(ErrNotFound)
+		}
+		if contactRevision > 0 {
+			contact, _, _, err := resolvedContacts(tx)
+			if errors.Is(err, ErrNotFound) {
+				return userError(ErrNotFound)
+			}
+			if err != nil {
+				return err
+			}
+			if contact.Revision != contactRevision {
+				return userError(ErrNotFound)
+			}
+			code, ok := canonicalPersonCode(sess.Service, p.ID)
+			if !ok || contact.IDCode == "" || contact.IDCode != code {
+				return userError(ErrNotFound)
+			}
+			if contact.PersonID > 0 && contact.PersonID != sess.ExpectedPersonID {
+				return userError(ErrNotFound)
+			}
+		}
+		return saveLoginTx(tx, p, sess)
+	})
+}
+
 // SaveLogin stores the principal and the session in one transaction. The
 // principal's updated_at is the session's creation time.
 func (s *Store) SaveLogin(p Principal, sess Session) error {

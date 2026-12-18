@@ -2248,3 +2248,716 @@ func TestBlockedLoginProofMessage(t *testing.T) {
 		t.Fatalf("a blocked proof logged %d block WARN line(s), want 1", len(recs))
 	}
 }
+
+// The synthetic agent login fixture values. Names are safe to print; codes,
+// phone numbers, cookies and tokens never enter a failure message.
+const (
+	agentLoginLabel = "agent-laptop"
+	agentChildCode  = "51203011234"
+
+	agentErrConflict   = "bad_request: another login attempt is in progress"
+	agentErrArgs       = "bad_request: agent login needs a token and expected principal"
+	agentErrDenied     = "denied: login is not allowed for this token"
+	agentErrCard       = "bad_request: an agent may not use local signing"
+	agentErrPushOwner  = "bad_request: the stored login details do not match the enrolled person"
+	agentErrSourceOpts = "bad_request: login options conflict with the login source"
+
+	agentAuditTool = "login-complete"
+)
+
+// agentSetup is one store seeded with an enrolled principal, a MayLogin token
+// and, when asked, a stored owner push contact.
+type agentSetup struct {
+	st       *store.Store
+	tok      store.Token
+	personID int64
+	contact  store.OwnerContact
+}
+
+// seedAgentStore seeds a store for an agent login without a live session, so
+// the service starts not connected while the owner is already enrolled.
+func seedAgentStore(t *testing.T, p *fakeportal.Portal, code, name string, push bool) agentSetup {
+	t.Helper()
+	st := testStore(t)
+	if err := st.SetServiceEnabled(runService, true, nil); err != nil {
+		t.Fatalf("SetServiceEnabled returned an error: %v", err)
+	}
+	now := p.Clock.Now().Unix()
+	err := st.SaveLogin(store.Principal{ID: code, Name: name}, store.Session{
+		Service: runService, UserAgent: DefaultUserAgent,
+		Cookies: []store.Cookie{{
+			Name: "__Host-SESSION", Value: "seed-session", Domain: "portal.test",
+			HostOnly: true, Path: "/", Secure: true,
+		}},
+		ExpiresAt: now + 3600, RefreshedAt: now, CreatedAt: now,
+		LoginPerson: true,
+	})
+	if err != nil {
+		t.Fatalf("seeding the enrolled principal returned an error: %v", err)
+	}
+	if err := st.DeleteSession(runService); err != nil {
+		t.Fatalf("DeleteSession returned an error: %v", err)
+	}
+	personID, err := st.LoginPerson(runService, code)
+	if err != nil || personID <= 0 {
+		t.Fatalf("LoginPerson did not resolve the enrolled principal")
+	}
+	var contact store.OwnerContact
+	if push {
+		if err := st.SetAdminHash("test-admin-hash", 1, nil); err != nil {
+			t.Fatalf("SetAdminHash returned an error: %v", err)
+		}
+		initial, err := st.OwnerContact()
+		if err != nil || initial.Revision <= 0 {
+			t.Fatalf("OwnerContact did not resolve the initial revision")
+		}
+		if err := st.SaveOwnerContact(store.OwnerContact{
+			IDCode: code, Phone: taraPushPhone, Revision: initial.Revision,
+		}, 1); err != nil {
+			t.Fatalf("SaveOwnerContact returned an error: %v", err)
+		}
+		contact, err = st.OwnerContact()
+		if err != nil || contact.Revision <= 0 {
+			t.Fatalf("OwnerContact did not resolve the saved contact")
+		}
+	}
+	tok, err := st.CreateTokenWithAccess(agentLoginLabel, HashAgentToken("tb_agent_login_seed"), store.Access{
+		Grants: []store.Grant{{
+			Service: runService, PrincipalID: code, ActorID: code,
+		}},
+		MayLogin: true,
+	}, now, nil)
+	if err != nil {
+		t.Fatalf("CreateTokenWithAccess returned an error: %v", err)
+	}
+	return agentSetup{st: st, tok: tok, personID: personID, contact: contact}
+}
+
+// createAgentToken adds a second MayLogin token with the same grant.
+func createAgentToken(t *testing.T, st *store.Store, label, seed string, code string, mayLogin bool) store.Token {
+	t.Helper()
+	tok, err := st.CreateTokenWithAccess(label, HashAgentToken(seed), store.Access{
+		Grants: []store.Grant{{
+			Service: runService, PrincipalID: code, ActorID: code,
+		}},
+		MayLogin: mayLogin,
+	}, 1000, nil)
+	if err != nil {
+		t.Fatalf("CreateTokenWithAccess returned an error: %v", err)
+	}
+	return tok
+}
+
+// agentOptions builds one agent login selection for the enrolled principal.
+func agentOptions(tokID int64, code string, method LoginMethod) LoginOptions {
+	return LoginOptions{
+		Method: method, Source: Agent, TokenID: tokID, ExpectedPrincipal: code,
+	}
+}
+
+// agentAuditRows returns every login-completion audit row.
+func agentAuditRows(t *testing.T, st *store.Store) []store.AuditRow {
+	t.Helper()
+	rows, err := st.AuditList(0, 200)
+	if err != nil {
+		t.Fatalf("AuditList returned an error: %v", err)
+	}
+	var out []store.AuditRow
+	for _, row := range rows {
+		if row.Tool == agentAuditTool {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+// expectAgentAuditClosed checks that exactly one completion audit row exists
+// and is closed with the expected outcome.
+func expectAgentAuditClosed(t *testing.T, st *store.Store, wantOutcome string) store.AuditRow {
+	t.Helper()
+	rows := agentAuditRows(t, st)
+	if len(rows) != 1 {
+		t.Fatalf("the agent login wrote %d completion audit rows, want 1", len(rows))
+	}
+	row := rows[0]
+	if row.Kind != "call" {
+		t.Errorf("the completion audit kind is %q, want %q", row.Kind, "call")
+	}
+	if row.Agent != agentLoginLabel {
+		t.Errorf("the completion audit agent is not the token label")
+	}
+	if row.Service != runService {
+		t.Errorf("the completion audit service is %q, want %q", row.Service, runService)
+	}
+	if row.Outcome != wantOutcome {
+		t.Errorf("the completion audit outcome is %q, want %q", row.Outcome, wantOutcome)
+	}
+	if row.FinishedAt == 0 {
+		t.Error("the completion audit row was left open")
+	}
+	for _, value := range []string{row.Agent, row.Service, row.Tool, row.RequestedActor, row.VerifiedActor} {
+		for _, marker := range []string{registryOwnerCode, pinNamesakeCode, taraPushPhone} {
+			if strings.Contains(value, marker) {
+				t.Error("a completion audit field contains a personal code or phone number")
+			}
+		}
+	}
+	return row
+}
+
+// actorRowsSame compares two cached actor-row lists field by field without
+// printing any identity value.
+func actorRowsSame(a, b []store.ActorRow) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// TestAgentCannotReplaceOwner checks the source and selection conflict rules:
+// an agent can neither take over an owner attempt nor replace a differently
+// selected agent attempt, while an owner still replaces an agent attempt. A
+// never-enrolled service denies agent login and writes nothing.
+func TestAgentCannotReplaceOwner(t *testing.T) {
+	t.Run("owner attempt stays", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.AddPerson(registryOwnerCode, registryOwnerName)
+		setup := seedAgentStore(t, p, registryOwnerCode, registryOwnerName, false)
+		c := newTestCore(t, setup.st, p, newTestService(p))
+		ownerID, err := c.BeginLogin(runService, LoginOptions{Method: LoginSmartIDQR})
+		if err != nil || ownerID == "" {
+			t.Fatalf("owner BeginLogin returned an error or empty id: %v", err)
+		}
+		id, err := c.BeginLogin(runService, agentOptions(setup.tok.ID, registryOwnerCode, LoginSmartIDQR))
+		if err == nil || err.Error() != agentErrConflict {
+			t.Fatalf("agent BeginLogin against an owner attempt returned %q, want %q", err, agentErrConflict)
+		}
+		if CodeOf(err) != CodeBadRequest {
+			t.Fatalf("the conflict code is %q, want %q", CodeOf(err), CodeBadRequest)
+		}
+		if id != "" {
+			t.Fatalf("a refused agent login returned an attempt id")
+		}
+		view := loginOf(c)
+		if view.AttemptID != ownerID || view.Source != Owner {
+			t.Fatal("a refused agent login changed the owner attempt")
+		}
+		if rows := agentAuditRows(t, setup.st); len(rows) != 0 {
+			t.Fatalf("a refused agent login wrote %d completion audit rows, want 0", len(rows))
+		}
+		c.CancelAttempt(runService, ownerID)
+	})
+
+	t.Run("different agent selection stays", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.AddPerson(registryOwnerCode, registryOwnerName)
+		setup := seedAgentStore(t, p, registryOwnerCode, registryOwnerName, false)
+		c := newTestCore(t, setup.st, p, newTestService(p))
+		first, err := c.BeginLogin(runService, agentOptions(setup.tok.ID, registryOwnerCode, LoginSmartIDQR))
+		if err != nil || first == "" {
+			t.Fatalf("first agent BeginLogin returned an error or empty id: %v", err)
+		}
+		id, err := c.BeginLogin(runService, agentOptions(setup.tok.ID, registryOwnerCode, LoginMobileID))
+		if err == nil || err.Error() != agentErrConflict {
+			t.Fatalf("agent BeginLogin with another selection returned %q, want %q", err, agentErrConflict)
+		}
+		if id != "" {
+			t.Fatal("a conflicting agent selection returned an attempt id")
+		}
+		view := loginOf(c)
+		if view.AttemptID != first || view.Method != LoginSmartIDQR {
+			t.Fatal("a conflicting agent selection changed the active attempt")
+		}
+		c.CancelAttempt(runService, first)
+	})
+
+	t.Run("owner replaces active agent", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.AddPerson(registryOwnerCode, registryOwnerName)
+		setup := seedAgentStore(t, p, registryOwnerCode, registryOwnerName, false)
+		c := newTestCore(t, setup.st, p, newTestService(p))
+		agentID, err := c.BeginLogin(runService, agentOptions(setup.tok.ID, registryOwnerCode, LoginSmartIDQR))
+		if err != nil || agentID == "" {
+			t.Fatalf("agent BeginLogin returned an error or empty id: %v", err)
+		}
+		ownerID, err := c.BeginLogin(runService, LoginOptions{Method: LoginSmartIDQR})
+		if err != nil || ownerID == "" || ownerID == agentID {
+			t.Fatalf("owner BeginLogin did not replace the agent attempt: %v", err)
+		}
+		view := loginOf(c)
+		if view.AttemptID != ownerID || view.Source != Owner || view.StarterID != 0 || view.PinnedPersonID != 0 {
+			t.Fatal("the owner replacement attempt does not carry the owner source and no starter pin")
+		}
+		expectAgentAuditClosed(t, setup.st, "cancelled")
+		c.CancelAttempt(runService, ownerID)
+	})
+
+	t.Run("never enrolled", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.AddPerson(registryOwnerCode, registryOwnerName)
+		st := testStore(t)
+		if err := st.SetServiceEnabled(runService, true, nil); err != nil {
+			t.Fatalf("SetServiceEnabled returned an error: %v", err)
+		}
+		tok := createAgentToken(t, st, agentLoginLabel, "tb_agent_never_enrolled", registryOwnerCode, true)
+		c := newTestCore(t, st, p, newTestService(p))
+		id, err := c.BeginLogin(runService, agentOptions(tok.ID, registryOwnerCode, LoginSmartIDQR))
+		if err == nil || err.Error() != agentErrDenied {
+			t.Fatalf("agent BeginLogin on a never-enrolled service returned %q, want %q", err, agentErrDenied)
+		}
+		if CodeOf(err) != CodeDenied {
+			t.Fatalf("the refusal code is %q, want %q", CodeOf(err), CodeDenied)
+		}
+		if id != "" {
+			t.Fatal("a never-enrolled agent login returned an attempt id")
+		}
+		if got := loginOf(c); got != (LoginView{}) {
+			t.Fatal("a never-enrolled agent login left a login view")
+		}
+		if _, err := st.LoadSession(runService); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("a never-enrolled agent login stored a session: %v", err)
+		}
+		if _, err := st.LoadPrincipal(runService); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("a never-enrolled agent login stored a principal: %v", err)
+		}
+		if ids, err := st.KnownIdentities(); err != nil || len(ids) != 0 {
+			t.Fatalf("a never-enrolled agent login left %d identities (err %v), want 0", len(ids), err)
+		}
+		if got := len(p.Requests()); got != 0 {
+			t.Fatalf("a refused agent login sent %d requests, want 0", got)
+		}
+		if got := len(agentAuditRows(t, st)); got != 0 {
+			t.Fatalf("a refused agent login wrote %d completion audit rows, want 0", got)
+		}
+	})
+
+	t.Run("stored push with another code", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.AddPerson(registryOwnerCode, registryOwnerName)
+		setup := seedAgentStore(t, p, registryOwnerCode, registryOwnerName, false)
+		if err := setup.st.SetAdminHash("test-admin-hash", 1, nil); err != nil {
+			t.Fatalf("SetAdminHash returned an error: %v", err)
+		}
+		initial, err := setup.st.OwnerContact()
+		if err != nil || initial.Revision <= 0 {
+			t.Fatalf("OwnerContact did not resolve the initial revision")
+		}
+		if err := setup.st.SaveOwnerContact(store.OwnerContact{
+			IDCode: pinNamesakeCode, Phone: taraPushPhone, Revision: initial.Revision,
+		}, 1); err != nil {
+			t.Fatalf("SaveOwnerContact returned an error: %v", err)
+		}
+		c := newTestCore(t, setup.st, p, newTestService(p))
+		p.ResetRequests()
+		id, err := c.BeginLogin(runService, agentOptions(setup.tok.ID, registryOwnerCode, LoginMobileID))
+		if err == nil || err.Error() != agentErrPushOwner {
+			t.Fatalf("agent stored push with another person's code returned %q, want %q", err, agentErrPushOwner)
+		}
+		if id != "" {
+			t.Fatal("a mismatched stored push returned an attempt id")
+		}
+		if got := len(p.Requests()); got != 0 {
+			t.Fatalf("a mismatched stored push sent %d requests, want 0", got)
+		}
+		if got := loginOf(c); got != (LoginView{}) {
+			t.Fatal("a mismatched stored push left a login view")
+		}
+	})
+
+	t.Run("owner options with agent fields conflict", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.AddPerson(registryOwnerCode, registryOwnerName)
+		setup := seedAgentStore(t, p, registryOwnerCode, registryOwnerName, false)
+		c := newTestCore(t, setup.st, p, newTestService(p))
+		id, err := c.BeginLogin(runService, LoginOptions{
+			Method: LoginSmartIDQR, Source: Owner, TokenID: setup.tok.ID, ExpectedPrincipal: registryOwnerCode,
+		})
+		if err == nil || err.Error() != agentErrSourceOpts {
+			t.Fatalf("owner options with agent fields returned %v, want %q", err, agentErrSourceOpts)
+		}
+		if id != "" {
+			t.Fatal("conflicting owner options returned an attempt id")
+		}
+	})
+}
+
+// TestConcurrentJoin checks that compatible agent logins share one attempt:
+// concurrent callers get one id, one stored push and one completion audit; a
+// second authorized token joins without replacing the starter; a cancel closes
+// the audit row.
+func TestConcurrentJoin(t *testing.T) {
+	t.Run("concurrent callers share one attempt", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.AddPerson(registryOwnerCode, registryOwnerName)
+		setup := seedAgentStore(t, p, registryOwnerCode, registryOwnerName, true)
+		c := newTestCore(t, setup.st, p, newTestService(p))
+		p.ResetRequests()
+		opt := agentOptions(setup.tok.ID, registryOwnerCode, LoginMobileID)
+		start := make(chan struct{})
+		type answer struct {
+			id  string
+			err error
+		}
+		answers := make(chan answer, 2)
+		for i := 0; i < 2; i++ {
+			go func() {
+				<-start
+				id, err := c.BeginLogin(runService, opt)
+				answers <- answer{id: id, err: err}
+			}()
+		}
+		close(start)
+		var ids []string
+		for i := 0; i < 2; i++ {
+			a := <-answers
+			if a.err != nil || a.id == "" {
+				t.Fatalf("concurrent agent BeginLogin returned an error or empty id: %v", a.err)
+			}
+			ids = append(ids, a.id)
+		}
+		if ids[0] != ids[1] {
+			t.Fatal("two concurrent compatible agent logins got different attempt ids")
+		}
+		view := loginOf(c)
+		if view.AttemptID != ids[0] || view.Method != LoginMobileID || view.Source != Agent {
+			t.Fatal("the joined attempt view does not carry the shared attempt")
+		}
+		if view.StarterID != setup.tok.ID {
+			t.Fatalf("the joined attempt starter is %d, want the starter token id", view.StarterID)
+		}
+		if view.PinnedPersonID != setup.personID {
+			t.Fatal("the agent attempt did not pin the enrolled person reference")
+		}
+		p.WaitRequest(t, http.MethodPost, "/auth/mid/init")
+		if got := countRequests(p, http.MethodPost, "/auth/mid/init"); got != 1 {
+			t.Fatalf("compatible joins sent %d pushes, want 1", got)
+		}
+		p.LoginAs(registryOwnerCode)
+		p.Confirm()
+		p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+		view = loginOf(c)
+		if view.State != loginStateDone || view.Error != "" {
+			t.Fatalf("the joined agent login ended in state %q with a non-empty error %v", view.State, view.Error != "")
+		}
+		status, err := c.Status(runService)
+		if err != nil {
+			t.Fatalf("Status returned an error: %v", err)
+		}
+		if status.State != StateConnected || status.Principal == nil || status.Principal.ID != registryOwnerCode {
+			t.Fatal("the joined agent login did not publish the enrolled principal")
+		}
+		row := expectAgentAuditClosed(t, setup.st, "ok")
+		if row.VerifiedActor == "" || row.VerifiedActor == registryOwnerCode {
+			t.Fatal("the completion audit did not use the opaque verified reference")
+		}
+	})
+
+	t.Run("second token joins retaining starter", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.AddPerson(registryOwnerCode, registryOwnerName)
+		setup := seedAgentStore(t, p, registryOwnerCode, registryOwnerName, true)
+		second := createAgentToken(t, setup.st, "agent-tablet", "tb_agent_second_token", registryOwnerCode, true)
+		c := newTestCore(t, setup.st, p, newTestService(p))
+		p.ResetRequests()
+		firstID, err := c.BeginLogin(runService, agentOptions(setup.tok.ID, registryOwnerCode, LoginMobileID))
+		if err != nil || firstID == "" {
+			t.Fatalf("first agent BeginLogin returned an error or empty id: %v", err)
+		}
+		p.WaitRequest(t, http.MethodPost, "/auth/mid/init")
+		joinedID, err := c.BeginLogin(runService, agentOptions(second.ID, registryOwnerCode, LoginMobileID))
+		if err != nil || joinedID != firstID {
+			t.Fatalf("second authorized token did not join the matching attempt: %v", err)
+		}
+		view := loginOf(c)
+		if view.StarterID != setup.tok.ID {
+			t.Fatal("joining replaced the starter token id")
+		}
+		if got := countRequests(p, http.MethodPost, "/auth/mid/init"); got != 1 {
+			t.Fatalf("a join sent a second push (%d init requests)", got)
+		}
+		if !c.CancelAttempt(runService, firstID) {
+			t.Fatal("CancelAttempt refused the joined attempt")
+		}
+		row := expectAgentAuditClosed(t, setup.st, "cancelled")
+		if row.Agent != agentLoginLabel {
+			t.Fatal("the completion audit names a different starter")
+		}
+	})
+
+	t.Run("join requires authorization", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.AddPerson(registryOwnerCode, registryOwnerName)
+		setup := seedAgentStore(t, p, registryOwnerCode, registryOwnerName, true)
+		denied := createAgentToken(t, setup.st, "agent-tablet", "tb_agent_denied_token", registryOwnerCode, false)
+		c := newTestCore(t, setup.st, p, newTestService(p))
+		firstID, err := c.BeginLogin(runService, agentOptions(setup.tok.ID, registryOwnerCode, LoginMobileID))
+		if err != nil || firstID == "" {
+			t.Fatalf("first agent BeginLogin returned an error or empty id: %v", err)
+		}
+		id, err := c.BeginLogin(runService, agentOptions(denied.ID, registryOwnerCode, LoginMobileID))
+		if err == nil || err.Error() != agentErrDenied {
+			t.Fatalf("an unauthorized join returned %q, want %q", err, agentErrDenied)
+		}
+		if id != "" {
+			t.Fatal("an unauthorized join returned an attempt id")
+		}
+		if loginOf(c).AttemptID != firstID {
+			t.Fatal("an unauthorized join changed the active attempt")
+		}
+		c.CancelAttempt(runService, firstID)
+	})
+}
+
+// TestAgentHasNoCard checks that an agent source is refused local signing
+// before any portal request or attempt is created.
+func TestAgentHasNoCard(t *testing.T) {
+	p := fakeportal.New(t)
+	p.AddPerson(registryOwnerCode, registryOwnerName)
+	setup := seedAgentStore(t, p, registryOwnerCode, registryOwnerName, false)
+	c := newTestCore(t, setup.st, p, newTestService(p))
+	p.ResetRequests()
+	id, err := c.BeginLogin(runService, agentOptions(setup.tok.ID, registryOwnerCode, LoginIDCard))
+	if err == nil || err.Error() != agentErrCard {
+		t.Fatalf("agent local-card BeginLogin returned %q, want %q", err, agentErrCard)
+	}
+	if CodeOf(err) != CodeBadRequest {
+		t.Fatalf("the local-card refusal code is %q, want %q", CodeOf(err), CodeBadRequest)
+	}
+	if id != "" {
+		t.Fatal("an agent local-card login returned an attempt id")
+	}
+	if got := loginOf(c); got != (LoginView{}) {
+		t.Fatal("an agent local-card login left a login view")
+	}
+	if got := stateOf(testSvc(t, c)); got == StateLoggingIn {
+		t.Fatal("an agent local-card login left the service logging in")
+	}
+	if got := len(p.Requests()); got != 0 {
+		t.Fatalf("a refused local-card login sent %d requests, want 0", got)
+	}
+}
+
+// agentPushProvider is a scripted provider that waits for a test signal before
+// asking the runtime for the stored push inputs.
+type agentPushProvider struct {
+	id      string
+	ready   chan struct{}
+	proceed chan struct{}
+	gotData atomic.Bool
+}
+
+func (p *agentPushProvider) ID() string { return p.id }
+
+func (p *agentPushProvider) Offers() []authn.Offer {
+	return []authn.Offer{{
+		Binding: "govsso", Provider: p.id, Method: authn.MethodMobileID,
+		Input: authn.InputPhoneAndCode, Surface: authn.SurfaceCompare, StoredPush: true,
+	}}
+}
+
+func (p *agentPushProvider) Run(ctx context.Context, rt authn.Runtime, offer authn.Offer, start authn.Start) (authn.Proof, error) {
+	close(p.ready)
+	select {
+	case <-p.proceed:
+	case <-ctx.Done():
+		return authn.Proof{}, ctx.Err()
+	}
+	if _, err := rt.Inputs(ctx); err != nil {
+		return authn.Proof{}, err
+	}
+	p.gotData.Store(true)
+	return authn.Proof{}, errors.New("scripted push finished")
+}
+
+// TestAgentRecheckBeforePush checks that the starter authorization and the
+// pinned owner contact are rechecked immediately before personal push data is
+// handed to the provider.
+func TestAgentRecheckBeforePush(t *testing.T) {
+	newProviderCore := func(t *testing.T, p *fakeportal.Portal, st *store.Store, prov authn.Provider) *Core {
+		t.Helper()
+		binding := authn.Binding{
+			Key:      "govsso",
+			Provider: prov,
+			Allowed:  []authn.Method{authn.MethodMobileID},
+			Prepare: func(context.Context, authn.PortalIO, authn.Offer) (authn.Start, error) {
+				return authn.Start{}, nil
+			},
+			Finalize: func(context.Context, authn.PortalIO, authn.Proof) error { return nil },
+		}
+		opts := testCoreOptions(st, p, newTestService(p))
+		opts.Policies = map[string]Policy{runService: testLoginPolicy(binding)}
+		c, err := New(opts)
+		if err != nil {
+			t.Fatalf("New returned an error: %v", err)
+		}
+		if err := c.Start(); err != nil {
+			t.Fatalf("Start returned an error: %v", err)
+		}
+		t.Cleanup(c.Close)
+		return c
+	}
+
+	run := func(t *testing.T, change func(*agentSetup)) (*store.Store, *agentPushProvider) {
+		t.Helper()
+		p := fakeportal.New(t)
+		p.AddPerson(registryOwnerCode, registryOwnerName)
+		setup := seedAgentStore(t, p, registryOwnerCode, registryOwnerName, true)
+		prov := &agentPushProvider{
+			id: "scripted", ready: make(chan struct{}), proceed: make(chan struct{}),
+		}
+		c := newProviderCore(t, p, setup.st, prov)
+		releaseOnce := sync.Once{}
+		release := func() { releaseOnce.Do(func() { close(prov.proceed) }) }
+		t.Cleanup(release)
+		id, err := c.BeginLogin(runService, agentOptions(setup.tok.ID, registryOwnerCode, LoginMobileID))
+		if err != nil || id == "" {
+			t.Fatalf("agent BeginLogin returned an error or empty id: %v", err)
+		}
+		select {
+		case <-prov.ready:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the scripted push provider did not reach the input step")
+		}
+		change(&setup)
+		release()
+		eventually(t, "the agent push did not end after the recheck failed", func() bool {
+			return loginIsOver(loginOf(c).State)
+		})
+		view := loginOf(c)
+		if view.State != loginStateFailed {
+			t.Fatalf("the rechecked agent push ended in state %q, want %q", view.State, loginStateFailed)
+		}
+		if prov.gotData.Load() {
+			t.Fatal("the provider received personal inputs after authorization was lost")
+		}
+		if _, err := setup.st.LoadSession(runService); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("a refused agent push stored a session: %v", err)
+		}
+		return setup.st, prov
+	}
+
+	t.Run("grant removal before inputs", func(t *testing.T) {
+		st, _ := run(t, func(s *agentSetup) {
+			if err := s.st.ReplaceAccess(s.tok.ID, store.Access{Grants: nil, MayLogin: true}, 1000, nil); err != nil {
+				t.Fatalf("ReplaceAccess returned an error: %v", err)
+			}
+		})
+		if got := len(agentAuditRows(t, st)); got != 1 {
+			t.Fatalf("the refused push wrote %d completion audit rows, want 1", got)
+		}
+	})
+
+	t.Run("contact edit before inputs", func(t *testing.T) {
+		st, _ := run(t, func(s *agentSetup) {
+			if err := s.st.SaveOwnerContact(store.OwnerContact{
+				IDCode: registryOwnerCode, Phone: "+37250000008", Revision: s.contact.Revision,
+			}, 1000); err != nil {
+				t.Fatalf("SaveOwnerContact returned an error: %v", err)
+			}
+		})
+		if got := len(agentAuditRows(t, st)); got != 1 {
+			t.Fatalf("the refused push wrote %d completion audit rows, want 1", got)
+		}
+	})
+}
+
+// TestAgentRetryAfterFailureGetsFreshID checks that a failed agent attempt is
+// no longer treated as active: retrying the same selection or starting another
+// selection receives a fresh attempt id.
+func TestAgentRetryAfterFailureGetsFreshID(t *testing.T) {
+	retry := func(t *testing.T, nextMethod LoginMethod) {
+		t.Helper()
+		p := fakeportal.New(t)
+		p.AddPerson(registryOwnerCode, registryOwnerName)
+		setup := seedAgentStore(t, p, registryOwnerCode, registryOwnerName, true)
+		c := newTestCore(t, setup.st, p, newTestService(p))
+		p.ResetRequests()
+		first, err := c.BeginLogin(runService, agentOptions(setup.tok.ID, registryOwnerCode, LoginMobileID))
+		if err != nil || first == "" {
+			t.Fatalf("first agent BeginLogin returned an error or empty id: %v", err)
+		}
+		p.WaitRequest(t, http.MethodPost, "/auth/mid/init")
+		p.FailLogin("scripted failure")
+		p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+		view := loginOf(c)
+		if view.State != loginStateFailed {
+			t.Fatalf("the first agent attempt ended in state %q, want %q", view.State, loginStateFailed)
+		}
+		second, err := c.BeginLogin(runService, agentOptions(setup.tok.ID, registryOwnerCode, nextMethod))
+		if err != nil || second == "" {
+			t.Fatalf("retry after failure returned an error or empty id: %v", err)
+		}
+		if second == first {
+			t.Fatal("a retry after failure returned the failed attempt id")
+		}
+		view = loginOf(c)
+		if view.AttemptID != second || view.State != loginStatePending {
+			t.Fatalf("the retry did not start a fresh pending attempt (state %q)", view.State)
+		}
+		c.CancelAttempt(runService, second)
+	}
+
+	t.Run("same selection", func(t *testing.T) { retry(t, LoginMobileID) })
+	t.Run("different selection", func(t *testing.T) { retry(t, LoginSmartIDQR) })
+}
+
+// TestAgentJoinRechecksStarterAndContact checks that joining an active agent
+// attempt rechecks the original starter's live authorization and the pinned
+// stored-push contact and revision before returning the shared id.
+func TestAgentJoinRechecksStarterAndContact(t *testing.T) {
+	start := func(t *testing.T) (*Core, *fakeportal.Portal, agentSetup, store.Token) {
+		t.Helper()
+		p := fakeportal.New(t)
+		p.AddPerson(registryOwnerCode, registryOwnerName)
+		setup := seedAgentStore(t, p, registryOwnerCode, registryOwnerName, true)
+		second := createAgentToken(t, setup.st, "agent-tablet", "tb_agent_second_token", registryOwnerCode, true)
+		c := newTestCore(t, setup.st, p, newTestService(p))
+		p.ResetRequests()
+		id, err := c.BeginLogin(runService, agentOptions(setup.tok.ID, registryOwnerCode, LoginMobileID))
+		if err != nil || id == "" {
+			t.Fatalf("first agent BeginLogin returned an error or empty id: %v", err)
+		}
+		p.WaitRequest(t, http.MethodPost, "/auth/mid/init")
+		return c, p, setup, second
+	}
+
+	t.Run("starter revoked", func(t *testing.T) {
+		c, _, setup, second := start(t)
+		if err := setup.st.ReplaceAccess(setup.tok.ID, store.Access{
+			Grants: []store.Grant{{
+				Service: runService, PrincipalID: registryOwnerCode, ActorID: registryOwnerCode,
+			}},
+			MayLogin: false,
+		}, 1000, nil); err != nil {
+			t.Fatalf("ReplaceAccess returned an error: %v", err)
+		}
+		firstID := loginOf(c).AttemptID
+		id, err := c.BeginLogin(runService, agentOptions(second.ID, registryOwnerCode, LoginMobileID))
+		if err == nil || err.Error() != agentErrDenied || id != "" {
+			t.Fatalf("a join after starter revocation returned %v, want %q", err, agentErrDenied)
+		}
+		if loginOf(c).AttemptID != firstID {
+			t.Fatal("a refused join changed the active attempt")
+		}
+	})
+
+	t.Run("pinned contact cleared", func(t *testing.T) {
+		c, _, setup, second := start(t)
+		if err := setup.st.ClearOwnerContact(setup.contact.Revision, 1000); err != nil {
+			t.Fatalf("ClearOwnerContact returned an error: %v", err)
+		}
+		firstID := loginOf(c).AttemptID
+		id, err := c.BeginLogin(runService, agentOptions(second.ID, registryOwnerCode, LoginMobileID))
+		if err == nil || err.Error() != agentErrPushOwner || id != "" {
+			t.Fatalf("a join after contact clearing returned %v, want %q", err, agentErrPushOwner)
+		}
+		if loginOf(c).AttemptID != firstID {
+			t.Fatal("a refused join changed the active attempt")
+		}
+	})
+}

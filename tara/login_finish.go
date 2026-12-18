@@ -189,14 +189,17 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 		}
 		principalRow := store.Principal{ID: principal.ID, Name: principal.Name}
 		var saveErr error
-		if a.push != nil && a.push.push.stored {
+		switch {
+		case a.view.Source == Agent:
+			saveErr = c.opts.Store.SaveAgentLogin(principalRow, row, a.starterID, a.pushRevision)
+		case a.push != nil && a.push.push.stored:
 			saveErr = c.opts.Store.SaveOwnerLogin(principalRow, row, a.push.push.revision)
-		} else {
+		default:
 			saveErr = c.opts.Store.SaveLogin(principalRow, row)
 		}
 		if saveErr != nil {
 			a.view.State = loginStateFailed
-			if a.pin != nil && errors.Is(saveErr, store.ErrNotFound) {
+			if (a.view.Source == Agent || a.pin != nil) && errors.Is(saveErr, store.ErrNotFound) {
 				a.view.Error = loginMsgDifferentPerson
 			} else {
 				a.view.Error = loginMsgNotSaved
@@ -217,6 +220,9 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 		s.clearWorkLocked()
 		c.armCarePassLocked(s, fresh)
 		a.view.State = loginStateDone
+		if a.view.Source == Agent {
+			c.closeLoginAuditLocked(a, "ok", principal.ID)
+		}
 		published = true
 	})
 	return published
