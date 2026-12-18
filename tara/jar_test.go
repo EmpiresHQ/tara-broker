@@ -1,6 +1,8 @@
 package tara
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -8,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/store"
+	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
 
 // jarBaseTime is the moment every jar test starts from.
@@ -545,4 +549,413 @@ func TestEscapedPathScopesCookies(t *testing.T) {
 	wantNames(t, j.Cookies(jarURL(t, "https://portal.test/api/a%2Fb")), "wide")
 	// An unescaped separator is a real one, so the narrow cookie still works.
 	wantNames(t, j.Cookies(jarURL(t, "https://portal.test/api/a/b")), "narrow", "wide")
+}
+
+// TestSameNameDifferentIssuers checks that two portals issuing a cookie with
+// the same name, domain and path do not overwrite each other, and that each
+// request only receives the cookie of the issuer that set it.
+func TestSameNameDifferentIssuers(t *testing.T) {
+	j, _ := newJar(t, false)
+	issuerA := jarURL(t, "https://alpha.shared.test/")
+	issuerB := jarURL(t, "https://beta.shared.test/")
+
+	j.SetCookies(issuerA, []*http.Cookie{{Name: "sid", Value: "from-alpha", Domain: ".shared.test"}})
+	j.SetCookies(issuerB, []*http.Cookie{{Name: "sid", Value: "from-beta", Domain: ".shared.test"}})
+
+	snap := j.Snapshot()
+	if len(snap) != 2 {
+		t.Fatalf("snapshot holds %d cookies, want both issuers' cookies", len(snap))
+	}
+	var gotA, gotB bool
+	for _, c := range snap {
+		if c.Name != "sid" {
+			t.Fatalf("snapshot holds an unexpected cookie name %q", c.Name)
+		}
+		switch c.Issuer {
+		case "https://alpha.shared.test":
+			gotA = true
+			if c.Value != "from-alpha" {
+				t.Fatal("the cookie of the first issuer was overwritten")
+			}
+		case "https://beta.shared.test":
+			gotB = true
+			if c.Value != "from-beta" {
+				t.Fatal("the cookie of the second issuer has the wrong value")
+			}
+		default:
+			t.Fatalf("a stored cookie carries an unexpected issuer %q", c.Issuer)
+		}
+	}
+	if !gotA || !gotB {
+		t.Fatal("one issuer's cookie is missing: the other issuer overwrote it")
+	}
+
+	csA := j.Cookies(issuerA)
+	if len(csA) != 1 || csA[0].Value != "from-alpha" {
+		t.Fatal("the request to the first issuer did not carry only its own cookie")
+	}
+	csB := j.Cookies(issuerB)
+	if len(csB) != 1 || csB[0].Value != "from-beta" {
+		t.Fatal("the request to the second issuer did not carry only its own cookie")
+	}
+}
+
+// TestParentCookieRejected checks that a portal scoped to its own host
+// refuses a cookie whose domain is a shared parent, so that a sibling origin
+// can never receive an injected session cookie.
+func TestParentCookieRejected(t *testing.T) {
+	policy := &Policy{Cookies: []CookieRule{{Name: "SESSION", Path: "/", Required: true}}}
+	clk := &jarClock{t: jarBaseTime}
+	alphaURL := jarURL(t, "https://alpha.shared.test/")
+	siblingURL := jarURL(t, "https://beta.shared.test/")
+
+	j := newScopedJar(clk.Now, false, "https://alpha.shared.test", policy)
+	j.SetCookies(alphaURL, []*http.Cookie{{
+		Name: "SESSION", Value: "injected", Domain: ".shared.test", Path: "/", Secure: true,
+	}})
+	if n := len(j.Snapshot()); n != 0 {
+		t.Fatalf("snapshot holds %d cookies after a parent-domain injection, want 0", n)
+	}
+	if !j.RequiredMissing() {
+		t.Fatal("the required cookie is not reported missing after the only cookie was rejected")
+	}
+	if cs := j.Cookies(alphaURL); len(cs) != 0 {
+		t.Fatalf("the portal received %d cookies after a rejected injection, want 0", len(cs))
+	}
+
+	sibling := newScopedJar(clk.Now, false, "https://beta.shared.test",
+		&Policy{Cookies: []CookieRule{{Name: "SESSION", Path: "/", Required: true}}})
+	if cs := sibling.Cookies(siblingURL); len(cs) != 0 {
+		t.Fatalf("the sibling origin received %d injected cookies, want 0", len(cs))
+	}
+
+	j.SetCookies(alphaURL, []*http.Cookie{{Name: "SESSION", Value: "good", Path: "/", Secure: true}})
+	cs := j.Cookies(alphaURL)
+	if len(cs) != 1 || cs[0].Name != "SESSION" || cs[0].Value != "good" {
+		t.Fatal("a host-only cookie at the declared path was not accepted")
+	}
+	if j.RequiredMissing() {
+		t.Fatal("the required cookie is reported missing even though the exact host cookie was stored")
+	}
+	if cs := sibling.Cookies(siblingURL); len(cs) != 0 {
+		t.Fatalf("the sibling origin received %d cookies from another portal, want 0", len(cs))
+	}
+}
+
+// TestNoCrossPortalJar checks that two portals whose origins share a parent
+// domain keep isolated jars: a cookie permitted on the shared parent is stored
+// only under the issuer that set it, and neither jar sends or accepts the
+// other portal's session.
+func TestNoCrossPortalJar(t *testing.T) {
+	clk := &jarClock{t: jarBaseTime}
+	policy := &Policy{Cookies: []CookieRule{{
+		Name: "SESSION", Path: "/", Domain: "shared.test", Required: true,
+	}}}
+	alphaURL := jarURL(t, "https://alpha.shared.test/")
+	betaURL := jarURL(t, "https://beta.shared.test/")
+
+	alpha := newScopedJar(clk.Now, false, "https://alpha.shared.test", policy)
+	beta := newScopedJar(clk.Now, false, "https://beta.shared.test", policy)
+
+	alpha.SetCookies(alphaURL, []*http.Cookie{{Name: "SESSION", Value: "alpha", Domain: ".shared.test", Path: "/", Secure: true}})
+	beta.SetCookies(betaURL, []*http.Cookie{{Name: "SESSION", Value: "beta", Domain: ".shared.test", Path: "/", Secure: true}})
+	// The other origin cannot overwrite the first portal's cookie.
+	alpha.SetCookies(betaURL, []*http.Cookie{{Name: "SESSION", Value: "evil", Domain: ".shared.test", Path: "/", Secure: true}})
+
+	snapA := alpha.Snapshot()
+	if len(snapA) != 1 {
+		t.Fatalf("the first portal jar holds %d cookies, want 1", len(snapA))
+	}
+	if snapA[0].Issuer != "https://alpha.shared.test" || snapA[0].Value != "alpha" {
+		t.Fatal("the first portal jar accepted a cookie from the other issuer")
+	}
+	snapB := beta.Snapshot()
+	if len(snapB) != 1 {
+		t.Fatalf("the second portal jar holds %d cookies, want 1", len(snapB))
+	}
+	if snapB[0].Issuer != "https://beta.shared.test" || snapB[0].Value != "beta" {
+		t.Fatal("the second portal jar accepted a cookie from the other issuer")
+	}
+	if cs := alpha.Cookies(betaURL); len(cs) != 0 {
+		t.Fatalf("the first portal jar sent %d cookies to the second origin, want 0", len(cs))
+	}
+	if cs := beta.Cookies(alphaURL); len(cs) != 0 {
+		t.Fatalf("the second portal jar sent %d cookies to the first origin, want 0", len(cs))
+	}
+	if cs := alpha.Cookies(alphaURL); len(cs) != 1 || cs[0].Value != "alpha" {
+		t.Fatal("the first portal jar did not send its own cookie to its own origin")
+	}
+
+	// Two plugins sharing the same host and cookie keys through the core must
+	// keep independent session values: rotation and deletion in one service
+	// never touch the other.
+	p := fakeportal.New(t)
+	st := testStore(t)
+	p.AddPerson(testPrincipalID, runPrincipalName)
+	one := namedService{testService: newTestService(p), name: "one"}
+	two := namedService{testService: newTestService(p), name: "two"}
+	sameHost := Policy{
+		Login:   LoginPlan{Bindings: []authn.Binding{policyBinding("govsso")}},
+		Session: SessionPolicy{Mode: Passive},
+		Cookies: []CookieRule{{Name: "__Host-SESSION", Path: "/", Required: true}},
+	}
+	opts := testCoreOptions(st, p, one, two)
+	opts.Policies = map[string]Policy{"one": sameHost, "two": sameHost}
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error: %v", err)
+	}
+	if err := c.Enable("one", "admin"); err != nil {
+		t.Fatalf("enabling the first service returned an error: %v", err)
+	}
+	if err := c.Enable("two", "admin"); err != nil {
+		t.Fatalf("enabling the second service returned an error: %v", err)
+	}
+	now := p.Clock.Now()
+	valOne := p.NewSession(testPrincipalID)
+	valTwo := p.NewSession(testPrincipalID)
+	actor := Actor{ID: testPrincipalID, Name: runPrincipalName, Kind: "person", Relation: "SELF"}
+	seed := func(service, value string) {
+		err := c.adoptSession(service, actor, store.Session{
+			Cookies: []store.Cookie{{
+				Issuer: "https://portal.test", Name: "__Host-SESSION", Value: value,
+				Domain: "portal.test", HostOnly: true, Path: "/", Secure: true, HTTPOnly: true,
+				Expires: now.Add(2 * time.Hour).Unix(),
+			}},
+			ExpiresAt: now.Add(time.Hour).Unix(), RefreshedAt: now.Unix(), CreatedAt: now.Unix(), Binding: "govsso",
+		})
+		if err != nil {
+			t.Fatalf("adopting the session of %q returned an error: %v", service, err)
+		}
+	}
+	seed("one", valOne)
+	seed("two", valTwo)
+	p.ResetRequests()
+
+	runData := func(service string) error {
+		_, _, err := c.Run(context.Background(), service, "", RunHooks{},
+			func(ctx context.Context, op *Op) (any, error) {
+				resp, err := op.Client.Do(ctx, Request{
+					Endpoint: "data",
+					Header:   http.Header{"x-upp-personal-code": []string{testPrincipalID}},
+				})
+				if err != nil {
+					return nil, err
+				}
+				if resp.Status != http.StatusOK {
+					return nil, Errf(CodeUpstream, "the data route answered an unexpected status")
+				}
+				return "ok", nil
+			})
+		return err
+	}
+	lastCookie := func(service string) string {
+		reqs := p.Requests()
+		for i := len(reqs) - 1; i >= 0; i-- {
+			if reqs[i].Host == "portal.test" && reqs[i].Path == "/api/data" {
+				sent := cookieHeaderValues(reqs[i].Header.Get("Cookie"))
+				return sent["__Host-SESSION"]
+			}
+		}
+		return ""
+	}
+	if err := runData("one"); err != nil {
+		t.Fatalf("the first service's operation returned an error: %v", err)
+	}
+	if got := lastCookie("one"); got != valOne || got == valTwo {
+		t.Fatal("the first service sent the wrong session cookie")
+	}
+	if err := runData("two"); err != nil {
+		t.Fatalf("the second service's operation returned an error: %v", err)
+	}
+	if got := lastCookie("two"); got != valTwo || got == valOne {
+		t.Fatal("the second service sent the wrong session cookie")
+	}
+
+	// Rotation in the first service does not move the second service's cookie.
+	rotated := p.NewSession(testPrincipalID)
+	p.SetCookieNext("GET", "/api/data", &http.Cookie{
+		Name: "__Host-SESSION", Value: rotated, Path: "/", Secure: true, HttpOnly: true,
+	})
+	if err := runData("one"); err != nil {
+		t.Fatalf("the first service's rotation operation returned an error: %v", err)
+	}
+	rowOne, err := st.LoadSession("one")
+	if err != nil {
+		t.Fatalf("loading the first stored session returned an error: %v", err)
+	}
+	if len(rowOne.Cookies) != 1 || rowOne.Cookies[0].Value != rotated {
+		t.Fatal("the first service's stored cookie did not rotate")
+	}
+	rowTwo, err := st.LoadSession("two")
+	if err != nil {
+		t.Fatalf("loading the second stored session returned an error: %v", err)
+	}
+	if len(rowTwo.Cookies) != 1 || rowTwo.Cookies[0].Value != valTwo {
+		t.Fatal("rotating the first service changed the second service's stored cookie")
+	}
+	if err := runData("two"); err != nil {
+		t.Fatalf("the second service's operation after rotation returned an error: %v", err)
+	}
+	if got := lastCookie("two"); got != valTwo {
+		t.Fatal("the second service sent the wrong cookie after the first service rotated")
+	}
+
+	// Deleting the required cookie in the first service invalidates only it.
+	p.SetCookieNext("GET", "/api/data", &http.Cookie{
+		Name: "__Host-SESSION", Path: "/", Secure: true, MaxAge: -1,
+	})
+	if err := runData("one"); err == nil || CodeOf(err) != CodeNotConnected {
+		t.Fatalf("the operation whose response deleted the required cookie gave code %q, want %q", CodeOf(err), CodeNotConnected)
+	}
+	if _, err := st.LoadSession("one"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatal("the first service's stored session survived the required cookie deletion")
+	}
+	statusOne, err := c.Status("one")
+	if err != nil {
+		t.Fatalf("Status of the first service returned an error: %v", err)
+	}
+	if statusOne.State != StateNotConnected {
+		t.Fatalf("the first service state after required deletion = %q, want %q", statusOne.State, StateNotConnected)
+	}
+	statusTwo, err := c.Status("two")
+	if err != nil {
+		t.Fatalf("Status of the second service returned an error: %v", err)
+	}
+	if statusTwo.State != StateConnected {
+		t.Fatalf("the second service state after the first service's deletion = %q, want %q", statusTwo.State, StateConnected)
+	}
+	if err := runData("two"); err != nil {
+		t.Fatalf("the second service's operation after the first service's deletion returned an error: %v", err)
+	}
+	if got := lastCookie("two"); got != valTwo {
+		t.Fatal("the second service lost its cookie after the first service's deletion")
+	}
+}
+
+// TestIssuerPortIsolation checks that a login-attempt jar never sends a cookie
+// issued by a non-default port to the default port of the same host.
+func TestIssuerPortIsolation(t *testing.T) {
+	j, _ := newJar(t, false)
+	issuer := jarURL(t, "https://portal.test:8443/")
+	j.SetCookies(issuer, []*http.Cookie{{Name: "sid", Value: "from-port", Path: "/", Secure: true}})
+	if cs := j.Cookies(jarURL(t, "https://portal.test/")); len(cs) != 0 {
+		t.Fatalf("a cookie issued by a non-default port reached the default port: %d cookies", len(cs))
+	}
+	if cs := j.Cookies(jarURL(t, "https://portal.test:8443/")); len(cs) != 1 || cs[0].Value != "from-port" {
+		t.Fatal("the cookie issued by the non-default port was not sent back to its issuer")
+	}
+	if cs := j.Cookies(jarURL(t, "https://portal.test:9443/")); len(cs) != 0 {
+		t.Fatalf("a cookie issued by one non-default port reached another port: %d cookies", len(cs))
+	}
+}
+
+// TestSecureRotationPreserved checks that a Secure session cookie is never
+// downgraded by rotation, is refused when non-Secure at receipt, and is
+// validated as Secure during promotion and reload.
+func TestSecureRotationPreserved(t *testing.T) {
+	clk := &jarClock{t: jarBaseTime}
+	policy := &Policy{Cookies: []CookieRule{{Name: "SESSION", Path: "/", Required: true}}}
+	u := jarURL(t, "https://portal.test/")
+
+	j := newScopedJar(clk.Now, false, "https://portal.test", policy)
+	j.SetCookies(u, []*http.Cookie{{Name: "SESSION", Value: "secure-one", Path: "/", Secure: true}})
+	j.SetCookies(u, []*http.Cookie{{Name: "SESSION", Value: "insecure-two", Path: "/"}})
+	snap := j.Snapshot()
+	if len(snap) != 1 {
+		t.Fatalf("snapshot holds %d cookies after a downgrade attempt, want 1", len(snap))
+	}
+	if !snap[0].Secure || snap[0].Value != "secure-one" {
+		t.Fatal("a rotation replaced the Secure session cookie with a non-Secure value")
+	}
+
+	fresh := newScopedJar(clk.Now, false, "https://portal.test", policy)
+	fresh.SetCookies(u, []*http.Cookie{{Name: "SESSION", Value: "insecure", Path: "/"}})
+	if n := len(fresh.Snapshot()); n != 0 {
+		t.Fatalf("a non-Secure declared cookie was stored from an HTTPS portal: %d cookies", n)
+	}
+
+	stored := []store.Cookie{{
+		Issuer: "https://portal.test", Name: "SESSION", Value: "stored",
+		Domain: "portal.test", HostOnly: true, Path: "/", Secure: false,
+	}}
+	if _, ok := admitStoredCookies(policy, stored, clk.Now()); ok {
+		t.Fatal("reload accepted a non-Secure declared cookie for an HTTPS portal")
+	}
+	if _, ok := promoteCookies("https://portal.test", policy, stored, clk.Now()); ok {
+		t.Fatal("promotion accepted a non-Secure required cookie for an HTTPS portal")
+	}
+}
+
+// TestExplicitZeroRulesRejectUndeclared checks that a non-nil policy with no
+// cookie rules is not unrestricted: undeclared cookies are refused at receipt,
+// promotion and reload (the bare nil policy remains the test fixture exception).
+func TestExplicitZeroRulesRejectUndeclared(t *testing.T) {
+	for _, policy := range []*Policy{{}, {Cookies: []CookieRule{}}} {
+		clk := &jarClock{t: jarBaseTime}
+		u := jarURL(t, "https://portal.test/")
+		j := newScopedJar(clk.Now, false, "https://portal.test", policy)
+		j.SetCookies(u, []*http.Cookie{{Name: "SESSION", Value: "undeclared", Path: "/", Secure: true}})
+		if n := len(j.Snapshot()); n != 0 {
+			t.Fatalf("an explicit zero-rule policy stored %d undeclared cookies, want 0", n)
+		}
+		cookie := store.Cookie{
+			Issuer: "https://portal.test", Name: "SESSION", Value: "undeclared",
+			Domain: "portal.test", HostOnly: true, Path: "/", Secure: true,
+		}
+		if _, ok := admitStoredCookies(policy, []store.Cookie{cookie}, clk.Now()); ok {
+			t.Fatal("reload accepted a cookie under an explicit zero-rule policy")
+		}
+		promoted, _ := promoteCookies("https://portal.test", policy, []store.Cookie{cookie}, clk.Now())
+		if len(promoted) != 0 {
+			t.Fatalf("promotion kept %d undeclared cookies under an explicit zero-rule policy, want 0", len(promoted))
+		}
+	}
+}
+
+// TestLoginAttemptExactIssuerIsolation checks that a login-attempt jar sends a
+// cookie only to its exact canonical issuer: a parent issuer's domain cookie
+// must not reach a portal subdomain, and a cookie must not cross schemes on
+// default ports.
+func TestLoginAttemptExactIssuerIsolation(t *testing.T) {
+	j, _ := newJar(t, false)
+	j.requireExactIssuer()
+	parent := jarURL(t, "https://portal.test/")
+	j.SetCookies(parent, []*http.Cookie{{Name: "dom", Value: "v1", Domain: ".portal.test", Path: "/"}})
+	if cs := j.Cookies(jarURL(t, "https://sub.portal.test/")); len(cs) != 0 {
+		t.Fatalf("a parent issuer's domain cookie reached a subdomain: %d cookies", len(cs))
+	}
+	if cs := j.Cookies(parent); len(cs) != 1 {
+		t.Fatalf("a cookie was not sent to its exact issuer: %d cookies", len(cs))
+	}
+
+	other, _ := newJar(t, false)
+	other.requireExactIssuer()
+	other.SetCookies(jarURL(t, "https://portal.test/"), []*http.Cookie{{Name: "plain", Value: "v1", Path: "/"}})
+	if cs := other.Cookies(jarURL(t, "http://portal.test/")); len(cs) != 0 {
+		t.Fatalf("a cookie crossed schemes on default ports: %d cookies", len(cs))
+	}
+}
+
+// TestLoginRuntimeEnforcesExactIssuer checks that the login runtime marks the
+// attempt jar for exact canonical issuer matching.
+func TestLoginRuntimeEnforcesExactIssuer(t *testing.T) {
+	clock := fakeportal.NewFakeClock(jarBaseTime)
+	jar := NewJar(clock.Now, false)
+	rt, err := newLoginRuntime(context.Background(), loginRuntimeConfig{
+		Clock: clock, Jar: jar, Service: "test", PortalOrigin: "https://portal.test",
+	})
+	if err != nil {
+		t.Fatalf("newLoginRuntime returned an error: %v", err)
+	}
+	defer rt.Close()
+	parent := jarURL(t, "https://portal.test/")
+	jar.SetCookies(parent, []*http.Cookie{{Name: "dom", Value: "v1", Domain: ".portal.test", Path: "/"}})
+	if cs := jar.Cookies(jarURL(t, "https://sub.portal.test/")); len(cs) != 0 {
+		t.Fatalf("the login runtime allowed a parent issuer's cookie on a subdomain: %d cookies", len(cs))
+	}
 }

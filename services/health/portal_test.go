@@ -176,3 +176,38 @@ func TestIdentityInterfaceRetained(t *testing.T) {
 		t.Error("Plugin returned the same instance twice")
 	}
 }
+
+// sanitizedCookieEvidence is the senior-confirmed Set-Cookie shape of the
+// Terviseportaal session cookie from docs/health-portal.md and sanitized
+// capture evidence: host minu.terviseportaal.ee, no Domain attribute
+// (host-only), Secure, HttpOnly, Path /. No real value is recorded.
+var sanitizedCookieEvidence = struct {
+	Name, Host, Domain, Path string
+	Secure, HTTPOnly         bool
+}{
+	Name: "__Host-SESSION", Host: "minu.terviseportaal.ee",
+	Domain: "", Path: "/", Secure: true, HTTPOnly: true,
+}
+
+// TestHealthCookieEvidence checks that the manifest's declared cookie rule is
+// the sanitized evidence recorded for the portal.
+func TestHealthCookieEvidence(t *testing.T) {
+	svc := New(Options{})
+	m := svc.Manifest()
+	if len(m.Policy.Cookies) != 1 {
+		t.Fatalf("Cookies has %d rules, want exactly 1", len(m.Policy.Cookies))
+	}
+	rule := m.Policy.Cookies[0]
+	if rule.Name != sanitizedCookieEvidence.Name ||
+		rule.Path != sanitizedCookieEvidence.Path ||
+		rule.Domain != sanitizedCookieEvidence.Domain ||
+		!rule.Required {
+		t.Fatalf("cookie rule does not match the sanitized evidence")
+	}
+	if !sanitizedCookieEvidence.Secure || !sanitizedCookieEvidence.HTTPOnly {
+		t.Fatal("sanitized health cookie evidence lost its Secure/HttpOnly flags")
+	}
+	if got := svc.Origin(); got != "https://"+sanitizedCookieEvidence.Host {
+		t.Fatalf("service origin %q does not match the sanitized evidence host", got)
+	}
+}

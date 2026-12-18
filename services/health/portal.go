@@ -15,8 +15,12 @@ const (
 	manifestOrder    = 10
 
 	// sessionCookie is the TARA session cookie of this portal: a __Host-
-	// prefixed cookie scoped to the whole origin. The twelve-hour cap
-	// belongs to the GovSSO binding itself (providers/govsso).
+	// prefixed cookie scoped to the whole origin (docs/health-portal.md:
+	// HttpOnly, Secure, Path /, no Domain). E20-T4 enforces the prefix, the
+	// Secure and exact host-only rules at receipt, promotion, rotation and
+	// reload. The sanitized evidence fixture in portal_test.go records the
+	// confirmed host, host-only domain, Secure/HttpOnly flags and path. The
+	// twelve-hour cap belongs to the GovSSO binding itself (providers/govsso).
 	sessionCookie     = "__Host-SESSION"
 	sessionCookiePath = "/"
 )

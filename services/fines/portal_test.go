@@ -304,3 +304,38 @@ func TestFinesEstimatedExpiry(t *testing.T) {
 		t.Fatalf("the first probe sent %d live check(s), want 2 in total", got)
 	}
 }
+
+// sanitizedCookieEvidence is the senior-confirmed Set-Cookie shape of the
+// warning fines session cookie from docs/plan/E11-fines.md and sanitized
+// capture evidence: SESSION on the exact portal host
+// hoiatustrahv.politsei.ee, Secure, Path /. No real value is recorded.
+var sanitizedCookieEvidence = struct {
+	Name, Host, Domain, Path string
+	Secure                   bool
+}{
+	Name: "SESSION", Host: "hoiatustrahv.politsei.ee",
+	Domain: "hoiatustrahv.politsei.ee", Path: "/", Secure: true,
+}
+
+// TestFinesCookieEvidence checks that the manifest's declared cookie rule
+// matches the sanitized portal evidence.
+func TestFinesCookieEvidence(t *testing.T) {
+	svc := New(Options{})
+	m := svc.Manifest()
+	if len(m.Policy.Cookies) != 1 {
+		t.Fatalf("Cookies has %d rules, want exactly 1", len(m.Policy.Cookies))
+	}
+	rule := m.Policy.Cookies[0]
+	if rule.Name != sanitizedCookieEvidence.Name ||
+		rule.Path != sanitizedCookieEvidence.Path ||
+		rule.Domain != sanitizedCookieEvidence.Domain ||
+		!rule.Required {
+		t.Fatalf("cookie rule does not match the sanitized evidence")
+	}
+	if !sanitizedCookieEvidence.Secure {
+		t.Fatal("sanitized fines cookie evidence lost its Secure flag")
+	}
+	if svc.Origin() != "https://"+sanitizedCookieEvidence.Host {
+		t.Fatalf("service origin %q does not match the sanitized evidence host", svc.Origin())
+	}
+}

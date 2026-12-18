@@ -25,8 +25,10 @@ const (
 	probeEvery = 9 * time.Minute
 
 	// sessionCookie is the portal's one session cookie, measured on the
-	// portal host. Its path is the site root: the portal's own evidence for
-	// the exact cookie path is recorded before E20 enforces paths strictly.
+	// portal host. E20-T4 enforces this exact declared host, name and site
+	// root path and Secure attribute recorded in the sanitized evidence
+	// fixture in portal_test.go at receipt, promotion, rotation and reload; no
+	// parent domain or guessed path is accepted.
 	sessionCookie = "SESSION"
 	sessionPath   = "/"
 )
