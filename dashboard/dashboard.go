@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/internal/liveqr"
 	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
@@ -32,6 +33,9 @@ const (
 	layoutFile = "layout.html"
 	// pageSuffix is the ending of a page template in dashboard/templates.
 	pageSuffix = ".html"
+	// livePageTemplate is the one standalone template: it never inherits the
+	// admin layout, its navigation, CSRF field or identity data.
+	livePageTemplate = "login_live.html"
 
 	// flashMarkup is the line every page shows for a failed state change. It
 	// belongs to the layout and not to a page: any page may be the next one the
@@ -64,6 +68,7 @@ type Options struct {
 	MCPURL   string   // the address agents connect to, as daemon.Info reports it; "" is allowed
 	Logger   *slog.Logger
 	Update   func() UpdateStatus // nil: no update status to show
+	Live     *liveqr.Manager     // nil: no live viewer routes
 
 	// PasswordIterations is the PBKDF2 iteration count the setup and
 	// password-change handlers use. Zero means the production count. Tests
@@ -97,6 +102,8 @@ type Dashboard struct {
 	mcpURL             string   // the address agents connect to, as the daemon reports it
 	logger             *slog.Logger
 	update             func() UpdateStatus // nil: no update status to show
+	live               liveViewer
+	livePage           *template.Template
 
 	// services holds the providers by Name(), so a grant form can offer the
 	// tools of the service of each identity. A service without a provider
@@ -162,6 +169,10 @@ func New(opt Options) (*Dashboard, error) {
 	if err != nil {
 		return nil, err
 	}
+	livePage, err := parseLivePage(templateFS)
+	if err != nil {
+		return nil, err
+	}
 	static, err := fs.Sub(staticFS, "static")
 	if err != nil {
 		return nil, fmt.Errorf("dashboard: static files: %w", err)
@@ -198,10 +209,14 @@ func New(opt Options) (*Dashboard, error) {
 		update:             opt.Update,
 		services:           services,
 		pages:              pages,
+		livePage:           livePage,
 		static:             static,
 		auth:               newAdminAuth(opt.Clock),
 		flash:              make(map[string]tara.Code),
 		apiPrincipals:      make(map[string]map[string]string),
+	}
+	if opt.Live != nil {
+		d.live = opt.Live
 	}
 	d.mux = http.NewServeMux()
 	d.routes()
@@ -232,6 +247,10 @@ func (d *Dashboard) handler(inner http.Handler) http.Handler {
 	api = d.withAPISession(api)
 
 	var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isLivePath(r) {
+			d.serveLive(w, r)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			api.ServeHTTP(w, r)
 			return
@@ -431,6 +450,20 @@ func parsePages(fsys fs.FS) (map[string]*template.Template, error) {
 	return pages, nil
 }
 
+// parseLivePage parses the standalone viewer template on its own, without the
+// admin layout.
+func parseLivePage(fsys fs.FS) (*template.Template, error) {
+	text, err := fs.ReadFile(fsys, "templates/"+livePageTemplate)
+	if err != nil {
+		return nil, fmt.Errorf("dashboard: reading %s: %w", livePageTemplate, err)
+	}
+	page, err := template.New(livePageTemplate).Parse(string(text))
+	if err != nil {
+		return nil, fmt.Errorf("dashboard: parsing %s: %w", livePageTemplate, err)
+	}
+	return page, nil
+}
+
 // withFlashMarkup puts the flash line into the layout source, in front of the
 // navigation bar. A layout without the anchor is a broken file and therefore a
 // start-up error, like every other template fault.
@@ -459,7 +492,7 @@ func pageSources(fsys fs.FS) (map[string]string, error) {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, pageSuffix) || name == layoutFile {
+		if entry.IsDir() || !strings.HasSuffix(name, pageSuffix) || name == layoutFile || name == livePageTemplate {
 			continue
 		}
 		text, err := fs.ReadFile(fsys, "templates/"+name)

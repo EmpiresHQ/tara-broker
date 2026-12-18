@@ -258,7 +258,7 @@ func (d *Dashboard) getServiceLoginStatus(w http.ResponseWriter, r *http.Request
 		}
 	default:
 		if !frameExpired && (view.DeviceLink != "" || view.QRPNG != "") {
-			qr, err := loginqr.Image(view.DeviceLink, view.QRPNG)
+			qr, err := renderLoginPicture(view.DeviceLink, view.QRPNG)
 			if err != nil {
 				// The link is the attempt's secret: it is not in the log either.
 				d.logger.Error("dashboard: cannot render a login picture", "service", st.Service)
@@ -375,6 +375,16 @@ func (d *Dashboard) auditLoginBegin(service string, beginErr error) {
 	if err != nil {
 		d.logger.Error("dashboard: cannot write the audit row", "tool", loginBeginTool, "error", err)
 	}
+}
+
+// renderLoginPicture renders one login picture through the shared loginqr
+// helper. It returns "" when there is no picture, and never returns the device
+// link itself.
+func renderLoginPicture(deviceLink, base64PNG string) (string, error) {
+	if deviceLink == "" && base64PNG == "" {
+		return "", nil
+	}
+	return loginqr.Image(deviceLink, base64PNG)
 }
 
 // loginExpired reports whether an attempt's deadline has passed.
