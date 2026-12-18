@@ -1,0 +1,926 @@
+package perearst24
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/url"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func fakeDo(t *testing.T, c *http.Client, method, target string, body []byte) *http.Response {
+	t.Helper()
+	var r io.Reader
+	if body != nil {
+		r = bytes.NewReader(body)
+	}
+	req, err := http.NewRequest(method, target, r)
+	if err != nil {
+		t.Fatalf("building %s request: %v", method, err)
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", fakePortalOrigin)
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatalf("%s request failed before a response", method)
+	}
+	return resp
+}
+
+func fakeReadBody(t *testing.T, resp *http.Response) []byte {
+	t.Helper()
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal("reading the response body failed")
+	}
+	return b
+}
+
+func fakeMint(t *testing.T, f *fakePortal, c *http.Client) string {
+	t.Helper()
+	resp := fakeDo(t, c, http.MethodPost, f.Origin()+"/api/dokobit-session", nil)
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("mint status = %d, want 200", resp.StatusCode)
+	}
+	defer resp.Body.Close()
+	var out struct {
+		SessionToken string `json:"sessionToken"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal("mint response is not JSON")
+	}
+	if out.SessionToken == "" {
+		t.Fatal("mint returned an empty session token")
+	}
+	return out.SessionToken
+}
+
+func fakeFinish(t *testing.T, f *fakePortal, c *http.Client, token string) *http.Response {
+	t.Helper()
+	body, err := json.Marshal(map[string]string{
+		"dokobitReturnToken": token,
+		"locale":             "et",
+	})
+	if err != nil {
+		t.Fatal("building the finish body failed")
+	}
+	return fakeDo(t, c, http.MethodPost, f.Origin()+"/api/login/dokobit", body)
+}
+
+func cookieByName(cookies []*http.Cookie, name string) *http.Cookie {
+	for _, c := range cookies {
+		if c.Name == name {
+			return c
+		}
+	}
+	return nil
+}
+
+func fakeLoggedInUser(body []byte) (json.RawMessage, bool) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(body, &top); err != nil {
+		return nil, false
+	}
+	raw, ok := top["loggedInUser"]
+	return raw, ok
+}
+
+func fakeAssertAnonymous(t *testing.T, f *fakePortal, c *http.Client) {
+	t.Helper()
+	resp := fakeDo(t, c, http.MethodGet, f.Origin()+"/api/config", nil)
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("anonymous config status = %d, want 200", resp.StatusCode)
+	}
+	body := fakeReadBody(t, resp)
+	raw, ok := fakeLoggedInUser(body)
+	if !ok {
+		t.Fatal("anonymous config has no loggedInUser key")
+	}
+	if string(bytes.TrimSpace(raw)) != "null" {
+		t.Fatal("anonymous config loggedInUser is not null")
+	}
+}
+
+type fakeConfigUserBody struct {
+	ID           int64  `json:"id"`
+	PersonID     int64  `json:"personId"`
+	PersonalCode string `json:"personalCode"`
+}
+
+type fakeConfigDecoded struct {
+	LoggedInUser *fakeConfigUserBody `json:"loggedInUser"`
+}
+
+func fakeConfigUser(t *testing.T, resp *http.Response) *fakeConfigUserBody {
+	t.Helper()
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("config status = %d, want 200", resp.StatusCode)
+	}
+	defer resp.Body.Close()
+	var cfg fakeConfigDecoded
+	if err := json.NewDecoder(resp.Body).Decode(&cfg); err != nil {
+		t.Fatal("config response is not JSON")
+	}
+	if cfg.LoggedInUser == nil {
+		t.Fatal("config has no logged-in user")
+	}
+	return cfg.LoggedInUser
+}
+
+func fakeOwnerClient(t *testing.T, f *fakePortal) *http.Client {
+	t.Helper()
+	c := f.NewClient()
+	sessionToken := fakeMint(t, f, c)
+	secret := f.ApproveDokobit(sessionToken, fakeOwnerCode)
+	if secret == "" {
+		t.Fatal("fake controller returned no opaque token")
+	}
+	resp := fakeFinish(t, f, c, secret)
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("owner finish status = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+	return c
+}
+
+// TestPreauthCookieRequired checks that a mint sets a pre-auth cookie that is
+// not a login, that finish on a fresh jar is rejected, and that the successful
+// finish rotates the cookies and yields the owner's self config.
+func TestPreauthCookieRequired(t *testing.T) {
+	f := newFakePortal(t)
+	minting := f.NewClient()
+
+	fakeAssertAnonymous(t, f, minting)
+
+	sessionToken := fakeMint(t, f, minting)
+	u, err := url.Parse(f.Origin())
+	if err != nil {
+		t.Fatalf("parsing the fake origin: %v", err)
+	}
+	preauth := cookieByName(minting.Jar.Cookies(u), "CERTIFIC_SESSION_ID")
+	if preauth == nil {
+		t.Fatal("mint did not set CERTIFIC_SESSION_ID")
+	}
+	if preauth.Value != "synthetic-preauth-1" {
+		t.Fatal("mint pre-auth cookie value does not match the fixture")
+	}
+
+	// The pre-auth cookie alone is still anonymous and cannot read patients.
+	preauthOnly := f.NewClient()
+	preauthOnly.Jar.SetCookies(u, []*http.Cookie{preauth})
+	fakeAssertAnonymous(t, f, preauthOnly)
+	resp := fakeDo(t, preauthOnly, http.MethodGet, f.Origin()+"/api/prm/patient/e-contacts", nil)
+	if resp.StatusCode != http.StatusUnauthorized {
+		resp.Body.Close()
+		t.Fatalf("patient list on pre-auth cookie alone status = %d, want 401", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	secret := f.ApproveDokobit(sessionToken, fakeOwnerCode)
+	if secret == "" {
+		t.Fatal("fake controller returned no opaque token")
+	}
+	if secret == sessionToken {
+		t.Fatal("fake controller token equals the minted session token")
+	}
+
+	// A new jar has no pre-auth cookie, so finish must be refused there.
+	fresh := f.NewClient()
+	resp = fakeFinish(t, f, fresh, secret)
+	if resp.StatusCode != http.StatusBadRequest {
+		resp.Body.Close()
+		t.Fatalf("finish on a fresh jar status = %d, want 400", resp.StatusCode)
+	}
+	if len(resp.Cookies()) != 0 {
+		resp.Body.Close()
+		t.Fatal("rejected finish set cookies")
+	}
+	resp.Body.Close()
+	if got := fresh.Jar.Cookies(u); len(got) != 0 {
+		t.Fatal("rejected finish left cookies in the fresh jar")
+	}
+	fakeAssertAnonymous(t, f, fresh)
+
+	// The minting jar still finishes once and gets rotated cookies.
+	resp = fakeFinish(t, f, minting, secret)
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("finish on the minting jar status = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	jarCookies := minting.Jar.Cookies(u)
+	cert := cookieByName(jarCookies, "CERTIFIC_SESSION_ID")
+	if cert == nil || cert.Value != "synthetic-session-1" {
+		t.Fatal("finish did not rotate CERTIFIC_SESSION_ID to the fixture value")
+	}
+	if cert.Value == preauth.Value {
+		t.Fatal("finish kept the pre-auth cookie value")
+	}
+	xauth := cookieByName(jarCookies, "x-auth")
+	if xauth == nil || xauth.Value != "synthetic-xauth-1" {
+		t.Fatal("finish did not set x-auth to the fixture value")
+	}
+
+	resp = fakeDo(t, minting, http.MethodGet, f.Origin()+"/api/config", nil)
+	user := fakeConfigUser(t, resp)
+	if user.PersonalCode != fakeOwnerCode {
+		t.Fatal("self config personalCode does not match the approved code")
+	}
+	if user.PersonID != fakeOwnerPersonID {
+		t.Fatal("self config personId does not match the fixture owner")
+	}
+	if user.ID != fakeOwnerID {
+		t.Fatal("self config id does not match the fixture owner")
+	}
+	if user.ID == user.PersonID {
+		t.Fatal("self config id and personId must stay distinct")
+	}
+
+	resp = fakeDo(t, minting, http.MethodGet, f.Origin()+"/api/prm/patient/e-contacts", nil)
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("patient list after login status = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Mint accepts only an empty body or {}.
+	strict := f.NewClient()
+	resp = fakeDo(t, strict, http.MethodPost, f.Origin()+"/api/dokobit-session", []byte(`{"extra":true}`))
+	if resp.StatusCode != http.StatusBadRequest {
+		resp.Body.Close()
+		t.Fatalf("mint with a non-empty body status = %d, want 400", resp.StatusCode)
+	}
+	resp.Body.Close()
+	if len(strict.Jar.Cookies(u)) != 0 {
+		t.Fatal("rejected mint set cookies")
+	}
+	resp = fakeDo(t, strict, http.MethodPost, f.Origin()+"/api/dokobit-session", []byte(`{}`))
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("mint with {} status = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+	if c := cookieByName(strict.Jar.Cookies(u), "CERTIFIC_SESSION_ID"); c == nil || c.Value != "synthetic-preauth-2" {
+		t.Fatal("empty-object mint did not set the second pre-auth cookie")
+	}
+}
+
+// TestSwappedReturnRejected checks that a return token from another mint is
+// refused on the first jar, that the first token stays usable once, and that a
+// replayed token is refused.
+func TestSwappedReturnRejected(t *testing.T) {
+	f := newFakePortal(t)
+	jar1 := f.NewClient()
+	jar2 := f.NewClient()
+
+	token1 := fakeMint(t, f, jar1)
+	token2 := fakeMint(t, f, jar2)
+	if token1 == token2 {
+		t.Fatal("two mints returned the same session token")
+	}
+	secret1 := f.ApproveDokobit(token1, fakeOwnerCode)
+	secret2 := f.ApproveDokobit(token2, fakeOtherCode)
+	if secret1 == "" || secret2 == "" {
+		t.Fatal("fake controller returned no opaque token")
+	}
+	if secret1 == secret2 {
+		t.Fatal("two approvals returned the same return token")
+	}
+
+	u, err := url.Parse(f.Origin())
+	if err != nil {
+		t.Fatalf("parsing the fake origin: %v", err)
+	}
+	preauth1 := cookieByName(jar1.Jar.Cookies(u), "CERTIFIC_SESSION_ID")
+	if preauth1 == nil {
+		t.Fatal("first mint set no pre-auth cookie")
+	}
+
+	// Token from the second mint on the first jar: refused.
+	resp := fakeFinish(t, f, jar1, secret2)
+	if resp.StatusCode != http.StatusBadRequest {
+		resp.Body.Close()
+		t.Fatalf("swapped return status = %d, want 400", resp.StatusCode)
+	}
+	if len(resp.Cookies()) != 0 {
+		resp.Body.Close()
+		t.Fatal("swapped return set cookies")
+	}
+	resp.Body.Close()
+	fakeAssertAnonymous(t, f, jar1)
+
+	// The refused swap did not consume the first mint's token.
+	resp = fakeFinish(t, f, jar1, secret1)
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("correct finish after a swapped attempt status = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Replay on a jar carrying the original pre-auth cookie: refused.
+	replayJar := f.NewClient()
+	replayJar.Jar.SetCookies(u, []*http.Cookie{preauth1})
+	resp = fakeFinish(t, f, replayJar, secret1)
+	if resp.StatusCode != http.StatusBadRequest {
+		resp.Body.Close()
+		t.Fatalf("replayed return status = %d, want 400", resp.StatusCode)
+	}
+	if len(resp.Cookies()) != 0 {
+		resp.Body.Close()
+		t.Fatal("replayed return set cookies")
+	}
+	resp.Body.Close()
+	if got := cookieByName(replayJar.Jar.Cookies(u), "CERTIFIC_SESSION_ID"); got == nil || got.Value != preauth1.Value {
+		t.Fatal("replayed return changed the replay jar cookies")
+	}
+
+	// Replay on the already finished jar: refused too.
+	resp = fakeFinish(t, f, jar1, secret1)
+	if resp.StatusCode != http.StatusBadRequest {
+		resp.Body.Close()
+		t.Fatalf("second finish on the same jar status = %d, want 400", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// The session token is not the return token: the measured portal answers 500.
+	resp = fakeFinish(t, f, jar2, token2)
+	if resp.StatusCode != http.StatusInternalServerError {
+		resp.Body.Close()
+		t.Fatalf("finish with the session token status = %d, want 500", resp.StatusCode)
+	}
+	if len(resp.Cookies()) != 0 {
+		resp.Body.Close()
+		t.Fatal("finish with the session token set cookies")
+	}
+	resp.Body.Close()
+
+	// The second attempt was not disturbed by the swap and replay checks.
+	resp = fakeFinish(t, f, jar2, secret2)
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("second attempt finish status = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+	resp = fakeDo(t, jar2, http.MethodGet, f.Origin()+"/api/config", nil)
+	user := fakeConfigUser(t, resp)
+	if user.PersonalCode != fakeOtherCode {
+		t.Fatal("other-person config personalCode does not match the approved code")
+	}
+	if user.PersonID != fakeOtherPersonID {
+		t.Fatal("other-person config personId does not match the fixture")
+	}
+	if user.ID != fakeOtherID {
+		t.Fatal("other-person config id does not match the fixture")
+	}
+}
+
+// TestFakePatientOnly checks that the fake refuses staff and persons paths,
+// refuses another brand host, refuses another patient, and rejects the wrong
+// personId query.
+func TestFakePatientOnly(t *testing.T) {
+	f := newFakePortal(t)
+	if got := f.Origin(); got != fakePortalOrigin {
+		t.Fatal("default fake origin is not the perearst24 origin")
+	}
+	if got := newFakePortalAt(t, "https://www.emo24.ee").Origin(); got != "https://www.emo24.ee" {
+		t.Fatal("fake origin parameter was not kept")
+	}
+
+	owner := fakeOwnerClient(t, f)
+
+	// Staff, persons and other unexpected paths are denied.
+	for _, tc := range []struct {
+		method string
+		path   string
+		want   int
+	}{
+		{http.MethodGet, "/api/prm/clinic/patients", http.StatusForbidden},
+		{http.MethodPost, "/api/prm/clinic/whatever", http.StatusForbidden},
+		{http.MethodGet, "/api/prm/misp/patients", http.StatusForbidden},
+		{http.MethodGet, "/api/persons", http.StatusForbidden},
+		{http.MethodGet, "/api/prm/patient/unknown", http.StatusNotFound},
+		{http.MethodPost, "/api/login/extend", http.StatusNotFound},
+	} {
+		resp := fakeDo(t, owner, tc.method, f.Origin()+tc.path, nil)
+		if resp.StatusCode != tc.want {
+			resp.Body.Close()
+			t.Fatalf("%s %s status = %d, want %d", tc.method, tc.path, resp.StatusCode, tc.want)
+		}
+		body := fakeReadBody(t, resp)
+		if bytes.Contains(body, []byte("eContacts")) || bytes.Contains(body, []byte("loggedInUser")) {
+			t.Fatalf("%s %s returned portal data", tc.method, tc.path)
+		}
+	}
+
+	// A wrong Origin header is refused.
+	req, err := http.NewRequest(http.MethodGet, f.Origin()+"/api/config", nil)
+	if err != nil {
+		t.Fatalf("building origin request: %v", err)
+	}
+	req.Header.Set("Origin", "https://evil.example")
+	resp, err := owner.Do(req)
+	if err != nil {
+		t.Fatal("origin request failed in the transport")
+	}
+	if resp.StatusCode != http.StatusForbidden {
+		resp.Body.Close()
+		t.Fatalf("wrong origin status = %d, want 403", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// A missing Origin header is refused too.
+	missingReq, err := http.NewRequest(http.MethodGet, f.Origin()+"/api/config", nil)
+	if err != nil {
+		t.Fatalf("building missing-origin request: %v", err)
+	}
+	resp, err = owner.Do(missingReq)
+	if err != nil {
+		t.Fatal("missing-origin request failed in the transport")
+	}
+	if resp.StatusCode != http.StatusForbidden {
+		resp.Body.Close()
+		t.Fatalf("missing Origin status = %d, want 403", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// The destination scheme, hostname and port must match the configured origin.
+	for _, target := range []string{
+		"http://www.perearst24.ee/api/config",
+		"https://www.perearst24.ee:8443/api/config",
+	} {
+		badReq, err := http.NewRequest(http.MethodGet, target, nil)
+		if err != nil {
+			t.Fatalf("building destination-origin request: %v", err)
+		}
+		badReq.Header.Set("Accept", "application/json")
+		badReq.Header.Set("Content-Type", "application/json")
+		badReq.Header.Set("Origin", fakePortalOrigin)
+		resp, err := owner.Do(badReq)
+		if err == nil {
+			resp.Body.Close()
+			t.Fatalf("destination %s got a response, want a transport refusal", target)
+		}
+	}
+
+	// Another brand host is refused by the transport and gets no cookies.
+	emo, err := url.Parse("https://www.emo24.ee/api/config")
+	if err != nil {
+		t.Fatalf("parsing the other brand URL: %v", err)
+	}
+	brandReq, err := http.NewRequest(http.MethodGet, emo.String(), nil)
+	if err != nil {
+		t.Fatalf("building the other brand request: %v", err)
+	}
+	resp, err = owner.Do(brandReq)
+	if err == nil {
+		resp.Body.Close()
+		t.Fatal("request to another brand host got a response")
+	}
+	if got := owner.Jar.Cookies(emo); len(got) != 0 {
+		t.Fatal("another brand host received cookies")
+	}
+
+	// The other patient gets their own config but no patient data.
+	other := f.NewClient()
+	otherToken := fakeMint(t, f, other)
+	otherSecret := f.ApproveDokobit(otherToken, fakeOtherCode)
+	if otherSecret == "" {
+		t.Fatal("fake controller returned no opaque token")
+	}
+	resp = fakeFinish(t, f, other, otherSecret)
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("other patient finish status = %d, want 200", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = fakeDo(t, other, http.MethodGet, f.Origin()+"/api/config", nil)
+	user := fakeConfigUser(t, resp)
+	if user.PersonalCode != fakeOtherCode {
+		t.Fatal("config personalCode does not match the other patient")
+	}
+
+	for _, path := range []string{
+		"/api/prm/patient/e-contacts",
+		"/api/prm/patient/clinics?personId=800002&locale=et",
+		"/api/prm/patient/e-contact-types?locale=et",
+	} {
+		resp := fakeDo(t, other, http.MethodGet, f.Origin()+path, nil)
+		if resp.StatusCode != http.StatusForbidden {
+			resp.Body.Close()
+			t.Fatalf("other-patient %s status = %d, want 403", path, resp.StatusCode)
+		}
+		body := fakeReadBody(t, resp)
+		if len(bytes.TrimSpace(body)) != 0 {
+			t.Fatalf("other-patient %s returned a body", path)
+		}
+	}
+
+	// The owner may not query clinics with loggedInUser.id instead of personId.
+	resp = fakeDo(t, owner, http.MethodGet, f.Origin()+"/api/prm/patient/clinics?personId=900001&locale=et", nil)
+	if resp.StatusCode != http.StatusForbidden {
+		resp.Body.Close()
+		t.Fatalf("wrong personId clinics status = %d, want 403", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+// TestFakePatientBackend asserts the fixture-backed list, paging, timeline,
+// clinics and types answers of the local backend.
+func TestFakePatientBackend(t *testing.T) {
+	f := newFakePortal(t)
+	owner := fakeOwnerClient(t, f)
+
+	var page struct {
+		EContacts []struct {
+			ID int64 `json:"id"`
+		} `json:"eContacts"`
+	}
+	resp := fakeDo(t, owner, http.MethodGet, f.Origin()+"/api/prm/patient/e-contacts?size=20&page=0", nil)
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("contacts status = %d, want 200", resp.StatusCode)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+		resp.Body.Close()
+		t.Fatal("contacts response is not JSON")
+	}
+	resp.Body.Close()
+	ids := make([]int64, 0, len(page.EContacts))
+	for _, c := range page.EContacts {
+		ids = append(ids, c.ID)
+	}
+	if want := []int64{5001, 5002, 5003}; !reflect.DeepEqual(ids, want) {
+		t.Fatal("contacts page order or IDs do not match the fixture")
+	}
+
+	resp = fakeDo(t, owner, http.MethodGet, f.Origin()+"/api/prm/patient/e-contacts?size=20&page=1", nil)
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("empty page status = %d, want 200", resp.StatusCode)
+	}
+	emptyBody := fakeReadBody(t, resp)
+	raw, ok := func() (json.RawMessage, bool) {
+		var top map[string]json.RawMessage
+		if err := json.Unmarshal(emptyBody, &top); err != nil {
+			return nil, false
+		}
+		v, ok := top["eContacts"]
+		return v, ok
+	}()
+	if !ok || string(bytes.TrimSpace(raw)) != "[]" {
+		t.Fatal("empty page eContacts is not an empty array")
+	}
+
+	resp = fakeDo(t, owner, http.MethodGet, f.Origin()+"/api/prm/patient/e-contacts?size=1&page=1", nil)
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("single-entry page status = %d, want 200", resp.StatusCode)
+	}
+	var one struct {
+		EContacts []struct {
+			ID int64 `json:"id"`
+		} `json:"eContacts"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&one); err != nil {
+		resp.Body.Close()
+		t.Fatal("single-entry page is not JSON")
+	}
+	resp.Body.Close()
+	if len(one.EContacts) != 1 || one.EContacts[0].ID != 5002 {
+		t.Fatal("single-entry page does not contain the second fixture contact")
+	}
+
+	// A huge page number must not overflow the offset; it is an empty page.
+	for _, page := range []string{"4611686018427387904", "9223372036854775807"} {
+		resp = fakeDo(t, owner, http.MethodGet, f.Origin()+"/api/prm/patient/e-contacts?size=20&page="+page, nil)
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			t.Fatalf("huge page status = %d, want 200", resp.StatusCode)
+		}
+		hugeBody := fakeReadBody(t, resp)
+		var hugeTop map[string]json.RawMessage
+		if err := json.Unmarshal(hugeBody, &hugeTop); err != nil {
+			t.Fatal("huge page response is not JSON")
+		}
+		if string(bytes.TrimSpace(hugeTop["eContacts"])) != "[]" {
+			t.Fatal("huge page eContacts is not an empty array")
+		}
+	}
+
+	type timelineAnswer struct {
+		EContact struct {
+			Status     string  `json:"status"`
+			WaitingFor *string `json:"waitingFor"`
+		} `json:"eContact"`
+		TimelinePoints []json.RawMessage `json:"timelinePoints"`
+		LatestAction   struct {
+			ID int64 `json:"id"`
+		} `json:"latestAction"`
+	}
+	for _, tc := range []struct {
+		id         string
+		status     string
+		waitingFor string
+		waiting    bool
+		points     int
+		action     int64
+	}{
+		{id: "5002", status: "SUBMITTED", waitingFor: "PATIENT", waiting: true, points: 2, action: 6004},
+		{id: "5001", status: "COMPLETED", waiting: false, points: 0, action: 6002},
+		{id: "5003", status: "SUBMITTED", waiting: false, points: 1, action: 6005},
+	} {
+		resp := fakeDo(t, owner, http.MethodGet, f.Origin()+"/api/prm/patient/e-contacts/"+tc.id+"/timeline", nil)
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			t.Fatalf("timeline %s status = %d, want 200", tc.id, resp.StatusCode)
+		}
+		var tl timelineAnswer
+		if err := json.NewDecoder(resp.Body).Decode(&tl); err != nil {
+			resp.Body.Close()
+			t.Fatalf("timeline %s is not JSON", tc.id)
+		}
+		resp.Body.Close()
+		if tl.EContact.Status != tc.status {
+			t.Fatalf("timeline %s status mismatch", tc.id)
+		}
+		if tc.waiting {
+			if tl.EContact.WaitingFor == nil || *tl.EContact.WaitingFor != tc.waitingFor {
+				t.Fatalf("timeline %s waitingFor mismatch", tc.id)
+			}
+		} else if tl.EContact.WaitingFor != nil {
+			t.Fatalf("timeline %s waitingFor should be null", tc.id)
+		}
+		if len(tl.TimelinePoints) != tc.points {
+			t.Fatalf("timeline %s point count mismatch", tc.id)
+		}
+		if tl.LatestAction.ID != tc.action {
+			t.Fatalf("timeline %s latestAction id mismatch", tc.id)
+		}
+	}
+
+	resp = fakeDo(t, owner, http.MethodGet, f.Origin()+"/api/prm/patient/e-contacts/5999/timeline", nil)
+	if resp.StatusCode != http.StatusNotFound {
+		resp.Body.Close()
+		t.Fatalf("foreign timeline status = %d, want 404", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp = fakeDo(t, owner, http.MethodGet, f.Origin()+"/api/prm/patient/clinics?personId=800002&locale=et", nil)
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("clinics status = %d, want 200", resp.StatusCode)
+	}
+	var clinics struct {
+		Clinics []struct {
+			ID            int64    `json:"id"`
+			Open          bool     `json:"open"`
+			Member        bool     `json:"member"`
+			EContactTypes []string `json:"eContactTypes"`
+		} `json:"clinics"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&clinics); err != nil {
+		resp.Body.Close()
+		t.Fatal("clinics response is not JSON")
+	}
+	resp.Body.Close()
+	if len(clinics.Clinics) != 2 {
+		t.Fatalf("clinics count = %d, want 2", len(clinics.Clinics))
+	}
+	first := clinics.Clinics[0]
+	if first.ID != 7001 || !first.Member || first.Open {
+		t.Fatal("first clinic does not match the fixture member/open values")
+	}
+	if want := []string{"OTHER_PROBLEM", "REQUEST_LABS"}; !reflect.DeepEqual(first.EContactTypes, want) {
+		t.Fatal("first clinic types do not match the fixture")
+	}
+	if clinics.Clinics[1].ID != 7002 || clinics.Clinics[1].Member {
+		t.Fatal("second clinic does not match the fixture member values")
+	}
+
+	resp = fakeDo(t, owner, http.MethodGet, f.Origin()+"/api/prm/patient/e-contact-types?locale=et", nil)
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("contact types status = %d, want 200", resp.StatusCode)
+	}
+	var types struct {
+		Improved []struct {
+			ID    string `json:"id"`
+			Label string `json:"label"`
+		} `json:"eContactTypesImproved"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&types); err != nil {
+		resp.Body.Close()
+		t.Fatal("contact types response is not JSON")
+	}
+	resp.Body.Close()
+	if len(types.Improved) != 3 || types.Improved[0].ID != "OTHER_PROBLEM" || types.Improved[0].Label != "Synthetic label: other problem" {
+		t.Fatal("contact types do not match the fixture")
+	}
+}
+
+// TestFakeConfigStates checks the synthetic config states used by login
+// identity checks and that a disabled or wrong-issuer config blocks minting.
+func TestFakeConfigStates(t *testing.T) {
+	f := newFakePortal(t)
+	c := f.NewClient()
+
+	for _, tc := range []struct {
+		state fakeConfigState
+		check func(t *testing.T, body []byte)
+	}{
+		{
+			state: fakeConfigAnonymous,
+			check: func(t *testing.T, body []byte) {
+				raw, ok := fakeLoggedInUser(body)
+				if !ok || string(bytes.TrimSpace(raw)) != "null" {
+					t.Fatal("anonymous config loggedInUser is not null")
+				}
+			},
+		},
+		{
+			state: fakeConfigMissingLoggedInUser,
+			check: func(t *testing.T, body []byte) {
+				if _, ok := fakeLoggedInUser(body); ok {
+					t.Fatal("missing-loggedInUser config carries the key")
+				}
+			},
+		},
+		{
+			state: fakeConfigMissingPersonID,
+			check: func(t *testing.T, body []byte) {
+				raw, ok := fakeLoggedInUser(body)
+				if !ok {
+					t.Fatal("missing-personId config has no loggedInUser")
+				}
+				var user map[string]json.RawMessage
+				if err := json.Unmarshal(raw, &user); err != nil {
+					t.Fatal("missing-personId loggedInUser is not an object")
+				}
+				if _, ok := user["personId"]; ok {
+					t.Fatal("missing-personId config carries personId")
+				}
+			},
+		},
+		{
+			state: fakeConfigDokobitDisabled,
+			check: func(t *testing.T, body []byte) {
+				var cfg struct {
+					Features struct {
+						Enabled bool `json:"DOKOBIT_LOGIN_ENABLED"`
+					} `json:"prmFeatures"`
+				}
+				if err := json.Unmarshal(body, &cfg); err != nil {
+					t.Fatal("disabled config is not JSON")
+				}
+				if cfg.Features.Enabled {
+					t.Fatal("disabled config enables Dokobit login")
+				}
+			},
+		},
+		{
+			state: fakeConfigWrongDokobitPath,
+			check: func(t *testing.T, body []byte) {
+				var cfg struct {
+					Path string `json:"dokobitApiPath"`
+				}
+				if err := json.Unmarshal(body, &cfg); err != nil {
+					t.Fatal("wrong-issuer config is not JSON")
+				}
+				if cfg.Path == "https://id.dokobit.com" || cfg.Path == "" {
+					t.Fatal("wrong-issuer config does not change dokobitApiPath")
+				}
+			},
+		},
+	} {
+		f.SetConfigState(tc.state)
+		resp := fakeDo(t, c, http.MethodGet, f.Origin()+"/api/config", nil)
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			t.Fatalf("config state %d status = %d, want 200", tc.state, resp.StatusCode)
+		}
+		body := fakeReadBody(t, resp)
+		tc.check(t, body)
+	}
+
+	// Disabled features and a wrong issuer refuse a mint.
+	for _, state := range []fakeConfigState{fakeConfigDokobitDisabled, fakeConfigWrongDokobitPath} {
+		f.SetConfigState(state)
+		mintClient := f.NewClient()
+		resp := fakeDo(t, mintClient, http.MethodPost, f.Origin()+"/api/dokobit-session", nil)
+		if resp.StatusCode != http.StatusForbidden {
+			resp.Body.Close()
+			t.Fatalf("mint under config state %d status = %d, want 403", state, resp.StatusCode)
+		}
+		resp.Body.Close()
+		if len(resp.Cookies()) != 0 {
+			t.Fatalf("refused mint under config state %d set cookies", state)
+		}
+	}
+
+	f.SetConfigState(fakeConfigAuto)
+	fakeAssertAnonymous(t, f, c)
+}
+
+// TestFakeWriteOutcomes checks that the local backend records every write with
+// its exact body and answers with the fixture outcomes only.
+func TestFakeWriteOutcomes(t *testing.T) {
+	f := newFakePortal(t)
+	owner := fakeOwnerClient(t, f)
+
+	beforeWrites := len(f.Requests())
+	writes := []struct {
+		path string
+		body string
+	}{
+		{
+			path: "/api/prm/patient/e-contacts/5003/info",
+			body: `{"infoText":"SYNTHETIC-BODY-MARKER-INFO","infoFileIds":[]}`,
+		},
+		{
+			path: "/api/prm/patient/e-contacts/5001/reopen",
+			body: `{"infoText":"SYNTHETIC-BODY-MARKER-REOPEN","infoFileIds":[]}`,
+		},
+		{
+			path: "/api/prm/patient/actions/6004/inquiry/complete",
+			body: `{"answer":"SYNTHETIC-BODY-MARKER-ANSWER","answerFileIds":[]}`,
+		},
+		{
+			path: "/api/prm/patient/e-contacts/fallback",
+			body: `{"eContactType":"OTHER_PROBLEM","patientPersonId":800002,"clinicId":7001,"text":"SYNTHETIC-BODY-MARKER-NEW","fileIds":[],"aiQuestionnaireId":null,"sickLeaveType":null}`,
+		},
+	}
+	for _, w := range writes {
+		resp := fakeDo(t, owner, http.MethodPost, f.Origin()+w.path, []byte(w.body))
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			t.Fatalf("POST %s status = %d, want 200", w.path, resp.StatusCode)
+		}
+		body := fakeReadBody(t, resp)
+		if string(bytes.TrimSpace(body)) != "{}" {
+			t.Fatalf("POST %s accepted body is not {}", w.path)
+		}
+	}
+	reqs := f.Requests()[beforeWrites:]
+	if len(reqs) != len(writes) {
+		t.Fatalf("recorded %d write requests, want %d", len(reqs), len(writes))
+	}
+	for i, w := range writes {
+		if reqs[i].Method != http.MethodPost || reqs[i].Path != w.path {
+			t.Fatalf("recorded request %d has the wrong method or path", i)
+		}
+		if string(reqs[i].Body) != w.body {
+			t.Fatalf("recorded request %d body mismatch", i)
+		}
+		if reqs[i].Header.Get("Content-Type") != "application/json" {
+			t.Fatalf("recorded request %d lost its content type", i)
+		}
+	}
+
+	f.SetWriteOutcome(fakeWriteRefused)
+	resp := fakeDo(t, owner, http.MethodPost, f.Origin()+"/api/prm/patient/e-contacts/5003/info", []byte(writes[0].body))
+	if resp.StatusCode != http.StatusBadRequest {
+		resp.Body.Close()
+		t.Fatalf("refused outcome status = %d, want 400", resp.StatusCode)
+	}
+	refusedBody := fakeReadBody(t, resp)
+	if !bytes.Contains(refusedBody, []byte("SYNTHETIC-PORTAL-TEXT-MARKER")) {
+		t.Fatal("refused outcome body does not match the fixture")
+	}
+
+	f.SetWriteOutcome(fakeWriteServerError)
+	resp = fakeDo(t, owner, http.MethodPost, f.Origin()+"/api/prm/patient/e-contacts/5003/info", []byte(writes[0].body))
+	if resp.StatusCode != http.StatusInternalServerError {
+		resp.Body.Close()
+		t.Fatalf("server-error outcome status = %d, want 500", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	f.SetWriteOutcome(fakeWriteLostReply)
+	before := len(f.Requests())
+	req, err := http.NewRequest(http.MethodPost, f.Origin()+"/api/prm/patient/e-contacts/5003/info", strings.NewReader(writes[0].body))
+	if err != nil {
+		t.Fatalf("building lost-reply request: %v", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", fakePortalOrigin)
+	resp, err = owner.Do(req)
+	if err == nil {
+		resp.Body.Close()
+		t.Fatal("lost-reply outcome returned a response, want a transport error")
+	}
+	if got := len(f.Requests()); got != before+1 {
+		t.Fatalf("lost-reply recorded %d new requests, want 1", got-before)
+	}
+}
