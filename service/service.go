@@ -21,7 +21,17 @@ type Tool struct {
 	InputSchema  json.RawMessage // JSON Schema, type "object", "additionalProperties": false
 	OutputSchema json.RawMessage // JSON Schema of the result; may be nil
 	Handler      Handler
-	Write        bool // the tool changes something on the portal; needs a grant with write access
+	StoredRead   string // empty, or "care_team" only for the registered CareSource
+	Write        bool   // the tool changes something on the portal; needs a grant with write access
+	Effect       string // empty except "acknowledges receipt" on fines.fine
+}
+
+// CareQuery is the closed query of the stored care_team read. Before is an
+// exclusive history cursor (zero means no older route) and Limit is the page
+// size, defaulted and bounded by the handler.
+type CareQuery struct {
+	Before int64 `json:"before"`
+	Limit  int   `json:"limit"`
 }
 
 // Handler runs one tool call. op.Subject is the identity the session was

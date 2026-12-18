@@ -34,6 +34,10 @@ const (
 	resultHeadroom = 2048
 	// maxDescription is the longest tool description the suite accepts.
 	maxDescription = 400
+	// storedDefaultLimit and storedMaxLimit are the section 11 stored care
+	// query bounds: the default page size and the largest accepted page size.
+	storedDefaultLimit = 5
+	storedMaxLimit     = 20
 )
 
 var (
@@ -137,6 +141,7 @@ func (s *suite) safely(fn func() []string) (msgs []string) {
 func (s *suite) runAll() {
 	s.run("declarations", s.checkDeclarations)
 	s.run("tools/names", s.checkToolNames)
+	s.run("tools/stored", s.checkStoredTools)
 
 	for _, tool := range s.tools() {
 		if tool.Name == "" {
@@ -148,6 +153,12 @@ func (s *suite) runAll() {
 
 	for _, c := range s.cases {
 		c := c
+		if _, stored := s.storedCaseTool(c); stored {
+			s.run("stored/"+c.Name+"/query", func() []string { return s.checkStoredQuery(c) })
+			s.run("stored/"+c.Name+"/unknown-argument", func() []string { return s.checkStoredUnknown(c) })
+			s.run("stored/"+c.Name+"/malformed", func() []string { return s.checkStoredMalformed(c) })
+			continue
+		}
 		s.run("cases/"+c.Name+"/ok", func() []string { return s.checkCaseOK(c) })
 		s.run("cases/"+c.Name+"/unknown-argument", func() []string { return s.checkCaseUnknown(c) })
 		s.run("cases/"+c.Name+"/unauthorized", func() []string { return s.checkCaseStatus(c, 401) })
@@ -216,6 +227,232 @@ func (s *suite) handlerOf(c ToolCase, r *findings) (service.Handler, bool) {
 		r.add("case %q names tool %q, which the provider does not offer with a handler", c.Name, c.Tool)
 	}
 	return h, ok
+}
+
+// storedCaseTool returns the declared tool of a case when it is a stored read
+// handler. Such a tool never runs the ordinary HTTP case rows.
+func (s *suite) storedCaseTool(c ToolCase) (service.Tool, bool) {
+	for _, tool := range s.tools() {
+		if tool.Name == c.Tool && tool.StoredRead != "" {
+			return tool, true
+		}
+	}
+	return service.Tool{}, false
+}
+
+// checkStoredTools validates the stored read declarations: only the one
+// registered care source may offer it, it must be the closed care_team query,
+// it must not write and it must have no effect.
+func (s *suite) checkStoredTools() []string {
+	r := &findings{}
+	_, isCareSource := s.p.(tara.CareSource)
+	stored := 0
+	for _, tool := range s.tools() {
+		if tool.StoredRead == "" {
+			continue
+		}
+		stored++
+		r.want(stored == 1, "the provider offers more than one stored read tool")
+		r.want(isCareSource, "tool %q declares a stored read, but the provider is not the care source", tool.Name)
+		r.want(tool.Name == "care_team" && tool.StoredRead == "care_team",
+			"tool %q: the stored read descriptor must be named care_team", tool.Name)
+		r.want(!tool.Write, "tool %q: a stored read must not write", tool.Name)
+		r.want(tool.Effect == "", "tool %q: a stored read must have no effect", tool.Name)
+	}
+	return r.msgs
+}
+
+// expectedStoredQuery computes the CareQuery the handler must return for valid
+// stored case arguments. Omitted members take their defaults; explicitly sent
+// zero values are invalid.
+func expectedStoredQuery(args string) (service.CareQuery, bool) {
+	var q service.CareQuery
+	if err := service.DecodeArgs(json.RawMessage(args), &q); err != nil {
+		return service.CareQuery{}, false
+	}
+	hasBefore, hasLimit := false, false
+	body := strings.TrimSpace(args)
+	if body != "" && body != "null" {
+		var members map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(body), &members); err != nil || members == nil {
+			return service.CareQuery{}, false
+		}
+		_, hasBefore = members["before"]
+		_, hasLimit = members["limit"]
+	}
+	if hasBefore {
+		if q.Before <= 0 {
+			return service.CareQuery{}, false
+		}
+	} else {
+		q.Before = 0
+	}
+	if hasLimit {
+		if q.Limit < 1 || q.Limit > storedMaxLimit {
+			return service.CareQuery{}, false
+		}
+	} else {
+		q.Limit = storedDefaultLimit
+	}
+	return q, true
+}
+
+// storedClientProbe is the instrumented client handed to a stored read query.
+// It records every attempt to use the client, including the optional
+// observation reporters, while still behaving like a minimal tara.Client.
+type storedClientProbe struct {
+	attempts int
+}
+
+var (
+	_ tara.Client           = (*storedClientProbe)(nil)
+	_ tara.SelfReporter     = (*storedClientProbe)(nil)
+	_ tara.CareReporter     = (*storedClientProbe)(nil)
+	_ tara.PracticeReporter = (*storedClientProbe)(nil)
+)
+
+func (p *storedClientProbe) note() error {
+	p.attempts++
+	return tara.Errf(tara.CodeBadRequest, "operation is over")
+}
+
+func (p *storedClientProbe) Do(context.Context, tara.Request) (*tara.Response, error) {
+	return nil, p.note()
+}
+
+func (p *storedClientProbe) ReportSelf(tara.Actor, string) error {
+	return p.note()
+}
+
+func (p *storedClientProbe) ReportCare(tara.CareData) error {
+	return p.note()
+}
+
+func (p *storedClientProbe) ReportPractice(tara.PracticeEvidence) error {
+	return p.note()
+}
+
+// runStoredProbe runs one stored query with an instrumented client and reports
+// its result, error and client attempt count.
+func runStoredProbe(h service.Handler, args json.RawMessage) (any, error, int) {
+	probe := &storedClientProbe{}
+	subject, principal := suiteActors()
+	op := &tara.Op{Client: probe, Subject: subject, Principal: principal, Now: fakeNow}
+	result, err := h(context.Background(), op, args)
+	return result, err, probe.attempts
+}
+
+// checkStoredResult compares one stored handler result with the exact query it
+// must return.
+func checkStoredResult(r *findings, what string, result any, want service.CareQuery) {
+	got, ok := result.(service.CareQuery)
+	if !ok {
+		r.add("%s returned %T, want service.CareQuery", what, result)
+		return
+	}
+	r.want(got == want, "%s returned before %d limit %d, want before %d limit %d",
+		what, got.Before, got.Limit, want.Before, want.Limit)
+}
+
+// checkStoredQuery runs the dedicated stored read case: a pure query decoder
+// that works with a nil operation, returns the bounded CareQuery and never
+// touches a client. Every query, including the empty one, runs both with a nil
+// operation and with an instrumented client.
+func (s *suite) checkStoredQuery(c ToolCase) []string {
+	r := &findings{}
+	h, ok := s.handlerOf(c, r)
+	if !ok {
+		return r.msgs
+	}
+	expected, ok := expectedStoredQuery(c.Args)
+	if !ok {
+		r.add("the stored case arguments are not a valid care query")
+		return r.msgs
+	}
+	checkStoredQueryCall(r, h, nil, "empty arguments",
+		service.CareQuery{Before: 0, Limit: storedDefaultLimit})
+	checkStoredQueryCall(r, h, json.RawMessage(c.Args), "case arguments", expected)
+	return r.msgs
+}
+
+// checkStoredQueryCall runs one accepted query with and without a client and
+// requires the exact CareQuery and no client attempt.
+func checkStoredQueryCall(r *findings, h service.Handler, args json.RawMessage, what string, expected service.CareQuery) {
+	result, err := h(context.Background(), nil, args)
+	if err != nil {
+		r.add("%s with a nil operation returned an error: code %q", what, tara.CodeOf(err))
+	} else {
+		checkStoredResult(r, what+" with a nil operation", result, expected)
+	}
+	result, err, attempts := runStoredProbe(h, args)
+	if err != nil {
+		r.add("%s with an instrumented client returned an error: code %q", what, tara.CodeOf(err))
+	} else {
+		checkStoredResult(r, what+" with an instrumented client", result, expected)
+	}
+	r.want(attempts == 0, "%s attempted to use the client %d time(s), want none", what, attempts)
+}
+
+// checkStoredRefusal runs one refused query with and without a client and
+// requires the fixed bad_request, no result and no client attempt.
+func checkStoredRefusal(r *findings, h service.Handler, args json.RawMessage, what string) {
+	checkOne := func(situation string, result any, err error, attempts int) {
+		var te *tara.Error
+		r.want(errors.As(err, &te) && te.Code == tara.CodeBadRequest,
+			"%s with %s was not refused with code %q (got %q)",
+			what, situation, tara.CodeBadRequest, tara.CodeOf(err))
+		r.want(result == nil, "%s with %s returned a result, want none", what, situation)
+		r.want(attempts == 0, "%s with %s attempted to use the client %d time(s), want none",
+			what, situation, attempts)
+	}
+	result, err := h(context.Background(), nil, args)
+	checkOne("a nil operation", result, err, 0)
+	result, err, attempts := runStoredProbe(h, args)
+	checkOne("an instrumented client", result, err, attempts)
+}
+
+// checkStoredUnknown requires the stored handler to refuse an unknown argument
+// with no result, with and without a client.
+func (s *suite) checkStoredUnknown(c ToolCase) []string {
+	r := &findings{}
+	h, ok := s.handlerOf(c, r)
+	if !ok {
+		return r.msgs
+	}
+	args, ok := withUnknownArgument(c.Args)
+	if !ok {
+		r.add("the stored case arguments are not a JSON object")
+		return r.msgs
+	}
+	checkStoredRefusal(r, h, json.RawMessage(args), "an unknown argument")
+	return r.msgs
+}
+
+// checkStoredMalformed requires the stored handler to refuse malformed query
+// arguments and out-of-bounds values with the fixed bad_request, with and
+// without a client.
+func (s *suite) checkStoredMalformed(c ToolCase) []string {
+	r := &findings{}
+	h, ok := s.handlerOf(c, r)
+	if !ok {
+		return r.msgs
+	}
+	probes := []struct{ name, args string }{
+		{"negative cursor", `{"before":-1}`},
+		{"explicit zero cursor", `{"before":0}`},
+		{"explicit zero cursor with limit", `{"before":0,"limit":3}`},
+		{"negative limit", `{"limit":-1}`},
+		{"explicit zero limit", `{"limit":0}`},
+		{"explicit zero limit with cursor", `{"before":7,"limit":0}`},
+		{"limit over maximum", `{"limit":21}`},
+		{"null member", `{"limit":null}`},
+		{"non-object", `[]`},
+		{"malformed JSON", `{`},
+	}
+	for _, probe := range probes {
+		checkStoredRefusal(r, h, json.RawMessage(probe.args), probe.name)
+	}
+	return r.msgs
 }
 
 // runToolCase runs one tool handler as the core would: an agent-mode client
@@ -561,6 +798,9 @@ func (s *suite) checkStateless() []string {
 	}
 
 	for _, c := range s.cases {
+		if _, stored := s.storedCaseTool(c); stored {
+			continue // the dedicated stored case proves the handler is pure
+		}
 		// One handler for both runs: a plugin that keeps state in the closure
 		// Tools builds would otherwise look stateless, because asking Tools
 		// again hands the second run a fresh closure.

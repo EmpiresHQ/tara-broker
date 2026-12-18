@@ -288,6 +288,119 @@ func TestBadTool(t *testing.T) {
 	}
 }
 
+// careSourcePlugin is a valid plugin that also declares the care source.
+type careSourcePlugin struct{ *fakePlugin }
+
+func (*careSourcePlugin) ReadCare(context.Context, *tara.Op) (tara.CareData, error) {
+	return tara.CareData{}, nil
+}
+
+// embeddedCareSource gets its ReadCare only by embedding another care source.
+type embeddedCareSource struct{ *careSourcePlugin }
+
+// overriddenCareSource embeds another care source and replaces ReadCare with
+// its own implementation.
+type overriddenCareSource struct{ *careSourcePlugin }
+
+func (*overriddenCareSource) ReadCare(context.Context, *tara.Op) (tara.CareData, error) {
+	return tara.CareData{}, nil
+}
+
+// bareCareSource is a care source plugin with no stored read.
+func bareCareSource(name, origin string) *careSourcePlugin {
+	p := &careSourcePlugin{fakePlugin: validPlugin(name)}
+	p.origin = origin
+	p.tools = []Tool{validTool("one")}
+	return p
+}
+
+// storedReadTool is the one stored read descriptor of the care source.
+func storedReadTool() Tool {
+	return Tool{
+		Name:        "care_team",
+		Description: "Returns the stored family doctor evidence.",
+		InputSchema: json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{}}`),
+		Handler: func(context.Context, *tara.Op, json.RawMessage) (any, error) {
+			return CareQuery{}, nil
+		},
+		StoredRead: "care_team",
+	}
+}
+
+func careSource() *careSourcePlugin {
+	p := &careSourcePlugin{fakePlugin: validPlugin("health")}
+	p.tools = []Tool{validTool("one"), storedReadTool()}
+	return p
+}
+
+func TestCompileStoredRead(t *testing.T) {
+	// Control: one care source with its one stored read compiles.
+	if _, err := Compile([]Provider{careSource()}); err != nil {
+		t.Fatalf("Compile of a valid stored read returned an error: %v", err)
+	}
+
+	t.Run("stored read on an ordinary provider", func(t *testing.T) {
+		p := validPlugin("a")
+		p.tools = []Tool{validTool("one"), storedReadTool()}
+		wantCompileFails(t, []Provider{p}, "care source")
+	})
+	t.Run("wrong stored operation", func(t *testing.T) {
+		p := careSource()
+		tool := storedReadTool()
+		tool.StoredRead = "fines"
+		p.tools = []Tool{validTool("one"), tool}
+		wantCompileFails(t, []Provider{p}, "care_team")
+	})
+	t.Run("wrong stored tool name", func(t *testing.T) {
+		p := careSource()
+		tool := storedReadTool()
+		tool.Name = "care_history"
+		p.tools = []Tool{validTool("one"), tool}
+		wantCompileFails(t, []Provider{p}, "care_team")
+	})
+	t.Run("stored read writing", func(t *testing.T) {
+		p := careSource()
+		tool := storedReadTool()
+		tool.Write = true
+		p.tools = []Tool{validTool("one"), tool}
+		wantCompileFails(t, []Provider{p}, "write")
+	})
+	t.Run("stored read with an effect", func(t *testing.T) {
+		p := careSource()
+		tool := storedReadTool()
+		tool.Effect = "acknowledges receipt"
+		p.tools = []Tool{validTool("one"), tool}
+		wantCompileFails(t, []Provider{p}, "effect")
+	})
+	t.Run("competing care source", func(t *testing.T) {
+		second := &careSourcePlugin{fakePlugin: validPlugin("other")}
+		second.origin = "https://other.example"
+		second.tools = []Tool{validTool("one")}
+		wantCompileFails(t, []Provider{careSource(), second}, "care source")
+	})
+	t.Run("competing stored read source", func(t *testing.T) {
+		second := &careSourcePlugin{fakePlugin: validPlugin("other")}
+		second.origin = "https://other.example"
+		second.tools = []Tool{validTool("one"), storedReadTool()}
+		wantCompileFails(t, []Provider{careSource(), second}, "care source")
+	})
+	t.Run("competing care source without stored read", func(t *testing.T) {
+		first := bareCareSource("alpha", testOrigin)
+		second := bareCareSource("beta", "https://other.example")
+		wantCompileFails(t, []Provider{first, second}, "care source")
+	})
+	t.Run("competing embedded care source", func(t *testing.T) {
+		first := &embeddedCareSource{careSourcePlugin: bareCareSource("alpha", testOrigin)}
+		second := &embeddedCareSource{careSourcePlugin: bareCareSource("beta", "https://other.example")}
+		wantCompileFails(t, []Provider{first, second}, "care source")
+	})
+	t.Run("competing overridden care source", func(t *testing.T) {
+		first := &overriddenCareSource{careSourcePlugin: bareCareSource("alpha", testOrigin)}
+		second := &overriddenCareSource{careSourcePlugin: bareCareSource("beta", "https://other.example")}
+		wantCompileFails(t, []Provider{first, second}, "care source")
+	})
+}
+
 func TestPolicyCopies(t *testing.T) {
 	cookies := []tara.CookieRule{{Name: "SESSION", Path: "/keep", Required: true}}
 	allowed := []authn.Method{authn.MethodSmartIDQR, authn.MethodSmartIDCode}

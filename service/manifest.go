@@ -41,6 +41,7 @@ func Compile(providers []Provider) (map[string]tara.Policy, error) {
 		return nil, tara.Errf(tara.CodeBadRequest, "no providers to compile")
 	}
 	policies := make(map[string]tara.Policy, len(providers))
+	careSource := ""
 	for _, p := range providers {
 		if p == nil {
 			return nil, tara.Errf(tara.CodeBadRequest, "the providers hold a nil provider")
@@ -55,7 +56,14 @@ func Compile(providers []Provider) (map[string]tara.Policy, error) {
 		if _, duplicate := policies[name]; duplicate {
 			return nil, tara.Errf(tara.CodeBadRequest, "duplicate service %q", name)
 		}
-		if err := checkTools(name, p.Tools()); err != nil {
+		_, isCareSource := p.(tara.CareSource)
+		if isCareSource {
+			if careSource != "" {
+				return nil, tara.Errf(tara.CodeBadRequest, "service %s: a competing care source", name)
+			}
+			careSource = name
+		}
+		if err := checkTools(name, p.Tools(), isCareSource); err != nil {
 			return nil, err
 		}
 		plugin, ok := p.(Plugin)
@@ -85,8 +93,9 @@ func Compile(providers []Provider) (map[string]tara.Policy, error) {
 // checkTools requires of a service's tools what an agent call needs to make
 // sense: unique non-empty names, a description, a handler, and an input
 // schema that closes its object. The declared Write of a tool is carried
-// through untouched.
-func checkTools(service string, tools []Tool) error {
+// through untouched. A stored read belongs only to the registered care source
+// and must be the one closed care_team query descriptor.
+func checkTools(service string, tools []Tool, careSource bool) error {
 	names := make(map[string]bool, len(tools))
 	for _, tl := range tools {
 		if tl.Name == "" {
@@ -105,6 +114,30 @@ func checkTools(service string, tools []Tool) error {
 		if err := checkClosedSchema(tl.InputSchema); err != nil {
 			return tara.Errf(tara.CodeBadRequest, "service %s: tool %q: %s", service, tl.Name, err)
 		}
+		if err := checkStoredRead(service, tl, careSource); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkStoredRead accepts only the one stored care_team read of the single
+// care source: exact source, name, no write and no effect.
+func checkStoredRead(service string, tl Tool, careSource bool) error {
+	if tl.StoredRead == "" {
+		return nil
+	}
+	if !careSource {
+		return tara.Errf(tara.CodeBadRequest, "service %s: tool %q: a stored read requires the care source", service, tl.Name)
+	}
+	if tl.Name != "care_team" || tl.StoredRead != "care_team" {
+		return tara.Errf(tara.CodeBadRequest, "service %s: tool %q: a stored read must be named care_team", service, tl.Name)
+	}
+	if tl.Write {
+		return tara.Errf(tara.CodeBadRequest, "service %s: tool %q: a stored read must not write", service, tl.Name)
+	}
+	if tl.Effect != "" {
+		return tara.Errf(tara.CodeBadRequest, "service %s: tool %q: a stored read must have no effect", service, tl.Name)
 	}
 	return nil
 }
