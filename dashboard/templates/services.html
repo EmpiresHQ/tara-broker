@@ -1,7 +1,8 @@
 {{define "section"}}services{{end}}
 {{define "content"}}
 <h1>Services</h1>
-<script src="/static/copy.js" defer></script>
+{{if .Data.Error}}<p class="failure" role="alert">Error: {{.Data.Error}}</p>
+{{end}}<script src="/static/copy.js" defer></script>
 {{if .Data.Update.Show}}<section class="update">
 {{if .Data.Update.Summary}}<p>{{.Data.Update.Summary}}</p>
 {{end}}{{if .Data.Update.Instruction}}<p>{{.Data.Update.Instruction}}</p>
@@ -44,6 +45,31 @@
 {{end}}{{if .CareChanges}}<ul class="care-notices">
 {{range .CareChanges}}<li class="care-change">Family doctor changed for {{.Person}} <span class="changed-at">{{.ChangedAt}}</span></li>
 {{end}}</ul>
+{{end}}{{if .OwnerCare}}<section class="owner-care">
+<h3>Family doctor fallback</h3>
+<p class="meta">Only for a confirmed practitioner refusal with no verified family doctor.</p>
+{{range .OwnerCare}}<div class="care-fallback" data-care-person="{{.PersonID}}">
+<p class="care-patient">Patient: {{.Patient}} <span class="care-source">Source: {{.Source}}</span></p>
+{{if .HasStatement}}<p class="care-current">Stated family doctor: {{.GPName}}{{if .PracticeName}} — {{.PracticeName}}{{end}}{{if .PlatformHost}} — {{.PlatformHost}}{{end}}</p>
+{{end}}<form method="post" action="/care">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+<input type="hidden" name="person_id" value="{{.PersonID}}">
+<input type="hidden" name="revision" value="{{.Revision}}">
+<input type="hidden" name="action" value="save">
+<p><label>Family doctor name <input name="gp_name" value="{{.GPName}}" maxlength="200" required></label></p>
+<p><label>Practice name (optional) <input name="practice_name" value="{{.PracticeName}}" maxlength="200"></label></p>
+<p><label>Platform host (optional) <input name="platform_host" value="{{.PlatformHost}}" maxlength="253"></label></p>
+<button type="submit">Save family doctor</button>
+</form>
+{{if .HasStatement}}<form method="post" action="/care">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+<input type="hidden" name="person_id" value="{{.PersonID}}">
+<input type="hidden" name="revision" value="{{.Revision}}">
+<input type="hidden" name="action" value="clear">
+<button type="submit">Clear family doctor</button>
+</form>
+{{end}}</div>
+{{end}}</section>
 {{end}}<div class="actions">
 {{if .Disabled}}<form method="post" action="/services/{{.Name}}/enable"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Enable</button></form>
 {{else}}<form method="post" action="/services/{{.Name}}/disable"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Disable</button></form>

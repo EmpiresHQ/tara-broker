@@ -179,6 +179,7 @@ func TestRedirectsToLogin(t *testing.T) {
 		{method: http.MethodGet, path: "/login-details"},
 		{method: http.MethodPost, path: "/login-details"},
 		{method: http.MethodPost, path: "/services/health/enable"},
+		{method: http.MethodPost, path: "/care"},
 	} {
 		rec := fx.send(r)
 		if rec.Code != http.StatusSeeOther {

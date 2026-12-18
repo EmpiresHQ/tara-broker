@@ -40,6 +40,9 @@ const (
 
 // servicesPage is what services.html renders.
 type servicesPage struct {
+	// Error is the fixed error sentence of a refused page action. It never
+	// carries a submitted value.
+	Error string
 	// Update is the update box at the top of the page.
 	Update updateBoxView
 	// NextStep is true when at least one service is connected and the store
@@ -136,6 +139,9 @@ type serviceView struct {
 	// CareChanges are the stored actual family-doctor transitions of this
 	// service's actors, shown as the owner's change notices.
 	CareChanges []careChangeView
+	// OwnerCare holds the eligible owner and patient pairs of the practitioner
+	// refusal fallback form.
+	OwnerCare []ownerCareView
 
 	Actors []actorView
 	// ActorsError is the code of a failed identity read; the block then shows
@@ -299,9 +305,10 @@ func (d *Dashboard) servicesPage() servicesPage {
 			// rendering the page must not contact it.
 			view.Actors = nil
 			view.CareChanges = nil
+			view.OwnerCare = nil
 			view.ActorsError = ""
 		} else {
-			view.Actors, view.CareChanges, view.ActorsError = d.serviceActors(st, people)
+			view.Actors, view.CareChanges, view.OwnerCare, view.ActorsError = d.serviceActors(st, people)
 		}
 		if st.State == tara.StateConnected {
 			connected = true
@@ -583,21 +590,22 @@ func (d *Dashboard) confirmedActors(service string, offlineActors bool) identiti
 // services page. A service that is not connected is still accepted: the page
 // shows whatever identities its broker read returns for the principal the
 // status list named.
-func (d *Dashboard) serviceActors(st tara.Status, people map[string]store.KnownIdentity) ([]actorView, []careChangeView, tara.Code) {
+func (d *Dashboard) serviceActors(st tara.Status, people map[string]store.KnownIdentity) ([]actorView, []careChangeView, []ownerCareView, tara.Code) {
 	res := d.confirmedActors(st.Service, true)
 	switch res.Outcome {
 	case identitiesFailed:
 		d.logger.Error("dashboard: cannot read the identities of a service",
 			"service", st.Service, "code", string(res.Code))
-		return nil, nil, res.Code
+		return nil, nil, nil, res.Code
 	case identitiesChanged:
-		return nil, nil, ""
+		return nil, nil, nil, ""
 	}
 	if res.Principal != st.PrincipalID() {
-		return nil, nil, ""
+		return nil, nil, nil, ""
 	}
 	return actorViews(st.Service, res.Actors, people),
-		d.careChanges(st.Service, res.Actors, people), ""
+		d.careChanges(st.Service, res.Actors, people),
+		d.ownerCareViews(st, res.Actors, people), ""
 }
 
 // careSourceName is the one enabled service that owns stored care evidence:
