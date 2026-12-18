@@ -95,6 +95,21 @@ type CareReporter interface {
 	ReportCare(CareData) error
 }
 
+// PracticeEvidence is one observation of a matched target portal about the
+// practice or GP link of the verified subject. It holds identifiers only:
+// never an actor, a service or a time.
+type PracticeEvidence struct {
+	PracticeReg, GPCode    string
+	LocalPractice, LocalGP string
+	Membership             string // "", "member" or "former"
+}
+
+// PracticeReporter is optional on a scoped Client. A matched target portal
+// reports practice evidence about the verified subject here.
+type PracticeReporter interface {
+	ReportPractice(PracticeEvidence) error
+}
+
 // Service is everything a portal plugin declares and does.
 type Service interface {
 	Name() string   // "health"

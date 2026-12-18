@@ -6,9 +6,236 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/EmpiresHQ/tara-broker/store"
 )
+
+// ReportPractice hands verified practice evidence to a scoped client that
+// supports it. Clients without the optional PracticeReporter interface ignore
+// the report.
+func ReportPractice(c Client, evidence PracticeEvidence) error {
+	if c == nil {
+		return nil
+	}
+	r, ok := c.(PracticeReporter)
+	if !ok {
+		return nil
+	}
+	return r.ReportPractice(evidence)
+}
+
+// validPracticeText reports whether one reported identifier contains no
+// control characters.
+func validPracticeText(v string) bool {
+	for _, r := range v {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// normalizePracticeEvidence trims and validates one practice evidence report.
+// Every error message is fixed and repeats no reported value.
+func normalizePracticeEvidence(ev PracticeEvidence) (PracticeEvidence, error) {
+	ev.PracticeReg = strings.TrimSpace(ev.PracticeReg)
+	ev.GPCode = strings.TrimSpace(ev.GPCode)
+	ev.LocalPractice = strings.TrimSpace(ev.LocalPractice)
+	ev.LocalGP = strings.TrimSpace(ev.LocalGP)
+	ev.Membership = strings.TrimSpace(ev.Membership)
+	switch ev.Membership {
+	case "", "member", "former":
+	default:
+		return PracticeEvidence{}, Errf(CodeBadRequest, "practice report has an invalid membership")
+	}
+	if ev.PracticeReg != "" && !validPracticeRegCode(ev.PracticeReg) {
+		return PracticeEvidence{}, Errf(CodeBadRequest, "practice report has an invalid practice registration")
+	}
+	if !validPracticeText(ev.GPCode) {
+		return PracticeEvidence{}, Errf(CodeBadRequest, "practice report has an invalid GP code")
+	}
+	if !validPracticeText(ev.LocalPractice) {
+		return PracticeEvidence{}, Errf(CodeBadRequest, "practice report has an invalid local practice")
+	}
+	if !validPracticeText(ev.LocalGP) {
+		return PracticeEvidence{}, Errf(CodeBadRequest, "practice report has an invalid local GP")
+	}
+	if (ev.Membership == "member" || ev.Membership == "former") && ev.LocalPractice == "" {
+		return PracticeEvidence{}, Errf(CodeBadRequest, "practice report has no local practice")
+	}
+	return ev, nil
+}
+
+// practiceTarget is the core's trusted binding of one matched target portal's
+// scoped client to the verified person's current care assignment, route and
+// check sequence at the start of the target operation. A nil target means
+// practice reporting is not enabled for the client.
+type practiceTarget struct {
+	c                     *Core
+	s                     *svc
+	service, source       string
+	gen                   uint64
+	sess                  *session
+	principal, subject    Actor
+	unsettled             bool
+	personID              int64
+	assignmentID, routeID int64
+	checkSeq              int64
+}
+
+// checkLive verifies that the target still names the matched target of the
+// registered care source's live connected generation, that it is bound to an
+// authenticated person and that the subject is settled. It changes nothing.
+func (t *practiceTarget) checkLive(opCtx context.Context) error {
+	if t == nil || t.c == nil || t.s == nil || t.s.def == nil {
+		return Errf(CodeBadRequest, "practice reporting is not enabled")
+	}
+	if t.service == "" || t.s.def.Name() != t.service ||
+		t.source == "" || t.c.careSourceName() != t.source {
+		return Errf(CodeBadRequest, "practice reporting is not enabled")
+	}
+	if t.personID <= 0 || t.assignmentID <= 0 || t.routeID <= 0 || t.checkSeq <= 0 {
+		return Errf(CodeBadRequest, "practice reporting is not enabled")
+	}
+	if t.principal.ID == "" || t.subject.ID == "" {
+		return Errf(CodeBadRequest, "practice report is not authenticated")
+	}
+	if t.subject.Kind != "person" {
+		return Errf(CodeBadRequest, "practice report is not a person")
+	}
+	live, unsettled := t.s.careLive(t.gen, t.sess)
+	if !live {
+		return Errf(CodeNotConnected, "session changed")
+	}
+	if t.unsettled || unsettled {
+		return Errf(CodeUpstream, "identity is not settled")
+	}
+	if opCtx != nil && opCtx.Err() != nil {
+		return Errf(CodeTimeout, "request timed out")
+	}
+	return nil
+}
+
+// bindPracticeTarget snapshots the matched target binding for one target
+// operation: the verified person's current care assignment, route and check
+// sequence, bound only when this service is the plugin the stored route's
+// platform claims route to.
+func (c *Core) bindPracticeTarget(s *svc, sess *session, gen uint64, principal, subject Actor, unsettled bool) *practiceTarget {
+	if c == nil || s == nil || s.def == nil || c.platforms == nil || c.opts.Store == nil {
+		return nil
+	}
+	source := c.careSourceName()
+	name := s.def.Name()
+	if source == "" || name == "" || source == name {
+		return nil
+	}
+	if principal.ID == "" || subject.ID == "" || subject.Kind != "person" {
+		return nil
+	}
+	code := subject.ID
+	if name == "eesti" && strings.HasPrefix(code, "EE") {
+		code = code[len("EE"):]
+	}
+	if len(code) != 11 {
+		return nil
+	}
+	for i := 0; i < len(code); i++ {
+		if code[i] < '0' || code[i] > '9' {
+			return nil
+		}
+	}
+	identity, err := c.opts.Store.KnownIdentity(code)
+	if err != nil || identity.PersonID <= 0 {
+		return nil
+	}
+	page, err := c.opts.Store.CareHistory(identity.PersonID, source, 0, 1)
+	if err != nil || page.Current == nil {
+		return nil
+	}
+	current := page.Current
+	matched, _ := c.platforms.Match(current.PlatformHost, current.PracticeReg)
+	if matched != name {
+		return nil
+	}
+	return &practiceTarget{
+		c: c, s: s, service: name, source: source,
+		gen: gen, sess: sess, principal: principal, subject: subject,
+		unsettled: unsettled,
+		personID:  identity.PersonID, assignmentID: current.AssignmentID,
+		routeID: current.RouteID, checkSeq: current.CheckSeq,
+	}
+}
+
+// ReportPractice validates one practice evidence report of a matched target
+// operation and applies it to the snapshot bound when the operation started.
+// Only the target's verified same-person operation client may report; closed,
+// unbound, unsettled and malformed reports are refused with fixed errors.
+func (c *client) ReportPractice(evidence PracticeEvidence) error {
+	if c == nil || c.sess == nil || c.def == nil {
+		return Errf(CodeBadRequest, "client is not usable")
+	}
+	if c.closed != nil && c.closed.Load() {
+		return Errf(CodeBadRequest, "operation is over")
+	}
+	t := c.practice
+	if t == nil {
+		return Errf(CodeBadRequest, "practice reporting is not enabled")
+	}
+	if err := t.checkLive(c.opCtx); err != nil {
+		return err
+	}
+	normalized, err := normalizePracticeEvidence(evidence)
+	if err != nil {
+		return err
+	}
+	return c.commitPractice(t, normalized)
+}
+
+// commitPractice applies one validated report under the generation guard. A
+// snapshot that no longer matches the stored route (a concurrent Health check
+// won the race) is dropped without changing anything; an actual storage
+// failure is reported.
+func (c *client) commitPractice(t *practiceTarget, evidence PracticeEvidence) error {
+	check := store.PracticeCheck{
+		PersonID: t.personID, AssignmentID: t.assignmentID,
+		RouteID: t.routeID, CheckSeq: t.checkSeq,
+		Service:       t.service,
+		LocalPractice: evidence.LocalPractice, LocalGP: evidence.LocalGP,
+		PracticeReg: evidence.PracticeReg, GPCode: evidence.GPCode,
+		Membership: evidence.Membership,
+	}
+	var applyErr error
+	stored := false
+	ran, _ := t.s.publish(t.gen, func() error {
+		if t.s.sess != t.sess || t.s.state != StateConnected || t.s.closing {
+			return nil
+		}
+		if t.sess != nil && !t.sess.unsettledSince.IsZero() {
+			return nil
+		}
+		stored = true
+		applyErr = t.c.applyPractice(check)
+		return nil
+	})
+	if !ran || !stored {
+		return Errf(CodeNotConnected, "session changed")
+	}
+	return applyErr
+}
+
+// applyPractice writes one practice check through the store. A stale snapshot
+// is dropped silently; any other failure is a storage failure.
+func (c *Core) applyPractice(check store.PracticeCheck) error {
+	if c == nil || c.opts.Store == nil {
+		return Errf(CodeStorage, "could not save state")
+	}
+	err := c.opts.Store.ApplyPracticeEvidence(check)
+	if err == nil || errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	return Errf(CodeStorage, "could not save state")
+}
 
 // ReportCare hands a verified practitioner observation to a scoped client that
 // supports it. Clients without the optional CareReporter interface ignore the

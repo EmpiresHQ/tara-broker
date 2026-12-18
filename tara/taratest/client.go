@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/EmpiresHQ/tara-broker/tara"
 )
@@ -48,7 +49,12 @@ type FakeClient struct {
 	careData     tara.CareData
 	hasCare      bool // a care observation was staged
 	careConflict bool // a care report contradicted the staged one
-	closed       bool // Close was called: the operation is over
+
+	practiceAllowed  bool                    // BindPracticeTarget named this fake the matched target
+	practiceSubject  string                  // verified person id the matched target is bound to
+	practiceBound    bool                    // NewOp bound an operation for that same verified subject
+	practiceEvidence []tara.PracticeEvidence // practice evidence reported in this operation
+	closed           bool                    // Close was called: the operation is over
 }
 
 // NewFakeClient builds a client for def's endpoints. agentMode is true for a
@@ -375,6 +381,88 @@ func (c *FakeClient) ReportCare(data tara.CareData) error {
 	return nil
 }
 
+// validPracticeText reports whether one reported identifier contains no
+// control characters.
+func validPracticeText(v string) bool {
+	for _, r := range v {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// normalizePracticeEvidence validates and normalizes one practice report like
+// the real scoped client does.
+func normalizePracticeEvidence(ev tara.PracticeEvidence) (tara.PracticeEvidence, error) {
+	ev.PracticeReg = strings.TrimSpace(ev.PracticeReg)
+	ev.GPCode = strings.TrimSpace(ev.GPCode)
+	ev.LocalPractice = strings.TrimSpace(ev.LocalPractice)
+	ev.LocalGP = strings.TrimSpace(ev.LocalGP)
+	ev.Membership = strings.TrimSpace(ev.Membership)
+	switch ev.Membership {
+	case "", "member", "former":
+	default:
+		return tara.PracticeEvidence{}, tara.Errf(tara.CodeBadRequest, "practice report has an invalid membership")
+	}
+	if ev.PracticeReg != "" && !validPracticeReg(ev.PracticeReg) {
+		return tara.PracticeEvidence{}, tara.Errf(tara.CodeBadRequest, "practice report has an invalid practice registration")
+	}
+	if !validPracticeText(ev.GPCode) {
+		return tara.PracticeEvidence{}, tara.Errf(tara.CodeBadRequest, "practice report has an invalid GP code")
+	}
+	if !validPracticeText(ev.LocalPractice) {
+		return tara.PracticeEvidence{}, tara.Errf(tara.CodeBadRequest, "practice report has an invalid local practice")
+	}
+	if !validPracticeText(ev.LocalGP) {
+		return tara.PracticeEvidence{}, tara.Errf(tara.CodeBadRequest, "practice report has an invalid local GP")
+	}
+	if (ev.Membership == "member" || ev.Membership == "former") && ev.LocalPractice == "" {
+		return tara.PracticeEvidence{}, tara.Errf(tara.CodeBadRequest, "practice report has no local practice")
+	}
+	return ev, nil
+}
+
+// BindPracticeTarget declares this fake client as the matched target of the
+// verified person subject. Practice evidence is then accepted only for an
+// operation bound by NewOp whose verified subject is that same person. A fake
+// that was not explicitly bound as a matched target refuses practice evidence,
+// and the care source can never be a matched target.
+func (c *FakeClient) BindPracticeTarget(subject tara.Actor) error {
+	if subject.ID == "" || subject.Kind != "person" {
+		return tara.Errf(tara.CodeBadRequest, "practice target needs a verified person")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.careAllowed {
+		return tara.Errf(tara.CodeBadRequest, "practice reporting is not enabled")
+	}
+	c.practiceAllowed = true
+	c.practiceSubject = subject.ID
+	return nil
+}
+
+// ReportPractice stages one practice evidence report on the fake. Only a
+// bound matched-target operation with a verified person subject accepts it; a
+// closed or care-source fake, an unbound client and malformed evidence are
+// refused.
+func (c *FakeClient) ReportPractice(evidence tara.PracticeEvidence) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return tara.Errf(tara.CodeBadRequest, "operation is over")
+	}
+	if !c.practiceAllowed || !c.practiceBound {
+		return tara.Errf(tara.CodeBadRequest, "practice reporting is not enabled")
+	}
+	normalized, err := normalizePracticeEvidence(evidence)
+	if err != nil {
+		return err
+	}
+	c.practiceEvidence = append(c.practiceEvidence, normalized)
+	return nil
+}
+
 // Close marks the fake client's operation over, as the core does when a
 // callback returns.
 func (c *FakeClient) Close() {
@@ -416,6 +504,9 @@ func NewOp(c *FakeClient, subject, principal tara.Actor) *tara.Op {
 	c.mu.Lock()
 	c.careBound = c.careAllowed && principal.ID != "" && subject.ID != "" && subject.Kind == "person"
 	c.hasCare, c.careData, c.careConflict = false, tara.CareData{}, false
+	c.practiceBound = c.practiceAllowed && subject.ID != "" && subject.Kind == "person" &&
+		subject.ID == c.practiceSubject && principal.ID != ""
+	c.practiceEvidence = nil
 	c.mu.Unlock()
 	return &tara.Op{Client: c, Subject: subject, Principal: principal, Now: fakeNow}
 }

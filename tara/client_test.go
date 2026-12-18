@@ -417,3 +417,40 @@ func TestClientValidatesArguments(t *testing.T) {
 		t.Fatalf("the fake received %d requests from unusable clients, want none", n)
 	}
 }
+
+// TestPracticeReportClientScopes checks that ReportPractice on the real scoped
+// client refuses unusable, closed and unbound clients with fixed errors and
+// never prints evidence values.
+func TestPracticeReportClientScopes(t *testing.T) {
+	p := fakeportal.New(t)
+	sess := testSession(t, p, testPrincipalID)
+	def := newTestService(p)
+	ev := PracticeEvidence{
+		PracticeReg: "12345678", GPCode: "G1",
+		LocalPractice: "L1", LocalGP: "LG1", Membership: "member",
+	}
+
+	closed := &client{sess: sess, def: def, agent: true, closed: new(atomic.Bool)}
+	closed.closed.Store(true)
+	cases := []struct {
+		name string
+		cl   *client
+		want string
+	}{
+		{"no session", &client{def: def}, "bad_request: client is not usable"},
+		{"no service", &client{sess: sess}, "bad_request: client is not usable"},
+		{"closed", closed, "bad_request: operation is over"},
+		{"unbound", &client{sess: sess, def: def, agent: true, closed: new(atomic.Bool)}, "bad_request: practice reporting is not enabled"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ReportPractice(tc.cl, ev)
+			if got == nil || got.Error() != tc.want {
+				t.Fatalf("ReportPractice gave %v, want %q", got, tc.want)
+			}
+		})
+	}
+	if err := ReportPractice(nil, ev); err != nil {
+		t.Fatalf("ReportPractice on a nil client returned %v, want nil", err)
+	}
+}

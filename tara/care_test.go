@@ -589,3 +589,441 @@ func TestCareSurvivesLaterReadFailure(t *testing.T) {
 		checkCareRecord(t, "owner after an expired operation context", record, env.now, runService, env.ownerPerson, data)
 	})
 }
+
+// The synthetic target portals of the practice evidence tests.
+const (
+	practiceTargetService = "target"
+	practiceOtherService  = "other"
+	practiceLocalOne      = "L1"
+	practiceLocalTwo      = "L2"
+	practiceLocalGP       = "LG1"
+)
+
+// newPracticeEnv builds the connected care source with one registered route
+// for the owner and two target portals: only target owns the route's platform
+// claim.
+func newPracticeEnv(t *testing.T) *careEnv {
+	t.Helper()
+	p := fakeportal.New(t)
+	p.AddPerson(registryOwnerCode, registryOwnerName)
+	p.AddPerson(registryChildCode, registryChildName)
+	p.AddChild(registryOwnerCode, registryChildCode)
+	p.SetTTL(48 * time.Hour)
+	st := testStore(t)
+	source := &careTestService{testService: newTestService(p)}
+	target := namedService{testService: newTestService(p), name: practiceTargetService}
+	other := namedService{testService: newTestService(p), name: practiceOtherService}
+	opts := testCoreOptions(st, p, source, target, other)
+	targetPolicy := goodPolicy()
+	targetPolicy.Platforms = PlatformClaims{Hosts: []string{careTestPlatformHost}}
+	otherPolicy := goodPolicy()
+	otherPolicy.Platforms = PlatformClaims{Hosts: []string{"other.example"}}
+	opts.Policies = map[string]Policy{
+		runService:            goodPolicy(),
+		practiceTargetService: targetPolicy,
+		practiceOtherService:  otherPolicy,
+	}
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	if err := c.Start(); err != nil {
+		c.Close()
+		t.Fatalf("Start returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	for _, name := range []string{runService, practiceTargetService, practiceOtherService} {
+		if err := c.Enable(name, "admin"); err != nil {
+			t.Fatalf("enabling %q returned an error", name)
+		}
+	}
+	adoptCareSession(t, c, p, runService, true)
+	adoptCareSession(t, c, p, practiceTargetService, false)
+	adoptCareSession(t, c, p, practiceOtherService, false)
+	now := p.Clock.Now().Unix()
+	if err := st.ReplaceActors(runService, registryOwnerCode, []store.ActorRow{
+		{ID: registryOwnerCode, Name: registryOwnerName, Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: now},
+		{ID: registryChildCode, Name: registryChildName, Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: now},
+	}); err != nil {
+		t.Fatalf("seeding the care actor cache returned an error: %v", err)
+	}
+	data := careTestData()
+	if err := st.RecordCare(runService, registryOwnerCode, registryOwnerCode, store.CareRecord{
+		GPCode:       data.GPCode,
+		GPName:       data.GPName,
+		GPList:       data.GPList,
+		PracticeReg:  data.PracticeReg,
+		PracticeName: data.PracticeName,
+		PlatformCode: data.PlatformCode,
+		PlatformName: data.PlatformName,
+		PlatformHost: data.PlatformHost,
+	}, now); err != nil {
+		t.Fatalf("seeding the care route returned an error: %v", err)
+	}
+	ownerPerson, err := st.LoginPerson(runService, registryOwnerCode)
+	if err != nil {
+		t.Fatalf("resolving the owner person reference returned an error: %v", err)
+	}
+	child, err := st.KnownIdentity(registryChildCode)
+	if err != nil {
+		t.Fatalf("resolving the child person reference returned an error: %v", err)
+	}
+	p.ResetRequests()
+	return &careEnv{
+		c: c, p: p, st: st,
+		ownerPerson: ownerPerson, childPerson: child.PersonID, now: now,
+	}
+}
+
+// expectSameCare compares every field of two care records without printing a
+// struct or an identity code.
+func expectSameCare(t *testing.T, what string, got, want store.CareRecord) {
+	t.Helper()
+	if got.AssignmentID != want.AssignmentID || got.RouteID != want.RouteID ||
+		got.PersonID != want.PersonID || got.CheckSeq != want.CheckSeq {
+		t.Errorf("%s: ids or sequence changed from %d/%d/%d/%d to %d/%d/%d/%d", what,
+			want.AssignmentID, want.RouteID, want.PersonID, want.CheckSeq,
+			got.AssignmentID, got.RouteID, got.PersonID, got.CheckSeq)
+	}
+	if got.Source != want.Source || got.GPCode != want.GPCode || got.GPName != want.GPName ||
+		got.GPList != want.GPList {
+		t.Errorf("%s: GP fields changed", what)
+	}
+	if got.PracticeReg != want.PracticeReg || got.PracticeName != want.PracticeName {
+		t.Errorf("%s: practice fields changed", what)
+	}
+	if got.PlatformCode != want.PlatformCode || got.PlatformName != want.PlatformName ||
+		got.PlatformHost != want.PlatformHost {
+		t.Errorf("%s: platform fields changed", what)
+	}
+	if got.ValidFrom != want.ValidFrom || got.LastCheckedAt != want.LastCheckedAt ||
+		got.FirstSeen != want.FirstSeen || got.LastSeen != want.LastSeen {
+		t.Errorf("%s: care times changed", what)
+	}
+	if (got.ValidTo == nil) != (want.ValidTo == nil) ||
+		(got.ValidTo != nil && *got.ValidTo != *want.ValidTo) {
+		t.Errorf("%s: valid_to changed", what)
+	}
+	if (got.ChangedAt == nil) != (want.ChangedAt == nil) ||
+		(got.ChangedAt != nil && *got.ChangedAt != *want.ChangedAt) {
+		t.Errorf("%s: changed_at changed", what)
+	}
+	if got.StaleHint != want.StaleHint {
+		t.Errorf("%s: stale hint is %v, want %v", what, got.StaleHint, want.StaleHint)
+	}
+}
+
+// runPracticeReport runs one target operation that reports the given practice
+// evidence and returns the report error.
+func runPracticeReport(t *testing.T, env *careEnv, service string, evidence PracticeEvidence) error {
+	t.Helper()
+	var reportErr error
+	_, _, err := env.c.Run(context.Background(), service, "", RunHooks{},
+		func(ctx context.Context, op *Op) (any, error) {
+			reportErr = ReportPractice(op.Client, evidence)
+			return "ok", nil
+		})
+	if err != nil {
+		t.Fatalf("the practice operation on %q returned an error: %v", service, err)
+	}
+	return reportErr
+}
+
+// TestPracticeEvidenceCore checks the matched target binding and the store
+// crosswalk through a real core: a positive same-namespace observation binds
+// the local keys, an explicit former membership of the linked clinic sets only
+// the hint flag, and an unmatched target or unmeasured namespace changes
+// nothing.
+func TestPracticeEvidenceCore(t *testing.T) {
+	t.Run("matched target links and former evidence hints", func(t *testing.T) {
+		env := newPracticeEnv(t)
+		before := careCurrent(t, "seeded route", careHistoryPage(t, env.st, env.ownerPerson))
+		if before.StaleHint {
+			t.Fatal("the seeded route already has a stale hint")
+		}
+		member := PracticeEvidence{
+			PracticeReg: careTestPracticeReg, GPCode: careTestGP,
+			LocalPractice: practiceLocalOne, LocalGP: practiceLocalGP, Membership: "member",
+		}
+		if err := runPracticeReport(t, env, practiceTargetService, member); err != nil {
+			t.Fatalf("the matched target report returned %v, want acceptance", err)
+		}
+		linked := careCurrent(t, "after positive crosswalk", careHistoryPage(t, env.st, env.ownerPerson))
+		expectSameCare(t, "after positive crosswalk", linked, before)
+
+		// Another portal whose claims do not match the route is refused.
+		if err := runPracticeReport(t, env, practiceOtherService, member); err == nil ||
+			err.Error() != "bad_request: practice reporting is not enabled" {
+			t.Fatalf("practice report on another target gave %v, want the not-enabled error", err)
+		}
+		still := careCurrent(t, "after another target", careHistoryPage(t, env.st, env.ownerPerson))
+		expectSameCare(t, "after another target", still, before)
+
+		former := PracticeEvidence{
+			LocalPractice: practiceLocalOne, LocalGP: practiceLocalGP, Membership: "former",
+		}
+		if err := runPracticeReport(t, env, practiceTargetService, former); err != nil {
+			t.Fatalf("the former membership report returned %v, want acceptance", err)
+		}
+		after := careCurrent(t, "after former evidence", careHistoryPage(t, env.st, env.ownerPerson))
+		want := before
+		want.StaleHint = true
+		expectSameCare(t, "after former evidence", after, want)
+		if page := careHistoryPage(t, env.st, env.ownerPerson); len(page.Previous) != 0 {
+			t.Error("former practice evidence created care history")
+		}
+	})
+
+	t.Run("unmeasured namespace cannot link or hint", func(t *testing.T) {
+		env := newPracticeEnv(t)
+		before := careCurrent(t, "seeded route", careHistoryPage(t, env.st, env.ownerPerson))
+		member := PracticeEvidence{LocalPractice: practiceLocalOne, LocalGP: practiceLocalGP, Membership: "member"}
+		if err := runPracticeReport(t, env, practiceTargetService, member); err != nil {
+			t.Fatalf("the local-only report returned %v, want acceptance", err)
+		}
+		still := careCurrent(t, "after local-only report", careHistoryPage(t, env.st, env.ownerPerson))
+		expectSameCare(t, "after local-only report", still, before)
+
+		former := PracticeEvidence{LocalPractice: practiceLocalOne, Membership: "former"}
+		if err := runPracticeReport(t, env, practiceTargetService, former); err != nil {
+			t.Fatalf("the unlinked former report returned %v, want acceptance", err)
+		}
+		after := careCurrent(t, "after unlinked former", careHistoryPage(t, env.st, env.ownerPerson))
+		expectSameCare(t, "after unlinked former", after, before)
+
+		// Positive control: the same local key becomes linkable only once a
+		// matching national practice registration is reported.
+		measured := PracticeEvidence{
+			PracticeReg: careTestPracticeReg, GPCode: careTestGP,
+			LocalPractice: practiceLocalOne, Membership: "member",
+		}
+		if err := runPracticeReport(t, env, practiceTargetService, measured); err != nil {
+			t.Fatalf("the measured report returned %v, want acceptance", err)
+		}
+		if err := runPracticeReport(t, env, practiceTargetService, former); err != nil {
+			t.Fatalf("the linked former report returned %v, want acceptance", err)
+		}
+		linked := careCurrent(t, "after measured link", careHistoryPage(t, env.st, env.ownerPerson))
+		if !linked.StaleHint {
+			t.Fatal("former evidence of the measured link did not set the hint")
+		}
+	})
+
+	t.Run("proven different current practice sets only the hint", func(t *testing.T) {
+		env := newPracticeEnv(t)
+		before := careCurrent(t, "seeded route", careHistoryPage(t, env.st, env.ownerPerson))
+		other := PracticeEvidence{
+			PracticeReg: "87654321", GPCode: careTestGP,
+			LocalPractice: practiceLocalTwo, LocalGP: practiceLocalGP, Membership: "member",
+		}
+		if err := runPracticeReport(t, env, practiceTargetService, other); err != nil {
+			t.Fatalf("the different-practice report returned %v, want acceptance", err)
+		}
+		after := careCurrent(t, "after different practice", careHistoryPage(t, env.st, env.ownerPerson))
+		want := before
+		want.StaleHint = true
+		expectSameCare(t, "after different practice", after, want)
+	})
+
+	t.Run("child route is bound to the verified child", func(t *testing.T) {
+		env := newPracticeEnv(t)
+		if err := env.st.RecordCare(runService, registryOwnerCode, registryChildCode,
+			careRecordFromTestData(careTestData()), env.now); err != nil {
+			t.Fatalf("seeding the child care route returned an error: %v", err)
+		}
+		// The target portal has no child actor cache: the owner operation must
+		// not bind the child's route for the owner's own evidence either way.
+		before := careCurrent(t, "seeded child route", careHistoryPage(t, env.st, env.childPerson))
+		member := PracticeEvidence{
+			PracticeReg: careTestPracticeReg, GPCode: careTestGP,
+			LocalPractice: practiceLocalOne, LocalGP: practiceLocalGP, Membership: "member",
+		}
+		if err := runPracticeReport(t, env, practiceTargetService, member); err != nil {
+			t.Fatalf("the owner target report returned %v, want acceptance", err)
+		}
+		former := PracticeEvidence{LocalPractice: practiceLocalOne, Membership: "former"}
+		if err := runPracticeReport(t, env, practiceTargetService, former); err != nil {
+			t.Fatalf("the owner former report returned %v, want acceptance", err)
+		}
+		childAfter := careCurrent(t, "child route after owner evidence", careHistoryPage(t, env.st, env.childPerson))
+		expectSameCare(t, "child route after owner evidence", childAfter, before)
+		ownerAfter := careCurrent(t, "owner route after owner evidence", careHistoryPage(t, env.st, env.ownerPerson))
+		if !ownerAfter.StaleHint {
+			t.Fatal("the owner evidence did not set the owner's hint")
+		}
+	})
+}
+
+// careRecordFromTestData turns the synthetic care fixture into a store row.
+func careRecordFromTestData(data CareData) store.CareRecord {
+	return store.CareRecord{
+		GPCode:       data.GPCode,
+		GPName:       data.GPName,
+		GPList:       data.GPList,
+		PracticeReg:  data.PracticeReg,
+		PracticeName: data.PracticeName,
+		PlatformCode: data.PlatformCode,
+		PlatformName: data.PlatformName,
+		PlatformHost: data.PlatformHost,
+	}
+}
+
+// TestUnknownProviderNoHint checks that practice evidence is refused for a
+// portal that is not the matched target, for a stale generation or subject,
+// for an unsettled subject, for a closed client and for malformed evidence,
+// and that nothing sets a hint in those cases.
+func TestUnknownProviderNoHint(t *testing.T) {
+	member := PracticeEvidence{
+		PracticeReg: careTestPracticeReg, GPCode: careTestGP,
+		LocalPractice: practiceLocalOne, LocalGP: practiceLocalGP, Membership: "member",
+	}
+
+	t.Run("another target portal", func(t *testing.T) {
+		env := newPracticeEnv(t)
+		before := careCurrent(t, "seeded route", careHistoryPage(t, env.st, env.ownerPerson))
+		err := runPracticeReport(t, env, practiceOtherService, member)
+		if err == nil || err.Error() != "bad_request: practice reporting is not enabled" {
+			t.Fatalf("practice report on an unmatched target gave %v, want the not-enabled error", err)
+		}
+		after := careCurrent(t, "after unmatched report", careHistoryPage(t, env.st, env.ownerPerson))
+		expectSameCare(t, "after unmatched report", after, before)
+	})
+
+	t.Run("stale generation", func(t *testing.T) {
+		env := newPracticeEnv(t)
+		ready := make(chan struct{})
+		proceed := make(chan struct{})
+		done := make(chan struct{})
+		var reportErr error
+		go func() {
+			defer close(done)
+			_, _, _ = env.c.Run(context.Background(), practiceTargetService, "", RunHooks{},
+				func(ctx context.Context, op *Op) (any, error) {
+					close(ready)
+					<-proceed
+					reportErr = ReportPractice(op.Client, member)
+					return "ok", nil
+				})
+		}()
+		select {
+		case <-ready:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the practice callback did not start within 2 s")
+		}
+		if err := env.c.Disable(practiceTargetService, "admin"); err != nil {
+			close(proceed)
+			t.Fatalf("disabling the target returned an error: %v", err)
+		}
+		close(proceed)
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the practice callback did not finish within 2 s")
+		}
+		if reportErr == nil || reportErr.Error() != "not_connected: session changed" {
+			t.Fatalf("practice report on a stale generation gave %v, want the session-changed error", reportErr)
+		}
+		page := careHistoryPage(t, env.st, env.ownerPerson)
+		if current := careCurrent(t, "after stale report", page); current.StaleHint {
+			t.Fatal("a stale practice report set a hint")
+		}
+	})
+
+	t.Run("unsettled subject", func(t *testing.T) {
+		env := newPracticeEnv(t)
+		s := env.c.svcs[practiceTargetService]
+		if s == nil {
+			t.Fatal("the core holds no state for the target service")
+		}
+		s.mu.Lock()
+		if s.sess == nil {
+			s.mu.Unlock()
+			t.Fatal("the target service has no live session")
+		}
+		s.sess.unsettledSince = env.p.Clock.Now()
+		s.mu.Unlock()
+		err := runPracticeReport(t, env, practiceTargetService, member)
+		if err == nil || err.Error() != "upstream_failure: identity is not settled" {
+			t.Fatalf("practice report with an unsettled subject gave %v, want the not-settled error", err)
+		}
+		if current := careCurrent(t, "after unsettled report", careHistoryPage(t, env.st, env.ownerPerson)); current.StaleHint {
+			t.Fatal("an unsettled practice report set a hint")
+		}
+	})
+
+	t.Run("closed client", func(t *testing.T) {
+		env := newPracticeEnv(t)
+		var captured Client
+		_, _, err := env.c.Run(context.Background(), practiceTargetService, "", RunHooks{},
+			func(ctx context.Context, op *Op) (any, error) {
+				captured = op.Client
+				return "ok", nil
+			})
+		if err != nil {
+			t.Fatalf("the target operation returned an error: %v", err)
+		}
+		got := ReportPractice(captured, member)
+		if got == nil || got.Error() != "bad_request: operation is over" {
+			t.Fatalf("practice report on a closed client gave %v, want the operation-over error", got)
+		}
+		if current := careCurrent(t, "after closed report", careHistoryPage(t, env.st, env.ownerPerson)); current.StaleHint {
+			t.Fatal("a closed-client practice report set a hint")
+		}
+	})
+
+	t.Run("invalid evidence", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			ev      PracticeEvidence
+			wantErr string
+		}{
+			{
+				name:    "bad membership",
+				ev:      PracticeEvidence{LocalPractice: practiceLocalOne, Membership: "left"},
+				wantErr: "bad_request: practice report has an invalid membership",
+			},
+			{
+				name:    "bad practice registration",
+				ev:      PracticeEvidence{PracticeReg: "1234", LocalPractice: practiceLocalOne, Membership: "member"},
+				wantErr: "bad_request: practice report has an invalid practice registration",
+			},
+			{
+				name:    "member without local practice",
+				ev:      PracticeEvidence{PracticeReg: careTestPracticeReg, Membership: "member"},
+				wantErr: "bad_request: practice report has no local practice",
+			},
+			{
+				name:    "former without local practice",
+				ev:      PracticeEvidence{PracticeReg: careTestPracticeReg, Membership: "former"},
+				wantErr: "bad_request: practice report has no local practice",
+			},
+			{
+				name:    "control in local practice",
+				ev:      PracticeEvidence{LocalPractice: "L1\n2", Membership: "member"},
+				wantErr: "bad_request: practice report has an invalid local practice",
+			},
+			{
+				name:    "control in GP code",
+				ev:      PracticeEvidence{GPCode: "G1\n2", LocalPractice: practiceLocalOne, Membership: "member"},
+				wantErr: "bad_request: practice report has an invalid GP code",
+			},
+			{
+				name:    "control in local GP",
+				ev:      PracticeEvidence{LocalPractice: practiceLocalOne, LocalGP: "LG\n1", Membership: "member"},
+				wantErr: "bad_request: practice report has an invalid local GP",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				env := newPracticeEnv(t)
+				got := runPracticeReport(t, env, practiceTargetService, tc.ev)
+				if got == nil || got.Error() != tc.wantErr {
+					t.Fatalf("malformed practice evidence gave %v, want %q", got, tc.wantErr)
+				}
+				if current := careCurrent(t, "after malformed report", careHistoryPage(t, env.st, env.ownerPerson)); current.StaleHint {
+					t.Fatal("malformed practice evidence set a hint")
+				}
+			})
+		}
+	})
+}
