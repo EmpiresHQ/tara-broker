@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/authn"
+	"github.com/EmpiresHQ/tara-broker/internal/liveqr"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 )
@@ -99,21 +100,23 @@ func listenControlSocket(stateDir string, logger *slog.Logger) (net.Listener, er
 	return ln, nil
 }
 
-// control is the handler of the control socket's four routes.
+// control is the handler of the control socket's four routes. It shares the
+// daemon's one live viewer manager with the router and dashboard.
 type control struct {
 	broker tara.Broker
 	store  *store.Store
 	clock  tara.Clock
+	live   *liveqr.Manager
 	logger *slog.Logger
 }
 
 // newControl returns the HTTP handler of the daemon's control socket. It
 // offers login and status only.
-func newControl(b tara.Broker, st *store.Store, clock tara.Clock, logger *slog.Logger) http.Handler {
+func newControl(b tara.Broker, st *store.Store, clock tara.Clock, live *liveqr.Manager, logger *slog.Logger) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	c := &control{broker: b, store: st, clock: clock, logger: logger}
+	c := &control{broker: b, store: st, clock: clock, live: live, logger: logger}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/services", c.getServices)
 	mux.HandleFunc("POST /v1/login/{service}", c.postLogin)

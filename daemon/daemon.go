@@ -9,12 +9,14 @@ import (
 	"os"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/catalog"
 	"github.com/EmpiresHQ/tara-broker/dashboard"
+	"github.com/EmpiresHQ/tara-broker/internal/liveqr"
 	"github.com/EmpiresHQ/tara-broker/router"
 	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/store"
@@ -256,17 +258,42 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	}
 	cleanup = append(cleanup, core.Close)
 
+	liveHosts := cfg.ExtraHosts
+	if len(liveHosts) > 0 && strings.TrimSpace(liveHosts[0]) == "" {
+		// The dashboard refuses a blank extra host itself after the viewers are
+		// built; do not let the base error hide that refusal.
+		liveHosts = nil
+	}
+	liveBase, err := dashboardLiveBase(liveHosts, dashLn)
+	if err != nil {
+		return err
+	}
+	live, err := liveqr.New(d.clock, core, st, liveBase)
+	if err != nil {
+		return err
+	}
+	cleanup = append(cleanup, live.Close)
+
 	rt, err := router.New(router.Options{
 		Broker:   core,
 		Store:    st,
 		Services: providers,
 		Clock:    d.clock,
 		Hosts:    allowedHosts(mcpLn, cfg.ExtraHosts),
+		Live:     live,
+		Logger:   logger,
 	})
 	if err != nil {
 		return err
 	}
 	mcpURL := "http://" + mcpLn.Addr().String() + "/mcp"
+	// The dashboard accepts the configured Host as given and the canonical
+	// authority the viewer base uses, so an expanded IPv6 address still redeems
+	// the ticket it was issued.
+	dashHosts := allowedHosts(dashLn, cfg.ExtraHosts)
+	if authority := strings.TrimPrefix(liveBase, "http://"); authority != liveBase && authority != "" {
+		dashHosts = append(dashHosts, authority)
+	}
 	// The updater is built below; the dashboard reads its status through this
 	// closure so that it always sees the latest check.
 	var up *updater
@@ -275,8 +302,10 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 		Store:    st,
 		Services: providers,
 		Clock:    d.clock,
-		Hosts:    allowedHosts(dashLn, cfg.ExtraHosts),
+		Hosts:    dashHosts,
 		MCPURL:   mcpURL,
+		Live:     live,
+		Logger:   logger,
 		Update: func() dashboard.UpdateStatus {
 			st := UpdateStatus{Current: cfg.Version}
 			if up != nil {
@@ -355,7 +384,7 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	var ctrlSrv *http.Server
 	if ctrlLn != nil {
 		ctrlSrv = &http.Server{
-			Handler:           gate.wrap(newControl(core, st, d.clock, logger)),
+			Handler:           gate.wrap(newControl(core, st, d.clock, live, logger)),
 			ReadHeaderTimeout: 10 * time.Second,
 			BaseContext:       func(net.Listener) context.Context { return controlCtx },
 		}
@@ -457,6 +486,7 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 		_ = os.Remove(ControlSocketPath(cfg.StateDir))
 	}
 	gate.close()
+	live.Close()
 
 	if up != nil {
 		up.stop()

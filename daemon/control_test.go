@@ -249,7 +249,7 @@ func ctlOpenStore(t *testing.T) *store.Store {
 // ctlHandler builds the control handler, failing when it is missing.
 func ctlHandler(t *testing.T, b tara.Broker, st *store.Store, clock tara.Clock, logger *slog.Logger) http.Handler {
 	t.Helper()
-	h := newControl(b, st, clock, logger)
+	h := newControl(b, st, clock, nil, logger)
 	if h == nil {
 		t.Fatalf("newControl returned a nil handler")
 	}
