@@ -263,6 +263,12 @@ func conformanceCases() []taratest.ToolCase {
 					`"ORIGINAL_QUERY"}`,
 			},
 		},
+		{
+			Name:      "care-team",
+			Tool:      "care_team",
+			Args:      `{"before":7,"limit":3}`,
+			Responses: map[string]string{},
+		},
 	}
 }
 

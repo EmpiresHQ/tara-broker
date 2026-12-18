@@ -33,9 +33,9 @@ const (
 		},
 		"additionalProperties": false
 	}`
-	careTeamDescription = "Returns the stored family doctor care history of the person: the current " +
-		"GP, practice, platform, route matches and previous routes. It reads only stored " +
-		"local evidence and never contacts a portal."
+	careTeamDescription = "Returns the stored family doctor care history of this person, " +
+		"including the current GP, practice, platform, route matches and previous routes. " +
+		"It reads only stored local evidence and never contacts a portal."
 )
 
 // careTeamTool is the stored read descriptor for the family doctor care

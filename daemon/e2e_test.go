@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -775,6 +776,22 @@ type secondPortal struct {
 func (s secondPortal) Name() string  { return "second" }
 func (s secondPortal) Title() string { return "Second portal" }
 
+// Tools leaves the stored-read descriptor out: this wrapper is not a
+// tara.CareSource, and service.Compile refuses a stored read on any other
+// provider.
+func (s secondPortal) Tools() []service.Tool { return withoutStoredReadTools(s.Service.Tools()) }
+
+func withoutStoredReadTools(tools []service.Tool) []service.Tool {
+	out := make([]service.Tool, 0, len(tools))
+	for _, tool := range tools {
+		if tool.StoredRead != "" {
+			continue
+		}
+		out = append(out, tool)
+	}
+	return out
+}
+
 // providerNameList is the ordered service name of a provider list.
 func providerNameList(providers []service.Provider) []string {
 	names := make([]string, 0, len(providers))
@@ -1220,5 +1237,336 @@ func TestGrantBeforeConnect(t *testing.T) {
 
 	if err := h.stop(t); err != nil {
 		t.Errorf("run returned %v after its context ended, want nil", err)
+	}
+}
+
+// careCountHealth wraps the real health plugin for the stored care test: its
+// care_team handler records whether it was called with an operation (a real
+// broker Run always passes one) and ReadCare counts background refreshes.
+type careCountHealth struct {
+	*health.Service
+	mu        sync.Mutex
+	careCalls int
+	sawOp     bool
+	readCalls int
+}
+
+var _ service.Provider = (*careCountHealth)(nil)
+
+func (w *careCountHealth) Tools() []service.Tool {
+	tools := w.Service.Tools()
+	for i := range tools {
+		if tools[i].Name != "care_team" {
+			continue
+		}
+		inner := tools[i].Handler
+		tools[i].Handler = func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+			w.mu.Lock()
+			w.careCalls++
+			if op != nil {
+				w.sawOp = true
+			}
+			w.mu.Unlock()
+			return inner(ctx, op, args)
+		}
+	}
+	return tools
+}
+
+func (w *careCountHealth) ReadCare(ctx context.Context, op *tara.Op) (tara.CareData, error) {
+	data, err := w.Service.ReadCare(ctx, op)
+	w.mu.Lock()
+	w.readCalls++
+	w.mu.Unlock()
+	return data, err
+}
+
+func (w *careCountHealth) snapshot() (careCalls int, sawOp bool, readCalls int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.careCalls, w.sawOp, w.readCalls
+}
+
+func (w *careCountHealth) resetCounts() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.careCalls, w.sawOp, w.readCalls = 0, false, 0
+}
+
+// seedStoredCareDaemon prepares one daemon state directory whose care evidence
+// is months older than the fake clock's current time, with a fresh valid
+// session or no session for the disconnected case. It returns the state dir,
+// the agent token and the old care observation time. No failure message prints
+// a token or personal code.
+func seedStoredCareDaemon(t *testing.T, p *fakeportal.Portal, connected bool) (dir, token string, oldAt int64) {
+	t.Helper()
+	p.AddPerson(e2eOwnerCode, e2ePrincipal)
+	sessionCookie := func(now time.Time, value string) store.Cookie {
+		return store.Cookie{
+			Name:     "__Host-SESSION",
+			Value:    value,
+			Domain:   "portal.test",
+			HostOnly: true,
+			Path:     "/",
+			Secure:   true,
+			HTTPOnly: true,
+			Expires:  now.Add(15 * time.Minute).Unix(),
+		}
+	}
+	dir = seedDir(t, func(st *store.Store) {
+		oldAt = p.Clock.Now().Unix()
+		if err := st.SetServiceEnabled("health", true, nil); err != nil {
+			t.Fatalf("storing the enabled flag: %v", err)
+		}
+		firstNow := p.Clock.Now()
+		if err := st.SaveLogin(
+			store.Principal{ID: e2eOwnerCode, Name: e2ePrincipal},
+			store.Session{
+				Service:     "health",
+				UserAgent:   tara.DefaultUserAgent,
+				Cookies:     []store.Cookie{sessionCookie(firstNow, p.NewSession(e2eOwnerCode))},
+				ExpiresAt:   firstNow.Add(15 * time.Minute).Unix(),
+				RefreshedAt: firstNow.Unix(),
+				CreatedAt:   firstNow.Unix(),
+				LoginPerson: true,
+			}); err != nil {
+			t.Fatalf("storing the initial login: %v", err)
+		}
+		if err := st.ReplaceActors("health", e2eOwnerCode, []store.ActorRow{
+			{ID: e2eOwnerCode, Name: e2ePrincipal, Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: oldAt},
+		}); err != nil {
+			t.Fatalf("storing the actor cache: %v", err)
+		}
+		if err := st.RecordCare("health", e2eOwnerCode, e2eOwnerCode, store.CareRecord{
+			GPCode:       "G1",
+			GPName:       "Doctor One",
+			GPList:       "List One",
+			PracticeReg:  "00000001",
+			PracticeName: "Clinic One",
+			PlatformCode: "PC1",
+			PlatformName: "Platform One",
+			PlatformHost: "clinic.example",
+		}, oldAt); err != nil {
+			t.Fatalf("storing the care observation: %v", err)
+		}
+
+		// Move the fake clock months ahead and store a fresh session at that
+		// later time, so the stored care evidence is months old.
+		p.Clock.Advance(180 * 24 * time.Hour)
+		now := p.Clock.Now()
+		value := p.NewSession(e2eOwnerCode)
+		if err := st.SaveLogin(
+			store.Principal{ID: e2eOwnerCode, Name: e2ePrincipal},
+			store.Session{
+				Service:     "health",
+				UserAgent:   tara.DefaultUserAgent,
+				Cookies:     []store.Cookie{sessionCookie(now, value)},
+				ExpiresAt:   now.Add(15 * time.Minute).Unix(),
+				RefreshedAt: now.Unix(),
+				CreatedAt:   now.Unix(),
+				LoginPerson: true,
+			}); err != nil {
+			t.Fatalf("storing the later login: %v", err)
+		}
+		if err := st.ReplaceActors("health", e2eOwnerCode, []store.ActorRow{
+			{ID: e2eOwnerCode, Name: e2ePrincipal, Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: now.Unix()},
+		}); err != nil {
+			t.Fatalf("storing the later actor cache: %v", err)
+		}
+		if !connected {
+			if err := st.DeleteSession("health"); err != nil {
+				t.Fatalf("removing the stored session: %v", err)
+			}
+		}
+		tok, hash, err := tara.NewAgentToken()
+		if err != nil {
+			t.Fatalf("NewAgentToken: %v", err)
+		}
+		grants := []store.Grant{{Service: "health", PrincipalID: e2eOwnerCode, ActorID: e2eOwnerCode}}
+		if _, err := st.CreateToken("stored-care-laptop", hash, grants, now.Unix(), nil); err != nil {
+			t.Fatalf("CreateToken: %v", err)
+		}
+		token = tok
+	})
+	return dir, token, oldAt
+}
+
+// TestCareTeamNeverReadsRemote: the stored care_team read answers from months
+// old cached evidence in both the connected and the disconnected state without
+// running a broker operation, calling HTTP, switching identity or logging in.
+func TestCareTeamNeverReadsRemote(t *testing.T) {
+	type careEntry struct {
+		Source string `json:"source"`
+		GP     struct {
+			Code string `json:"code"`
+			Name string `json:"name"`
+			List string `json:"list"`
+		} `json:"gp"`
+		Practice struct {
+			RegCode string `json:"reg_code"`
+			Name    string `json:"name"`
+		} `json:"practice"`
+		Platform struct {
+			Code string `json:"code"`
+			Name string `json:"name"`
+			Host string `json:"host"`
+		} `json:"platform"`
+		Match        string            `json:"match"`
+		Message      string            `json:"message"`
+		GrantedTools []json.RawMessage `json:"granted_tools"`
+	}
+	type careAnswer struct {
+		Subject struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"subject"`
+		Data struct {
+			Current       *careEntry        `json:"current"`
+			LastCheckedAt *int64            `json:"last_checked_at"`
+			ChangedAt     *int64            `json:"changed_at"`
+			StaleHint     bool              `json:"stale_hint"`
+			Previous      []json.RawMessage `json:"previous"`
+			Complete      bool              `json:"complete"`
+		} `json:"data"`
+	}
+	checkCareAnswer := func(t *testing.T, sess *mcp.ClientSession, oldAt int64) {
+		t.Helper()
+		res := callTool(t, sess, "call", map[string]any{
+			"service": "health", "tool": "care_team", "args": map[string]any{"limit": 5},
+		})
+		text := toolText(t, res)
+		var answer careAnswer
+		if err := json.Unmarshal([]byte(text), &answer); err != nil {
+			t.Fatalf("care_team answer is not the subject/data envelope: %v", err)
+		}
+		if answer.Subject.ID != e2eOwnerCode {
+			t.Errorf("the subject is not the stored source principal")
+		}
+		if answer.Subject.Name != e2ePrincipal {
+			t.Errorf("subject name = %q, want %q", answer.Subject.Name, e2ePrincipal)
+		}
+		if answer.Data.Current == nil {
+			t.Fatal("current is null, want the stored care route")
+		}
+		cur := answer.Data.Current
+		if cur.Source != "health" {
+			t.Errorf("source = %q, want %q", cur.Source, "health")
+		}
+		if cur.GP.Code != "G1" || cur.GP.Name != "Doctor One" || cur.GP.List != "List One" {
+			t.Errorf("gp = {%q, %q, %q}, want {%q, %q, %q}",
+				cur.GP.Code, cur.GP.Name, cur.GP.List, "G1", "Doctor One", "List One")
+		}
+		if cur.Practice.RegCode != "00000001" || cur.Practice.Name != "Clinic One" {
+			t.Errorf("practice = {%q, %q}, want {%q, %q}",
+				cur.Practice.RegCode, cur.Practice.Name, "00000001", "Clinic One")
+		}
+		if cur.Platform.Code != "PC1" || cur.Platform.Name != "Platform One" || cur.Platform.Host != "clinic.example" {
+			t.Errorf("platform = {%q, %q, %q}, want {%q, %q, %q}",
+				cur.Platform.Code, cur.Platform.Name, cur.Platform.Host,
+				"PC1", "Platform One", "clinic.example")
+		}
+		if cur.Match != "unknown" {
+			t.Errorf("match = %q, want %q", cur.Match, "unknown")
+		}
+		if cur.Message != "platform unknown to the broker" {
+			t.Errorf("message = %q, want the fixed unknown-platform message", cur.Message)
+		}
+		if len(cur.GrantedTools) != 0 {
+			t.Errorf("granted_tools has %d entries, want none without a target grant", len(cur.GrantedTools))
+		}
+		if answer.Data.LastCheckedAt == nil || *answer.Data.LastCheckedAt != oldAt {
+			t.Errorf("last_checked_at is not the months-old stored check time")
+		}
+		if answer.Data.ChangedAt != nil {
+			t.Error("changed_at is not null for a first observation")
+		}
+		if answer.Data.StaleHint {
+			t.Error("stale_hint = true, want false")
+		}
+		if len(answer.Data.Previous) != 0 || !answer.Data.Complete {
+			t.Error("previous/complete do not describe the single stored route")
+		}
+	}
+
+	t.Run("connected", func(t *testing.T) {
+		p := fakeportal.New(t)
+		dir, token, oldAt := seedStoredCareDaemon(t, p, true)
+		wrapper := &careCountHealth{Service: health.New(health.Options{Origin: p.URL})}
+		d := testDeps(p)
+		d.services = func() []service.Provider { return []service.Provider{wrapper} }
+		h := startRun(t, testConfig(dir), d)
+		info := h.waitReady(t)
+		sess := connectMCP(t, info.MCPURL, token)
+		eventuallyConnected(t, sess)
+		// The connect-time background care pass may read once; let it finish
+		// and reset the counters before the stored read.
+		fakeportal.Eventually(t, func() bool {
+			_, _, reads := wrapper.snapshot()
+			return reads >= 1
+		})
+		wrapper.resetCounts()
+		p.ResetRequests()
+		checkCareAnswer(t, sess, oldAt)
+		calls, sawOp, reads := wrapper.snapshot()
+		if sawOp {
+			t.Error("the care_team handler received an operation, want the stored read with no client")
+		}
+		if calls != 1 {
+			t.Errorf("the care_team handler ran %d time(s), want exactly 1", calls)
+		}
+		if reads != 0 {
+			t.Errorf("the stored read called ReadCare %d time(s), want 0", reads)
+		}
+		if reqs := p.Requests(); len(reqs) != 0 {
+			t.Errorf("the stored read sent %d portal request(s), want 0 (no HTTP, switch or login)", len(reqs))
+		}
+		requireNoCarePortalActions(t, p)
+		if err := h.stop(t); err != nil {
+			t.Errorf("run returned %v after its context ended, want nil", err)
+		}
+	})
+
+	t.Run("disconnected", func(t *testing.T) {
+		p := fakeportal.New(t)
+		dir, token, oldAt := seedStoredCareDaemon(t, p, false)
+		wrapper := &careCountHealth{Service: health.New(health.Options{Origin: p.URL})}
+		d := testDeps(p)
+		d.services = func() []service.Provider { return []service.Provider{wrapper} }
+		h := startRun(t, testConfig(dir), d)
+		info := h.waitReady(t)
+		sess := connectMCP(t, info.MCPURL, token)
+		fakeportal.Eventually(t, func() bool { return serviceState(t, sess) == string(tara.StateNotConnected) })
+		wrapper.resetCounts()
+		p.ResetRequests()
+		checkCareAnswer(t, sess, oldAt)
+		calls, sawOp, reads := wrapper.snapshot()
+		if sawOp {
+			t.Error("the care_team handler received an operation, want the stored read with no client")
+		}
+		if calls != 1 {
+			t.Errorf("the care_team handler ran %d time(s), want exactly 1", calls)
+		}
+		if reads != 0 {
+			t.Errorf("the disconnected stored read called ReadCare %d time(s), want 0", reads)
+		}
+		if reqs := p.Requests(); len(reqs) != 0 {
+			t.Errorf("the disconnected stored read sent %d portal request(s), want 0", len(reqs))
+		}
+		requireNoCarePortalActions(t, p)
+		if err := h.stop(t); err != nil {
+			t.Errorf("run returned %v after its context ended, want nil", err)
+		}
+	})
+}
+
+// requireNoCarePortalActions checks the recorded request log for the paths
+// that would mean the stored read had tried to switch, refresh or log in.
+func requireNoCarePortalActions(t *testing.T, p *fakeportal.Portal) {
+	t.Helper()
+	for _, rec := range p.Requests() {
+		switch rec.Path {
+		case "/api/current-user", "/sso/login", "/sso/refresh", "/auth/sid/qr-code/init":
+			t.Errorf("the stored read called the portal path %q, want none", rec.Path)
+		}
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/EmpiresHQ/tara-broker/service"
+	"github.com/EmpiresHQ/tara-broker/services/health"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
@@ -1135,4 +1136,147 @@ func TestMetaToolsNotLimited(t *testing.T) {
 	if res := f.call(toolDescribeService, map[string]any{"service": testProviderName}); res.IsError {
 		t.Errorf("describe_service was refused after a limited call: %s", resultText(t, res))
 	}
+}
+
+// TestCareStoredDiscovery: care_team is an independently grantable read of the
+// service tool list. A limited profile grant neither describes it nor calls it,
+// a limited care_team grant describes and serves it even while disconnected,
+// an all-tools read includes it, and no new MCP meta-tool appears.
+func TestCareStoredDiscovery(t *testing.T) {
+	providers := []service.Provider{health.New(health.Options{})}
+	atOld := tokenTestNow.Unix() - 400*24*3600
+
+	t.Run("profile grant hides and refuses care_team", func(t *testing.T) {
+		broker := newCareTeamBroker(tara.StateConnected)
+		f := newMetaFixtureWithSetup(t, broker, providers, func(s *store.Store) []store.Grant {
+			seedCareService(t, s, "health", careParentCode, careChildCode)
+			recordCareForTest(t, s, careParentCode, "GP-D1", "Doctor One", "List", "00000001", "Clinic", "PC", "Platform", "clinic.example", atOld)
+			return []store.Grant{{
+				Service: "health", PrincipalID: careParentCode, ActorID: careParentCode,
+				Tools: []store.ToolAccess{{Name: "profile"}},
+			}}
+		})
+		res := f.call(toolDescribeService, map[string]any{"service": "health"})
+		if res.IsError {
+			t.Fatalf("describe_service was refused: %s", resultText(t, res))
+		}
+		got := describeToolNames(t, res)
+		want := []string{"profile:read"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("describe_service tools = %v, want %v", got, want)
+		}
+		callRes := f.call(toolCall, callPayload("health", "care_team", nil, ""))
+		requireCareCallError(t, callRes, tara.CodeDenied, "this token may not use this tool")
+		requireNoBrokerRuns(t, broker)
+	})
+
+	t.Run("care_team grant is discovered and served while disconnected", func(t *testing.T) {
+		broker := newCareTeamBroker(tara.StateNotConnected)
+		f := newMetaFixtureWithSetup(t, broker, providers, func(s *store.Store) []store.Grant {
+			seedCareService(t, s, "health", careParentCode, careChildCode)
+			recordCareForTest(t, s, careParentCode, "GP-D2", "Doctor Two", "List Two", "00000002", "Clinic Two", "PC2", "Platform Two", "clinic2.example", atOld)
+			return []store.Grant{{
+				Service: "health", PrincipalID: careParentCode, ActorID: careParentCode,
+				Tools: []store.ToolAccess{{Name: "care_team"}},
+			}}
+		})
+		res := f.call(toolDescribeService, map[string]any{"service": "health"})
+		if res.IsError {
+			t.Fatalf("describe_service was refused: %s", resultText(t, res))
+		}
+		got := describeToolNames(t, res)
+		want := []string{"care_team:read"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("describe_service tools = %v, want %v", got, want)
+		}
+		callRes := f.call(toolCall, callPayload("health", "care_team", nil, ""))
+		_, _, data := decodeCareAnswer(t, callRes)
+		if data.Current == nil {
+			t.Fatal("current is null, want the stored route while disconnected")
+		}
+		if data.Current.GP.Code != "GP-D2" {
+			t.Errorf("current gp.code = %q, want %q", data.Current.GP.Code, "GP-D2")
+		}
+		if !sameInt64PtrValue(data.LastCheckedAt, careInt64Ptr(atOld)) {
+			t.Errorf("last_checked_at is not the stored check time")
+		}
+		requireNoBrokerRuns(t, broker)
+	})
+
+	t.Run("empty history is unknown", func(t *testing.T) {
+		broker := newCareTeamBroker(tara.StateConnected)
+		f := newMetaFixtureWithSetup(t, broker, providers, func(s *store.Store) []store.Grant {
+			seedCareService(t, s, "health", careParentCode, careChildCode)
+			return []store.Grant{{
+				Service: "health", PrincipalID: careParentCode, ActorID: careParentCode,
+				Tools: []store.ToolAccess{{Name: "care_team"}},
+			}}
+		})
+		res := f.call(toolCall, callPayload("health", "care_team", nil, ""))
+		text := resultText(t, res)
+		if res.IsError {
+			t.Fatalf("care_team refused an empty history: %s", text)
+		}
+		for _, want := range []string{`"current":null`, `"last_checked_at":null`, `"changed_at":null`, `"previous":[]`, `"complete":true`} {
+			if !strings.Contains(text, want) {
+				t.Errorf("the unknown care answer does not contain %s", want)
+			}
+		}
+		if strings.Contains(text, `"next_before"`) {
+			t.Error("the unknown care answer carries next_before, want it omitted")
+		}
+		_, _, data := decodeCareAnswer(t, res)
+		if data.Current != nil || data.LastCheckedAt != nil || data.ChangedAt != nil || data.StaleHint || len(data.Previous) != 0 || !data.Complete {
+			t.Error("the decoded unknown care answer is not the all-null empty shape")
+		}
+		requireNoBrokerRuns(t, broker)
+	})
+
+	t.Run("all-tools read includes care_team", func(t *testing.T) {
+		broker := newCareTeamBroker(tara.StateConnected)
+		f := newMetaFixtureWithSetup(t, broker, providers, func(s *store.Store) []store.Grant {
+			seedCareService(t, s, "health", careParentCode, careChildCode)
+			return []store.Grant{{
+				Service: "health", PrincipalID: careParentCode, ActorID: careParentCode,
+			}}
+		})
+		res := f.call(toolDescribeService, map[string]any{"service": "health"})
+		if res.IsError {
+			t.Fatalf("describe_service was refused: %s", resultText(t, res))
+		}
+		got := describeToolNames(t, res)
+		hasCare, hasProfile := false, false
+		for _, name := range got {
+			switch name {
+			case "care_team:read":
+				hasCare = true
+			case "profile:read":
+				hasProfile = true
+			}
+		}
+		if !hasCare {
+			t.Error("describe_service of an all-tools read token omits care_team:read")
+		}
+		if !hasProfile {
+			t.Error("describe_service of an all-tools read token omits profile:read")
+		}
+
+		listRes, err := f.sess.ListTools(context.Background(), nil)
+		if err != nil {
+			t.Fatalf("ListTools: %v", err)
+		}
+		want := map[string]bool{"call": true, "describe_service": true, "list_services": true}
+		if len(listRes.Tools) != len(want) {
+			t.Fatalf("ListTools returned %d meta-tools, want %d", len(listRes.Tools), len(want))
+		}
+		for _, tool := range listRes.Tools {
+			if !want[tool.Name] {
+				t.Errorf("ListTools returned an unexpected meta-tool %q", tool.Name)
+			}
+			delete(want, tool.Name)
+		}
+		if len(want) != 0 {
+			t.Errorf("ListTools omitted %d of the three meta-tools", len(want))
+		}
+	})
 }

@@ -160,7 +160,9 @@ func (s identitySelfOnly) Liveness(ctx context.Context, c tara.Client) (time.Tim
 func (s identitySelfOnly) Refresh(ctx context.Context, c tara.Client) (time.Time, error) {
 	return s.inner.Refresh(ctx, c)
 }
-func (s identitySelfOnly) Tools() []service.Tool { return s.inner.Tools() }
+
+// Tools leaves stored-read tools out: identitySelfOnly is not a tara.CareSource.
+func (s identitySelfOnly) Tools() []service.Tool { return withoutStoredReadTools(s.inner.Tools()) }
 func (s identitySelfOnly) Manifest() service.Manifest {
 	return s.inner.Manifest()
 }
@@ -280,6 +282,11 @@ func newIdentitySecondPortal(inner *health.Service) *identitySecondPortal {
 
 func (s *identitySecondPortal) Name() string  { return "second" }
 func (s *identitySecondPortal) Title() string { return "Second portal" }
+
+// Tools leaves stored-read tools out: this wrapper is not a tara.CareSource.
+func (s *identitySecondPortal) Tools() []service.Tool {
+	return withoutStoredReadTools(s.Service.Tools())
+}
 
 func (s *identitySecondPortal) Manifest() service.Manifest {
 	m := s.Service.Manifest()
