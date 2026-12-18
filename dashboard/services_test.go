@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -1775,4 +1776,216 @@ func TestServiceActorBlankNameFromRegistry(t *testing.T) {
 			t.Error("the services page does not resolve a blank actor name from the registry")
 		}
 	}
+}
+
+// careNoticeFixtureProvider is the registered care source of the services page
+// notice tests. The page itself only needs the provider's optional ReadCare
+// witness to know which enabled service owns the care history.
+type careNoticeFixtureProvider struct{ tokensToolProvider }
+
+var _ tara.CareSource = careNoticeFixtureProvider{}
+
+func (careNoticeFixtureProvider) ReadCare(context.Context, *tara.Op) (tara.CareData, error) {
+	return tara.CareData{}, nil
+}
+
+// newCareNoticeFixture builds a logged-in dashboard with one enabled care
+// source ("health") and seeds the same principal and actor cache in the store,
+// so that care observations can be recorded for those actors.
+func newCareNoticeFixture(t *testing.T, ownerCode, ownerName string, actors []tara.KnownActor) *servicesFixture {
+	t.Helper()
+	providers := []service.Provider{careNoticeFixtureProvider{tokensToolProvider{name: "health"}}}
+	statuses := []tara.Status{{
+		Service:   "health",
+		Title:     "Terviseportaal",
+		State:     tara.StateConnected,
+		Principal: &tara.Actor{ID: ownerCode, Name: ownerName, Kind: "person", Relation: "SELF"},
+		ExpiresAt: testStart.Add(time.Hour),
+	}}
+	fx := newCatalogServicesFixture(t, providers, statuses, nil)
+	fx.broker.SetActors("health", actors)
+
+	at := testStart.Unix()
+	if err := fx.store.SetServiceEnabled("health", true, nil); err != nil {
+		t.Fatalf("SetServiceEnabled: %v", err)
+	}
+	if err := fx.store.SaveLogin(store.Principal{ID: ownerCode, Name: ownerName}, store.Session{
+		Service:     "health",
+		UserAgent:   tara.DefaultUserAgent,
+		ExpiresAt:   at + 3600,
+		RefreshedAt: at,
+		CreatedAt:   at,
+		LoginPerson: true,
+	}); err != nil {
+		t.Fatalf("SaveLogin: %v", err)
+	}
+	rows := make([]store.ActorRow, 0, len(actors))
+	for _, a := range actors {
+		rows = append(rows, store.ActorRow{
+			ID: a.ID, Name: a.Name, Kind: a.Kind, Relation: a.Relation,
+			Switchable: string(a.Switchable), CheckedAt: at,
+		})
+	}
+	if err := fx.store.ReplaceActors("health", ownerCode, rows); err != nil {
+		t.Fatalf("ReplaceActors: %v", err)
+	}
+	return fx
+}
+
+// careNoticeRecord is one synthetic care observation of the notice tests.
+func careNoticeRecord(gp, gpName, list, reg, practiceName, platformCode, platformName, host string) store.CareRecord {
+	return store.CareRecord{
+		GPCode: gp, GPName: gpName, GPList: list,
+		PracticeReg: reg, PracticeName: practiceName,
+		PlatformCode: platformCode, PlatformName: platformName, PlatformHost: host,
+	}
+}
+
+// applyCareNoticeHint applies one differing target observation so that the
+// stored current route carries a stale hint without changing GP or route.
+func applyCareNoticeHint(t *testing.T, fx *servicesFixture, ownerCode, actorCode string) {
+	t.Helper()
+	person, err := fx.store.KnownIdentity(actorCode)
+	if err != nil {
+		t.Fatalf("KnownIdentity: %v", err)
+	}
+	page, err := fx.store.CareHistory(person.PersonID, "health", 0, 1)
+	if err != nil || page.Current == nil {
+		t.Fatalf("CareHistory did not return the child's current route")
+	}
+	cur := *page.Current
+	if err := fx.store.ApplyPracticeEvidence(store.PracticeCheck{
+		PersonID: cur.PersonID, AssignmentID: cur.AssignmentID,
+		RouteID: cur.RouteID, CheckSeq: cur.CheckSeq,
+		Service: "target-a", PracticeReg: "99999999",
+	}); err != nil {
+		t.Fatalf("ApplyPracticeEvidence: %v", err)
+	}
+}
+
+// TestCareChangeNotice covers E19-T10k: the authenticated services page shows
+// "Family doctor changed for <person>" with the most recent changed_at only
+// after a verified GP transition. Initial assignment, a practice move, a
+// stale hint and a repeat check produce no notice; an existing notice keeps
+// its original transition time across a repeat check; names are escaped; and
+// an unauthenticated page never renders the notice.
+func TestCareChangeNotice(t *testing.T) {
+	const (
+		ownerCode = "60001019906"
+		childCode = "51203011234"
+	)
+	actors := []tara.KnownActor{
+		{Actor: tara.Actor{ID: ownerCode, Name: "Mari Tamm", Kind: "person", Relation: "SELF"}, Switchable: tara.SwitchYes},
+		{Actor: tara.Actor{ID: childCode, Name: "Jaan Tamm", Kind: "person", Relation: "CHILD1"}, Switchable: tara.SwitchYes},
+	}
+	fx := newCareNoticeFixture(t, ownerCode, "Mari Tamm", actors)
+	child, err := fx.store.KnownIdentity(childCode)
+	if err != nil {
+		t.Fatalf("KnownIdentity: %v", err)
+	}
+	base := testStart.Unix()
+	record := func(gp, gpName, reg, practiceName, host string, at int64) {
+		t.Helper()
+		if err := fx.store.RecordCare("health", ownerCode, childCode,
+			careNoticeRecord(gp, gpName, "List One", reg, practiceName, "PC1", "Platform One", host), at); err != nil {
+			t.Fatalf("RecordCare: %v", err)
+		}
+	}
+
+	record("G1", "Doctor One", "00000001", "Clinic One", "clinic.example", base)
+	if page := fx.getServicesPage(t); strings.Contains(page, "Family doctor changed for") {
+		t.Fatal("an initial care assignment produced a change notice")
+	}
+
+	record("G1", "Doctor One", "00000003", "Clinic Two", "other.example", base+60)
+	if page := fx.getServicesPage(t); strings.Contains(page, "Family doctor changed for") {
+		t.Fatal("a practice move under the same GP produced a change notice")
+	}
+
+	applyCareNoticeHint(t, fx, ownerCode, childCode)
+	hinted, err := fx.store.CareHistory(child.PersonID, "health", 0, 1)
+	if err != nil || hinted.Current == nil || !hinted.Current.StaleHint {
+		t.Fatal("the stale hint fixture did not reach the stored current route")
+	}
+	if page := fx.getServicesPage(t); strings.Contains(page, "Family doctor changed for") {
+		t.Fatal("a stale hint produced a change notice")
+	}
+
+	record("G1", "Doctor One", "00000003", "Clinic Two", "other.example", base+120)
+	repeated, err := fx.store.CareHistory(child.PersonID, "health", 0, 1)
+	if err != nil || repeated.Current == nil || repeated.Current.StaleHint {
+		t.Fatal("the repeat check did not clear the stale hint")
+	}
+	if page := fx.getServicesPage(t); strings.Contains(page, "Family doctor changed for") {
+		t.Fatal("a repeat check before any GP transition produced a change notice")
+	}
+
+	changedAt := base + 180
+	record("G2", "Doctor Two", "00000003", "Clinic Two", "other.example", changedAt)
+	changed, err := fx.store.CareHistory(child.PersonID, "health", 0, 1)
+	if err != nil || changed.Current == nil || changed.Current.ChangedAt == nil || *changed.Current.ChangedAt != changedAt {
+		t.Fatal("the GP transition fixture did not record the expected changed_at")
+	}
+	page := fx.getServicesPage(t)
+	wantNotice := "Family doctor changed for Jaan Tamm"
+	if !strings.Contains(page, wantNotice) {
+		t.Fatalf("the services page does not contain the change notice %q", wantNotice)
+	}
+	if want := localTimeText(time.Unix(changedAt, 0)); !strings.Contains(page, want) {
+		t.Errorf("the services page does not show the transition time %q", want)
+	}
+	if strings.Contains(page, "Family doctor changed for Mari Tamm") {
+		t.Error("the services page produced a change notice for the person without a transition")
+	}
+
+	record("G2", "Doctor Two", "00000003", "Clinic Two", "other.example", base+240)
+	repeated, err = fx.store.CareHistory(child.PersonID, "health", 0, 1)
+	if err != nil || repeated.Current == nil || repeated.Current.ChangedAt == nil || *repeated.Current.ChangedAt != changedAt {
+		t.Fatal("the repeat check changed the stored transition time")
+	}
+	page = fx.getServicesPage(t)
+	if !strings.Contains(page, wantNotice) || !strings.Contains(page, localTimeText(time.Unix(changedAt, 0))) {
+		t.Error("the notice lost its transition time across a repeat check")
+	}
+	if strings.Contains(page, localTimeText(time.Unix(base+240, 0))) {
+		t.Error("the notice shows the repeat check time instead of the transition time")
+	}
+
+	t.Run("escapes name", func(t *testing.T) {
+		actors := []tara.KnownActor{
+			{Actor: tara.Actor{ID: ownerCode, Name: "Mari Tamm", Kind: "person", Relation: "SELF"}, Switchable: tara.SwitchYes},
+			{Actor: tara.Actor{ID: childCode, Name: `Jaan <b>Care</b>`, Kind: "person", Relation: "CHILD1"}, Switchable: tara.SwitchYes},
+		}
+		fx := newCareNoticeFixture(t, ownerCode, "Mari Tamm", actors)
+		at := testStart.Unix()
+		if err := fx.store.RecordCare("health", ownerCode, childCode,
+			careNoticeRecord("G1", "Doctor One", "List One", "00000001", "Clinic One", "PC1", "Platform One", "clinic.example"), at); err != nil {
+			t.Fatalf("RecordCare: %v", err)
+		}
+		if err := fx.store.RecordCare("health", ownerCode, childCode,
+			careNoticeRecord("G2", "Doctor Two", "List One", "00000001", "Clinic One", "PC1", "Platform One", "clinic.example"), at+60); err != nil {
+			t.Fatalf("RecordCare: %v", err)
+		}
+		page := fx.getServicesPage(t)
+		if !strings.Contains(page, "Family doctor changed for Jaan &lt;b&gt;Care&lt;/b&gt;") {
+			t.Error("the services page does not escape the changed person's name")
+		}
+		if strings.Contains(page, "<b>Care</b>") {
+			t.Error("the services page rendered the changed person's name as raw markup")
+		}
+	})
+
+	t.Run("requires authentication", func(t *testing.T) {
+		fx.cookie = ""
+		rec := fx.send(t, http.MethodGet, "/", nil)
+		if rec.Code != http.StatusSeeOther {
+			t.Fatalf("GET / without a session: status %d, want 303", rec.Code)
+		}
+		if loc := rec.Result().Header.Get("Location"); loc != "/login" {
+			t.Errorf("GET / without a session: Location %q, want /login", loc)
+		}
+		if strings.Contains(body(t, rec), "Family doctor changed for") {
+			t.Error("the unauthenticated redirect body contains a change notice")
+		}
+	})
 }

@@ -41,6 +41,9 @@
 {{end}}</tbody>
 </table>
 {{end}}{{if .ActorsError}}<p class="actors-error">Identities unavailable: {{.ActorsError}}</p>
+{{end}}{{if .CareChanges}}<ul class="care-notices">
+{{range .CareChanges}}<li class="care-change">Family doctor changed for {{.Person}} <span class="changed-at">{{.ChangedAt}}</span></li>
+{{end}}</ul>
 {{end}}<div class="actions">
 {{if .Disabled}}<form method="post" action="/services/{{.Name}}/enable"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Enable</button></form>
 {{else}}<form method="post" action="/services/{{.Name}}/disable"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Disable</button></form>
