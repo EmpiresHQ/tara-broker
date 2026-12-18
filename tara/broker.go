@@ -154,4 +154,5 @@ type LoginView struct {
 	Source         LoginSource // internal consumers only
 	StarterID      int64       // never serialize the internal view
 	PinnedPersonID int64       // trusted internal reference only
+	PushRevision   int64       // trusted internal reference: pinned contact revision of a stored push
 }
