@@ -187,3 +187,8 @@
 ## Additions (senior, 2026-12-18): E16-T3a may update the contact migration test
 
 - Add `store/contacts_test.go` to E16-T3a's files, only to move the two schema-version assertions in `TestContactMigration` from "4" to "5".
+
+## Additions (senior, 2026-12-18): E16-T3d may expose the pinned push revision
+
+- Add `tara/broker.go` and `tara/login.go` to E16-T3d's files, only to add `PushRevision int64` to `LoginView` (trusted internal reference, never serialized) and set it in `BeginLogin` from the attempt's pinned stored-push contact revision, so liveqr can compare tickets against the original revision.
+- `contracts.md` declares the field in the `LoginView` contract.
