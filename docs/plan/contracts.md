@@ -1063,7 +1063,9 @@ ALTER TABLE tokens ADD COLUMN may_login INTEGER NOT NULL DEFAULT 0 CHECK(may_log
 -- v6, E20-T1
 ALTER TABLE sessions ADD COLUMN binding TEXT;
 ALTER TABLE sessions ADD COLUMN auth_at INTEGER;
--- v7, E17-T3b
+-- v7, dashboard services list (design/services-list)
+ALTER TABLE services ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0 CHECK(favorite IN (0,1));
+-- v8, E17-T3b
 ALTER TABLE services ADD COLUMN card_owner TEXT NOT NULL DEFAULT '';
 ALTER TABLE services ADD COLUMN card_state TEXT NOT NULL DEFAULT 'off'
     CHECK(card_state IN ('off','enrolled','eligible','suspended'));

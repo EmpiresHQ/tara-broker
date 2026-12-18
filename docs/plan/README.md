@@ -132,7 +132,7 @@ The owner adds work here; it is done in this order, one task at a time.
 9. [E19-login-runner.md](E19-login-runner.md) — common runner, owner contact record (v4), dashboard and paired socket/CLI upgrade.
 10. [E16-cli-login.md](E16-cli-login.md) T3a–T3h — agent login and one-time viewer, MayLogin (v5). The original T3 is retired.
 11. [E20-session-policy.md](E20-session-policy.md) — durable bounds (v6), authorization, conformance and scaffolding.
-12. [E17-id-card.md](E17-id-card.md) — T1a, T2a–c, T3a–d, T4. Reconnect eligibility (v7) follows v6.
+12. [E17-id-card.md](E17-id-card.md) — T1a, T2a–c, T3a–d, T4. Reconnect eligibility (v8) follows v7 (dashboard favorites).
 13. [E21-eperearstikeskus.md](E21-eperearstikeskus.md) — native patient login, reads and doctor messages.
 14. [E22-dokobit-perearst24.md](E22-dokobit-perearst24.md) — approved browser integration and patient conversations with writes.
 15. [E8-emta.md](E8-emta.md) remains later. E23 settings and eID Easy are deferred.

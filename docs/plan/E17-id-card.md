@@ -1,6 +1,6 @@
 # E17. ID-card capability for authentication providers
 
-**Executor: CODER** for T1a–T3d. T4 is SENIOR with the owner. Queue after E20. T1a–T3a may be prepared after E19, T3b needs v6. Read `contracts.md` and the assigned row. Each CODER row is one branch and one commit under the plan README rules, including Red, Green, Refactor and all four repository checks in addition to **Accept**. Use only synthetic fixtures, the injected clock and local fakes. A listed test file may be created. No live traffic.
+**Executor: CODER** for T1a–T3d. T4 is SENIOR with the owner. Queue after E20. T1a–T3a may be prepared after E19, T3b needs v7. Read `contracts.md` and the assigned row. Each CODER row is one branch and one commit under the plan README rules, including Red, Green, Refactor and all four repository checks in addition to **Accept**. Use only synthetic fixtures, the injected clock and local fakes. A listed test file may be created. No live traffic.
 
 ## Decisions (owner, 2026-12-16)
 
@@ -124,7 +124,7 @@ Include `EstEIDThales.hpp` for the Estonian profile. Confirm the authentication 
 
 **Do**
 
-1. Apply v7 and §9 state transitions, including the enrollment bit on owner save paths. Enroll on successful opted-in owner login. Record eligible expiration only on authoritative death or known cap. Manual cancellation, changed principal or disable suspends or clears durably. Recovery never infers eligibility from a missing row.
+1. Apply v8 and §9 state transitions, including the enrollment bit on owner save paths. Enroll on successful opted-in owner login. Record eligible expiration only on authoritative death or known cap. Manual cancellation, changed principal or disable suspends or clears durably. Recovery never infers eligibility from a missing row.
 2. Under the admission and publication guards check current enabled service, source, owner pin, helper capability and eligibility. Reject a different principal without modifying previous owner. Owner action wins over an automatic attempt.
 
 **Tests:** `TestDisableReenableNoAutologin` retains no eligibility. `TestRestartPreservesSuspension` covers cancellation and unreadable cookies. `TestAutoWrongPrincipal` blocks publication. `TestAutoOnlyAfterExpiry` excludes estimate exhaustion and transient 500.
@@ -189,3 +189,7 @@ Include `EstEIDThales.hpp` for the Estonian profile. Confirm the authentication 
 
 - The reviewed offline copy of `web-eid/libelectronic-id` at commit `97cb1344101ddb3d2f40752f200bde3e48e2486c` (MIT) is at `/root/.cache/tara-broker-plan/refs/libelectronic-id-97cb134/`, outside the repository. It holds the full `src/electronic-id.cpp` (ATR table), `src/electronic-ids/pcsc/` (`EIDThales.*`, `EstEIDThales.hpp`, `EIDIDEMIA.*`, `EstEIDIDEMIA.hpp`, `PcscElectronicID.hpp`, `pcsc-common.hpp` with `selectFile`, `readFile`, `verifyPin`, `selectSecurityEnv`), `src/electronic-ids/TLV.hpp`, `common.*`, and `lib/libpcsc-cpp` (`CommandApdu`, `SmartCard.cpp`, `transmit` and GET RESPONSE handling). Read it; do not copy it into the repository. Cite `file:line` from that copy next to each ported constant and APDU. Anything the copy does not settle is still a question, not a guess.
 - Senior scope amendment 2026-12-17 (E17-T2c): add `cmd/tara-cardsign/main.go` to E17-T2c's files, only to report the PC/SC active protocol (T0/T1) of the connected card to the profile code.
+
+## Additions (senior, 2026-12-19): schema version shift
+
+- v7 is taken by the dashboard services list (`services.favorite`, released in v0.3.8). E17-T3b applies its reconnect-eligibility columns as v8; every "v7" in this epic means v8. The two schema-version assertions in `store/contacts_test.go` move from 7 to 8.
