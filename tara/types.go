@@ -41,6 +41,8 @@ type Endpoint struct {
 	Query         []string // names of the query parameters that may be sent
 	AgentReadable bool     // may be requested from inside a tool handler
 	StateChanging bool     // true for refresh and identity switch
+	SendOrigin    bool     // synthesize Origin from the declared portal origin
+	MaxBody       int      // request body limit in bytes; zero means 64 KiB
 }
 
 // Request is one request through the client.

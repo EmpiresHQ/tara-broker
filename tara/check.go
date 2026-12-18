@@ -6,6 +6,35 @@ import (
 	"strings"
 )
 
+// Request and response limits of docs/plan/contracts.md section 5.
+const (
+	maxHeaderBytes        = 32 << 10
+	defaultMaxRequestBody = 64 << 10
+	maxOperationRequests  = 64
+)
+
+// requestHeaderAllowed applies the section 5 request header allowlist. Exact
+// spelling is required. X-Correlation-Id is the documented E12 exception and
+// is permitted only on the two declared Andmejalgija endpoints, matched by
+// name, method and path because endpoint names are service-local.
+func requestHeaderAllowed(name string, ep Endpoint) bool {
+	switch name {
+	case "Accept", "Content-Type", "x-upp-personal-code", "X-Upp-Personal-Code":
+		return true
+	case "X-Correlation-Id":
+		if ep.Method != "GET" {
+			return false
+		}
+		switch ep.Name {
+		case "data_systems":
+			return ep.Path == "/andmejalgija/api/v1/data-systems"
+		case "usages":
+			return ep.Path == "/andmejalgija/api/v1/usages"
+		}
+	}
+	return false
+}
+
 // ValidateService checks a service's declarations against the rules of
 // docs/plan/contracts.md section 5. allowInsecureHTTP is for tests: it lets a
 // service declare an http origin.
@@ -140,7 +169,7 @@ func CheckRequest(endpoints []Endpoint, agentMode bool, req Request) (ep Endpoin
 	}
 	for _, name := range names {
 		value, ok := req.PathArgs[name]
-		if !ok || value == "" || value == "." || value == ".." {
+		if !ok || !safePathArg(value) {
 			return Endpoint{}, "", Errf(CodeBadRequest, "path arguments do not match")
 		}
 	}
@@ -161,10 +190,164 @@ func CheckRequest(endpoints []Endpoint, agentMode bool, req Request) (ep Endpoin
 			return Endpoint{}, "", Errf(CodeBadRequest, "query parameter repeated")
 		}
 	}
+	if err := checkRequestHeaders(req.Header, ep); err != nil {
+		return Endpoint{}, "", err
+	}
+	maxBody := ep.MaxBody
+	if maxBody <= 0 {
+		maxBody = defaultMaxRequestBody
+	}
+	if len(req.Body) > maxBody {
+		return Endpoint{}, "", Errf(CodeBadRequest, "request body too large")
+	}
 
 	path = ep.Path
 	for _, name := range names {
 		path = strings.ReplaceAll(path, "{"+name+"}", url.PathEscape(req.PathArgs[name]))
 	}
 	return ep, path, nil
+}
+
+// safePathArg reports whether a path argument is a single safe segment: not
+// empty, no dot segment, no control bytes and no percent-encoded traversal or
+// separator, including across a second decoding pass.
+func safePathArg(value string) bool {
+	if value == "" || unsafeHeaderText(value) || hasTraversalSegment(value) {
+		return false
+	}
+	decoded := value
+	for i := 0; i < 2 && strings.Contains(decoded, "%"); i++ {
+		next, err := url.PathUnescape(decoded)
+		if err != nil {
+			return false
+		}
+		decoded = next
+		if unsafeHeaderText(decoded) || hasTraversalSegment(decoded) ||
+			strings.ContainsAny(decoded, "/\\") {
+			return false
+		}
+	}
+	return true
+}
+
+// hasTraversalSegment reports whether any slash- or backslash-separated
+// component of value is a dot segment. Raw values like a/b+c have no such
+// component and keep their ordinary escaping.
+func hasTraversalSegment(value string) bool {
+	for _, part := range strings.FieldsFunc(value, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if part == "." || part == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// unsafeHeaderText reports control bytes that never belong in a header value
+// or a path segment.
+func unsafeHeaderText(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// validHeaderName reports an RFC 7230 token name.
+func validHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case strings.ContainsRune("!#$%&'*+-.^_`|~", rune(c)):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// validHeaderValue keeps header values printable ASCII without CR, LF or
+// other control bytes.
+func validHeaderValue(value string) bool {
+	for i := 0; i < len(value); i++ {
+		if value[i] < 0x20 || value[i] >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// checkRequestHeaders applies the shared request-header rules: exact canonical
+// spelling (the verified health subject header excepted), no forbidden field,
+// no duplicate case-insensitive key or repeated value, safe values, and the
+// 32 KiB header budget.
+func checkRequestHeaders(header map[string][]string, ep Endpoint) error {
+	seen := make(map[string]bool, len(header))
+	for name, values := range header {
+		lower := strings.ToLower(name)
+		if seen[lower] || len(values) != 1 {
+			return Errf(CodeBadRequest, "duplicate header")
+		}
+		seen[lower] = true
+	}
+	size := 0
+	for name, values := range header {
+		if !validHeaderName(name) || !requestHeaderAllowed(name, ep) {
+			return Errf(CodeBadRequest, "header not allowed")
+		}
+		if !validHeaderValue(values[0]) {
+			return Errf(CodeBadRequest, "unsafe header value")
+		}
+		size += len(name) + len(values[0]) + 4
+		if size > maxHeaderBytes {
+			return Errf(CodeBadRequest, "request headers too large")
+		}
+	}
+	return nil
+}
+
+// headerSize approximates the serialized size of a header block.
+func headerSize(header map[string][]string) int {
+	total := 0
+	for name, values := range header {
+		for _, value := range values {
+			total += len(name) + len(value) + 4
+		}
+	}
+	return total
+}
+
+// sensitiveResponseHeader reports whether name carries cookies, credentials
+// or a token and therefore must never reach a plugin: cookies have already
+// been handed to the jar, and any token-bearing header stays in the core.
+func sensitiveResponseHeader(name string) bool {
+	lower := strings.ToLower(name)
+	if strings.Contains(lower, "token") {
+		return true
+	}
+	switch lower {
+	case "set-cookie", "set-cookie2", "cookie", "authorization",
+		"proxy-authorization", "www-authenticate", "proxy-authenticate", "x-api-key":
+		return true
+	}
+	return false
+}
+
+// cleanResponseHeader returns a copy of header without sensitive fields.
+func cleanResponseHeader(header map[string][]string) map[string][]string {
+	if header == nil {
+		return nil
+	}
+	out := make(map[string][]string, len(header))
+	for name, values := range header {
+		if sensitiveResponseHeader(name) {
+			continue
+		}
+		out[name] = append([]string(nil), values...)
+	}
+	return out
 }

@@ -2,6 +2,7 @@ package tara
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -115,6 +117,8 @@ type client struct {
 
 	careErrMu sync.Mutex // guards the latched care storage failure
 	careErr   error
+
+	requests atomic.Int64 // requests sent by this operation client
 }
 
 var (
@@ -123,6 +127,14 @@ var (
 	_ CareReporter     = (*client)(nil)
 	_ PracticeReporter = (*client)(nil)
 )
+
+// newCallbackClient binds a service-mode client to one plugin callback's
+// context and returns the function that closes it on return or panic.
+func newCallbackClient(ctx context.Context, sess *session, def Service) (*client, func()) {
+	closed := &atomic.Bool{}
+	cl := &client{sess: sess, def: def, closed: closed, opCtx: ctx}
+	return cl, func() { closed.Store(true) }
+}
 
 // Do sends one request to the portal and returns its answer. It returns an
 // error only for an unusable request, a transport failure, a redirect, a body
@@ -137,6 +149,10 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	}
 	if ctx == nil {
 		return nil, Errf(CodeBadRequest, "context is nil")
+	}
+	// An already-canceled operation must not dispatch or consume quota.
+	if ctx.Err() != nil || (c.opCtx != nil && c.opCtx.Err() != nil) {
+		return nil, Errf(CodeTimeout, "request timed out")
 	}
 	if c.sess.jar != nil && (c.sess.jar.Invalid() || c.sess.jar.RequiredMissing()) {
 		return nil, ErrExpired
@@ -156,26 +172,48 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	if c.opCtx != nil {
 		stop := context.AfterFunc(c.opCtx, cancel)
 		defer stop()
-		// The callback of a context that has already ended runs in its own
-		// goroutine, so the cancel above may not have happened yet: an
-		// operation that is over must not send a request at all.
 		if c.opCtx.Err() != nil {
 			return nil, Errf(CodeTimeout, "request timed out")
 		}
 	}
 
-	httpReq, err := buildRequest(rctx, ep, c.def.Origin()+path, c.sess.userAgent, req)
+	httpReq, err := buildRequest(rctx, ep, c.def.Origin()+path, c.def.Origin(), c.sess.userAgent, req)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.sess.httpc.Do(httpReq)
+	// Attach the jar's cookies ourselves once and validate the exact headers
+	// that will leave; the send uses a client without a jar so it cannot read a
+	// concurrently rotated jar a second time.
+	if c.sess.jar != nil {
+		for _, ck := range c.sess.jar.Cookies(httpReq.URL) {
+			httpReq.AddCookie(ck)
+		}
+	}
+	if requestHeaderBlockSize(httpReq) > maxHeaderBytes {
+		return nil, Errf(CodeBadRequest, "request headers too large")
+	}
+	if n := c.requests.Add(1); n > maxOperationRequests {
+		c.requests.Add(-1)
+		return nil, Errf(CodeBadRequest, "too many requests for this operation")
+	}
+	hc := *c.sess.httpc
+	hc.Jar = nil
+	resp, err := c.send(&hc, httpReq)
 	if err != nil {
 		return nil, requestError(rctx, err)
 	}
 	c.recordAnswer(resp.StatusCode)
 	defer resp.Body.Close()
+	if c.sess.jar != nil {
+		if cookies := resp.Cookies(); len(cookies) > 0 {
+			c.sess.jar.SetCookies(httpReq.URL, cookies)
+		}
+	}
 	if c.sess.jar != nil && (c.sess.jar.Invalid() || c.sess.jar.RequiredMissing()) {
 		return nil, ErrExpired
+	}
+	if headerSize(resp.Header) > maxHeaderBytes {
+		return nil, Errf(CodeUpstream, "response headers too large")
 	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return nil, Errf(CodeUpstream, "unexpected redirect")
@@ -186,10 +224,11 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 		c.logBlocked(ep.Path, resp)
 		return nil, Errf(CodeBlocked, "the portal's firewall refused the request; retry later")
 	}
-	// Read one byte past the limit, so that a body that does not fit is refused
-	// instead of being cut into a shorter one.
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody+1))
+	body, err := readReplyBody(resp, maxResponseBody)
 	if err != nil {
+		if _, own := err.(*Error); own {
+			return nil, err
+		}
 		return nil, requestError(rctx, err)
 	}
 	if isCloudflareBlockPage(resp.StatusCode, resp.Header, body) {
@@ -200,7 +239,82 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 		return nil, Errf(CodeUpstream, "response too large")
 	}
 	c.recordOutcome(ep.Name, resp.StatusCode)
-	return &Response{Status: resp.StatusCode, Header: resp.Header, Body: body}, nil
+	return &Response{Status: resp.StatusCode, Header: cleanResponseHeader(resp.Header), Body: body}, nil
+}
+
+// send performs the HTTP round trip and closes the client on a transport
+// panic before re-panicking.
+func (c *client) send(hc *http.Client, httpReq *http.Request) (resp *http.Response, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if c.closed != nil {
+				c.closed.Store(true)
+			}
+			panic(r)
+		}
+	}()
+	return hc.Do(httpReq)
+}
+
+// readReplyBody reads at most limit decoded bytes of resp, understanding
+// identity and gzip content encodings. A gzip-encoded reply is decoded first
+// and bounded after decompression. One byte past the limit is read so the
+// caller can tell an oversized reply from an exact fit.
+func readReplyBody(resp *http.Response, limit int) ([]byte, error) {
+	var reader io.Reader = resp.Body
+	var closeReader func()
+	var decodedGzip bool
+	encoding := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	switch encoding {
+	case "", "identity":
+		closeReader = func() {}
+	case "gzip":
+		zr, err := gzip.NewReader(resp.Body)
+		if err != nil {
+			return nil, Errf(CodeUpstream, "unreadable response")
+		}
+		reader = zr
+		closeReader = func() { _ = zr.Close() }
+		decodedGzip = true
+	default:
+		return nil, Errf(CodeUpstream, "unsupported content encoding")
+	}
+	defer closeReader()
+	data, err := io.ReadAll(io.LimitReader(reader, int64(limit)+1))
+	if err != nil {
+		return nil, err
+	}
+	if decodedGzip {
+		if resp.Header != nil {
+			resp.Header.Del("Content-Encoding")
+			resp.Header.Del("Content-Length")
+		}
+	}
+	return data, nil
+}
+
+// requestHeaderBlockSize estimates the request line and header bytes sent on
+// the wire, including the generated headers, Host, cookies, Content-Length
+// and the transport's gzip Accept-Encoding.
+func requestHeaderBlockSize(httpReq *http.Request) int {
+	host := httpReq.Host
+	if host == "" && httpReq.URL != nil {
+		host = httpReq.URL.Host
+	}
+	total := len(httpReq.Method) + 1
+	if httpReq.URL != nil {
+		total += len(httpReq.URL.RequestURI())
+	}
+	total += 1 + len("HTTP/1.1") + 2
+	total += len("Host") + len(host) + 4
+	total += headerSize(httpReq.Header)
+	if httpReq.ContentLength > 0 {
+		total += len("Content-Length") + len(strconv.FormatInt(httpReq.ContentLength, 10)) + 4
+	}
+	if len(httpReq.Header.Values("Accept-Encoding")) == 0 {
+		total += len("Accept-Encoding") + len("gzip") + 4
+	}
+	return total
 }
 
 // logBlocked writes the block warning line of the client's last request.
@@ -278,7 +392,7 @@ func (c *client) lastRequest() (string, int) {
 // buildRequest turns a checked Request into the HTTP request that goes to the
 // portal. The client's own User-Agent and Accept-Language are set last, so a
 // plugin cannot replace them.
-func buildRequest(ctx context.Context, ep Endpoint, target, userAgent string, req Request) (*http.Request, error) {
+func buildRequest(ctx context.Context, ep Endpoint, target, origin, userAgent string, req Request) (*http.Request, error) {
 	var body io.Reader
 	if len(req.Body) > 0 {
 		body = bytes.NewReader(req.Body)
@@ -292,6 +406,9 @@ func buildRequest(ctx context.Context, ep Endpoint, target, userAgent string, re
 		for _, value := range values {
 			httpReq.Header.Add(name, value)
 		}
+	}
+	if ep.SendOrigin {
+		httpReq.Header.Set("Origin", origin)
 	}
 	httpReq.Header.Set("User-Agent", userAgent)
 	httpReq.Header.Set("Accept-Language", "et,en;q=0.8")

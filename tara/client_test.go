@@ -2,6 +2,7 @@ package tara
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"io"
@@ -257,9 +258,12 @@ func TestHeadersSent(t *testing.T) {
 
 	req := dataRequest()
 	req.Header.Set("Accept", "application/json")
-	// A plugin must not be able to pass itself off as another browser: the
-	// client's own User-Agent is the one that travels.
-	req.Header.Set("User-Agent", "some plugin browser")
+	// A plugin cannot set its own browser headers, including User-Agent.
+	bad := dataRequest()
+	bad.Header.Set("User-Agent", "some plugin browser")
+	if _, err := do(t, cl, bad); err == nil || err.Error() != "bad_request: header not allowed" {
+		t.Fatalf("a plugin User-Agent gave %v, want header not allowed", err)
+	}
 	if _, err := do(t, cl, req); err != nil {
 		t.Fatalf("the data request returned an error: %v", err)
 	}
@@ -785,5 +789,498 @@ func TestRefusalClientChecks(t *testing.T) {
 	if err := cl.ReportPractitionerRefusal(); err == nil ||
 		err.Error() != "bad_request: operation is over" {
 		t.Fatalf("ReportPractitionerRefusal on a closed client gave %v, want the operation-over error", err)
+	}
+}
+
+// gzipReply compresses a synthetic reply body for the transport tests.
+func gzipReply(t *testing.T, body []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(body); err != nil {
+		t.Fatalf("gzip write failed: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("gzip close failed: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// TestNoSetCookieVisible checks that a response rotates the jar through HTTP
+// cookie processing and that neither Set-Cookie nor token headers reach the
+// plugin.
+func TestNoSetCookieVisible(t *testing.T) {
+	t.Run("jar rotates only", func(t *testing.T) {
+		p := fakeportal.New(t)
+		oldValue := p.NewSession(testPrincipalID)
+		rotated := p.NewSession(testPrincipalID)
+		cookies := []store.Cookie{{
+			Issuer: "https://portal.test", Name: "__Host-SESSION", Value: oldValue,
+			Domain: "portal.test", HostOnly: true, Path: "/", Secure: true, HTTPOnly: true,
+			Expires: p.Clock.Now().Add(time.Hour).Unix(),
+		}}
+		sess := newSession(9, DefaultUserAgent, cookies, p.Transport(), p.Clock.Now, false)
+		cl := &client{sess: sess, def: newTestService(p), agent: true, closed: &atomic.Bool{}}
+		p.SetCookieNext("GET", "/api/data", &http.Cookie{
+			Name: "__Host-SESSION", Value: rotated, Path: "/", Secure: true, HttpOnly: true,
+		})
+
+		resp, err := cl.Do(context.Background(), dataRequest())
+		if err != nil {
+			t.Fatalf("Do() returned an error: %v", err)
+		}
+		if resp.Status != http.StatusOK {
+			t.Fatalf("Do() status = %d, want %d", resp.Status, http.StatusOK)
+		}
+		if got := resp.Header.Values("Set-Cookie"); len(got) != 0 {
+			t.Errorf("response carries %d Set-Cookie header(s), want none", len(got))
+		}
+		got := sess.jar.Cookies(jarURL(t, p.URL+"/"))
+		if len(got) != 1 || got[0].Name != "__Host-SESSION" {
+			t.Fatalf("jar holds %d cookie(s), want the rotated session cookie", len(got))
+		}
+		if got[0].Value != rotated {
+			t.Fatal("the jar did not store the rotated cookie")
+		}
+
+		p.ResetRequests()
+		if _, err := cl.Do(context.Background(), dataRequest()); err != nil {
+			t.Fatalf("Do() after rotation returned an error: %v", err)
+		}
+		reqs := p.Requests()
+		if len(reqs) != 1 {
+			t.Fatalf("portal received %d request(s), want 1", len(reqs))
+		}
+		if got := cookieHeaderValues(reqs[0].Header.Get("Cookie"))["__Host-SESSION"]; got != rotated {
+			t.Fatal("the request after rotation did not send the rotated cookie")
+		}
+	})
+
+	t.Run("token headers stripped", func(t *testing.T) {
+		const keep = "kept-value"
+		p := fakeportal.New(t)
+		tr := roundTripFunc(func(*http.Request) (*http.Response, error) {
+			h := http.Header{
+				"Set-Cookie":       {"__Host-SESSION=rotated; Path=/; Secure; HttpOnly"},
+				"X-Auth-Token":     {"synthetic-token"},
+				"Authorization":    {"Bearer synthetic"},
+				"WWW-Authenticate": {"Bearer"},
+				"X-Id-Token":       {"synthetic-id-token"},
+				"X-Keep":           {keep},
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     h,
+				Body:       io.NopCloser(bytes.NewReader([]byte(`{"ok":true}`))),
+			}, nil
+		})
+		sess := newSession(9, DefaultUserAgent, nil, tr, p.Clock.Now, false)
+		cl := &client{sess: sess, def: newTestService(p), agent: true, closed: &atomic.Bool{}}
+		resp, err := cl.Do(context.Background(), dataRequest())
+		if err != nil {
+			t.Fatalf("Do() returned an error: %v", err)
+		}
+		for _, name := range []string{"Set-Cookie", "X-Auth-Token", "X-Id-Token", "Authorization", "WWW-Authenticate"} {
+			if got := resp.Header.Values(name); len(got) != 0 {
+				t.Errorf("response exposes %d value(s) of %s, want none", len(got), name)
+			}
+		}
+		if got := resp.Header.Get("X-Keep"); got != keep {
+			t.Errorf("response dropped the harmless X-Keep header")
+		}
+		if got := sess.jar.Cookies(jarURL(t, p.URL+"/")); len(got) != 1 || got[0].Name != "__Host-SESSION" {
+			t.Fatal("the response cookie was not stored in the jar before stripping")
+		}
+	})
+}
+
+// TestReplyLimit checks the decoded response limit on errors, the response
+// header limit and the per-operation request quota.
+func TestReplyLimit(t *testing.T) {
+	t.Run("compressed error over limit", func(t *testing.T) {
+		p := fakeportal.New(t)
+		compressed := gzipReply(t, bytes.Repeat([]byte("e"), wantMaxBody+1))
+		tr := &cloudflareReplyTransport{
+			match:  func(r *http.Request) bool { return r.URL.Hostname() == "portal.test" && r.URL.Path == "/api/data" },
+			status: http.StatusInternalServerError,
+			header: http.Header{"Content-Encoding": {"gzip"}, "Content-Type": {"text/plain"}},
+			body:   compressed,
+		}
+		sess := newSession(9, DefaultUserAgent, nil, tr, p.Clock.Now, false)
+		cl := &client{sess: sess, def: newTestService(p), agent: true, closed: &atomic.Bool{}}
+		resp, err := cl.Do(context.Background(), dataRequest())
+		if resp != nil {
+			t.Fatalf("an oversized compressed error returned a response with status %d, want none", resp.Status)
+		}
+		if CodeOf(err) != CodeUpstream {
+			t.Fatalf("CodeOf(error) = %q, want %q", CodeOf(err), CodeUpstream)
+		}
+		if err == nil || err.Error() != "upstream_failure: response too large" {
+			t.Fatalf("error = %v, want %q", err, "upstream_failure: response too large")
+		}
+	})
+
+	t.Run("compressed error decoded within limit", func(t *testing.T) {
+		const body = `{"error":"synthetic"}`
+		p := fakeportal.New(t)
+		tr := &cloudflareReplyTransport{
+			match:  func(r *http.Request) bool { return r.URL.Hostname() == "portal.test" && r.URL.Path == "/api/data" },
+			status: http.StatusInternalServerError,
+			header: http.Header{"Content-Encoding": {"gzip"}},
+			body:   gzipReply(t, []byte(body)),
+		}
+		sess := newSession(9, DefaultUserAgent, nil, tr, p.Clock.Now, false)
+		cl := &client{sess: sess, def: newTestService(p), agent: true, closed: &atomic.Bool{}}
+		resp, err := cl.Do(context.Background(), dataRequest())
+		if err != nil {
+			t.Fatalf("Do() returned an error: %v", err)
+		}
+		if resp.Status != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want %d", resp.Status, http.StatusInternalServerError)
+		}
+		if string(resp.Body) != body {
+			t.Fatal("the decoded error body does not match")
+		}
+		if got := resp.Header.Get("Content-Encoding"); got != "" {
+			t.Errorf("decoded response still declares Content-Encoding %q, want empty", got)
+		}
+	})
+
+	t.Run("request quota", func(t *testing.T) {
+		p := fakeportal.New(t)
+		cl := newTestClient(t, p, true)
+		p.ResetRequests()
+		for i := 0; i < 64; i++ {
+			resp, err := cl.Do(context.Background(), dataRequest())
+			if err != nil {
+				t.Fatalf("request %d returned an error: %v", i+1, err)
+			}
+			if resp.Status != http.StatusOK {
+				t.Fatalf("request %d status = %d, want %d", i+1, resp.Status, http.StatusOK)
+			}
+		}
+		resp, err := cl.Do(context.Background(), dataRequest())
+		if resp != nil {
+			t.Fatalf("request 65 returned a response with status %d, want none", resp.Status)
+		}
+		if CodeOf(err) != CodeBadRequest {
+			t.Fatalf("CodeOf(request 65 error) = %q, want %q", CodeOf(err), CodeBadRequest)
+		}
+		if err == nil || err.Error() != "bad_request: too many requests for this operation" {
+			t.Fatalf("request 65 error = %v, want %q", err, "bad_request: too many requests for this operation")
+		}
+		if n := len(p.Requests()); n != 64 {
+			t.Fatalf("portal received %d request(s), want 64", n)
+		}
+	})
+
+	t.Run("generated headers and cookie budget", func(t *testing.T) {
+		p := fakeportal.New(t)
+		var hits atomic.Int32
+		tr := roundTripFunc(func(*http.Request) (*http.Response, error) {
+			hits.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(bytes.NewReader([]byte(`{}`))),
+			}, nil
+		})
+		cookie := store.Cookie{
+			Issuer: "https://portal.test", Name: "__Host-SESSION", Value: strings.Repeat("c", 3900),
+			Domain: "portal.test", HostOnly: true, Path: "/", Secure: true, HTTPOnly: true,
+			Expires: p.Clock.Now().Add(time.Hour).Unix(),
+		}
+		sess := newSession(9, DefaultUserAgent, []store.Cookie{cookie}, tr, p.Clock.Now, false)
+		cl := &client{sess: sess, def: newTestService(p), agent: true, closed: &atomic.Bool{}}
+		req := dataRequest()
+		req.Header.Set("Accept", strings.Repeat("a", 29000))
+		resp, err := cl.Do(context.Background(), req)
+		if resp != nil {
+			t.Fatalf("an over-budget request returned a response with status %d, want none", resp.Status)
+		}
+		if err == nil || err.Error() != "bad_request: request headers too large" {
+			t.Fatalf("over-budget request error = %v, want %q", err, "bad_request: request headers too large")
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("an over-budget request was dispatched %d time(s), want none", hits.Load())
+		}
+	})
+
+	t.Run("response headers too large", func(t *testing.T) {
+		p := fakeportal.New(t)
+		tr := &cloudflareReplyTransport{
+			match:  func(r *http.Request) bool { return r.URL.Hostname() == "portal.test" && r.URL.Path == "/api/data" },
+			status: http.StatusOK,
+			header: http.Header{"X-Big": {strings.Repeat("a", 32<<10)}},
+			body:   []byte(`{"ok":true}`),
+		}
+		sess := newSession(9, DefaultUserAgent, nil, tr, p.Clock.Now, false)
+		cl := &client{sess: sess, def: newTestService(p), agent: true, closed: &atomic.Bool{}}
+		resp, err := cl.Do(context.Background(), dataRequest())
+		if resp != nil {
+			t.Fatalf("an oversized response header was returned with status %d, want none", resp.Status)
+		}
+		if err == nil || err.Error() != "upstream_failure: response headers too large" {
+			t.Fatalf("error = %v, want %q", err, "upstream_failure: response headers too large")
+		}
+	})
+}
+
+// TestClosedClientCannotSend checks that a closed or panicking client scope
+// refuses every later request, and that a panicking handler closes its client.
+func TestClosedClientCannotSend(t *testing.T) {
+	t.Run("closed client", func(t *testing.T) {
+		p := fakeportal.New(t)
+		cl := newTestClient(t, p, true)
+		cl.closed.Store(true)
+		resp, err := cl.Do(context.Background(), dataRequest())
+		if resp != nil {
+			t.Fatalf("a closed client returned a response with status %d, want none", resp.Status)
+		}
+		if err == nil || err.Error() != "bad_request: operation is over" {
+			t.Fatalf("closed client error = %v, want %q", err, "bad_request: operation is over")
+		}
+		if n := len(p.Requests()); n != 0 {
+			t.Fatalf("a closed client sent %d request(s), want none", n)
+		}
+	})
+
+	t.Run("transport panic closes client", func(t *testing.T) {
+		p := fakeportal.New(t)
+		tr := roundTripFunc(func(*http.Request) (*http.Response, error) {
+			panic("synthetic transport panic")
+		})
+		sess := newSession(9, DefaultUserAgent, nil, tr, p.Clock.Now, false)
+		cl := &client{sess: sess, def: newTestService(p), agent: true, closed: &atomic.Bool{}}
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("a panicking transport did not panic")
+				}
+			}()
+			_, _ = cl.Do(context.Background(), dataRequest())
+		}()
+		if !cl.closed.Load() {
+			t.Fatal("a panicking transport left the client open")
+		}
+		resp, err := cl.Do(context.Background(), dataRequest())
+		if resp != nil {
+			t.Fatalf("a client after a transport panic returned a response with status %d, want none", resp.Status)
+		}
+		if err == nil || err.Error() != "bad_request: operation is over" {
+			t.Fatalf("client after a transport panic error = %v, want %q", err, "bad_request: operation is over")
+		}
+	})
+
+	t.Run("canceled context before quota", func(t *testing.T) {
+		p := fakeportal.New(t)
+		var hits atomic.Int32
+		tr := roundTripFunc(func(*http.Request) (*http.Response, error) {
+			hits.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(bytes.NewReader([]byte(`{}`))),
+			}, nil
+		})
+		sess := newSession(9, DefaultUserAgent, nil, tr, p.Clock.Now, false)
+		cl := &client{sess: sess, def: newTestService(p), agent: true, closed: &atomic.Bool{}}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		for i := 0; i < 65; i++ {
+			resp, err := cl.Do(ctx, dataRequest())
+			if resp != nil {
+				t.Fatalf("canceled request %d returned a response with status %d, want none", i+1, resp.Status)
+			}
+			if err == nil || err.Error() != "timeout: request timed out" {
+				t.Fatalf("canceled request %d error = %v, want %q", i+1, err, "timeout: request timed out")
+			}
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("canceled requests were dispatched %d time(s), want none", hits.Load())
+		}
+		if got := cl.requests.Load(); got != 0 {
+			t.Fatalf("canceled requests consumed %d quota slot(s), want none", got)
+		}
+		if _, err := cl.Do(context.Background(), dataRequest()); err != nil {
+			t.Fatalf("valid request after canceled attempts returned an error: %v", err)
+		}
+	})
+
+	t.Run("handler panic closes client", func(t *testing.T) {
+		f := newExecTest(t)
+		f.p.SetData("/api/data", testPrincipalID, `{"result":[]}`)
+		var kept Client
+		_, _, err := f.c.Run(context.Background(), runService, "", RunHooks{},
+			func(ctx context.Context, op *Op) (any, error) {
+				kept = op.Client
+				if _, derr := op.Client.Do(ctx, execDataRequest(op.Subject.ID)); derr != nil {
+					return nil, derr
+				}
+				panic("synthetic handler panic")
+			})
+		if CodeOf(err) != CodeUpstream {
+			t.Fatalf("panicking handler gave code %q, want %q", CodeOf(err), CodeUpstream)
+		}
+		if err == nil || err.Error() != "upstream_failure: internal error" {
+			t.Fatalf("panicking handler error = %v, want %q", err, "upstream_failure: internal error")
+		}
+		if kept == nil {
+			t.Fatal("the handler got no client")
+		}
+		before := len(f.p.Requests())
+		resp, err := kept.Do(context.Background(), execDataRequest(testPrincipalID))
+		if resp != nil {
+			t.Fatalf("a client kept after a panicking handler returned a response with status %d, want none", resp.Status)
+		}
+		if err == nil || err.Error() != "bad_request: operation is over" {
+			t.Fatalf("client after a panicking handler error = %v, want %q", err, "bad_request: operation is over")
+		}
+		if after := len(f.p.Requests()); after != before {
+			t.Fatalf("a client kept after a panicking handler sent %d extra request(s), want none", after-before)
+		}
+	})
+}
+
+// TestOriginOnlyWhenDeclared checks that the real client adds Origin from the
+// declared portal origin only for an endpoint that declares SendOrigin.
+func TestOriginOnlyWhenDeclared(t *testing.T) {
+	p := fakeportal.New(t)
+	var gotOrigin string
+	tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotOrigin = r.Header.Get("Origin")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(bytes.NewReader([]byte(`{}`))),
+		}, nil
+	})
+	def := declService{
+		name:   "origin-test",
+		title:  "Origin test",
+		origin: p.URL,
+		endpoints: []Endpoint{
+			{Name: "plain", Method: "GET", Path: "/api/plain", AgentReadable: true},
+			{Name: "switch", Method: "PUT", Path: "/api/switch", StateChanging: true, SendOrigin: true},
+		},
+	}
+	sess := newSession(9, DefaultUserAgent, nil, tr, p.Clock.Now, false)
+	cl := &client{sess: sess, def: def, agent: false}
+	if _, err := cl.Do(context.Background(), Request{Endpoint: "plain"}); err != nil {
+		t.Fatalf("plain request returned an error: %v", err)
+	}
+	if gotOrigin != "" {
+		t.Errorf("plain request carried Origin %q, want none", gotOrigin)
+	}
+	if _, err := cl.Do(context.Background(), Request{Endpoint: "switch"}); err != nil {
+		t.Fatalf("switch request returned an error: %v", err)
+	}
+	if gotOrigin != p.URL {
+		t.Errorf("switch request Origin = %q, want the declared portal origin", gotOrigin)
+	}
+}
+
+// capturingCurrentService captures the client handed to Current and can make
+// that callback panic.
+type capturingCurrentService struct {
+	*testService
+	captured     Client
+	panicCurrent bool
+}
+
+func (s *capturingCurrentService) Current(ctx context.Context, c Client) (Actor, error) {
+	s.captured = c
+	if s.panicCurrent {
+		panic("synthetic current panic")
+	}
+	return s.testService.Current(ctx, c)
+}
+
+// TestServiceCallbackClientScoped checks that a client handed to an identity
+// callback cannot send after the callback returns or panics.
+func TestServiceCallbackClientScoped(t *testing.T) {
+	var svc *capturingCurrentService
+	f := newPluginExecTest(t, func(p *fakeportal.Portal) Service {
+		svc = &capturingCurrentService{testService: newTestService(p)}
+		return svc
+	})
+	if _, _, err := f.c.Run(context.Background(), runService, "", RunHooks{}, nopFn); err != nil {
+		t.Fatalf("Run returned an error: %v", err)
+	}
+	if svc.captured == nil {
+		t.Fatal("Current received no client")
+	}
+	before := len(f.p.Requests())
+	resp, err := svc.captured.Do(context.Background(), Request{Endpoint: "current-user"})
+	if resp != nil {
+		t.Fatalf("a retained Current client returned a response with status %d, want none", resp.Status)
+	}
+	if err == nil || err.Error() != "bad_request: operation is over" {
+		t.Fatalf("retained Current client error = %v, want %q", err, "bad_request: operation is over")
+	}
+	if after := len(f.p.Requests()); after != before {
+		t.Fatalf("a retained Current client sent %d extra request(s), want none", after-before)
+	}
+
+	svc.captured = nil
+	svc.panicCurrent = true
+	_, _, err = f.c.Run(context.Background(), runService, "", RunHooks{}, nopFn)
+	if CodeOf(err) != CodeUpstream {
+		t.Fatalf("panicking Current gave code %q, want %q", CodeOf(err), CodeUpstream)
+	}
+	if svc.captured == nil {
+		t.Fatal("panicking Current received no client")
+	}
+	before = len(f.p.Requests())
+	resp, err = svc.captured.Do(context.Background(), Request{Endpoint: "current-user"})
+	if resp != nil {
+		t.Fatalf("a client captured from a panicking Current returned a response with status %d, want none", resp.Status)
+	}
+	if err == nil || err.Error() != "bad_request: operation is over" {
+		t.Fatalf("client after panicking Current error = %v, want %q", err, "bad_request: operation is over")
+	}
+	if after := len(f.p.Requests()); after != before {
+		t.Fatalf("a client after panicking Current sent %d extra request(s), want none", after-before)
+	}
+}
+
+// TestJarReadOncePerRequest checks that the client reads the jar once,
+// attaches those exact cookies to the request and validates the headers that
+// actually go on the wire.
+func TestJarReadOncePerRequest(t *testing.T) {
+	p := fakeportal.New(t)
+	var reads atomic.Int32
+	jar := NewJar(func() time.Time {
+		reads.Add(1)
+		return p.Clock.Now()
+	}, false)
+	jar.Load([]store.Cookie{{
+		Issuer: "https://portal.test", Name: "__Host-SESSION", Value: "synthetic-value",
+		Domain: "portal.test", HostOnly: true, Path: "/", Secure: true, HTTPOnly: true,
+		Expires: p.Clock.Now().Add(time.Hour).Unix(),
+	}})
+	reads.Store(0)
+	var gotCookie string
+	tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotCookie = r.Header.Get("Cookie")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(bytes.NewReader([]byte(`{}`))),
+		}, nil
+	})
+	sess := sessionWithJar(9, DefaultUserAgent, jar, tr)
+	cl := &client{sess: sess, def: newTestService(p), agent: true, closed: &atomic.Bool{}}
+	if _, err := cl.Do(context.Background(), dataRequest()); err != nil {
+		t.Fatalf("Do() returned an error: %v", err)
+	}
+	// Two reads are the required-cookie checks before and after the request;
+	// the third is the one cookie attachment read. A second read by the HTTP
+	// client would make four.
+	if got := reads.Load(); got != 3 {
+		t.Fatalf("jar was accessed %d time(s) for one request, want 3", got)
+	}
+	if gotCookie != "__Host-SESSION=synthetic-value" {
+		t.Fatalf("request Cookie header = %q, want the single attached cookie", gotCookie)
 	}
 }

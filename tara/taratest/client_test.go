@@ -1,6 +1,8 @@
 package taratest
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -64,6 +66,7 @@ func stubDef() stubService {
 			{Name: "document", Method: "GET", Path: "/api/document/{id}", Query: []string{"q"}, AgentReadable: true},
 			{Name: "session", Method: "GET", Path: "/api/auth/session"},
 			{Name: "refresh", Method: "GET", Path: "/api/auth/refresh", StateChanging: true},
+			{Name: "data_systems", Method: "GET", Path: "/andmejalgija/api/v1/data-systems", AgentReadable: true},
 		},
 	}
 }
@@ -515,7 +518,7 @@ func TestRequestsAreCopies(t *testing.T) {
 		Endpoint: "document",
 		PathArgs: map[string]string{"id": "42"},
 		Query:    url.Values{"q": []string{"verdicts"}},
-		Header:   http.Header{"X-Person": []string{"CHLD-4b5a6978"}},
+		Header:   http.Header{"Accept": []string{"application/json"}},
 		Body:     []byte("body"),
 	}
 	if _, err := c.Do(context.Background(), req); err != nil {
@@ -525,7 +528,7 @@ func TestRequestsAreCopies(t *testing.T) {
 	// Changing the caller's request afterwards must not change the record.
 	req.PathArgs["id"] = "changed"
 	req.Query["q"][0] = "changed"
-	req.Header.Set("X-Person", "changed")
+	req.Header.Set("Accept", "changed")
 	req.Body[0] = 'B'
 
 	got := c.Requests()
@@ -538,7 +541,7 @@ func TestRequestsAreCopies(t *testing.T) {
 	if got := got[0].Query.Get("q"); got != "verdicts" {
 		t.Errorf("the recorded query value is not the one that was sent")
 	}
-	if got := got[0].Header.Get("X-Person"); got != "CHLD-4b5a6978" {
+	if got := got[0].Header.Get("Accept"); got != "application/json" {
 		t.Errorf("the recorded header value is not the one that was sent")
 	}
 	if got := string(got[0].Body); got != "body" {
@@ -548,11 +551,11 @@ func TestRequestsAreCopies(t *testing.T) {
 	// Changing what Requests returned must not change the record either.
 	got[0].PathArgs["id"] = "changed"
 	got[0].Query["q"][0] = "changed"
-	got[0].Header.Set("X-Person", "changed")
+	got[0].Header.Set("Accept", "changed")
 	got[0].Body[0] = 'B'
 	again := c.Requests()
 	if again[0].PathArgs["id"] != "42" || again[0].Query.Get("q") != "verdicts" ||
-		again[0].Header.Get("X-Person") != "CHLD-4b5a6978" || string(again[0].Body) != "body" {
+		again[0].Header.Get("Accept") != "application/json" || string(again[0].Body) != "body" {
 		t.Errorf("a tool changed the recorded request through Requests()")
 	}
 }
@@ -1332,4 +1335,475 @@ func TestFakeRefusalParity(t *testing.T) {
 			t.Fatalf("ReportPractitionerRefusal without the optional interface returned %v, want nil", err)
 		}
 	})
+}
+
+// gzipTestReply compresses a synthetic fake answer for the reply-limit tests.
+func gzipTestReply(t *testing.T, body []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(body); err != nil {
+		t.Fatalf("gzip write failed: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("gzip close failed: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// TestHeaderSmugglingRejected checks that the fake client enforces the same
+// common header, body and traversal rules as the real client.
+func TestHeaderSmugglingRejected(t *testing.T) {
+	cases := []struct {
+		name    string
+		req     tara.Request
+		wantMsg string
+	}{
+		{
+			name: "accepted headers",
+			req: tara.Request{Endpoint: "data", Header: http.Header{
+				"Accept":              {"application/json"},
+				"Content-Type":        {"application/json"},
+				"x-upp-personal-code": {"SYNTHETIC-CODE"},
+			}},
+		},
+		{
+			name:    "cookie header",
+			req:     tara.Request{Endpoint: "data", Header: http.Header{"Cookie": {"a=b"}}},
+			wantMsg: "header not allowed",
+		},
+		{
+			name: "mixed case duplicate",
+			req: tara.Request{Endpoint: "data", Header: http.Header{
+				"Accept": {"application/json"},
+				"accept": {"text/html"},
+			}},
+			wantMsg: "duplicate header",
+		},
+		{
+			name:    "repeated values",
+			req:     tara.Request{Endpoint: "data", Header: http.Header{"Accept": {"application/json", "text/html"}}},
+			wantMsg: "duplicate header",
+		},
+		{
+			name:    "case alias",
+			req:     tara.Request{Endpoint: "data", Header: http.Header{"accept": {"application/json"}}},
+			wantMsg: "header not allowed",
+		},
+		{
+			name:    "user selected origin",
+			req:     tara.Request{Endpoint: "data", Header: http.Header{"Origin": {"https://evil.test"}}},
+			wantMsg: "header not allowed",
+		},
+		{
+			name:    "control in value",
+			req:     tara.Request{Endpoint: "data", Header: http.Header{"Accept": {"a\r\nX: y"}}},
+			wantMsg: "unsafe header value",
+		},
+		{
+			name:    "encoded traversal",
+			req:     tara.Request{Endpoint: "document", PathArgs: map[string]string{"id": "%2e%2e"}},
+			wantMsg: "path arguments do not match",
+		},
+		{
+			name:    "request body too large",
+			req:     tara.Request{Endpoint: "data", Body: bytes.Repeat([]byte("x"), (64<<10)+1)},
+			wantMsg: "request body too large",
+		},
+		{
+			name:    "undeclared header",
+			req:     tara.Request{Endpoint: "data", Header: http.Header{"Idempotency-Key": {"synthetic"}}},
+			wantMsg: "header not allowed",
+		},
+		{
+			name: "correlation header allowed on E12 endpoint",
+			req:  tara.Request{Endpoint: "data_systems", Header: http.Header{"X-Correlation-Id": {"00000000-0000-4000-8000-000000000000"}}},
+		},
+		{
+			name:    "correlation header rejected elsewhere",
+			req:     tara.Request{Endpoint: "data", Header: http.Header{"X-Correlation-Id": {"00000000-0000-4000-8000-000000000000"}}},
+			wantMsg: "header not allowed",
+		},
+		{
+			name:    "raw parent traversal",
+			req:     tara.Request{Endpoint: "document", PathArgs: map[string]string{"id": "../child"}},
+			wantMsg: "path arguments do not match",
+		},
+		{
+			name:    "raw backslash traversal",
+			req:     tara.Request{Endpoint: "document", PathArgs: map[string]string{"id": `..\child`}},
+			wantMsg: "path arguments do not match",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewFakeClient(stubDef(), true).On("data", 200, testBody).On("data_systems", 200, testBody)
+			resp, err := c.Do(context.Background(), tc.req)
+			if tc.wantMsg == "" {
+				if err != nil {
+					t.Fatalf("Do() error = %v, want none", err)
+				}
+				if resp == nil || resp.Status != 200 {
+					t.Fatalf("Do() response is nil or has the wrong status, want 200")
+				}
+				return
+			}
+			if resp != nil {
+				t.Fatalf("Do() returned a response with status %d, want none", resp.Status)
+			}
+			if err == nil {
+				t.Fatalf("Do() = no error, want %q", tc.wantMsg)
+			}
+			if got, want := err.Error(), "bad_request: "+tc.wantMsg; got != want {
+				t.Errorf("Do() error = %q, want %q", got, want)
+			}
+			if n := len(c.Requests()); n != 0 {
+				t.Fatalf("a refused request recorded %d accepted request(s), want none", n)
+			}
+			if n := len(c.Refused()); n != 1 {
+				t.Fatalf("a refused request recorded %d refused request(s), want 1", n)
+			}
+		})
+	}
+}
+
+// TestNoSetCookieVisible checks that the fake response strips Set-Cookie and
+// token headers just like the real client after the jar would process them,
+// while keeping harmless headers.
+func TestNoSetCookieVisible(t *testing.T) {
+	const keep = "kept-value"
+	c := NewFakeClient(stubDef(), false)
+	c.OnFunc("data", func(tara.Request) (*tara.Response, error) {
+		return &tara.Response{
+			Status: 200,
+			Header: http.Header{
+				"Set-Cookie":       {"SESSION=secret; Path=/"},
+				"X-Auth-Token":     {"synthetic-token"},
+				"Authorization":    {"Bearer synthetic"},
+				"WWW-Authenticate": {"Bearer"},
+				"X-Id-Token":       {"synthetic-id-token"},
+				"X-Keep":           {keep},
+			},
+			Body: []byte(testBody),
+		}, nil
+	})
+	resp, err := c.Do(context.Background(), tara.Request{Endpoint: "data"})
+	if err != nil {
+		t.Fatalf("Do() returned an error: %v", err)
+	}
+	for _, name := range []string{"Set-Cookie", "X-Auth-Token", "X-Id-Token", "Authorization", "WWW-Authenticate"} {
+		if got := resp.Header.Values(name); len(got) != 0 {
+			t.Errorf("response exposes %d value(s) of %s, want none", len(got), name)
+		}
+	}
+	if got := resp.Header.Get("X-Keep"); got != keep {
+		t.Errorf("response dropped the harmless X-Keep header")
+	}
+}
+
+// TestReplyLimit checks the fake client's decoded reply limit, response header
+// limit and per-operation request quota.
+func TestReplyLimit(t *testing.T) {
+	t.Run("compressed error over limit", func(t *testing.T) {
+		c := NewFakeClient(stubDef(), false)
+		c.OnFunc("data", func(tara.Request) (*tara.Response, error) {
+			return &tara.Response{
+				Status: 500,
+				Header: http.Header{"Content-Encoding": {"gzip"}},
+				Body:   gzipTestReply(t, bytes.Repeat([]byte("e"), maxBody+1)),
+			}, nil
+		})
+		resp, err := c.Do(context.Background(), tara.Request{Endpoint: "data"})
+		if resp != nil {
+			t.Fatalf("an oversized compressed error returned a response with status %d, want none", resp.Status)
+		}
+		if Code := tara.CodeOf(err); Code != tara.CodeUpstream {
+			t.Fatalf("CodeOf(error) = %q, want %q", Code, tara.CodeUpstream)
+		}
+		if err == nil || err.Error() != "upstream_failure: response too large" {
+			t.Fatalf("error = %v, want %q", err, "upstream_failure: response too large")
+		}
+	})
+
+	t.Run("compressed error decoded within limit", func(t *testing.T) {
+		const body = `{"error":"synthetic"}`
+		c := NewFakeClient(stubDef(), false)
+		c.OnFunc("data", func(tara.Request) (*tara.Response, error) {
+			return &tara.Response{
+				Status: 500,
+				Header: http.Header{"Content-Encoding": {"gzip"}},
+				Body:   gzipTestReply(t, []byte(body)),
+			}, nil
+		})
+		resp, err := c.Do(context.Background(), tara.Request{Endpoint: "data"})
+		if err != nil {
+			t.Fatalf("Do() returned an error: %v", err)
+		}
+		if resp.Status != 500 {
+			t.Fatalf("status = %d, want 500", resp.Status)
+		}
+		if string(resp.Body) != body {
+			t.Fatal("the decoded error body does not match")
+		}
+		if got := resp.Header.Get("Content-Encoding"); got != "" {
+			t.Errorf("decoded response still declares Content-Encoding %q, want empty", got)
+		}
+	})
+
+	t.Run("request quota", func(t *testing.T) {
+		c := NewFakeClient(stubDef(), true).On("data", 200, testBody)
+		for i := 0; i < 64; i++ {
+			if _, err := c.Do(context.Background(), tara.Request{Endpoint: "data"}); err != nil {
+				t.Fatalf("request %d returned an error: %v", i+1, err)
+			}
+		}
+		resp, err := c.Do(context.Background(), tara.Request{Endpoint: "data"})
+		if resp != nil {
+			t.Fatalf("request 65 returned a response with status %d, want none", resp.Status)
+		}
+		if err == nil || err.Error() != "bad_request: too many requests for this operation" {
+			t.Fatalf("request 65 error = %v, want %q", err, "bad_request: too many requests for this operation")
+		}
+		if n := len(c.Requests()); n != 64 {
+			t.Fatalf("fake accepted %d request(s), want 64", n)
+		}
+	})
+
+	t.Run("generated headers budget", func(t *testing.T) {
+		c := NewFakeClient(stubDef(), true).On("data", 200, testBody)
+		req := tara.Request{Endpoint: "data", Header: http.Header{
+			"Accept": {strings.Repeat("a", 32750)},
+		}}
+		resp, err := c.Do(context.Background(), req)
+		if resp != nil {
+			t.Fatalf("an over-budget request returned a response with status %d, want none", resp.Status)
+		}
+		if err == nil || err.Error() != "bad_request: request headers too large" {
+			t.Fatalf("over-budget request error = %v, want %q", err, "bad_request: request headers too large")
+		}
+		if n := len(c.Requests()); n != 0 {
+			t.Fatalf("an over-budget request was recorded %d time(s), want none", n)
+		}
+	})
+
+	t.Run("response headers too large", func(t *testing.T) {
+		c := NewFakeClient(stubDef(), false)
+		c.OnFunc("data", func(tara.Request) (*tara.Response, error) {
+			return &tara.Response{
+				Status: 200,
+				Header: http.Header{"X-Big": {strings.Repeat("a", 32<<10)}},
+				Body:   []byte(testBody),
+			}, nil
+		})
+		resp, err := c.Do(context.Background(), tara.Request{Endpoint: "data"})
+		if resp != nil {
+			t.Fatalf("an oversized response header was returned with status %d, want none", resp.Status)
+		}
+		if err == nil || err.Error() != "upstream_failure: response headers too large" {
+			t.Fatalf("error = %v, want %q", err, "upstream_failure: response headers too large")
+		}
+	})
+}
+
+// TestClosedClientCannotSend checks closed clients, canceled contexts and a
+// panicking answer callback: none of them may leave the fake usable.
+func TestClosedClientCannotSend(t *testing.T) {
+	t.Run("closed client", func(t *testing.T) {
+		c := NewFakeClient(stubDef(), true).On("data", 200, testBody)
+		c.Close()
+		resp, err := c.Do(context.Background(), tara.Request{Endpoint: "data"})
+		if resp != nil {
+			t.Fatalf("a closed client returned a response with status %d, want none", resp.Status)
+		}
+		if err == nil || err.Error() != "bad_request: operation is over" {
+			t.Fatalf("closed client error = %v, want %q", err, "bad_request: operation is over")
+		}
+		if n := len(c.Requests()); n != 0 {
+			t.Fatalf("a closed client recorded %d request(s), want none", n)
+		}
+	})
+
+	t.Run("canceled context", func(t *testing.T) {
+		c := NewFakeClient(stubDef(), true).On("data", 200, testBody)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		resp, err := c.Do(ctx, tara.Request{Endpoint: "data"})
+		if resp != nil {
+			t.Fatalf("a canceled context returned a response with status %d, want none", resp.Status)
+		}
+		if err == nil || err.Error() != "timeout: deadline reached" {
+			t.Fatalf("canceled context error = %v, want %q", err, "timeout: deadline reached")
+		}
+		if n := len(c.Requests()); n != 0 {
+			t.Fatalf("a canceled context recorded %d request(s), want none", n)
+		}
+		for i := 0; i < 65; i++ {
+			if _, err := c.Do(ctx, tara.Request{Endpoint: "data"}); err == nil {
+				t.Fatalf("canceled request %d returned no error", i+1)
+			}
+		}
+		if _, err := c.Do(context.Background(), tara.Request{Endpoint: "data"}); err != nil {
+			t.Fatalf("valid request after canceled attempts returned an error: %v", err)
+		}
+	})
+
+	t.Run("panic closes client", func(t *testing.T) {
+		c := NewFakeClient(stubDef(), true)
+		c.OnFunc("data", func(tara.Request) (*tara.Response, error) {
+			panic("synthetic answer panic")
+		})
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("a panicking answer callback did not panic")
+				}
+			}()
+			_, _ = c.Do(context.Background(), tara.Request{Endpoint: "data"})
+		}()
+		if !c.closed {
+			t.Fatal("a panicking answer callback left the fake client open")
+		}
+		resp, err := c.Do(context.Background(), tara.Request{Endpoint: "data"})
+		if resp != nil {
+			t.Fatalf("a client after a panic returned a response with status %d, want none", resp.Status)
+		}
+		if err == nil || err.Error() != "bad_request: operation is over" {
+			t.Fatalf("client after a panic error = %v, want %q", err, "bad_request: operation is over")
+		}
+	})
+}
+
+// TestOriginOnlyWhenDeclared checks that the fake synthesizes Origin from the
+// declared portal origin only for an endpoint that declares SendOrigin.
+func TestOriginOnlyWhenDeclared(t *testing.T) {
+	def := stubDef()
+	def.endpoints = append(def.endpoints, tara.Endpoint{
+		Name: "origin", Method: "PUT", Path: "/api/origin", StateChanging: true, SendOrigin: true,
+	})
+	c := NewFakeClient(def, false)
+	var gotOrigin string
+	c.OnFunc("origin", func(req tara.Request) (*tara.Response, error) {
+		gotOrigin = req.Header.Get("Origin")
+		return &tara.Response{Status: 200}, nil
+	})
+	if _, err := c.Do(context.Background(), tara.Request{Endpoint: "data"}); err != nil {
+		t.Fatalf("data request returned an error: %v", err)
+	}
+	if gotOrigin != "" {
+		t.Fatalf("plain request carried Origin %q, want none", gotOrigin)
+	}
+	if _, err := c.Do(context.Background(), tara.Request{Endpoint: "origin"}); err != nil {
+		t.Fatalf("origin request returned an error: %v", err)
+	}
+	if gotOrigin != def.Origin() {
+		t.Errorf("origin request carried Origin %q, want the declared portal origin", gotOrigin)
+	}
+}
+
+// TestFakeBrokerScopesOperationClient checks that each Run gets its own scoped
+// fake client with an independent request counter, closed on return or panic.
+func TestFakeBrokerScopesOperationClient(t *testing.T) {
+	principal := tara.Actor{ID: "SYNTHETIC-PRINCIPAL", Name: "Mari", Kind: "person", Relation: "SELF"}
+	fc := NewFakeClient(stubDef(), true).On("data", 200, testBody)
+	b := NewFakeBroker(FakeService{
+		Name: "health", Title: "Terviseportaal", State: tara.StateConnected,
+		Principal: &principal, Client: fc,
+	})
+	req := tara.Request{Endpoint: "data"}
+
+	var first tara.Client
+	if _, _, err := b.Run(context.Background(), "health", "", tara.RunHooks{},
+		func(ctx context.Context, op *tara.Op) (any, error) {
+			first = op.Client
+			if _, err := op.Client.Do(ctx, req); err != nil {
+				return nil, err
+			}
+			return "ok", nil
+		}); err != nil {
+		t.Fatalf("Run returned an error: %v", err)
+	}
+	before := len(fc.Requests())
+	resp, err := first.Do(context.Background(), req)
+	if resp != nil {
+		t.Fatalf("a retained operation client returned a response with status %d, want none", resp.Status)
+	}
+	if err == nil || err.Error() != "bad_request: operation is over" {
+		t.Fatalf("retained operation client error = %v, want %q", err, "bad_request: operation is over")
+	}
+	if after := len(fc.Requests()); after != before {
+		t.Fatalf("a retained operation client sent %d extra request(s), want none", after-before)
+	}
+
+	var panicked tara.Client
+	_, _, err = b.Run(context.Background(), "health", "", tara.RunHooks{},
+		func(ctx context.Context, op *tara.Op) (any, error) {
+			panicked = op.Client
+			if _, err := op.Client.Do(ctx, req); err != nil {
+				return nil, err
+			}
+			panic("synthetic broker handler panic")
+		})
+	if tara.CodeOf(err) != tara.CodeUpstream {
+		t.Fatalf("panicking handler gave code %q, want %q", tara.CodeOf(err), tara.CodeUpstream)
+	}
+	before = len(fc.Requests())
+	resp, err = panicked.Do(context.Background(), req)
+	if resp != nil {
+		t.Fatalf("a client retained after panic returned a response with status %d, want none", resp.Status)
+	}
+	if err == nil || err.Error() != "bad_request: operation is over" {
+		t.Fatalf("client retained after panic error = %v, want %q", err, "bad_request: operation is over")
+	}
+	if after := len(fc.Requests()); after != before {
+		t.Fatalf("a client retained after panic sent %d extra request(s), want none", after-before)
+	}
+
+	// Each operation has a fresh counter, so many single-request operations fit.
+	before = len(fc.Requests())
+	for i := 0; i < 65; i++ {
+		var current tara.Client
+		if _, _, err := b.Run(context.Background(), "health", "", tara.RunHooks{},
+			func(ctx context.Context, op *tara.Op) (any, error) {
+				current = op.Client
+				if current == first {
+					return nil, tara.Errf(tara.CodeBadRequest, "reused operation client")
+				}
+				_, err := current.Do(ctx, req)
+				return "ok", err
+			}); err != nil {
+			t.Fatalf("operation %d returned an error: %v", i+1, err)
+		}
+	}
+	if after := len(fc.Requests()); after != before+65 {
+		t.Fatalf("65 operations recorded %d request(s), want %d", after-before, 65)
+	}
+}
+
+// TestCorrelationHeaderOnlyE12Endpoints checks that the fake enforces the E12
+// X-Correlation-Id exception by the real endpoint declaration, not just a
+// service-local name.
+func TestCorrelationHeaderOnlyE12Endpoints(t *testing.T) {
+	def := stubService{
+		name:   "other",
+		title:  "Other portal",
+		origin: "https://other.test",
+		endpoints: []tara.Endpoint{
+			{Name: "usages", Method: "GET", Path: "/api/data", AgentReadable: true},
+		},
+	}
+	c := NewFakeClient(def, true).On("usages", 200, testBody)
+	req := tara.Request{
+		Endpoint: "usages",
+		Header:   http.Header{"X-Correlation-Id": {"00000000-0000-4000-8000-000000000000"}},
+	}
+	resp, err := c.Do(context.Background(), req)
+	if resp != nil {
+		t.Fatalf("Do() returned a response with status %d, want none", resp.Status)
+	}
+	if err == nil || err.Error() != "bad_request: header not allowed" {
+		t.Fatalf("Do() error = %v, want %q", err, "bad_request: header not allowed")
+	}
+	if n := len(c.Requests()); n != 0 {
+		t.Fatalf("the unrelated service recorded %d request(s), want none", n)
+	}
 }

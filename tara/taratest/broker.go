@@ -774,10 +774,22 @@ func (b *FakeBroker) Run(ctx context.Context, service, actorID string, hooks tar
 		err = tara.Errf(tara.CodeActorRefused, "the portal does not let this session act as that identity")
 		subject = tara.Actor{}
 	} else {
+		opClient := client
+		var closeClient func()
+		if fc, ok := client.(*FakeClient); ok && fc != nil {
+			fc = fc.fork()
+			opClient = fc
+			closeClient = fc.Close
+		}
 		opCtx, cancel := context.WithTimeout(context.Background(), opTimeout)
 		defer cancel()
-		op := &tara.Op{Client: client, Subject: subject, Principal: principal, Now: fakeNow}
-		result, err = callHandler(fn, opCtx, op)
+		op := &tara.Op{Client: opClient, Subject: subject, Principal: principal, Now: fakeNow}
+		func() {
+			if closeClient != nil {
+				defer closeClient()
+			}
+			result, err = callHandler(fn, opCtx, op)
+		}()
 	}
 
 	if hooks.Finish != nil {

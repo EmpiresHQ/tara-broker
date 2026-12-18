@@ -10,7 +10,7 @@ var endpoints = []tara.Endpoint{
 	{Name: "token-info", Method: "GET", Path: "/sso/token-info"},
 	{Name: "refresh", Method: "GET", Path: "/sso/refresh", StateChanging: true},
 	{Name: "current-user", Method: "GET", Path: "/api/auth/current-user", AgentReadable: true},
-	{Name: "switch", Method: "PUT", Path: "/api/auth/current-user", StateChanging: true},
+	{Name: "switch", Method: "PUT", Path: "/api/auth/current-user", StateChanging: true, SendOrigin: true},
 	{
 		Name: "representatives", Method: "GET", Path: "/api/auth/representatives",
 		Query: []string{"type"},
@@ -80,7 +80,7 @@ var endpoints = []tara.Endpoint{
 	},
 	{
 		Name: "digital-registry-slots", Method: "POST",
-		Path: "/api/digital-registry/slots/search", AgentReadable: true,
+		Path: "/api/digital-registry/slots/search", AgentReadable: true, SendOrigin: true,
 	},
 	{
 		Name: "digital-registry-appointments", Method: "GET",
