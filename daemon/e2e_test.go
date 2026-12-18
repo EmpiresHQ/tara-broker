@@ -1,9 +1,17 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -17,7 +25,9 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/catalog"
+	"github.com/EmpiresHQ/tara-broker/providers/govsso"
 	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/services/health"
 	"github.com/EmpiresHQ/tara-broker/store"
@@ -1567,6 +1577,1005 @@ func requireNoCarePortalActions(t *testing.T, p *fakeportal.Portal) {
 		switch rec.Path {
 		case "/api/current-user", "/sso/login", "/sso/refresh", "/auth/sid/qr-code/init":
 			t.Errorf("the stored read called the portal path %q, want none", rec.Path)
+		}
+	}
+}
+
+// --- E16-T3h: the daemon's one-time viewer wiring -------------------------
+
+const (
+	t3hPhone          = "+37250000011"
+	t3hLiveCookieName = "tb_live"
+	t3hPushCode       = "4321"
+	t3hFakeLinkPrefix = "https://smart-id.com/device-link/?"
+)
+
+func newFakePortalForT3H(t *testing.T) *fakeportal.Portal {
+	t.Helper()
+	return fakeportal.New(t)
+}
+
+// t3hSeedState stores one enabled service with a proven prior owner and no live
+// session, plus a MayLogin agent token. With contact it also stores the saved
+// push personal code and phone. No value is ever printed by a failure message.
+func t3hSeedState(t *testing.T, p *fakeportal.Portal, serviceName string, contact bool) (dir, token string, tokenID int64) {
+	t.Helper()
+	if p == nil {
+		t.Fatal("t3h: no fake portal was given")
+	}
+	if serviceName == "" {
+		t.Fatal("t3h: no service name was given")
+	}
+	p.AddPerson(e2eOwnerCode, e2ePrincipal)
+	dir = filepath.Join(t.TempDir(), "state")
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal("t3h: opening the seeded store failed")
+	}
+	now := p.Clock.Now().Unix()
+	if err := st.SetAdminHash(e2eAdminHash, now, nil); err != nil {
+		t.Fatal("t3h: storing the admin hash failed")
+	}
+	if err := st.SetServiceEnabled(serviceName, true, nil); err != nil {
+		t.Fatal("t3h: enabling the seeded service failed")
+	}
+	if err := st.SaveLogin(store.Principal{ID: e2eOwnerCode, Name: e2ePrincipal}, store.Session{
+		Service:     serviceName,
+		UserAgent:   tara.DefaultUserAgent,
+		ExpiresAt:   now + 3600,
+		RefreshedAt: now,
+		CreatedAt:   now,
+		LoginPerson: true,
+	}); err != nil {
+		t.Fatal("t3h: storing the prior owner login failed")
+	}
+	if err := st.DeleteSession(serviceName); err != nil {
+		t.Fatal("t3h: removing the prior session failed")
+	}
+	if contact {
+		before, err := st.OwnerContact()
+		if err != nil {
+			t.Fatal("t3h: reading the seeded owner contact failed")
+		}
+		if err := st.SaveOwnerContact(store.OwnerContact{
+			IDCode:   e2eOwnerCode,
+			Phone:    t3hPhone,
+			Revision: before.Revision,
+		}, now); err != nil {
+			t.Fatal("t3h: storing the synthetic owner contact failed")
+		}
+	}
+	tok, hash, err := tara.NewAgentToken()
+	if err != nil {
+		t.Fatal("t3h: generating the agent token failed")
+	}
+	created, err := st.CreateTokenWithAccess("t3h-agent", hash, store.Access{
+		Grants:   []store.Grant{{Service: serviceName, PrincipalID: e2eOwnerCode, ActorID: e2eOwnerCode}},
+		MayLogin: true,
+	}, now, nil)
+	if err != nil {
+		t.Fatal("t3h: creating the agent token failed")
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal("t3h: closing the seeded store failed")
+	}
+	return dir, tok, created.ID
+}
+
+// t3hDeps builds the daemon dependencies for the viewer wiring tests: the
+// given providers, the injected fake portal and one captured logger.
+func t3hDeps(p *fakeportal.Portal, providers []service.Provider, logs *ctlLogCapture, storeSeen func(*store.Store)) deps {
+	if logs == nil {
+		logs = &ctlLogCapture{}
+	}
+	d := testDepsWith(p, storeSeen)
+	baseCore := d.core
+	logger := slog.New(slog.NewTextHandler(logs, nil))
+	d.logger = logger
+	d.services = func() []service.Provider { return providers }
+	d.policies = service.Compile
+	d.core = func(o *tara.Options) {
+		baseCore(o)
+		o.Logger = logger
+	}
+	return d
+}
+
+func t3hHealth(p *fakeportal.Portal) []service.Provider {
+	return []service.Provider{health.New(health.Options{Origin: p.URL})}
+}
+
+func t3hStart(t *testing.T, cfg Config, p *fakeportal.Portal, providers []service.Provider, logs *ctlLogCapture) (*runHandle, Info, *store.Store) {
+	t.Helper()
+	stores := make(chan *store.Store, 1)
+	h := startRun(t, cfg, t3hDeps(p, providers, logs, func(st *store.Store) { stores <- st }))
+	info := h.waitReady(t)
+	return h, info, <-stores
+}
+
+// t3hPNGProvider presents the fake portal's TARA QR exchange as a QR PNG
+// picture, so the real daemon routes an actual picture to the viewer.
+type t3hPNGProvider struct {
+	inner      authn.Provider
+	innerKey   string
+	bindingKey string
+	pngDataURI string
+}
+
+func (p *t3hPNGProvider) ID() string { return "t3h-png" }
+
+func (p *t3hPNGProvider) Offers() []authn.Offer {
+	if p == nil {
+		return nil
+	}
+	return []authn.Offer{{
+		Binding:  p.bindingKey,
+		Provider: p.ID(),
+		Method:   authn.MethodSmartIDQR,
+		Input:    authn.InputNone,
+		Surface:  authn.SurfaceQRPNG,
+	}}
+}
+
+func (p *t3hPNGProvider) Run(ctx context.Context, rt authn.Runtime, offer authn.Offer, start authn.Start) (authn.Proof, error) {
+	if p == nil || p.inner == nil || p.innerKey == "" || p.bindingKey == "" || p.pngDataURI == "" {
+		return authn.Proof{}, errors.New("t3h png provider: invalid configuration")
+	}
+	if ctx == nil || rt == nil {
+		return authn.Proof{}, errors.New("t3h png provider: invalid arguments")
+	}
+	if offer.Binding != p.bindingKey || offer.Provider != p.ID() ||
+		offer.Method != authn.MethodSmartIDQR || offer.Input != authn.InputNone ||
+		offer.Surface != authn.SurfaceQRPNG || offer.StoredPush || offer.LocalCard ||
+		len(offer.Choices) != 0 {
+		return authn.Proof{}, errors.New("t3h png provider: foreign offer")
+	}
+	delegated := offer
+	delegated.Provider = p.inner.ID()
+	delegated.Binding = p.innerKey
+	delegated.Surface = authn.SurfaceQRLink
+	return p.inner.Run(ctx, &t3hPNGRuntime{Runtime: rt, pngDataURI: p.pngDataURI}, delegated, start)
+}
+
+type t3hPNGRuntime struct {
+	authn.Runtime
+	pngDataURI string
+}
+
+func (r *t3hPNGRuntime) Show(prompt authn.Prompt) error {
+	if r == nil || r.Runtime == nil || r.pngDataURI == "" {
+		return errors.New("t3h png runtime: invalid arguments")
+	}
+	if prompt.Surface != authn.SurfaceQRLink || prompt.DeviceLink == "" ||
+		prompt.PNGDataURI != "" || prompt.ControlCode != "" {
+		return errors.New("t3h png runtime: unexpected prompt")
+	}
+	return r.Runtime.Show(authn.Prompt{
+		Surface:    authn.SurfaceQRPNG,
+		PNGDataURI: r.pngDataURI,
+		FrameUntil: prompt.FrameUntil,
+		Verifying:  prompt.Verifying,
+	})
+}
+
+type t3hPNGPortal struct {
+	*health.Service
+	provider *t3hPNGProvider
+}
+
+func t3hPNGDataURI(t *testing.T) string {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, 2, 2))
+	img.SetNRGBA(0, 0, color.NRGBA{A: 255})
+	img.SetNRGBA(1, 0, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+	img.SetNRGBA(0, 1, color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+	img.SetNRGBA(1, 1, color.NRGBA{A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal("t3h: encoding the synthetic PNG failed")
+	}
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
+func t3hPNGPortalFor(t *testing.T, p *fakeportal.Portal) service.Provider {
+	t.Helper()
+	if p == nil {
+		t.Fatal("t3h: no fake portal was given for the PNG provider")
+	}
+	inner := health.New(health.Options{Origin: p.URL})
+	base := govsso.Bind(govsso.Config{Start: inner.LoginStart, ExtraHosts: inner.LoginHosts(), ViaGovSSO: true})
+	if base.Provider == nil || base.Key == "" {
+		t.Fatal("t3h: the GovSSO binding has no provider")
+	}
+	prov := &t3hPNGProvider{
+		inner:      base.Provider,
+		innerKey:   base.Key,
+		bindingKey: "t3h-png",
+		pngDataURI: t3hPNGDataURI(t),
+	}
+	return &t3hPNGPortal{Service: inner, provider: prov}
+}
+
+func (s *t3hPNGPortal) Manifest() service.Manifest {
+	m := s.Service.Manifest()
+	base := govsso.Bind(govsso.Config{Start: s.Service.LoginStart, ExtraHosts: s.Service.LoginHosts(), ViaGovSSO: true})
+	b := base
+	b.Key = s.provider.bindingKey
+	b.Provider = s.provider
+	b.Allowed = []authn.Method{authn.MethodSmartIDQR}
+	m.Policy.Login.Bindings = []authn.Binding{b}
+	return m
+}
+
+type t3hForwardTransport struct {
+	base  http.RoundTripper
+	token string
+}
+
+func (tr t3hForwardTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if tr.base == nil || req == nil || tr.token == "" {
+		return nil, errors.New("t3h: invalid forwarding transport arguments")
+	}
+	clone := req.Clone(req.Context())
+	clone.Header.Set("Authorization", "Bearer "+tr.token)
+	clone.Header.Set("X-Forwarded-Host", "evil.test")
+	clone.Header.Set("X-Forwarded-Proto", "https")
+	clone.Header.Set("X-Forwarded-Port", "443")
+	clone.Header.Set("Forwarded", "host=evil.test;proto=https")
+	return tr.base.RoundTrip(clone)
+}
+
+func t3hConnectMCPForwarded(t *testing.T, endpoint, token string) *mcp.ClientSession {
+	t.Helper()
+	if endpoint == "" || token == "" {
+		t.Fatal("t3h: invalid forwarded MCP connection arguments")
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "t3h-forward-test", Version: "1"}, nil)
+	sess, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{
+		Endpoint:   endpoint,
+		HTTPClient: &http.Client{Transport: t3hForwardTransport{base: http.DefaultTransport, token: token}},
+	}, nil)
+	if err != nil {
+		t.Fatal("t3h: connecting the forwarded MCP client failed")
+	}
+	t.Cleanup(func() { _ = sess.Close() })
+	return sess
+}
+
+type t3hLoginAnswer struct {
+	State       string `json:"state"`
+	Surface     string `json:"surface"`
+	URL         string `json:"url"`
+	QRText      string `json:"qr_text"`
+	ControlCode string `json:"control_code"`
+	Note        string `json:"note"`
+	Next        string `json:"next"`
+}
+
+type t3hLoginStatusAnswer struct {
+	State       string `json:"state"`
+	QRText      string `json:"qr_text"`
+	ControlCode string `json:"control_code"`
+	Error       string `json:"error"`
+}
+
+type t3hLiveStatus struct {
+	State       string `json:"state"`
+	QR          string `json:"qr"`
+	ControlCode string `json:"control_code"`
+}
+
+func t3hToolText(t *testing.T, res *mcp.CallToolResult) (string, bool) {
+	t.Helper()
+	if res == nil {
+		t.Fatal("t3h: the tool returned no result")
+	}
+	if len(res.Content) != 1 {
+		t.Fatal("t3h: the tool result has an unexpected content shape")
+	}
+	text, ok := res.Content[0].(*mcp.TextContent)
+	if !ok {
+		t.Fatal("t3h: the tool result is not text content")
+	}
+	return text.Text, res.IsError
+}
+
+func t3hCallLogin(t *testing.T, sess *mcp.ClientSession, args map[string]any) t3hLoginAnswer {
+	t.Helper()
+	if sess == nil || len(args) == 0 {
+		t.Fatal("t3h: invalid login tool call arguments")
+	}
+	res, err := sess.CallTool(context.Background(), &mcp.CallToolParams{Name: "login", Arguments: args})
+	if err != nil {
+		t.Fatal("t3h: the login tool call failed")
+	}
+	text, isErr := t3hToolText(t, res)
+	if isErr {
+		t.Fatal("t3h: the login tool answered a tool error")
+	}
+	var ans t3hLoginAnswer
+	if err := json.Unmarshal([]byte(text), &ans); err != nil {
+		t.Fatal("t3h: the login answer is not valid JSON")
+	}
+	return ans
+}
+
+func t3hCallLoginStatus(t *testing.T, sess *mcp.ClientSession, serviceName string) (t3hLoginStatusAnswer, string, bool) {
+	t.Helper()
+	if sess == nil || serviceName == "" {
+		t.Fatal("t3h: invalid login_status tool call arguments")
+	}
+	res, err := sess.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "login_status",
+		Arguments: map[string]any{"service": serviceName},
+	})
+	if err != nil {
+		t.Fatal("t3h: the login_status tool call failed")
+	}
+	text, isErr := t3hToolText(t, res)
+	if isErr {
+		return t3hLoginStatusAnswer{}, text, false
+	}
+	var ans t3hLoginStatusAnswer
+	if err := json.Unmarshal([]byte(text), &ans); err != nil {
+		t.Fatal("t3h: the login_status answer is not valid JSON")
+	}
+	return ans, "", true
+}
+
+type t3hLive struct {
+	client     *http.Client
+	base       string
+	ticket     string
+	pagePath   string
+	statusPath string
+	secret     string
+}
+
+func t3hSplitLiveURL(t *testing.T, issuedURL string) (base, ticket string) {
+	t.Helper()
+	if issuedURL == "" {
+		t.Fatal("t3h: no live viewer URL was issued")
+	}
+	u, err := url.Parse(issuedURL)
+	if err != nil || u == nil || u.Scheme != "http" || u.Host == "" || u.User != nil ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" ||
+		u.RawPath != "" || !strings.HasPrefix(u.Path, "/live/") {
+		t.Fatal("t3h: the issued viewer URL is not a direct http ticket URL")
+	}
+	ticket = strings.TrimPrefix(u.Path, "/live/")
+	if ticket == "" || strings.Contains(ticket, "/") {
+		t.Fatal("t3h: the issued viewer URL does not carry one ticket segment")
+	}
+	base = u.Scheme + "://" + u.Host
+	return base, ticket
+}
+
+func t3hOpenLive(t *testing.T, issuedURL string) *t3hLive {
+	t.Helper()
+	return t3hOpenLiveAt(t, issuedURL, "")
+}
+
+func t3hOpenLiveAt(t *testing.T, issuedURL, dialAddr string) *t3hLive {
+	t.Helper()
+	base, ticket := t3hSplitLiveURL(t, issuedURL)
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal("t3h: creating the viewer cookie jar failed")
+	}
+	client := &http.Client{
+		Jar: jar,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	if dialAddr != "" {
+		if _, _, err := net.SplitHostPort(dialAddr); err != nil {
+			t.Fatal("t3h: the live viewer dial address is not host:port")
+		}
+		dialer := &net.Dialer{}
+		tr := &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return dialer.DialContext(ctx, "tcp", dialAddr)
+			},
+		}
+		t.Cleanup(tr.CloseIdleConnections)
+		client.Transport = tr
+	}
+	req, err := http.NewRequest(http.MethodGet, base+"/live/"+ticket, nil)
+	if err != nil {
+		t.Fatal("t3h: building the live ticket request failed")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal("t3h: the live ticket request failed")
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("t3h: GET the live ticket = %d, want 303", resp.StatusCode)
+	}
+	loc := resp.Header.Get("Location")
+	if !strings.HasPrefix(loc, "/live/view/") || !strings.HasSuffix(loc, "/") {
+		t.Fatal("t3h: the live redemption did not redirect to a clean view path")
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(loc, "/live/view/"), "/")
+	if id == "" || strings.Contains(id, "/") {
+		t.Fatal("t3h: the live redemption redirected to an unexpected view path")
+	}
+	var secret string
+	for _, c := range resp.Cookies() {
+		if c.Name == t3hLiveCookieName {
+			secret = c.Value
+		}
+	}
+	if secret == "" {
+		t.Fatal("t3h: the live redemption set no scoped viewer cookie")
+	}
+	pageReq, err := http.NewRequest(http.MethodGet, base+loc, nil)
+	if err != nil {
+		t.Fatal("t3h: building the live page request failed")
+	}
+	pageResp, err := client.Do(pageReq)
+	if err != nil {
+		t.Fatal("t3h: the live page request failed")
+	}
+	_, _ = io.Copy(io.Discard, pageResp.Body)
+	_ = pageResp.Body.Close()
+	if pageResp.StatusCode != http.StatusOK {
+		t.Fatalf("t3h: GET the live page = %d, want 200", pageResp.StatusCode)
+	}
+	return &t3hLive{
+		client:     client,
+		base:       base,
+		ticket:     ticket,
+		pagePath:   loc,
+		statusPath: loc + "status",
+		secret:     secret,
+	}
+}
+
+func (l *t3hLive) readStatus(t *testing.T) (t3hLiveStatus, int) {
+	t.Helper()
+	if l == nil || l.client == nil || l.base == "" || l.statusPath == "" {
+		t.Fatal("t3h: invalid live status arguments")
+	}
+	req, err := http.NewRequest(http.MethodGet, l.base+l.statusPath, nil)
+	if err != nil {
+		t.Fatal("t3h: building the live status request failed")
+	}
+	resp, err := l.client.Do(req)
+	if err != nil {
+		t.Fatal("t3h: the live status request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return t3hLiveStatus{}, resp.StatusCode
+	}
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		t.Fatalf("t3h: GET the live status = %d, want 200 or 404", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		t.Fatal("t3h: reading the live status body failed")
+	}
+	var st t3hLiveStatus
+	if err := json.Unmarshal(raw, &st); err != nil {
+		t.Fatal("t3h: the live status is not valid JSON")
+	}
+	return st, resp.StatusCode
+}
+
+func t3hWaitLive(t *testing.T, p *fakeportal.Portal, live *t3hLive, cond func(t3hLiveStatus, int) bool) (t3hLiveStatus, int) {
+	t.Helper()
+	if p == nil || p.Clock == nil || live == nil || cond == nil {
+		t.Fatal("t3h: invalid live wait arguments")
+	}
+	var got t3hLiveStatus
+	var code int
+	p.Clock.AdvanceUntil(t, tara.LoginPoll, func() bool {
+		got, code = live.readStatus(t)
+		return cond(got, code)
+	})
+	return got, code
+}
+
+func t3hWaitSession(t *testing.T, p *fakeportal.Portal, st *store.Store, serviceName string) store.Session {
+	t.Helper()
+	if p == nil || p.Clock == nil || st == nil || serviceName == "" {
+		t.Fatal("t3h: invalid session wait arguments")
+	}
+	var got store.Session
+	p.Clock.AdvanceUntil(t, tara.LoginPoll, func() bool {
+		sess, err := st.LoadSession(serviceName)
+		if err != nil {
+			return false
+		}
+		got = sess
+		return true
+	})
+	return got
+}
+
+func t3hCheckQRPNG(t *testing.T, dataURI string) {
+	t.Helper()
+	if !strings.HasPrefix(dataURI, "data:image/png;base64,") {
+		t.Error("the live status did not carry a PNG data URI")
+		return
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(dataURI, "data:image/png;base64,"))
+	if err != nil {
+		t.Error("the live QR data URI is not valid Base64")
+		return
+	}
+	cfg, err := png.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 1024 || cfg.Height > 1024 {
+		t.Error("the live QR data URI is not a bounded PNG picture")
+	}
+}
+
+// TestMCPToTicketToSession runs the real daemon over the fake portal through
+// the stateless MCP client, the actual dashboard handler and the live viewer
+// for QR, PNG and stored-push comparison logins, including portal refusal and
+// token revocation.
+func TestMCPToTicketToSession(t *testing.T) {
+	t.Run("qr link", func(t *testing.T) {
+		p := fakeportal.New(t)
+		dir, token, _ := t3hSeedState(t, p, e2eService, false)
+		logs := &ctlLogCapture{}
+		h, info, st := startIdentityRun(t, dir, p, t3hHealth(p), nil, logs)
+		sess := connectMCP(t, info.MCPURL, token)
+		ans := t3hCallLogin(t, sess, map[string]any{
+			"service": e2eService,
+			"method":  string(tara.LoginSmartIDQR),
+			"binding": "govsso",
+		})
+		if ans.State != "pending" {
+			t.Errorf("the QR login answer state = %q, want pending", ans.State)
+		}
+		if ans.Surface != string(authn.SurfaceQRLink) {
+			t.Errorf("the QR login answer surface = %q, want qr-link", ans.Surface)
+		}
+		wantPrefix := strings.TrimSuffix(info.DashboardURL, "/") + "/live/"
+		if !strings.HasPrefix(ans.URL, wantPrefix) {
+			t.Error("the issued viewer URL did not use the dashboard listener's actual port")
+		}
+		live := t3hOpenLive(t, ans.URL)
+		liveSt, code := t3hWaitLive(t, p, live, func(s t3hLiveStatus, code int) bool {
+			return code == http.StatusOK && s.QR != ""
+		})
+		if code != http.StatusOK {
+			t.Fatalf("the live status before approval = %d, want 200", code)
+		}
+		t3hCheckQRPNG(t, liveSt.QR)
+		if liveSt.ControlCode != "" {
+			t.Error("the QR live status carried a comparison code")
+		}
+		p.LoginAs(e2eOwnerCode)
+		p.Confirm()
+		t3hWaitSession(t, p, st, e2eService)
+		eventuallyConnected(t, sess)
+		self := e2eAnswer(t, e2eCallAs(t, sess, "whoami", ""))
+		if self.Subject.ID != e2eOwnerCode {
+			t.Error("whoami did not resolve to the enrolled principal after publication")
+		}
+		if self.Subject.Name != e2ePrincipal {
+			t.Error("whoami did not report the enrolled principal's name after publication")
+		}
+		doneAns, _, ok := t3hCallLoginStatus(t, sess, e2eService)
+		if !ok {
+			t.Fatal("login_status answered a tool error after publication")
+		}
+		if doneAns.State != "done" {
+			t.Errorf("login_status state after publication = %q, want done", doneAns.State)
+		}
+		if doneAns.QRText != "" || doneAns.ControlCode != "" {
+			t.Error("login_status exposed prompt data after the login was done")
+		}
+		if _, code := live.readStatus(t); code != http.StatusNotFound {
+			t.Errorf("the live status after publication = %d, want 404", code)
+		}
+		if err := h.stop(t); err != nil {
+			t.Errorf("the daemon stopped with error %v, want nil", err)
+		}
+	})
+
+	t.Run("qr png", func(t *testing.T) {
+		p := fakeportal.New(t)
+		dir, token, _ := t3hSeedState(t, p, e2eService, false)
+		logs := &ctlLogCapture{}
+		providers := []service.Provider{t3hPNGPortalFor(t, p)}
+		h, info, st := startIdentityRun(t, dir, p, providers, nil, logs)
+		sess := connectMCP(t, info.MCPURL, token)
+		ans := t3hCallLogin(t, sess, map[string]any{
+			"service": e2eService,
+			"method":  string(tara.LoginSmartIDQR),
+			"binding": "t3h-png",
+		})
+		if ans.State != "pending" {
+			t.Errorf("the PNG login answer state = %q, want pending", ans.State)
+		}
+		if ans.Surface != string(authn.SurfaceQRPNG) {
+			t.Errorf("the PNG login answer surface = %q, want qr-png", ans.Surface)
+		}
+		live := t3hOpenLive(t, ans.URL)
+		liveSt, code := t3hWaitLive(t, p, live, func(s t3hLiveStatus, code int) bool {
+			return code == http.StatusOK && s.QR != ""
+		})
+		if code != http.StatusOK {
+			t.Fatalf("the PNG live status before approval = %d, want 200", code)
+		}
+		t3hCheckQRPNG(t, liveSt.QR)
+		if liveSt.ControlCode != "" {
+			t.Error("the PNG live status carried a comparison code")
+		}
+		p.LoginAs(e2eOwnerCode)
+		p.Confirm()
+		t3hWaitSession(t, p, st, e2eService)
+		eventuallyConnected(t, sess)
+		self := e2eAnswer(t, e2eCallAs(t, sess, "whoami", ""))
+		if self.Subject.ID != e2eOwnerCode {
+			t.Error("whoami did not resolve to the enrolled principal after the PNG login")
+		}
+		if err := h.stop(t); err != nil {
+			t.Errorf("the daemon stopped with error %v, want nil", err)
+		}
+	})
+
+	t.Run("stored push comparison with a prior owner", func(t *testing.T) {
+		p := fakeportal.New(t)
+		dir, token, _ := t3hSeedState(t, p, e2eService, true)
+		logs := &ctlLogCapture{}
+		capture := &identityCaptureTransport{base: p.Transport()}
+		h, info, st := startIdentityRun(t, dir, p, t3hHealth(p), capture, logs)
+		sess := connectMCP(t, info.MCPURL, token)
+		ans := t3hCallLogin(t, sess, map[string]any{
+			"service": e2eService,
+			"method":  string(tara.LoginMobileID),
+			"binding": "govsso",
+		})
+		if ans.State != "pending" {
+			t.Errorf("the push login answer state = %q, want pending", ans.State)
+		}
+		if ans.Surface != string(authn.SurfaceCompare) {
+			t.Errorf("the push login answer surface = %q, want compare", ans.Surface)
+		}
+		live := t3hOpenLive(t, ans.URL)
+		p.WaitRequest(t, http.MethodPost, "/auth/mid/init")
+		liveSt, code := t3hWaitLive(t, p, live, func(s t3hLiveStatus, code int) bool {
+			return code == http.StatusOK && s.ControlCode != ""
+		})
+		if code != http.StatusOK {
+			t.Fatalf("the push live status before approval = %d, want 200", code)
+		}
+		if liveSt.ControlCode != t3hPushCode {
+			t.Error("the live page did not show the phone's comparison code")
+		}
+		if liveSt.QR != "" {
+			t.Error("the comparison live status carried a QR picture")
+		}
+		statusAns, _, ok := t3hCallLoginStatus(t, sess, e2eService)
+		if !ok {
+			t.Fatal("login_status answered a tool error during a stored push")
+		}
+		if statusAns.ControlCode != t3hPushCode {
+			t.Error("login_status did not show the stored push comparison code")
+		}
+		if statusAns.QRText != "" {
+			t.Error("login_status rendered a QR text for a comparison attempt")
+		}
+		forms := capture.midForms()
+		if len(forms) != 1 {
+			t.Fatalf("the stored push sent %d Mobile-ID init requests, want 1", len(forms))
+		}
+		if forms[0].Get("id_code") != e2eOwnerCode {
+			t.Error("the stored push did not use the saved personal code")
+		}
+		if forms[0].Get("telephone_number") != t3hPhone {
+			t.Error("the stored push did not use the saved phone")
+		}
+		p.LoginAs(e2eOwnerCode)
+		p.Confirm()
+		t3hWaitSession(t, p, st, e2eService)
+		eventuallyConnected(t, sess)
+		self := e2eAnswer(t, e2eCallAs(t, sess, "whoami", ""))
+		if self.Subject.ID != e2eOwnerCode {
+			t.Error("whoami did not resolve to the prior owner after the stored push")
+		}
+		if self.Subject.Name != e2ePrincipal {
+			t.Error("whoami did not report the prior owner's name after the stored push")
+		}
+		doneAns, _, ok := t3hCallLoginStatus(t, sess, e2eService)
+		if !ok {
+			t.Fatal("login_status answered a tool error after the stored push")
+		}
+		if doneAns.State != "done" || doneAns.ControlCode != "" || doneAns.QRText != "" {
+			t.Error("login_status did not report only done after the stored push completed")
+		}
+		if err := h.stop(t); err != nil {
+			t.Errorf("the daemon stopped with error %v, want nil", err)
+		}
+	})
+
+	t.Run("portal refusal", func(t *testing.T) {
+		p := fakeportal.New(t)
+		dir, token, _ := t3hSeedState(t, p, e2eService, false)
+		logs := &ctlLogCapture{}
+		h, info, st := startIdentityRun(t, dir, p, t3hHealth(p), nil, logs)
+		sess := connectMCP(t, info.MCPURL, token)
+		ans := t3hCallLogin(t, sess, map[string]any{
+			"service": e2eService,
+			"method":  string(tara.LoginSmartIDQR),
+			"binding": "govsso",
+		})
+		live := t3hOpenLive(t, ans.URL)
+		if _, code := t3hWaitLive(t, p, live, func(s t3hLiveStatus, code int) bool {
+			return code == http.StatusOK && s.QR != ""
+		}); code != http.StatusOK {
+			t.Fatalf("the live status before refusal = %d, want 200", code)
+		}
+		p.FailLogin("synthetic refusal marker")
+		if _, code := t3hWaitLive(t, p, live, func(_ t3hLiveStatus, code int) bool {
+			return code == http.StatusNotFound
+		}); code != http.StatusNotFound {
+			t.Fatalf("the live status after a refused login = %d, want 404", code)
+		}
+		if _, err := st.LoadSession(e2eService); err == nil {
+			t.Error("a refused login published a session")
+		}
+		statusAns, _, ok := t3hCallLoginStatus(t, sess, e2eService)
+		if !ok {
+			t.Fatal("login_status answered a tool error after a refused login")
+		}
+		if statusAns.State != "failed" {
+			t.Errorf("login_status state after refusal = %q, want failed", statusAns.State)
+		}
+		if statusAns.Error != "the login was rejected" {
+			t.Error("login_status did not report the fixed rejection message")
+		}
+		if strings.Contains(statusAns.Error, "synthetic refusal marker") {
+			t.Error("login_status echoed portal refusal text")
+		}
+		if err := h.stop(t); err != nil {
+			t.Errorf("the daemon stopped with error %v, want nil", err)
+		}
+	})
+
+	t.Run("revoked token", func(t *testing.T) {
+		p := fakeportal.New(t)
+		dir, token, tokenID := t3hSeedState(t, p, e2eService, false)
+		logs := &ctlLogCapture{}
+		h, info, st := startIdentityRun(t, dir, p, t3hHealth(p), nil, logs)
+		sess := connectMCP(t, info.MCPURL, token)
+		ans := t3hCallLogin(t, sess, map[string]any{
+			"service": e2eService,
+			"method":  string(tara.LoginSmartIDQR),
+			"binding": "govsso",
+		})
+		live := t3hOpenLive(t, ans.URL)
+		if _, code := t3hWaitLive(t, p, live, func(s t3hLiveStatus, code int) bool {
+			return code == http.StatusOK && s.QR != ""
+		}); code != http.StatusOK {
+			t.Fatalf("the live status before revocation = %d, want 200", code)
+		}
+		if err := st.RevokeToken(tokenID, p.Clock.Now().Unix(), nil); err != nil {
+			t.Fatal("revoking the seeded token failed")
+		}
+		if _, code := live.readStatus(t); code != http.StatusNotFound {
+			t.Errorf("the live status after revoking the issuing token = %d, want 404", code)
+		}
+		res, err := sess.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "login_status",
+			Arguments: map[string]any{"service": e2eService},
+		})
+		if err == nil {
+			if res == nil || !res.IsError {
+				t.Error("login_status succeeded after the token was revoked")
+			}
+		}
+		if err := h.stop(t); err != nil {
+			t.Errorf("the daemon stopped with error %v, want nil", err)
+		}
+	})
+}
+
+// TestTicketInvalidAfterRestart proves a one-time ticket and viewer credential
+// issued by one daemon never work against the next daemon on the same state.
+func TestTicketInvalidAfterRestart(t *testing.T) {
+	p := fakeportal.New(t)
+	dir, token, _ := t3hSeedState(t, p, e2eService, false)
+	addrs := freeAddrs(t, 2)
+	cfg := Config{StateDir: dir, MCPAddr: addrs[0], DashboardAddr: addrs[1]}
+	logs := &ctlLogCapture{}
+
+	h1, info1, _ := t3hStart(t, cfg, p, t3hHealth(p), logs)
+	sess1 := connectMCP(t, info1.MCPURL, token)
+	ans := t3hCallLogin(t, sess1, map[string]any{
+		"service": e2eService,
+		"method":  string(tara.LoginSmartIDQR),
+		"binding": "govsso",
+	})
+	live := t3hOpenLive(t, ans.URL)
+	if _, code := t3hWaitLive(t, p, live, func(s t3hLiveStatus, code int) bool {
+		return code == http.StatusOK && s.QR != ""
+	}); code != http.StatusOK {
+		t.Fatalf("the live status before the restart = %d, want 200", code)
+	}
+	unusedAns := t3hCallLogin(t, sess1, map[string]any{
+		"service": e2eService,
+		"method":  string(tara.LoginSmartIDQR),
+		"binding": "govsso",
+	})
+	unusedBase, unusedTicket := t3hSplitLiveURL(t, unusedAns.URL)
+	if unusedBase != live.base {
+		t.Fatal("the second ticket used a different viewer origin")
+	}
+	if unusedTicket == live.ticket {
+		t.Fatal("the second login reused the redeemed ticket instead of issuing an unused one")
+	}
+	if err := h1.stop(t); err != nil {
+		t.Fatalf("the first daemon stopped with error %v, want nil", err)
+	}
+
+	h2, info2, _ := t3hStart(t, cfg, p, t3hHealth(p), logs)
+	if got := strings.TrimSuffix(info2.DashboardURL, "/"); got != live.base {
+		t.Fatalf("the restarted dashboard origin changed from the prior one")
+	}
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	req, err := http.NewRequest(http.MethodGet, live.base+"/live/"+unusedTicket, nil)
+	if err != nil {
+		t.Fatal("building the unused prior ticket request failed")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal("the unused prior ticket request after restart failed")
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("GET the unused prior ticket after restart = %d, want 404", resp.StatusCode)
+	}
+
+	statusReq, err := http.NewRequest(http.MethodGet, live.base+live.statusPath, nil)
+	if err != nil {
+		t.Fatal("building the prior viewer request failed")
+	}
+	statusReq.AddCookie(&http.Cookie{Name: t3hLiveCookieName, Value: live.secret})
+	statusResp, err := client.Do(statusReq)
+	if err != nil {
+		t.Fatal("the prior viewer request after restart failed")
+	}
+	_, _ = io.Copy(io.Discard, statusResp.Body)
+	_ = statusResp.Body.Close()
+	if statusResp.StatusCode != http.StatusNotFound {
+		t.Errorf("GET the prior viewer after restart = %d, want 404", statusResp.StatusCode)
+	}
+
+	if err := h2.stop(t); err != nil {
+		t.Errorf("the second daemon stopped with error %v, want nil", err)
+	}
+}
+
+// TestAuditNoQR scans every audit row and the captured daemon logs for the
+// login secrets of a stored push and of a QR attempt, including the saved
+// personal code and phone, the one-time tickets and viewer secrets, the agent
+// token, the fake portal's link and its session cookie.
+func TestAuditNoQR(t *testing.T) {
+	p := fakeportal.New(t)
+	dir, token, _ := t3hSeedState(t, p, e2eService, true)
+	logs := &ctlLogCapture{}
+
+	// First daemon: a stored Mobile-ID push using the saved values.
+	capture := &identityCaptureTransport{base: p.Transport()}
+	h1, info1, st1 := startIdentityRun(t, dir, p, t3hHealth(p), capture, logs)
+	sess1 := connectMCP(t, info1.MCPURL, token)
+	pushAns := t3hCallLogin(t, sess1, map[string]any{
+		"service": e2eService,
+		"method":  string(tara.LoginMobileID),
+		"binding": "govsso",
+	})
+	pushLive := t3hOpenLive(t, pushAns.URL)
+	p.WaitRequest(t, http.MethodPost, "/auth/mid/init")
+	if _, code := t3hWaitLive(t, p, pushLive, func(s t3hLiveStatus, code int) bool {
+		return code == http.StatusOK && s.ControlCode != ""
+	}); code != http.StatusOK {
+		t.Fatalf("the push live status in the audit test = %d, want 200", code)
+	}
+	p.LoginAs(e2eOwnerCode)
+	p.Confirm()
+	t3hWaitSession(t, p, st1, e2eService)
+	if err := h1.stop(t); err != nil {
+		t.Fatalf("the push daemon stopped with error %v, want nil", err)
+	}
+
+	// Remove only the session so the service is not connected for the QR
+	// attempt; the prior owner, contact and token stay in the same state.
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal("t3h: reopening the state directory failed")
+	}
+	if err := st.DeleteSession(e2eService); err != nil {
+		t.Fatal("t3h: removing the stored session failed")
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal("t3h: closing the reopened state directory failed")
+	}
+
+	// Second daemon: a QR attempt with a live device link.
+	h2, info2, _ := startIdentityRun(t, dir, p, t3hHealth(p), nil, logs)
+	sess2 := connectMCP(t, info2.MCPURL, token)
+	qrAns := t3hCallLogin(t, sess2, map[string]any{
+		"service": e2eService,
+		"method":  string(tara.LoginSmartIDQR),
+		"binding": "govsso",
+	})
+	qrLive := t3hOpenLive(t, qrAns.URL)
+	if _, code := t3hWaitLive(t, p, qrLive, func(s t3hLiveStatus, code int) bool {
+		return code == http.StatusOK && s.QR != ""
+	}); code != http.StatusOK {
+		t.Fatalf("the QR live status in the audit test = %d, want 200", code)
+	}
+	if err := h2.stop(t); err != nil {
+		t.Fatalf("the QR daemon stopped with error %v, want nil", err)
+	}
+
+	markers := []struct {
+		name  string
+		value string
+	}{
+		{"saved personal code", e2eOwnerCode},
+		{"saved phone", t3hPhone},
+		{"agent token", token},
+		{"push ticket", pushLive.ticket},
+		{"push viewer secret", pushLive.secret},
+		{"QR ticket", qrLive.ticket},
+		{"QR viewer secret", qrLive.secret},
+		{"portal device link", t3hFakeLinkPrefix},
+		{"portal session cookie", p.LastSession()},
+		{"rendered QR picture", "data:image/png;base64,"},
+	}
+	for _, marker := range markers {
+		if marker.value == "" {
+			t.Fatalf("the %s marker was not observed during the login flow", marker.name)
+		}
+	}
+
+	st, err = store.Open(dir)
+	if err != nil {
+		t.Fatal("t3h: opening the audit store failed")
+	}
+	rows, err := st.AuditList(0, 200)
+	if err != nil {
+		_ = st.Close()
+		t.Fatal("t3h: reading the audit rows failed")
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal("t3h: closing the audit store failed")
+	}
+	loginRows := 0
+	for _, row := range rows {
+		if row.Tool == "login" {
+			loginRows++
+		}
+		for _, field := range []string{row.Kind, row.Agent, row.Service, row.Tool, row.RequestedActor, row.VerifiedActor, row.Outcome} {
+			for _, marker := range markers {
+				if strings.Contains(field, marker.value) {
+					t.Errorf("the audit contains the %s login secret marker", marker.name)
+				}
+			}
+		}
+	}
+	if loginRows < 2 {
+		t.Errorf("the audit holds %d login rows, want at least 2", loginRows)
+	}
+	logText := logs.String()
+	for _, marker := range markers {
+		if strings.Contains(logText, marker.value) {
+			t.Errorf("the daemon logs contain the %s login secret marker", marker.name)
 		}
 	}
 }

@@ -169,3 +169,36 @@ DELETE /v1/login/health
 400
 {"error":"attempt_id is required"}
 ```
+
+## Live pages, loopback tunnels and ticket sensitivity
+
+An agent's `login` tool returns a one-time viewer URL for the attempt. Its
+origin is the first configured dashboard host (`--extra-host` /
+`TARA_BROKERD_EXTRA_HOSTS`) when one is set, else the dashboard listener's
+actual address, including the port and IPv6 brackets. A request's own `Host`,
+`Origin` or forwarding headers (`Forwarded`, `X-Forwarded-*`) never choose it.
+
+The dashboard listens on loopback by default. To open a live page that was
+minted on a headless host from the owner's own machine, forward only the
+dashboard port over SSH, for example:
+
+```
+ssh -N -L 8788:127.0.0.1:8788 user@host
+```
+
+Then open the returned URL with its host replaced by the tunnel's local
+address, keeping the port and the `/live/<ticket>` path intact. The tunnel
+reaches only the dashboard; close it when the login is finished. The same
+loopback path is what `tara-brokerd login` uses over the control socket, and
+the terminal still draws the QR or comparison code directly over SSH.
+
+The `<ticket>` in `/live/<ticket>` is a single-use login secret. It is
+exchanged once for a scoped, HttpOnly viewer cookie, is bound to that one
+attempt, and stops working when the attempt ends, is cancelled or replaced,
+the service is disabled, the issuing token is revoked, or the daemon restarts.
+Never log a ticket or viewer URL, paste it into a ticket tracker, chat or shared
+shell history, or pass it on a command line where other users can read it. The
+viewer page shows only the fresh QR picture or comparison code and the generic
+state; it never shows admin data, contact details, saved login details or the
+raw device link. Saved personal codes and phones never travel in a URL or over
+the control socket: they stay in the store and are resolved by the broker.
