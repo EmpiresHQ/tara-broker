@@ -892,6 +892,12 @@ func TestOwnerReuseSecondProvider(t *testing.T) {
 	firstBefore := p.Clock.Now().Unix()
 	e.loginQR(e2eService, e2eOwnerCode)
 	waitCachedActor(t, e.st, e2eService, e2eOwnerCode, e2eChildCode)
+	// The first portal is the registered CareSource. Its connect-time
+	// background care pass legitimately records fresh verified subjects for
+	// the owner and the child, so let both checks finish before taking the
+	// baseline source rows. Otherwise a late care check can advance the first
+	// portal's source while the second portal's login moves the fake clock.
+	fakeportal.Eventually(t, func() bool { return careAuditCount(t, e.st) >= 2 })
 	owner := waitKnownSources(t, e.st, e2eOwnerCode, 1)
 	child := waitKnownSources(t, e.st, e2eChildCode, 1)
 	firstAfter := p.Clock.Now().Unix()
