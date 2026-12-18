@@ -21,6 +21,12 @@ func backoff(prev time.Duration) time.Duration {
 	return next
 }
 
+// renewAllowed reports whether a policy's maintenance may invoke the portal's
+// Refresh operation. Only Renew may; Probe and Passive never refresh.
+func renewAllowed(p *Policy) bool {
+	return maintenanceMode(p) == Renew
+}
+
 // refresh extends the session on the portal and records the verified expiry. It
 // is the worker's work, so the state mutex is not held: everything it changes
 // goes through publish with the session's generation. An answer that gives the
@@ -30,7 +36,7 @@ func (c *Core) refresh(s *svc, sess *session, gen uint64) {
 	if s == nil || s.def == nil || s.refresh == nil || sess == nil {
 		return
 	}
-	if maintenanceMode(s.policy) != Renew {
+	if !renewAllowed(s.policy) {
 		return
 	}
 	// An absolute cap that controls the deadline cannot be moved by a refresh;

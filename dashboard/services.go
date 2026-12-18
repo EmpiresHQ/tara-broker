@@ -133,9 +133,16 @@ type serviceView struct {
 
 	PrincipalName string
 	ExpiresAt     string
-	RefreshedAt   string
-	Unsettled     bool
-	LastError     tara.Code
+	ExpiryBasis   string
+	// ExpiryBasisText is the basis in words next to ExpiresAt; empty when the
+	// status carries no recognized basis.
+	ExpiryBasisText string
+	// ExpiryBasisWarning marks an estimated or capped deadline: it uses the
+	// existing degraded amber colour rather than the muted reported style.
+	ExpiryBasisWarning bool
+	RefreshedAt        string
+	Unsettled          bool
+	LastError          tara.Code
 
 	// CareChanges are the stored actual family-doctor transitions of this
 	// service's actors, shown as the owner's change notices.
@@ -702,6 +709,7 @@ func newServiceView(st tara.Status, now time.Time) serviceView {
 		// The two moments mean nothing for a service that has no session.
 		v.ExpiresAt = localTimeText(st.ExpiresAt)
 		v.RefreshedAt = localTimeText(st.RefreshedAt)
+		v.ExpiryBasis, v.ExpiryBasisText, v.ExpiryBasisWarning = expiryBasisView(st.ExpiryBasis)
 	}
 	if v.NotConnected || v.Expired {
 		// The first usable QR offer is the service's default binding.
@@ -766,6 +774,21 @@ func reasonText(reason string) string {
 		// Empty for every other state, and for a reason this page does not
 		// know: a sentence would be a guess.
 		return ""
+	}
+}
+
+// expiryBasisView maps the stored basis to the page's label and colour. An
+// unrecognized or absent basis shows nothing, never the raw value.
+func expiryBasisView(basis string) (value, text string, warning bool) {
+	switch basis {
+	case "reported":
+		return basis, "reported", false
+	case "estimated":
+		return basis, "estimated", true
+	case "capped":
+		return basis, "capped", true
+	default:
+		return "", "", false
 	}
 }
 

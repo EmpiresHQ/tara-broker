@@ -2,13 +2,21 @@ package fines
 
 import (
 	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"path/filepath"
 	"reflect"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/service"
+	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
+	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
 
 // countingPortalIO records whether a binding preparation touched the portal:
@@ -158,5 +166,141 @@ func TestFinesCookieFollowsOrigin(t *testing.T) {
 	}
 	if err := tara.ValidatePolicy(m.Policy, svc.Origin()); err != nil {
 		t.Errorf("ValidatePolicy on the custom origin: %v", err)
+	}
+}
+
+// finesTransport answers the portal's user check in memory, so the real core
+// runs against the injected clock without a listener or network request. Every
+// request is counted; an unexpected request is refused instead of forwarded.
+type finesTransport struct {
+	requests atomic.Int64
+}
+
+func (tr *finesTransport) count() int64 { return tr.requests.Load() }
+
+func (tr *finesTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r == nil || r.URL == nil {
+		return nil, fmt.Errorf("unexpected empty request")
+	}
+	if r.Method != http.MethodGet || r.URL.Hostname() != "hoiatustrahv.politsei.ee" || r.URL.Path != "/api/user" {
+		return nil, fmt.Errorf("unexpected request method or path")
+	}
+	tr.requests.Add(1)
+	body := `{"valid":true,"msg":null,"data":{"personalCode":"` + testSubjectCode + `","name":"` + testSubjectName + `"}}`
+	return &http.Response{
+		Status:        "200 OK",
+		StatusCode:    http.StatusOK,
+		Proto:         "HTTP/1.1",
+		ProtoMajor:    1,
+		ProtoMinor:    1,
+		Header:        http.Header{"Content-Type": []string{"application/json"}},
+		Body:          io.NopCloser(strings.NewReader(body)),
+		ContentLength: int64(len(body)),
+		Request:       r,
+	}, nil
+}
+
+// TestFinesEstimatedExpiry checks that the real fines plugin reports no expiry
+// on a live check, so the core estimates fourteen minutes from its injected
+// clock, and that Probe checks liveness every nine minutes without claiming a
+// renewal.
+func TestFinesEstimatedExpiry(t *testing.T) {
+	start := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	clock := fakeportal.NewFakeClock(start)
+	st, err := store.Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatalf("store.Open returned an error: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	svc := New(Options{})
+	tr := &finesTransport{}
+	if err := st.SetServiceEnabled(svc.Name(), true, nil); err != nil {
+		t.Fatalf("SetServiceEnabled returned an error: %v", err)
+	}
+	err = st.SaveLogin(store.Principal{ID: testSubjectCode, Name: testSubjectName}, store.Session{
+		Service:   svc.Name(),
+		UserAgent: tara.DefaultUserAgent,
+		Cookies: []store.Cookie{{
+			Name:     sessionCookie,
+			Value:    "synthetic-session",
+			Domain:   "hoiatustrahv.politsei.ee",
+			HostOnly: true,
+			Path:     sessionPath,
+			Secure:   true,
+			HTTPOnly: true,
+			Expires:  start.Add(48 * time.Hour).Unix(),
+		}},
+		ExpiresAt:   start.Add(15 * time.Minute).Unix(),
+		RefreshedAt: start.Unix(),
+		CreatedAt:   start.Unix(),
+	})
+	if err != nil {
+		t.Fatalf("SaveLogin returned an error: %v", err)
+	}
+
+	c, err := tara.New(tara.Options{
+		Store:     st,
+		Services:  []tara.Service{svc},
+		Clock:     clock,
+		Transport: tr,
+		Policies:  map[string]tara.Policy{svc.Name(): svc.Manifest().Policy},
+	})
+	if err != nil {
+		t.Fatalf("tara.New returned an error: %v", err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+
+	fakeportal.Eventually(t, func() bool {
+		status, err := c.Status(svc.Name())
+		return err == nil && status.State == tara.StateConnected
+	})
+	status, err := c.Status(svc.Name())
+	if err != nil {
+		t.Fatalf("Status returned an error: %v", err)
+	}
+	wantFirst := start.Add(14 * time.Minute)
+	if !status.ExpiresAt.Equal(wantFirst) {
+		t.Fatalf("recovered expiry is %v after the start, want the 14 minute estimate", status.ExpiresAt.Sub(start))
+	}
+	if status.ExpiryBasis != "estimated" {
+		t.Fatalf("recovered expiry basis = %q, want %q", status.ExpiryBasis, "estimated")
+	}
+	if !status.RefreshedAt.Equal(start) {
+		t.Fatalf("recovery moved the success time to %v after the start", status.RefreshedAt.Sub(start))
+	}
+	if got := tr.count(); got != 1 {
+		t.Fatalf("recovery sent %d live check(s), want 1", got)
+	}
+	// StateConnected can be visible before the worker has entered its wait and
+	// registered the nine-minute Probe timer on the fake clock: wait for the
+	// timer registration before moving the clock.
+	clock.WaitWaiters(t, 1)
+
+	clock.Advance(9*time.Minute - time.Second)
+	fakeportal.Never(t, func() bool { return tr.count() != 1 })
+	clock.Advance(time.Second)
+	probeAt := clock.Now()
+	fakeportal.Eventually(t, func() bool { return tr.count() == 2 })
+	wantSecond := probeAt.Add(14 * time.Minute)
+	fakeportal.Eventually(t, func() bool {
+		status, err := c.Status(svc.Name())
+		return err == nil && status.ExpiresAt.Equal(wantSecond)
+	})
+	status, err = c.Status(svc.Name())
+	if err != nil {
+		t.Fatalf("Status after the probe returned an error: %v", err)
+	}
+	if status.ExpiryBasis != "estimated" {
+		t.Fatalf("probed expiry basis = %q, want %q", status.ExpiryBasis, "estimated")
+	}
+	if !status.RefreshedAt.Equal(start) {
+		t.Fatalf("a probe moved the success time to %v after the start", status.RefreshedAt.Sub(start))
+	}
+	if got := tr.count(); got != 2 {
+		t.Fatalf("the first probe sent %d live check(s), want 2 in total", got)
 	}
 }

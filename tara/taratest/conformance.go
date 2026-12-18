@@ -839,6 +839,16 @@ func (s *suite) checkStateless() []string {
 
 // --- service methods ---
 
+// livenessMayReportNoExpiry reports whether the plugin declares a configured
+// estimate, in which case a live session check may report the zero time and
+// the core supplies the estimated deadline from its injected clock.
+func (s *suite) livenessMayReportNoExpiry() bool {
+	if plug, ok := s.p.(service.Plugin); ok {
+		return plug.Manifest().Policy.Session.Estimate > 0
+	}
+	return false
+}
+
 func (s *suite) checkLiveness() []string {
 	r := &findings{}
 	ctx := context.Background()
@@ -846,6 +856,9 @@ func (s *suite) checkLiveness() []string {
 	expiry, err := s.p.Liveness(ctx, s.identityClient())
 	if err != nil {
 		r.add("Liveness returned an error: code %q", tara.CodeOf(err))
+	} else if expiry.IsZero() {
+		r.want(s.livenessMayReportNoExpiry(),
+			"Liveness returned no expiry although the policy declares no estimate")
 	} else {
 		r.want(expiry.After(fakeNow), "Liveness returned an expiry that is not in the future of the fixed now")
 	}

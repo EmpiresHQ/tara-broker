@@ -118,8 +118,10 @@ func (c *Core) execute(s *svc, j *job) {
 // operationBudget applies the budget rules of an operation to sess on gen: the
 // session must still be the live connected one, what is in memory must be
 // stored, and at least MinOpBudget must remain before RefreshReserve. When
-// allowRefresh is true and the budget is too small, one refresh is attempted
-// and the budget measured again; when false, no extension is requested.
+// allowRefresh is true, the budget is too small and the policy's maintenance
+// mode is Renew, one refresh is attempted and the budget measured again; in
+// every other case no extension is requested and Passive and Probe never
+// invoke Refresh.
 func (c *Core) operationBudget(s *svc, sess *session, gen uint64, allowRefresh bool) (time.Duration, time.Time, error) {
 	s.mu.Lock()
 	stale := s.sess != sess || s.gen != gen || s.state != StateConnected
@@ -133,7 +135,7 @@ func (c *Core) operationBudget(s *svc, sess *session, gen uint64, allowRefresh b
 	if remaining >= MinOpBudget {
 		return remaining, now, nil
 	}
-	if !allowRefresh {
+	if !allowRefresh || !renewAllowed(s.policy) {
 		return 0, now, Errf(CodeTimeout, "session about to expire")
 	}
 	// There is not enough time left to run anything, but one refresh may give

@@ -107,16 +107,21 @@ func (s *Service) CompleteLogin(ctx context.Context, c tara.Client) (tara.Actor,
 	if err := tara.ReportSelf(c, actor, ""); err != nil {
 		return tara.Actor{}, time.Time{}, err
 	}
-	return actor, s.now().Add(sessionLifetime), nil
+	// The portal reports no session expiry: the service's Probe policy carries
+	// the measured estimate, which the core applies from its injected clock.
+	return actor, time.Time{}, nil
 }
 
 // Refresh extends the session and returns the new, verified expiry. Here the
-// session check itself keeps the session alive.
+// session check itself keeps the session alive. Like Liveness it reports no
+// expiry time; the core's configured estimate supplies one.
 func (s *Service) Refresh(ctx context.Context, c tara.Client) (time.Time, error) {
 	return s.Liveness(ctx, c)
 }
 
-// Liveness reports the current expiry. A missing personal code or a 401 is
+// Liveness reports the current expiry. A live session reports the zero time:
+// the portal's page timer is the policy's configured estimate, measured by the
+// core from its injected clock. A missing personal code or a 401 is
 // tara.ErrExpired: the portal's own session check says the session is dead.
 func (s *Service) Liveness(ctx context.Context, c tara.Client) (time.Time, error) {
 	resp, err := doJSON(ctx, c, "user", nil, nil)
@@ -155,11 +160,8 @@ func (s *Service) Liveness(ctx context.Context, c tara.Client) (time.Time, error
 	if err := tara.ReportSelf(c, actor, ""); err != nil {
 		return time.Time{}, err
 	}
-	return s.now().Add(sessionLifetime), nil
+	return time.Time{}, nil
 }
-
-// now is the current time from the production clock.
-func (s *Service) now() time.Time { return tara.RealClock{}.Now() }
 
 // optionalString remembers whether a JSON field was present and whether it was
 // an explicit null, so that a missing personalCode can be told from null or an

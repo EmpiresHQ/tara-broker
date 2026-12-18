@@ -1989,3 +1989,63 @@ func TestCareChangeNotice(t *testing.T) {
 		}
 	})
 }
+
+// TestExpiryBasis checks that the services page shows whether the displayed
+// expiry was reported, estimated or capped, using the existing muted and
+// degraded warning colours, and keeps the degraded warning sentence together
+// with the basis.
+func TestExpiryBasis(t *testing.T) {
+	bases := []struct {
+		basis string
+		text  string
+		class string
+	}{
+		{basis: "reported", text: "reported", class: "meta"},
+		{basis: "estimated", text: "estimated", class: "stale"},
+		{basis: "capped", text: "capped", class: "stale"},
+	}
+	for _, tc := range bases {
+		t.Run(tc.basis, func(t *testing.T) {
+			fx := newServicesFixture(t, healthService(tara.StateConnected))
+			expires := testStart.Add(30 * time.Minute)
+			fx.setHealthStatus(tara.StateConnected, func(st *tara.Status) {
+				st.Principal = &tara.Actor{ID: "actor-principal", Name: "Mari Tamm"}
+				st.ExpiresAt = expires
+				st.RefreshedAt = testStart
+				st.ExpiryBasis = tc.basis
+			})
+			page := fx.getServicesPage(t)
+			want := `<span class="` + tc.class + `">` + tc.text + `</span>`
+			if !strings.Contains(page, want) {
+				t.Errorf("the services page does not show the %s expiry basis as %q", tc.basis, want)
+			}
+		})
+	}
+
+	t.Run("degraded warning and basis together", func(t *testing.T) {
+		fx := newServicesFixture(t, healthService(tara.StateConnected))
+		expires := testStart.Add(30 * time.Minute)
+		refreshed := testStart.Add(-10 * time.Minute)
+		fx.setHealthStatus(tara.StateConnected, func(st *tara.Status) {
+			st.Principal = &tara.Actor{ID: "actor-principal", Name: "Mari Tamm"}
+			st.ExpiresAt = expires
+			st.RefreshedAt = refreshed
+			st.LastError = tara.CodeUpstream
+			st.ExpiryBasis = "estimated"
+		})
+		page := fx.getServicesPage(t)
+		sentence := "The last refresh that worked was at " + refreshed.Local().Format("2006-01-02 15:04") +
+			". The session ends at " + expires.Local().Format("2006-01-02 15:04") +
+			" (estimated) unless a refresh works before then."
+		for _, want := range []string{
+			`data-state="degraded"`,
+			"Connected, refresh failing",
+			`<span class="stale">estimated</span>`,
+			sentence,
+		} {
+			if !strings.Contains(page, want) {
+				t.Errorf("the degraded service page does not contain %q", want)
+			}
+		}
+	})
+}

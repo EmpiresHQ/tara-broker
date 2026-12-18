@@ -711,6 +711,21 @@ func (badLivenessExpiry) Liveness(ctx context.Context, c tara.Client) (time.Time
 	return tinyProvider{}.livenessAnswer(resp)
 }
 
+// badLivenessZero reports a live check without any expiry time, which is only
+// allowed when the declared policy has an estimate.
+type badLivenessZero struct{ tinyProvider }
+
+func (badLivenessZero) Liveness(ctx context.Context, c tara.Client) (time.Time, error) {
+	resp, err := c.Do(ctx, tara.Request{Endpoint: "data"})
+	if err != nil {
+		return time.Time{}, err
+	}
+	if resp.Status >= 200 && resp.Status < 300 {
+		return time.Time{}, nil
+	}
+	return tinyProvider{}.livenessAnswer(resp)
+}
+
 // badLiveness401 hides a dead session.
 type badLiveness401 struct{ tinyProvider }
 
@@ -1303,6 +1318,7 @@ func TestDetectsStateless(t *testing.T) {
 
 func TestDetectsLiveness(t *testing.T) {
 	onlyRow(t, badLivenessExpiry{}, "service/liveness")
+	onlyRow(t, badLivenessZero{}, "service/liveness")
 	onlyRow(t, badLiveness401{}, "service/liveness")
 	onlyRow(t, badLiveness403{}, "service/liveness")
 	onlyRow(t, badLiveness500{}, "service/liveness")
@@ -1324,6 +1340,21 @@ func (probeProvider) Manifest() service.Manifest {
 
 func (probeProvider) Refresh(context.Context, tara.Client) (time.Time, error) {
 	return time.Time{}, tara.Errf(tara.CodeUpstream, "unexpected refresh in a probe fixture")
+}
+
+// estimatedLivenessProvider is a Probe plugin whose live session check reports
+// no expiry; the configured estimate supplies one in the core.
+type estimatedLivenessProvider struct{ probeProvider }
+
+func (estimatedLivenessProvider) Liveness(ctx context.Context, c tara.Client) (time.Time, error) {
+	resp, err := c.Do(ctx, tara.Request{Endpoint: "data"})
+	if err != nil {
+		return time.Time{}, err
+	}
+	if resp.Status >= 200 && resp.Status < 300 {
+		return time.Time{}, nil
+	}
+	return tinyProvider{}.livenessAnswer(resp)
 }
 
 // noRefreshProvider is the method set of a Plugin without the optional
@@ -1362,6 +1393,15 @@ func TestConformanceRefreshOnlyForRenew(t *testing.T) {
 	})
 	t.Run("renew requires refresher", func(t *testing.T) {
 		onlyRow(t, renewWithoutRefresh{tinyProvider{}}, "service/refresh")
+	})
+	t.Run("probe estimate allows a zero live expiry", func(t *testing.T) {
+		failures, _ := runChecks(estimatedLivenessProvider{probeProvider{tinyProvider{}}}, goodCases(), goodIdentity())
+		for _, f := range failures {
+			t.Errorf("check() failed %q: %s", f.Subtest, f.Msg)
+		}
+		if len(failures) != 0 {
+			t.Fatalf("check() reported %d failures for a probe provider with an estimate, want 0", len(failures))
+		}
 	})
 }
 

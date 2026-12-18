@@ -191,17 +191,15 @@ func TestCompleteLogin(t *testing.T) {
 	fc := newTestClient(t)
 	fc.On("user", 200, testdata(t, "user.json"))
 
-	before := time.Now()
 	actor, expiresAt, err := newTestService().CompleteLogin(context.Background(), fc)
-	after := time.Now()
 	if err != nil {
 		t.Fatalf("CompleteLogin() returned an error (code %q)", tara.CodeOf(err))
 	}
 	requireActor(t, "CompleteLogin()", actor, tara.Actor{
 		ID: testSubjectCode, Name: testSubjectName, Kind: "person", Relation: "SELF",
 	})
-	if expiresAt.Before(before.Add(sessionLife)) || expiresAt.After(after.Add(sessionLife)) {
-		t.Errorf("CompleteLogin() expiry is not now + 14 minutes")
+	if !expiresAt.IsZero() {
+		t.Errorf("CompleteLogin() returned a non-zero expiry; the core estimates it from the injected clock")
 	}
 
 	reqs := fc.Requests()
@@ -325,7 +323,6 @@ func TestLivenessAliveAndRefresh(t *testing.T) {
 			fc := newTestClient(t)
 			fc.On("user", 200, testdata(t, "user.json"))
 
-			before := time.Now()
 			var expiresAt time.Time
 			var err error
 			svc := newTestService()
@@ -334,12 +331,11 @@ func TestLivenessAliveAndRefresh(t *testing.T) {
 			} else {
 				expiresAt, err = svc.Refresh(context.Background(), fc)
 			}
-			after := time.Now()
 			if err != nil {
 				t.Fatalf("%s() returned an error (code %q)", method, tara.CodeOf(err))
 			}
-			if expiresAt.Before(before.Add(sessionLife)) || expiresAt.After(after.Add(sessionLife)) {
-				t.Errorf("%s() expiry is not now + 14 minutes", method)
+			if !expiresAt.IsZero() {
+				t.Errorf("%s() returned a non-zero expiry; the core estimates it from the injected clock", method)
 			}
 			reqs := fc.Requests()
 			if len(reqs) != 1 {
@@ -433,8 +429,8 @@ func TestFinesRegistryUser(t *testing.T) {
 				t.Fatalf("CompleteLogin() error code %q, want nil", tara.CodeOf(err))
 			}
 			requireActor(t, "CompleteLogin()", actor, owner)
-			if expiresAt.IsZero() {
-				t.Errorf("CompleteLogin() returned a zero expiry")
+			if !expiresAt.IsZero() {
+				t.Errorf("CompleteLogin() returned a non-zero expiry")
 			}
 			requireReportedSelf(t, "CompleteLogin", rc.takeReports(), owner)
 			reqs := fc.Requests()
@@ -459,8 +455,8 @@ func TestFinesRegistryUser(t *testing.T) {
 				if err != nil {
 					t.Fatalf("%s() error code %q, want nil", method, tara.CodeOf(err))
 				}
-				if expiresAt.IsZero() {
-					t.Errorf("%s() returned a zero expiry", method)
+				if !expiresAt.IsZero() {
+					t.Errorf("%s() returned a non-zero expiry", method)
 				}
 				requireReportedSelf(t, method, rc.takeReports(), owner)
 				reqs := fc.Requests()
