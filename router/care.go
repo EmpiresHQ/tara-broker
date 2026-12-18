@@ -319,10 +319,11 @@ type careTeamEntry struct {
 	GP           careTeamGP       `json:"gp"`
 	Practice     careTeamPractice `json:"practice"`
 	Platform     careTeamPlatform `json:"platform"`
-	ValidFrom    int64            `json:"valid_from"`
+	ValidFrom    *int64           `json:"valid_from"`
 	ValidTo      *int64           `json:"valid_to"`
-	FirstSeen    int64            `json:"first_seen"`
-	LastSeen     int64            `json:"last_seen"`
+	FirstSeen    *int64           `json:"first_seen"`
+	LastSeen     *int64           `json:"last_seen"`
+	RecordedAt   *int64           `json:"recorded_at,omitempty"`
 	Match        string           `json:"match"`
 	MatchedBy    string           `json:"matched_by"`
 	PluginID     string           `json:"plugin_id,omitempty"`
@@ -367,6 +368,7 @@ type careSourceSnapshot struct {
 	principal tara.Actor
 	subject   tara.Actor
 	personID  int64
+	ownerID   int64
 }
 
 func careNoAccessError() error {
@@ -441,7 +443,7 @@ func (r *Router) snapshotCareSource(serviceName, as string) (careSourceSnapshot,
 		if personID <= 0 {
 			return careSourceSnapshot{}, careNotAllowedActorError()
 		}
-		return careSourceSnapshot{principal: principal, subject: principal, personID: personID}, nil
+		return careSourceSnapshot{principal: principal, subject: principal, personID: personID, ownerID: personID}, nil
 	}
 
 	if !careRosterHasPrincipal(actors, principalID) {
@@ -463,11 +465,15 @@ func (r *Router) snapshotCareSource(serviceName, as string) (careSourceSnapshot,
 	if !ok {
 		return careSourceSnapshot{}, careNotAllowedActorError()
 	}
-	if _, err := r.opt.Store.LoginPerson(serviceName, principalID); err != nil {
+	ownerID, err := r.opt.Store.LoginPerson(serviceName, principalID)
+	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return careSourceSnapshot{}, careNotAllowedActorError()
 		}
 		return careSourceSnapshot{}, careStateError()
+	}
+	if ownerID <= 0 {
+		return careSourceSnapshot{}, careNotAllowedActorError()
 	}
 	identity, err := r.opt.Store.KnownIdentity(code)
 	if errors.Is(err, store.ErrNotFound) {
@@ -480,7 +486,7 @@ func (r *Router) snapshotCareSource(serviceName, as string) (careSourceSnapshot,
 		return careSourceSnapshot{}, careNotAllowedActorError()
 	}
 	subject := tara.Actor{ID: actor.ID, Name: actor.Name, Kind: actor.Kind, Relation: actor.Relation}
-	return careSourceSnapshot{principal: principal, subject: subject, personID: identity.PersonID}, nil
+	return careSourceSnapshot{principal: principal, subject: subject, personID: identity.PersonID, ownerID: ownerID}, nil
 }
 
 // handleStoredCare serves the one stored care_team descriptor without
@@ -537,7 +543,7 @@ func (r *Router) handleStoredCare(ctx context.Context, a agent, in callArgs,
 		return refuse(tara.Errf(tara.CodeBadRequest, "invalid arguments"))
 	}
 
-	page, err := r.opt.Store.CareHistory(snap.personID, in.Service, query.Before, query.Limit)
+	view, err := r.loadCareView(in.Service, snap, query.Before, query.Limit)
 	if err != nil {
 		return refuse(tara.Errf(tara.CodeStorage, "could not read care history"))
 	}
@@ -568,86 +574,71 @@ func (r *Router) handleStoredCare(ctx context.Context, a agent, in callArgs,
 		return refuse(careNotAllowedActorError())
 	}
 
-	routes := make([]careRoute, 0, 1+len(page.Previous))
-	if page.Current != nil {
-		routes = append(routes, careRoute{Host: page.Current.PlatformHost, PracticeReg: page.Current.PracticeReg})
-	}
-	for _, record := range page.Previous {
-		routes = append(routes, careRoute{Host: record.PlatformHost, PracticeReg: record.PracticeReg})
-	}
-	targets, err := r.careTargets(fresh, snap.personID, routes)
-	if err != nil {
-		return refuse(careStateError())
-	}
-
-	answer := careTeamAnswer{
-		Previous: make([]careTeamEntry, 0, len(page.Previous)),
-	}
-	routeIndex := 0
-	if page.Current != nil {
-		entry := careTeamEntryFromRecord(*page.Current, targets[routeIndex])
-		answer.Current = &entry
-		routeIndex++
-		lastChecked := page.Current.LastCheckedAt
-		answer.LastCheckedAt = &lastChecked
-		if page.Current.ChangedAt != nil {
-			changed := *page.Current.ChangedAt
-			answer.ChangedAt = &changed
+	for attempt := 0; ; attempt++ {
+		routes := view.routes()
+		targets, err := r.careTargets(fresh, snap.personID, routes)
+		if err != nil {
+			return refuse(careStateError())
 		}
-		answer.StaleHint = page.Current.StaleHint
-	}
-	previous := make([]careTeamEntry, len(page.Previous))
-	previousIDs := make([]int64, len(page.Previous))
-	for i := range page.Previous {
-		previous[i] = careTeamEntryFromRecord(page.Previous[i], targets[routeIndex+i])
-		previousIDs[i] = page.Previous[i].RouteID
-	}
+		answer, previous, previousIDs, moreBefore := careAnswerFromView(view, targets)
+		body, err := r.encodeCarePage(snap.subject, answer, previous, previousIDs, moreBefore)
+		if err != nil {
+			return refuse(err)
+		}
 
-	body, err := r.encodeCarePage(snap.subject, answer, previous, previousIDs, page.NextBefore)
-	if err != nil {
-		return refuse(err)
+		// Final source snapshot first, then the target capability recheck, then
+		// the care view recheck so a Health result committed during the target
+		// recheck still wins, and the token/grant reload last immediately before
+		// audit completion.
+		finalSnap, err := r.snapshotCareSource(in.Service, in.As)
+		if err != nil {
+			return refuse(err)
+		}
+		if finalSnap.principal.ID != snap.principal.ID ||
+			finalSnap.subject.ID != snap.subject.ID ||
+			finalSnap.personID != snap.personID {
+			return refuse(careNotAllowedActorError())
+		}
+		rechecked, err := r.careTargets(fresh, snap.personID, routes)
+		if err != nil {
+			return refuse(careStateError())
+		}
+		if !reflect.DeepEqual(targets, rechecked) {
+			return refuse(careNotAllowedActorError())
+		}
+		finalView, err := r.loadCareView(in.Service, snap, query.Before, query.Limit)
+		if err != nil {
+			return refuse(tara.Errf(tara.CodeStorage, "could not read care history"))
+		}
+		if !reflect.DeepEqual(view, finalView) {
+			if attempt < 2 {
+				view = finalView
+				continue
+			}
+			return refuse(careStateError())
+		}
+		latest, ok, err := r.reload(fresh)
+		if err != nil {
+			return refuse(tara.Errf(tara.CodeStorage, "could not check the token"))
+		}
+		if !ok {
+			return refuse(tara.Errf(tara.CodeDenied, "not allowed to use this token"))
+		}
+		if latest.tokenID != fresh.tokenID || !reflect.DeepEqual(latest.grants, fresh.grants) {
+			return refuse(tara.Errf(tara.CodeDenied, "not allowed to use this tool"))
+		}
+		if !latest.mayUse(in.Service, snap.principal.ID) ||
+			!latest.mayActAs(in.Service, snap.principal.ID, in.As) ||
+			!latest.mayCall(in.Service, snap.principal.ID, in.As, tool) {
+			return refuse(tara.Errf(tara.CodeDenied, "%s", toolDenial(latest, in.Service, snap.principal.ID, in.As, tool)))
+		}
+		if ferr := r.finishStoredAudit(auditID, snap.subject.ID, nil); ferr != nil {
+			return auditRefusal()
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: string(body)}},
+		}, nil
 	}
-
-	// Final source snapshot first, then the target capability recheck, and the
-	// token/grant reload last immediately before audit completion. A change to
-	// any of them withholds the response rather than delivering stale data.
-	finalSnap, err := r.snapshotCareSource(in.Service, in.As)
-	if err != nil {
-		return refuse(err)
-	}
-	if finalSnap.principal.ID != snap.principal.ID ||
-		finalSnap.subject.ID != snap.subject.ID ||
-		finalSnap.personID != snap.personID {
-		return refuse(careNotAllowedActorError())
-	}
-	rechecked, err := r.careTargets(fresh, snap.personID, routes)
-	if err != nil {
-		return refuse(careStateError())
-	}
-	if !reflect.DeepEqual(targets, rechecked) {
-		return refuse(careNotAllowedActorError())
-	}
-	latest, ok, err := r.reload(fresh)
-	if err != nil {
-		return refuse(tara.Errf(tara.CodeStorage, "could not check the token"))
-	}
-	if !ok {
-		return refuse(tara.Errf(tara.CodeDenied, "not allowed to use this token"))
-	}
-	if latest.tokenID != fresh.tokenID || !reflect.DeepEqual(latest.grants, fresh.grants) {
-		return refuse(tara.Errf(tara.CodeDenied, "not allowed to use this tool"))
-	}
-	if !latest.mayUse(in.Service, snap.principal.ID) ||
-		!latest.mayActAs(in.Service, snap.principal.ID, in.As) ||
-		!latest.mayCall(in.Service, snap.principal.ID, in.As, tool) {
-		return refuse(tara.Errf(tara.CodeDenied, "%s", toolDenial(latest, in.Service, snap.principal.ID, in.As, tool)))
-	}
-	if ferr := r.finishStoredAudit(auditID, snap.subject.ID, nil); ferr != nil {
-		return auditRefusal()
-	}
-	return &mcp.CallToolResult{
-		Content: []mcp.Content{&mcp.TextContent{Text: string(body)}},
-	}, nil
 }
 
 // runStoredCareQuery calls the pure stored query decoder with no operation and
@@ -669,12 +660,111 @@ func runStoredCareQuery(ctx context.Context, tool service.Tool, args json.RawMes
 	return q, nil
 }
 
+// careView is one consistent stored care view of the source: either Health
+// history, the qualifying uncleared owner statement, or unknown care.
+type careView struct {
+	page  store.CarePage
+	owner *store.CareStatement
+}
+
+// routes returns the distinct care routes in projection order.
+func (v careView) routes() []careRoute {
+	if v.owner != nil {
+		return []careRoute{{Host: v.owner.PlatformHost}}
+	}
+	if v.page.Current == nil {
+		return nil
+	}
+	routes := make([]careRoute, 0, 1+len(v.page.Previous))
+	routes = append(routes, careRoute{
+		Host: v.page.Current.PlatformHost, PracticeReg: v.page.Current.PracticeReg,
+	})
+	for _, record := range v.page.Previous {
+		routes = append(routes, careRoute{Host: record.PlatformHost, PracticeReg: record.PracticeReg})
+	}
+	return routes
+}
+
+// loadCareView reads the stored care view of one authorized source snapshot.
+// Health evidence always wins; only when it has no current assignment is the
+// qualifying owner fallback read, and Health is read again right after so a
+// concurrent Health result cannot be hidden behind an owner statement.
+func (r *Router) loadCareView(serviceName string, snap careSourceSnapshot,
+	before int64, limit int) (careView, error) {
+	page, err := r.opt.Store.CareHistory(snap.personID, serviceName, before, limit)
+	if err != nil {
+		return careView{}, err
+	}
+	view := careView{page: page}
+	if page.Current != nil {
+		return view, nil
+	}
+	if snap.ownerID > 0 {
+		stmt, eligible, err := r.opt.Store.OwnerCare(snap.ownerID, snap.personID)
+		if err != nil {
+			return careView{}, err
+		}
+		if eligible && stmt.Revision > 0 && !stmt.Cleared {
+			view.owner = &stmt
+		}
+		again, err := r.opt.Store.CareHistory(snap.personID, serviceName, before, limit)
+		if err != nil {
+			return careView{}, err
+		}
+		if again.Current != nil {
+			return careView{page: again}, nil
+		}
+		view.page = again
+	}
+	return view, nil
+}
+
+// careAnswerFromView projects one care view and its resolved target
+// properties into the answer shape and the paging inputs.
+func careAnswerFromView(view careView, targets []careTarget) (careTeamAnswer, []careTeamEntry, []int64, int64) {
+	answer := careTeamAnswer{Previous: make([]careTeamEntry, 0)}
+	if view.owner != nil {
+		target := careTarget{}
+		if len(targets) > 0 {
+			target = targets[0]
+		}
+		entry := careTeamEntryFromOwner(*view.owner, target)
+		answer.Current = &entry
+		return answer, make([]careTeamEntry, 0), nil, 0
+	}
+	if view.page.Current == nil {
+		return answer, make([]careTeamEntry, 0), nil, 0
+	}
+	entry := careTeamEntryFromRecord(*view.page.Current, targets[0])
+	answer.Current = &entry
+	lastChecked := view.page.Current.LastCheckedAt
+	answer.LastCheckedAt = &lastChecked
+	if view.page.Current.ChangedAt != nil {
+		changed := *view.page.Current.ChangedAt
+		answer.ChangedAt = &changed
+	}
+	answer.StaleHint = view.page.Current.StaleHint
+	previous := make([]careTeamEntry, len(view.page.Previous))
+	previousIDs := make([]int64, len(view.page.Previous))
+	for i := range view.page.Previous {
+		previous[i] = careTeamEntryFromRecord(view.page.Previous[i], targets[1+i])
+		previousIDs[i] = view.page.Previous[i].RouteID
+	}
+	return answer, previous, previousIDs, view.page.NextBefore
+}
+
 // careTeamEntryFromRecord projects one stored care record and its resolved
 // target capability projection into the answer shape.
 func careTeamEntryFromRecord(record store.CareRecord, target careTarget) careTeamEntry {
 	tools := target.GrantedTools
 	if tools == nil {
 		tools = make([]careTool, 0)
+	}
+	validFrom, firstSeen, lastSeen := record.ValidFrom, record.FirstSeen, record.LastSeen
+	var validTo *int64
+	if record.ValidTo != nil {
+		v := *record.ValidTo
+		validTo = &v
 	}
 	return careTeamEntry{
 		Source: record.Source,
@@ -692,10 +782,41 @@ func careTeamEntryFromRecord(record store.CareRecord, target careTarget) careTea
 			Name: record.PlatformName,
 			Host: record.PlatformHost,
 		},
-		ValidFrom:    record.ValidFrom,
-		ValidTo:      record.ValidTo,
-		FirstSeen:    record.FirstSeen,
-		LastSeen:     record.LastSeen,
+		ValidFrom:    &validFrom,
+		ValidTo:      validTo,
+		FirstSeen:    &firstSeen,
+		LastSeen:     &lastSeen,
+		Match:        target.Match,
+		MatchedBy:    target.MatchedBy,
+		PluginID:     target.PluginID,
+		Enabled:      target.Enabled,
+		Connected:    target.Connected,
+		Message:      target.Message,
+		GrantedTools: tools,
+	}
+}
+
+// careTeamEntryFromOwner projects one qualifying owner statement: supplied
+// names and host only, no inferred codes, null validity dates, and the
+// statement's recorded_at.
+func careTeamEntryFromOwner(stmt store.CareStatement, target careTarget) careTeamEntry {
+	tools := target.GrantedTools
+	if tools == nil {
+		tools = make([]careTool, 0)
+	}
+	recordedAt := stmt.RecordedAt
+	return careTeamEntry{
+		Source: "owner",
+		GP: careTeamGP{
+			Name: stmt.GPName,
+		},
+		Practice: careTeamPractice{
+			Name: stmt.PracticeName,
+		},
+		Platform: careTeamPlatform{
+			Host: stmt.PlatformHost,
+		},
+		RecordedAt:   &recordedAt,
 		Match:        target.Match,
 		MatchedBy:    target.MatchedBy,
 		PluginID:     target.PluginID,
