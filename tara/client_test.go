@@ -1284,3 +1284,66 @@ func TestJarReadOncePerRequest(t *testing.T) {
 		t.Fatalf("request Cookie header = %q, want the single attached cookie", gotCookie)
 	}
 }
+
+// TestBodyCopy checks that the client validates and sends a frozen copy of the
+// body: a later mutation of the caller's slice, or a validator that mutates
+// the bytes it is given, cannot change what goes on the wire.
+func TestBodyCopy(t *testing.T) {
+	const wantBody = `{"mode":"FETCH","patient":{"code":"SYNTHETIC-PATIENT"}}`
+	payload := []byte(wantBody)
+	validatorCalls := 0
+	def := declService{
+		name:   "copy-test",
+		title:  "Copy test",
+		origin: "https://copy.test",
+		endpoints: []Endpoint{{
+			Name: "shared", Method: "POST", Path: "/rest/general-request",
+			AgentReadable: true, MaxBody: 1024,
+			ValidateBody: func(body []byte) error {
+				validatorCalls++
+				for i := range body {
+					body[i] = 'X'
+				}
+				return nil
+			},
+		}},
+	}
+
+	turns := 0
+	var sentBody []byte
+	var readErr error
+	tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		turns++
+		// Mutate the caller's buffer after the request was built but before
+		// its body is read. Only a frozen copy keeps the wire bytes intact.
+		copy(payload, bytes.Repeat([]byte("Z"), len(payload)))
+		sentBody, readErr = io.ReadAll(r.Body)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(bytes.NewReader([]byte(`{}`))),
+		}, nil
+	})
+	sess := newSession(9, DefaultUserAgent, nil, tr, func() time.Time { return time.Unix(1700000000, 0).UTC() }, false)
+	cl := &client{sess: sess, def: def, agent: true, closed: &atomic.Bool{}}
+
+	resp, err := cl.Do(context.Background(), Request{Endpoint: "shared", Body: payload})
+	if err != nil {
+		t.Fatalf("Do() error = %v, want none", err)
+	}
+	if resp == nil || resp.Status != http.StatusOK {
+		t.Fatalf("Do() status = %v, want 200", resp)
+	}
+	if validatorCalls != 1 {
+		t.Fatalf("ValidateBody called %d time(s), want 1", validatorCalls)
+	}
+	if turns != 1 {
+		t.Fatalf("transport called %d time(s), want 1", turns)
+	}
+	if readErr != nil {
+		t.Fatalf("reading the sent body failed: %v", readErr)
+	}
+	if string(sentBody) != wantBody {
+		t.Fatalf("sent body was changed: got %q, want %q", string(sentBody), wantBody)
+	}
+}

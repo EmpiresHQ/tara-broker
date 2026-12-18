@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -64,10 +65,11 @@ func testBinding(key string) authn.Binding {
 // fakePlugin is a complete, valid portal declaration unless a test breaks
 // one of its parts.
 type fakePlugin struct {
-	name     string
-	origin   string
-	tools    []Tool
-	manifest Manifest
+	name      string
+	origin    string
+	tools     []Tool
+	manifest  Manifest
+	endpoints []tara.Endpoint // nil means the default single GET endpoint
 }
 
 var _ Plugin = (*fakePlugin)(nil)
@@ -76,6 +78,9 @@ func (p *fakePlugin) Name() string   { return p.name }
 func (p *fakePlugin) Title() string  { return "Fake portal" }
 func (p *fakePlugin) Origin() string { return p.origin }
 func (p *fakePlugin) Endpoints() []tara.Endpoint {
+	if p.endpoints != nil {
+		return p.endpoints
+	}
 	return []tara.Endpoint{{Name: "data", Method: "GET", Path: "/api/data", AgentReadable: true}}
 }
 func (p *fakePlugin) LoginStart() string   { return p.origin + "/sso/login" }
@@ -686,4 +691,29 @@ func wantPlatformMatch(t *testing.T, idx *tara.PlatformIndex, host, reg, service
 	if gotService != service || gotKind != kind {
 		t.Fatalf("Match returned (%q, %q), want (%q, %q)", gotService, gotKind, service, kind)
 	}
+}
+
+// TestCompileRequiresMultiplexedValidators checks that Compile refuses a
+// plugin whose multiplexed POST operations omit a validator, and accepts the
+// same operations when each declares its own.
+func TestCompileRequiresMultiplexedValidators(t *testing.T) {
+	const path = "/rest/general-request"
+	valid := func([]byte) error { return errors.New("fetch payload only") }
+	other := func([]byte) error { return errors.New("save payload only") }
+	endpoints := []tara.Endpoint{
+		{Name: "fetch", Method: "POST", Path: path, AgentReadable: true, ValidateBody: valid},
+		{Name: "save", Method: "POST", Path: path, StateChanging: true, ValidateBody: other},
+	}
+
+	p := validPlugin("a")
+	p.endpoints = endpoints
+	if _, err := Compile([]Provider{p}); err != nil {
+		t.Fatalf("Compile() of two validated operations = %v, want nil", err)
+	}
+
+	missing := append([]tara.Endpoint(nil), endpoints...)
+	missing[1].ValidateBody = nil
+	bad := validPlugin("a")
+	bad.endpoints = missing
+	wantCompileFails(t, []Provider{bad}, "multiplexed POST requires a body validator")
 }

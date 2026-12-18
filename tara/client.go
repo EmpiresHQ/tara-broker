@@ -157,6 +157,9 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	if c.sess.jar != nil && (c.sess.jar.Invalid() || c.sess.jar.RequiredMissing()) {
 		return nil, ErrExpired
 	}
+	// Freeze the body before validation and sending: a later mutation of the
+	// caller's slice cannot change the exact bytes that go on the wire.
+	req.Body = bytes.Clone(req.Body)
 	ep, path, err := CheckRequest(c.def.Endpoints(), c.agent, req)
 	if err != nil {
 		return nil, err

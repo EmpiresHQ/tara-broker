@@ -1807,3 +1807,194 @@ func TestCorrelationHeaderOnlyE12Endpoints(t *testing.T) {
 		t.Fatalf("the unrelated service recorded %d request(s), want none", n)
 	}
 }
+
+// The synthetic multiplexed-POST fixtures of the fake client parity tests.
+const (
+	fakeSharedPostPath = "/rest/general-request"
+
+	fakeFetchPayload   = `{"mode":"FETCH","resource":"patient","patient":{"code":"SYNTHETIC-PATIENT"},"relations":["masterMessage"]}`
+	fakeSavePayload    = `{"mode":"SAVE","resource":"message","patient":{"code":"SYNTHETIC-PATIENT"},"items":[{"type":"message","text":"synthetic body"}]}`
+	fakePartialPayload = `{"mode":"SAVE_PARTIAL","resource":"message","patient":{"code":"SYNTHETIC-PATIENT"},"items":[{"type":"message","id":"SYN-1","status":"completed"}]}`
+)
+
+// exactBodyValidator accepts only one exact payload, which makes each
+// operation's validator reject every other operation's body.
+func exactBodyValidator(want string) func([]byte) error {
+	return func(body []byte) error {
+		if string(body) != want {
+			return errors.New("body does not match this operation")
+		}
+		return nil
+	}
+}
+
+func multiplexedStub() stubService {
+	return stubService{
+		name:   "synthetic",
+		title:  "Synthetic",
+		origin: "https://synthetic.test",
+		endpoints: []tara.Endpoint{
+			{
+				Name: "fetch", Method: "POST", Path: fakeSharedPostPath, AgentReadable: true,
+				MaxBody: 1024, ValidateBody: exactBodyValidator(fakeFetchPayload),
+			},
+			{
+				Name: "save", Method: "POST", Path: fakeSharedPostPath, StateChanging: true,
+				MaxBody: 1024, ValidateBody: exactBodyValidator(fakeSavePayload),
+			},
+			{
+				Name: "save_partial", Method: "POST", Path: fakeSharedPostPath, StateChanging: true,
+				MaxBody: 1024, ValidateBody: exactBodyValidator(fakePartialPayload),
+			},
+		},
+	}
+}
+
+// TestNoSAVEThroughRead checks that the fake client enforces the shared-path
+// body validators and the read-only agent mode like the real client does.
+func TestNoSAVEThroughRead(t *testing.T) {
+	t.Run("unvalidated multiplexed declaration refused", func(t *testing.T) {
+		def := stubService{
+			name:   "synthetic",
+			title:  "Synthetic",
+			origin: "https://synthetic.test",
+			endpoints: []tara.Endpoint{
+				{Name: "fetch", Method: "POST", Path: fakeSharedPostPath, AgentReadable: true},
+				{Name: "save", Method: "POST", Path: fakeSharedPostPath, StateChanging: true, ValidateBody: exactBodyValidator(fakeSavePayload)},
+			},
+		}
+		c := NewFakeClient(def, true)
+		c.On("fetch", 200, testBody).On("save", 200, testBody)
+		resp, err := c.Do(context.Background(), tara.Request{Endpoint: "fetch", Body: []byte(fakeSavePayload)})
+		if resp != nil {
+			t.Fatalf("Do() returned a response for an unvalidated multiplexed declaration, want none")
+		}
+		want := "bad_request: multiplexed POST requires a body validator"
+		if err == nil || err.Error() != want {
+			t.Fatalf("Do() error = %v, want %q", err, want)
+		}
+		if got := len(c.Requests()); got != 0 {
+			t.Fatalf("the fake dispatched %d request(s), want none", got)
+		}
+		if got := len(c.Refused()); got != 1 {
+			t.Fatalf("the fake recorded %d refused request(s), want 1", got)
+		}
+	})
+
+	c := NewFakeClient(multiplexedStub(), true)
+	c.On("fetch", 200, testBody).On("save", 200, testBody).On("save_partial", 200, testBody)
+
+	mutations := []struct {
+		name string
+		body string
+	}{
+		{"mode changed to SAVE", fakeSavePayload},
+		{"mode changed to SAVE_PARTIAL", fakePartialPayload},
+		{"nested key added", `{"mode":"FETCH","resource":"patient","patient":{"code":"SYNTHETIC-PATIENT"},"relations":["masterMessage"],"extra":true}`},
+		{"relation changed", `{"mode":"FETCH","resource":"patient","patient":{"code":"SYNTHETIC-PATIENT"},"relations":["clinicalNotes"]}`},
+		{"duplicate key", `{"mode":"FETCH","mode":"FETCH","resource":"patient","patient":{"code":"SYNTHETIC-PATIENT"},"relations":["masterMessage"]}`},
+	}
+	for _, m := range mutations {
+		t.Run(m.name, func(t *testing.T) {
+			resp, err := c.Do(context.Background(), tara.Request{Endpoint: "fetch", Body: []byte(m.body)})
+			if resp != nil {
+				t.Fatalf("Do() returned a response for a mutated read body, want none")
+			}
+			if err == nil || err.Error() != "bad_request: invalid request body" {
+				t.Fatalf("Do() error = %v, want %q", err, "bad_request: invalid request body")
+			}
+		})
+	}
+	if got := len(c.Requests()); got != 0 {
+		t.Fatalf("the fake dispatched %d refused request(s), want none", got)
+	}
+	if got := len(c.Refused()); got != len(mutations) {
+		t.Fatalf("the fake recorded %d refused request(s), want %d", got, len(mutations))
+	}
+	for _, name := range []string{"save", "save_partial"} {
+		resp, err := c.Do(context.Background(), tara.Request{Endpoint: name, Body: []byte(fakeSavePayload)})
+		if resp != nil {
+			t.Fatalf("Do(%s) returned a response in agent mode, want none", name)
+		}
+		if err == nil || err.Error() != "bad_request: endpoint not available to tools" {
+			t.Fatalf("Do(%s) error = %v, want %q", name, err, "bad_request: endpoint not available to tools")
+		}
+	}
+
+	// Control: the valid FETCH payload is sent unchanged.
+	resp, err := c.Do(context.Background(), tara.Request{Endpoint: "fetch", Body: []byte(fakeFetchPayload)})
+	if err != nil {
+		t.Fatalf("Do(fetch) = %v, want nil", err)
+	}
+	if resp == nil || resp.Status != 200 {
+		t.Fatalf("Do(fetch) status = %v, want 200", resp)
+	}
+	reqs := c.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("the fake dispatched %d valid request(s), want 1", len(reqs))
+	}
+	if got := string(reqs[0].Body); got != fakeFetchPayload {
+		t.Fatalf("the fake dispatched body %q, want %q", got, fakeFetchPayload)
+	}
+}
+
+// TestBodyCopy checks that the fake validates and sends a frozen copy of the
+// request body, so neither the caller's later mutation nor a mutating
+// validator can change the bytes the answer sees.
+func TestBodyCopy(t *testing.T) {
+	const wantBody = `{"mode":"FETCH","patient":{"code":"SYNTHETIC-PATIENT"}}`
+	var payload []byte
+	validatorCalls := 0
+	def := stubService{
+		name:   "copy-test",
+		title:  "Copy test",
+		origin: "https://copy.test",
+		endpoints: []tara.Endpoint{{
+			Name: "shared", Method: "POST", Path: "/rest/general-request",
+			AgentReadable: true, MaxBody: 1024,
+			ValidateBody: func(body []byte) error {
+				validatorCalls++
+				// Mutate the caller's original slice inside the validator,
+				// before dispatch, as well as the argument it was given.
+				for i := range payload {
+					payload[i] = 'Y'
+				}
+				for i := range body {
+					body[i] = 'X'
+				}
+				return nil
+			},
+		}},
+	}
+	var seen []byte
+	c := NewFakeClient(def, true)
+	c.OnFunc("shared", func(req tara.Request) (*tara.Response, error) {
+		seen = append([]byte(nil), req.Body...)
+		return &tara.Response{Status: 200, Body: []byte(testBody)}, nil
+	})
+
+	payload = []byte(wantBody)
+	resp, err := c.Do(context.Background(), tara.Request{Endpoint: "shared", Body: payload})
+	if err != nil {
+		t.Fatalf("Do() error = %v, want none", err)
+	}
+	if resp == nil || resp.Status != 200 {
+		t.Fatalf("Do() status = %v, want 200", resp)
+	}
+	// A later mutation of the caller's slice cannot change the sent bytes.
+	copy(payload, bytes.Repeat([]byte("Z"), len(payload)))
+
+	if validatorCalls != 1 {
+		t.Fatalf("ValidateBody called %d time(s), want 1", validatorCalls)
+	}
+	if string(seen) != wantBody {
+		t.Fatalf("answer saw body %q, want %q", string(seen), wantBody)
+	}
+	reqs := c.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("Requests() = %d, want 1", len(reqs))
+	}
+	if got := string(reqs[0].Body); got != wantBody {
+		t.Fatalf("recorded body = %q, want %q", got, wantBody)
+	}
+}

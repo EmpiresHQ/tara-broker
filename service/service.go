@@ -63,14 +63,14 @@ func DecodeArgs(args json.RawMessage, v any) error {
 		return bad
 	}
 	target := rv.Elem()
-	names := argFieldNames(target.Type())
+	fields := argFieldTypes(target.Type())
 
 	// encoding/json matches keys to tags without regard to case and accepts
-	// null for any field. Both gaps are closed here, before the decode. The
-	// members are walked one at a time: a map would keep only the last value of
-	// a repeated key, so {"service":null,"service":"health"} would hide the
-	// null.
-	if err := scanObject(json.NewDecoder(bytes.NewReader(body)), names); err != nil {
+	// null for any field. Both gaps are closed here, before the decode, all the
+	// way down nested structs and their slices. The members are walked one at a
+	// time: a map would keep only the last value of a repeated key, so
+	// {"service":null,"service":"health"} would hide the null.
+	if err := scanObject(json.NewDecoder(bytes.NewReader(body)), fields); err != nil {
 		return bad
 	}
 
@@ -90,8 +90,10 @@ func DecodeArgs(args json.RawMessage, v any) error {
 }
 
 // scanObject checks every member of the JSON object dec reads: the value must
-// be an object, every key must be one of names, and no value may be null.
-func scanObject(dec *json.Decoder, names map[string]bool) error {
+// be an object, every key must be one of fields with exact spelling, no key
+// may repeat and no value may be null. Nested values are checked against the
+// field's type with the same rules.
+func scanObject(dec *json.Decoder, fields map[string]reflect.Type) error {
 	tok, err := dec.Token()
 	if err != nil {
 		return err
@@ -99,15 +101,24 @@ func scanObject(dec *json.Decoder, names map[string]bool) error {
 	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
 		return errNotObject
 	}
+	seen := make(map[string]bool, len(fields))
 	for dec.More() {
 		tok, err := dec.Token()
 		if err != nil {
 			return err
 		}
 		key, ok := tok.(string)
-		if !ok || !names[key] {
+		if !ok {
 			return errBadMember
 		}
+		fieldType, ok := fields[key]
+		if !ok {
+			return errBadMember
+		}
+		if seen[key] {
+			return errDuplicateMember
+		}
+		seen[key] = true
 		var value json.RawMessage
 		if err := dec.Decode(&value); err != nil {
 			return err
@@ -115,24 +126,191 @@ func scanObject(dec *json.Decoder, names map[string]bool) error {
 		if string(bytes.TrimSpace(value)) == "null" {
 			return errNullMember
 		}
+		if err := checkArgumentValue(value, fieldType); err != nil {
+			return err
+		}
 	}
 	_, err = dec.Token() // the closing '}'
 	return err
 }
 
-// errNotObject and errBadMember mark the two ways scanObject refuses an
-// object; DecodeArgs turns every one of them into the same bad_request.
+// checkArgumentValue applies the duplicate-member, null-member and exact-key
+// checks of DecodeArgs to one already-decoded field value, following the field
+// type through nested structs, slices, arrays and maps.
+func checkArgumentValue(raw json.RawMessage, t reflect.Type) error {
+	if err := scanNoDuplicateMembers(raw); err != nil {
+		return err
+	}
+	return checkJSONType(json.NewDecoder(bytes.NewReader(raw)), t)
+}
+
+func checkJSONType(dec *json.Decoder, t reflect.Type) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if tok == nil {
+		return errNullMember
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == reflect.TypeOf(json.RawMessage(nil)) {
+		return skipJSONDelim(dec, delim)
+	}
+	switch delim {
+	case '{':
+		switch {
+		case t != nil && t.Kind() == reflect.Struct:
+			fields := argFieldTypes(t)
+			for dec.More() {
+				keyTok, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				key, ok := keyTok.(string)
+				if !ok {
+					return errBadMember
+				}
+				fieldType, ok := fields[key]
+				if !ok {
+					return errBadMember
+				}
+				if err := checkJSONType(dec, fieldType); err != nil {
+					return err
+				}
+			}
+			_, err = dec.Token() // the closing '}'
+			return err
+		case t != nil && t.Kind() == reflect.Map:
+			elem := t.Elem()
+			for dec.More() {
+				if _, err := dec.Token(); err != nil { // the key
+					return err
+				}
+				if err := checkJSONType(dec, elem); err != nil {
+					return err
+				}
+			}
+			_, err = dec.Token() // the closing '}'
+			return err
+		default:
+			return skipJSONDelim(dec, delim)
+		}
+	case '[':
+		var elem reflect.Type
+		if t != nil && (t.Kind() == reflect.Slice || t.Kind() == reflect.Array) {
+			elem = t.Elem()
+		}
+		for dec.More() {
+			if err := checkJSONType(dec, elem); err != nil {
+				return err
+			}
+		}
+		_, err = dec.Token() // the closing ']'
+		return err
+	default:
+		return errBadMember
+	}
+}
+
+// skipJSONDelim consumes the rest of a JSON object or array whose opening
+// delimiter has already been read.
+func skipJSONDelim(dec *json.Decoder, open json.Delim) error {
+	if open != '{' && open != '[' {
+		return errBadMember
+	}
+	depth := 1
+	for depth > 0 {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		delim, ok := tok.(json.Delim)
+		if !ok {
+			continue
+		}
+		switch delim {
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+		}
+	}
+	return nil
+}
+
+// scanNoDuplicateMembers rejects a repeated key in any object or nested
+// object of already-decoded JSON.
+func scanNoDuplicateMembers(raw json.RawMessage) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	return walkJSONValue(dec)
+}
+
+func walkJSONValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := make(map[string]bool)
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return errBadMember
+			}
+			if seen[key] {
+				return errDuplicateMember
+			}
+			seen[key] = true
+			if err := walkJSONValue(dec); err != nil {
+				return err
+			}
+		}
+		_, err = dec.Token() // the closing '}'
+		return err
+	case '[':
+		for dec.More() {
+			if err := walkJSONValue(dec); err != nil {
+				return err
+			}
+		}
+		_, err = dec.Token() // the closing ']'
+		return err
+	default:
+		return errBadMember
+	}
+}
+
+// errNotObject, errBadMember, errNullMember and errDuplicateMember mark the
+// ways scanObject refuses an object; DecodeArgs turns every one of them into
+// the same bad_request.
 var (
-	errNotObject  = errors.New("arguments are not an object")
-	errBadMember  = errors.New("arguments have a bad member")
-	errNullMember = errors.New("arguments have a null member")
+	errNotObject       = errors.New("arguments are not an object")
+	errBadMember       = errors.New("arguments have a bad member")
+	errNullMember      = errors.New("arguments have a null member")
+	errDuplicateMember = errors.New("arguments repeat a member")
 )
 
-// argFieldNames returns the JSON object keys a struct accepts: the names its
-// json tags spell, exactly. A field without a tag name, whether it has no tag
-// at all or only options such as ",omitempty", accepts no key.
-func argFieldNames(rt reflect.Type) map[string]bool {
-	names := make(map[string]bool, rt.NumField())
+// argFieldTypes returns the JSON object keys a struct accepts with exact
+// spelling, and the Go type each key decodes into. A field without a tag name,
+// whether it has no tag at all or only options such as ",omitempty", accepts
+// no key.
+func argFieldTypes(rt reflect.Type) map[string]reflect.Type {
+	fields := make(map[string]reflect.Type, rt.NumField())
 	for i := range rt.NumField() {
 		field := rt.Field(i)
 		if !field.IsExported() {
@@ -142,9 +320,9 @@ func argFieldNames(rt reflect.Type) map[string]bool {
 		if name == "" || name == "-" {
 			continue
 		}
-		names[name] = true
+		fields[name] = field.Type
 	}
-	return names
+	return fields
 }
 
 // FindTool finds the tool of a provider with this name.

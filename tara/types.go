@@ -43,6 +43,10 @@ type Endpoint struct {
 	StateChanging bool     // true for refresh and identity switch
 	SendOrigin    bool     // synthesize Origin from the declared portal origin
 	MaxBody       int      // request body limit in bytes; zero means 64 KiB
+	// ValidateBody validates the exact body of this operation before it is
+	// sent. Every endpoint sharing a POST path must declare its own validator,
+	// and one operation's validator must never accept another's payload.
+	ValidateBody func([]byte) error
 }
 
 // Request is one request through the client.

@@ -3,6 +3,8 @@ package tara
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -819,5 +821,611 @@ func TestCorrelationHeaderOnlyE12Endpoints(t *testing.T) {
 				t.Fatalf("CheckRequest() error = %v, want %q", err, "bad_request: "+tc.wantMsg)
 			}
 		})
+	}
+}
+
+// Synthetic multiplexed-POST fixtures: FETCH, SAVE and SAVE_PARTIAL all share
+// one path, as a portal with one general-request route does. Every value is
+// invented for these tests and is not a real personal code.
+const (
+	sharedPostEndpointPath = "/rest/general-request"
+	sharedPatientCode      = "SYNTHETIC-PATIENT"
+	sharedFetchMaxBody     = 1024
+
+	validFetchPayload       = `{"mode":"FETCH","resource":"patient","patient":{"code":"SYNTHETIC-PATIENT"},"relations":["masterMessage"],"filter":{"name":"Message.type","value":["NOTE"]}}`
+	validSavePayload        = `{"mode":"SAVE","resource":"message","patient":{"code":"SYNTHETIC-PATIENT"},"items":[{"type":"message","text":"synthetic body"}]}`
+	validSavePartialPayload = `{"mode":"SAVE_PARTIAL","resource":"message","patient":{"code":"SYNTHETIC-PATIENT"},"items":[{"type":"message","id":"SYN-1","status":"completed"}]}`
+
+	fetchWithSaveMode     = `{"mode":"SAVE","resource":"patient","patient":{"code":"SYNTHETIC-PATIENT"},"relations":["masterMessage"],"filter":{"name":"Message.type","value":["NOTE"]}}`
+	fetchWithPartialMode  = `{"mode":"SAVE_PARTIAL","resource":"patient","patient":{"code":"SYNTHETIC-PATIENT"},"relations":["masterMessage"],"filter":{"name":"Message.type","value":["NOTE"]}}`
+	fetchWithNestedKey    = `{"mode":"FETCH","resource":"patient","patient":{"code":"SYNTHETIC-PATIENT","extra":true},"relations":["masterMessage"],"filter":{"name":"Message.type","value":["NOTE"]}}`
+	fetchWithRelation     = `{"mode":"FETCH","resource":"patient","patient":{"code":"SYNTHETIC-PATIENT"},"relations":["clinicalNotes"],"filter":{"name":"Message.type","value":["NOTE"]}}`
+	fetchWithDuplicateKey = `{"mode":"FETCH","mode":"FETCH","resource":"patient","patient":{"code":"SYNTHETIC-PATIENT"},"relations":["masterMessage"],"filter":{"name":"Message.type","value":["NOTE"]}}`
+	fetchWithNestedDup    = `{"mode":"FETCH","resource":"patient","patient":{"code":"SYNTHETIC-PATIENT","code":"SYNTHETIC-PATIENT"},"relations":["masterMessage"],"filter":{"name":"Message.type","value":["NOTE"]}}`
+	fetchWithResource     = `{"mode":"FETCH","resource":"message","patient":{"code":"SYNTHETIC-PATIENT"},"relations":["masterMessage"],"filter":{"name":"Message.type","value":["NOTE"]}}`
+	fetchWithPatient      = `{"mode":"FETCH","resource":"patient","patient":{"code":"OTHER-PATIENT"},"relations":["masterMessage"],"filter":{"name":"Message.type","value":["NOTE"]}}`
+	fetchWithNullValue    = `{"mode":"FETCH","resource":"patient","patient":{"code":"SYNTHETIC-PATIENT"},"relations":["masterMessage"],"filter":{"name":"Message.type","value":[null]}}`
+	fetchWithNullRelation = `{"mode":"FETCH","resource":"patient","patient":{"code":"SYNTHETIC-PATIENT"},"relations":[null],"filter":{"name":"Message.type","value":["NOTE"]}}`
+)
+
+// sharedPostEndpoints declares three independent operations on one POST path.
+func sharedPostEndpoints() []Endpoint {
+	return []Endpoint{
+		{
+			Name: "fetch", Method: "POST", Path: sharedPostEndpointPath,
+			AgentReadable: true, SendOrigin: true, MaxBody: sharedFetchMaxBody,
+			ValidateBody: validateSharedFetchBody,
+		},
+		{
+			Name: "save", Method: "POST", Path: sharedPostEndpointPath,
+			StateChanging: true, SendOrigin: true, MaxBody: sharedFetchMaxBody,
+			ValidateBody: validateSharedSaveBody,
+		},
+		{
+			Name: "save_partial", Method: "POST", Path: sharedPostEndpointPath,
+			StateChanging: true, SendOrigin: true, MaxBody: sharedFetchMaxBody,
+			ValidateBody: validateSharedSavePartialBody,
+		},
+	}
+}
+
+// noDuplicateJSONMembers walks raw and rejects a repeated key in any object,
+// at any nesting depth.
+func noDuplicateJSONMembers(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := walkNoDuplicateJSON(dec); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return errors.New("trailing data")
+	}
+	return nil
+}
+
+func walkNoDuplicateJSON(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := make(map[string]bool)
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return errors.New("bad member name")
+			}
+			if seen[key] {
+				return errors.New("duplicate member")
+			}
+			seen[key] = true
+			if err := walkNoDuplicateJSON(dec); err != nil {
+				return err
+			}
+		}
+		_, err = dec.Token()
+		return err
+	case '[':
+		for dec.More() {
+			if err := walkNoDuplicateJSON(dec); err != nil {
+				return err
+			}
+		}
+		_, err = dec.Token()
+		return err
+	default:
+		return errors.New("unexpected delimiter")
+	}
+}
+
+// closedJSONObject decodes one closed JSON object with exactly the allowed
+// members, no nulls, no duplicates, exact key spelling and no extra data.
+func closedJSONObject(raw []byte, allowed ...string) (map[string]json.RawMessage, error) {
+	if err := noDuplicateJSONMembers(raw); err != nil {
+		return nil, err
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, errors.New("not an object")
+	}
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &members); err != nil || members == nil {
+		return nil, errors.New("unreadable object")
+	}
+	allow := make(map[string]bool, len(allowed))
+	for _, name := range allowed {
+		allow[name] = true
+	}
+	for name, value := range members {
+		if !allow[name] {
+			return nil, errors.New("unknown member")
+		}
+		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return nil, errors.New("null member")
+		}
+	}
+	for _, name := range allowed {
+		if _, ok := members[name]; !ok {
+			return nil, errors.New("missing member")
+		}
+	}
+	return members, nil
+}
+
+func jsonBodyString(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return "", false
+	}
+	var value string
+	if err := json.Unmarshal(trimmed, &value); err != nil {
+		return "", false
+	}
+	return value, true
+}
+
+func jsonBodyStrings(raw json.RawMessage) ([]string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '[' {
+		return nil, false
+	}
+	var values []string
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, false
+		}
+		value, ok := tok.(string)
+		if !ok {
+			return nil, false
+		}
+		values = append(values, value)
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, false
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return nil, false
+	}
+	return values, true
+}
+
+func validateSharedPatient(raw json.RawMessage) error {
+	patient, err := closedJSONObject(raw, "code")
+	if err != nil {
+		return err
+	}
+	code, ok := jsonBodyString(patient["code"])
+	if !ok || code != sharedPatientCode {
+		return errors.New("patient does not match")
+	}
+	return nil
+}
+
+func validateSharedFetchBody(body []byte) error {
+	if len(body) == 0 || len(body) > sharedFetchMaxBody {
+		return errors.New("body size")
+	}
+	root, err := closedJSONObject(body, "mode", "resource", "patient", "relations", "filter")
+	if err != nil {
+		return err
+	}
+	if mode, ok := jsonBodyString(root["mode"]); !ok || mode != "FETCH" {
+		return errors.New("wrong mode")
+	}
+	if resource, ok := jsonBodyString(root["resource"]); !ok || resource != "patient" {
+		return errors.New("wrong resource")
+	}
+	if err := validateSharedPatient(root["patient"]); err != nil {
+		return err
+	}
+	relations, ok := jsonBodyStrings(root["relations"])
+	if !ok || len(relations) != 1 || relations[0] != "masterMessage" {
+		return errors.New("wrong relations")
+	}
+	filter, err := closedJSONObject(root["filter"], "name", "value")
+	if err != nil {
+		return err
+	}
+	if name, ok := jsonBodyString(filter["name"]); !ok || name != "Message.type" {
+		return errors.New("wrong filter")
+	}
+	values, ok := jsonBodyStrings(filter["value"])
+	if !ok || len(values) == 0 {
+		return errors.New("wrong filter values")
+	}
+	return nil
+}
+
+func validateSharedSaveBody(body []byte) error {
+	if len(body) == 0 || len(body) > sharedFetchMaxBody {
+		return errors.New("body size")
+	}
+	root, err := closedJSONObject(body, "mode", "resource", "patient", "items")
+	if err != nil {
+		return err
+	}
+	if mode, ok := jsonBodyString(root["mode"]); !ok || mode != "SAVE" {
+		return errors.New("wrong mode")
+	}
+	if resource, ok := jsonBodyString(root["resource"]); !ok || resource != "message" {
+		return errors.New("wrong resource")
+	}
+	if err := validateSharedPatient(root["patient"]); err != nil {
+		return err
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(bytes.TrimSpace(root["items"]), &items); err != nil || len(items) != 1 {
+		return errors.New("wrong items")
+	}
+	item, err := closedJSONObject(items[0], "type", "text")
+	if err != nil {
+		return err
+	}
+	if kind, ok := jsonBodyString(item["type"]); !ok || kind != "message" {
+		return errors.New("wrong item type")
+	}
+	if text, ok := jsonBodyString(item["text"]); !ok || text == "" {
+		return errors.New("missing text")
+	}
+	return nil
+}
+
+func validateSharedSavePartialBody(body []byte) error {
+	if len(body) == 0 || len(body) > sharedFetchMaxBody {
+		return errors.New("body size")
+	}
+	root, err := closedJSONObject(body, "mode", "resource", "patient", "items")
+	if err != nil {
+		return err
+	}
+	if mode, ok := jsonBodyString(root["mode"]); !ok || mode != "SAVE_PARTIAL" {
+		return errors.New("wrong mode")
+	}
+	if resource, ok := jsonBodyString(root["resource"]); !ok || resource != "message" {
+		return errors.New("wrong resource")
+	}
+	if err := validateSharedPatient(root["patient"]); err != nil {
+		return err
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(bytes.TrimSpace(root["items"]), &items); err != nil || len(items) != 1 {
+		return errors.New("wrong items")
+	}
+	item, err := closedJSONObject(items[0], "type", "id", "status")
+	if err != nil {
+		return err
+	}
+	if kind, ok := jsonBodyString(item["type"]); !ok || kind != "message" {
+		return errors.New("wrong item type")
+	}
+	if id, ok := jsonBodyString(item["id"]); !ok || id == "" {
+		return errors.New("missing id")
+	}
+	if status, ok := jsonBodyString(item["status"]); !ok || status != "completed" {
+		return errors.New("wrong status")
+	}
+	return nil
+}
+
+// TestNoSAVEThroughRead checks that a read-only client cannot reach SAVE or
+// SAVE_PARTIAL on a shared POST path, neither by naming the write endpoint nor
+// by changing the FETCH payload.
+func TestNoSAVEThroughRead(t *testing.T) {
+	endpoints := sharedPostEndpoints()
+
+	t.Run("multiplexed POST requires validators", func(t *testing.T) {
+		def := declService{name: "synthetic", title: "Synthetic", origin: "https://portal.test", endpoints: sharedPostEndpoints()}
+		if err := ValidateService(def, false); err != nil {
+			t.Fatalf("ValidateService() of three validated operations = %v, want nil", err)
+		}
+		for i := range endpoints {
+			missing := declService{name: "synthetic", title: "Synthetic", origin: "https://portal.test"}
+			missing.endpoints = append([]Endpoint(nil), endpoints...)
+			missing.endpoints[i].ValidateBody = nil
+			err := ValidateService(missing, false)
+			if err == nil {
+				t.Fatalf("ValidateService() without a validator for %q = nil, want an error", endpoints[i].Name)
+			}
+			if got := CodeOf(err); got != CodeBadRequest {
+				t.Fatalf("CodeOf(ValidateService() error for %q) = %q, want %q", endpoints[i].Name, got, CodeBadRequest)
+			}
+			want := `bad_request: endpoint "` + endpoints[i].Name + `": multiplexed POST requires a body validator`
+			if got := err.Error(); got != want {
+				t.Fatalf("ValidateService() error for %q = %q, want %q", endpoints[i].Name, got, want)
+			}
+		}
+	})
+
+	t.Run("overlapping POST routes require validators", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			endpoints []Endpoint
+			wantErr   string
+		}{
+			{
+				name: "renamed placeholders",
+				endpoints: []Endpoint{
+					{Name: "fetch", Method: "POST", Path: "/api/{id}", AgentReadable: true, ValidateBody: validateSharedFetchBody},
+					{Name: "save", Method: "POST", Path: "/api/{patient}", StateChanging: true},
+				},
+				wantErr: `bad_request: endpoint "save": multiplexed POST requires a body validator`,
+			},
+			{
+				name: "literal and template overlap",
+				endpoints: []Endpoint{
+					{Name: "fetch", Method: "POST", Path: "/api/{id}", AgentReadable: true, ValidateBody: validateSharedFetchBody},
+					{Name: "save", Method: "POST", Path: "/api/42", StateChanging: true},
+				},
+				wantErr: `bad_request: endpoint "save": multiplexed POST requires a body validator`,
+			},
+		}
+		for _, c := range cases {
+			t.Run(c.name, func(t *testing.T) {
+				def := declService{name: "synthetic", title: "Synthetic", origin: "https://portal.test", endpoints: c.endpoints}
+				err := ValidateService(def, false)
+				if err == nil || err.Error() != c.wantErr {
+					t.Fatalf("ValidateService() error = %v, want %q", err, c.wantErr)
+				}
+			})
+		}
+		both := declService{name: "synthetic", title: "Synthetic", origin: "https://portal.test", endpoints: []Endpoint{
+			{Name: "fetch", Method: "POST", Path: "/api/{id}", AgentReadable: true, ValidateBody: validateSharedFetchBody},
+			{Name: "save", Method: "POST", Path: "/api/{patient}", StateChanging: true, ValidateBody: validateSharedSaveBody},
+		}}
+		if err := ValidateService(both, false); err != nil {
+			t.Fatalf("ValidateService() of two independently validated overlapping routes = %v, want nil", err)
+		}
+	})
+
+	t.Run("independent closures register and dispatch", func(t *testing.T) {
+		modeValidator := func(want string) func([]byte) error {
+			return func(body []byte) error {
+				var parsed struct {
+					Mode string `json:"mode"`
+				}
+				if err := json.Unmarshal(body, &parsed); err != nil {
+					return err
+				}
+				if parsed.Mode != want {
+					return errors.New("wrong mode")
+				}
+				return nil
+			}
+		}
+		closures := []Endpoint{
+			{Name: "fetch", Method: "POST", Path: sharedPostEndpointPath, AgentReadable: true, ValidateBody: modeValidator("FETCH")},
+			{Name: "save", Method: "POST", Path: sharedPostEndpointPath, StateChanging: true, ValidateBody: modeValidator("SAVE")},
+			{Name: "save_partial", Method: "POST", Path: sharedPostEndpointPath, StateChanging: true, ValidateBody: modeValidator("SAVE_PARTIAL")},
+		}
+		def := declService{name: "synthetic", title: "Synthetic", origin: "https://portal.test", endpoints: closures}
+		if err := ValidateService(def, false); err != nil {
+			t.Fatalf("ValidateService() of closures from one factory = %v, want nil", err)
+		}
+		if _, _, err := CheckRequest(closures, true, Request{Endpoint: "fetch", Body: []byte(validFetchPayload)}); err != nil {
+			t.Fatalf("CheckRequest(fetch) = %v, want nil", err)
+		}
+		if _, _, err := CheckRequest(closures, false, Request{Endpoint: "save", Body: []byte(validSavePayload)}); err != nil {
+			t.Fatalf("CheckRequest(save) = %v, want nil", err)
+		}
+		if _, _, err := CheckRequest(closures, false, Request{Endpoint: "save_partial", Body: []byte(validSavePartialPayload)}); err != nil {
+			t.Fatalf("CheckRequest(save_partial) = %v, want nil", err)
+		}
+		_, _, err := CheckRequest(closures, true, Request{Endpoint: "fetch", Body: []byte(validSavePayload)})
+		want := "bad_request: invalid request body"
+		if err == nil || err.Error() != want {
+			t.Fatalf("CheckRequest(save payload through fetch) error = %v, want %q", err, want)
+		}
+	})
+
+	t.Run("shared validator registers but ambiguous payload blocked", func(t *testing.T) {
+		shared := []Endpoint{
+			{Name: "fetch", Method: "POST", Path: sharedPostEndpointPath, AgentReadable: true, ValidateBody: validateSharedSaveBody},
+			{Name: "save", Method: "POST", Path: sharedPostEndpointPath, StateChanging: true, ValidateBody: validateSharedSaveBody},
+		}
+		def := declService{name: "synthetic", title: "Synthetic", origin: "https://portal.test", endpoints: shared}
+		if err := ValidateService(def, false); err != nil {
+			t.Fatalf("ValidateService() = %v, want nil without function-pointer comparison", err)
+		}
+		_, _, err := CheckRequest(shared, true, Request{Endpoint: "fetch", Body: []byte(validSavePayload)})
+		wantReq := "bad_request: ambiguous request body"
+		if err == nil || err.Error() != wantReq {
+			t.Fatalf("CheckRequest() error = %v, want %q", err, wantReq)
+		}
+	})
+
+	t.Run("unvalidated overlapping POST refused before dispatch", func(t *testing.T) {
+		unvalidated := []Endpoint{
+			{Name: "fetch", Method: "POST", Path: sharedPostEndpointPath, AgentReadable: true},
+			{Name: "save", Method: "POST", Path: sharedPostEndpointPath, StateChanging: true, ValidateBody: validateSharedSaveBody},
+		}
+		_, _, err := CheckRequest(unvalidated, true, Request{Endpoint: "fetch", Body: []byte(validSavePayload)})
+		want := "bad_request: multiplexed POST requires a body validator"
+		if err == nil || err.Error() != want {
+			t.Fatalf("CheckRequest() error = %v, want %q", err, want)
+		}
+	})
+
+	t.Run("valid bodies reach their own operations", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			agentMode bool
+			req       Request
+		}{
+			{"fetch", true, Request{Endpoint: "fetch", Body: []byte(validFetchPayload)}},
+			{"save", false, Request{Endpoint: "save", Body: []byte(validSavePayload)}},
+			{"save_partial", false, Request{Endpoint: "save_partial", Body: []byte(validSavePartialPayload)}},
+		}
+		for _, c := range cases {
+			ep, path, err := CheckRequest(endpoints, c.agentMode, c.req)
+			if err != nil {
+				t.Fatalf("CheckRequest(%s) = %v, want nil", c.name, err)
+			}
+			if ep.Name != c.req.Endpoint || path != sharedPostEndpointPath {
+				t.Fatalf("CheckRequest(%s) returned endpoint %q and path %q, want %q and %q",
+					c.name, ep.Name, path, c.req.Endpoint, sharedPostEndpointPath)
+			}
+		}
+	})
+
+	t.Run("read client cannot name a write operation", func(t *testing.T) {
+		for _, name := range []string{"save", "save_partial"} {
+			_, _, err := CheckRequest(endpoints, true, Request{Endpoint: name, Body: []byte(validSavePayload)})
+			if err == nil || err.Error() != "bad_request: endpoint not available to tools" {
+				t.Fatalf("CheckRequest(%s) in agent mode error = %v, want %q", name, err, "bad_request: endpoint not available to tools")
+			}
+		}
+	})
+
+	t.Run("mutated fetch bodies rejected", func(t *testing.T) {
+		oversized := append([]byte(validFetchPayload), bytes.Repeat([]byte(" "), sharedFetchMaxBody)...)
+		cases := []struct {
+			name    string
+			body    []byte
+			wantMsg string
+		}{
+			{"mode changed to SAVE", []byte(fetchWithSaveMode), "invalid request body"},
+			{"mode changed to SAVE_PARTIAL", []byte(fetchWithPartialMode), "invalid request body"},
+			{"nested key", []byte(fetchWithNestedKey), "invalid request body"},
+			{"relation", []byte(fetchWithRelation), "invalid request body"},
+			{"duplicate key", []byte(fetchWithDuplicateKey), "invalid request body"},
+			{"duplicate nested key", []byte(fetchWithNestedDup), "invalid request body"},
+			{"wrong resource", []byte(fetchWithResource), "invalid request body"},
+			{"wrong patient", []byte(fetchWithPatient), "invalid request body"},
+			{"null filter value", []byte(fetchWithNullValue), "invalid request body"},
+			{"null relation", []byte(fetchWithNullRelation), "invalid request body"},
+			{"oversized body", oversized, "request body too large"},
+		}
+		for _, c := range cases {
+			t.Run(c.name, func(t *testing.T) {
+				ep, path, err := CheckRequest(endpoints, true, Request{Endpoint: "fetch", Body: c.body})
+				if err == nil {
+					t.Fatalf("CheckRequest() = nil, want %q", "bad_request: "+c.wantMsg)
+				}
+				if got, want := err.Error(), "bad_request: "+c.wantMsg; got != want {
+					t.Fatalf("CheckRequest() error = %q, want %q", got, want)
+				}
+				if got := CodeOf(err); got != CodeBadRequest {
+					t.Fatalf("CodeOf(CheckRequest() error) = %q, want %q", got, CodeBadRequest)
+				}
+				if ep.Name != "" || path != "" {
+					t.Fatalf("CheckRequest() returned endpoint %q and path %q for a refused body, want empty", ep.Name, path)
+				}
+			})
+		}
+	})
+
+	t.Run("write validators are independent", func(t *testing.T) {
+		cases := []struct {
+			name string
+			req  Request
+		}{
+			{"fetch payload through save", Request{Endpoint: "save", Body: []byte(validFetchPayload)}},
+			{"save payload through save_partial", Request{Endpoint: "save_partial", Body: []byte(validSavePayload)}},
+			{"save payload through fetch", Request{Endpoint: "fetch", Body: []byte(validSavePayload)}},
+		}
+		for _, c := range cases {
+			_, _, err := CheckRequest(endpoints, false, c.req)
+			if err == nil || err.Error() != "bad_request: invalid request body" {
+				t.Fatalf("CheckRequest(%s) error = %v, want %q", c.name, err, "bad_request: invalid request body")
+			}
+		}
+	})
+
+	t.Run("validator error is fixed and safe", func(t *testing.T) {
+		const marker = "SYNTHETIC-VALIDATOR-DETAIL"
+		leaking := []Endpoint{{
+			Name: "leak", Method: "POST", Path: "/api/leak", AgentReadable: true,
+			ValidateBody: func([]byte) error { return errors.New(marker) },
+		}}
+		_, _, err := CheckRequest(leaking, true, Request{Endpoint: "leak", Body: []byte(`{}`)})
+		if err == nil || err.Error() != "bad_request: invalid request body" {
+			t.Fatalf("CheckRequest() error = %v, want %q", err, "bad_request: invalid request body")
+		}
+		if strings.Contains(err.Error(), marker) {
+			t.Fatalf("CheckRequest() error leaked the validator's own text")
+		}
+	})
+
+	t.Run("real client refuses before dispatch", func(t *testing.T) {
+		hits := 0
+		tr := roundTripFunc(func(*http.Request) (*http.Response, error) {
+			hits++
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(bytes.NewReader([]byte(`{}`))),
+			}, nil
+		})
+		def := declService{name: "synthetic", title: "Synthetic", origin: "https://portal.test", endpoints: sharedPostEndpoints()}
+		sess := newSession(9, DefaultUserAgent, nil, tr, func() time.Time { return time.Unix(1700000000, 0).UTC() }, false)
+		cl := &client{sess: sess, def: def, agent: true, closed: &atomic.Bool{}}
+		resp, err := cl.Do(context.Background(), Request{Endpoint: "fetch", Body: []byte(fetchWithSaveMode)})
+		if resp != nil {
+			t.Fatalf("Do() returned a response for a mutated read body, want none")
+		}
+		if err == nil || err.Error() != "bad_request: invalid request body" {
+			t.Fatalf("Do() error = %v, want %q", err, "bad_request: invalid request body")
+		}
+		if hits != 0 {
+			t.Fatalf("a refused body was dispatched %d time(s), want none", hits)
+		}
+	})
+}
+
+// TestSearchPostRemainsRead keeps the legitimate health search POST readable:
+// a single agent-readable POST on its own path needs no validator, while a
+// second POST on that same path must declare one.
+func TestSearchPostRemainsRead(t *testing.T) {
+	search := Endpoint{
+		Name: "digital-registry-slots", Method: "POST",
+		Path: "/api/digital-registry/slots/search", AgentReadable: true, SendOrigin: true,
+	}
+	def := declService{
+		name: "health", title: "Terviseportaal", origin: "https://minu.terviseportaal.ee",
+		endpoints: []Endpoint{search},
+	}
+	if err := ValidateService(def, false); err != nil {
+		t.Fatalf("ValidateService() for a single search POST = %v, want nil", err)
+	}
+	body := []byte(`{"serviceCode":"AOF001","pagination":{"limit":10,"offset":0}}`)
+	ep, path, err := CheckRequest(def.endpoints, true, Request{Endpoint: search.Name, Body: body})
+	if err != nil {
+		t.Fatalf("CheckRequest() for the search POST = %v, want nil", err)
+	}
+	if ep.Name != search.Name || path != search.Path {
+		t.Fatalf("CheckRequest() returned endpoint %q and path %q, want %q and %q",
+			ep.Name, path, search.Name, search.Path)
+	}
+
+	withSibling := declService{
+		name: "health", title: "Terviseportaal", origin: "https://minu.terviseportaal.ee",
+		endpoints: []Endpoint{
+			search,
+			{Name: "book-slot", Method: "POST", Path: search.Path, StateChanging: true},
+		},
+	}
+	if err := ValidateService(withSibling, false); err == nil {
+		t.Fatalf("ValidateService() for a multiplexed search POST without a validator = nil, want an error")
+	} else if got, want := err.Error(), `bad_request: endpoint "digital-registry-slots": multiplexed POST requires a body validator`; got != want {
+		t.Fatalf("ValidateService() error = %q, want %q", got, want)
 	}
 }
