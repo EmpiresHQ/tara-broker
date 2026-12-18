@@ -7,6 +7,7 @@ package tara
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
@@ -1290,4 +1292,170 @@ func TestBothGrantScopeWritesBlockedSuppressesRepresented(t *testing.T) {
 		return err == nil && len(got) == 2
 	})
 	expectEffectiveGrants(t, rs.Store, tok.ID, "after the reset committed and discovery ran", []store.Grant{self, child})
+}
+
+// renewPolicyWithMaxAge builds a Renew policy for the test service whose
+// selected binding declares the given lifetime cap.
+func renewPolicyWithMaxAge(t *testing.T, def Service, maxAge time.Duration) Policy {
+	t.Helper()
+	binding, ok := testGovssoBinding(def, true)
+	if !ok {
+		t.Fatalf("the test service has no GovSSO login binding")
+	}
+	binding.MaxAge = maxAge
+	return Policy{
+		Login:   LoginPlan{Bindings: []authn.Binding{binding}},
+		Session: SessionPolicy{Mode: Renew, Margin: RefreshMargin},
+	}
+}
+
+// newCoreWithPolicy builds and starts a core for one service with an explicit
+// policy, closing it when the test ends.
+func newCoreWithPolicy(t *testing.T, st *store.Store, p *fakeportal.Portal, def Service, policy Policy) *Core {
+	t.Helper()
+	opts := testCoreOptions(st, p, def)
+	opts.Policies = map[string]Policy{def.Name(): policy}
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error: %v", err)
+	}
+	return c
+}
+
+// portalReportedExpiry reads the fake portal's own expiry for the last
+// completed login directly, without going through the core.
+func portalReportedExpiry(t *testing.T, p *fakeportal.Portal) time.Time {
+	t.Helper()
+	value := p.LastSession()
+	if value == "" {
+		t.Fatal("the fake portal has no completed login session")
+	}
+	req, err := http.NewRequest(http.MethodGet, p.URL+"/sso/token-info", nil)
+	if err != nil {
+		t.Fatalf("building the direct session check failed: %v", err)
+	}
+	req.AddCookie(&http.Cookie{Name: "__Host-SESSION", Value: value})
+	resp, err := p.Transport().RoundTrip(req)
+	if err != nil {
+		t.Fatalf("the direct session check failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("the direct session check answered %d", resp.StatusCode)
+	}
+	var body struct {
+		ExpiresAt int64 `json:"expiresAt"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || body.ExpiresAt <= 0 {
+		t.Fatal("the direct session check did not report an expiry")
+	}
+	return time.Unix(body.ExpiresAt, 0)
+}
+
+// TestHardCapSurvivesRestart checks that the binding cap is measured from the
+// original authentication anchor and survives a restart: an expiry beyond the
+// 12 h cap is clamped to the cap, while an earlier portal deadline is kept as
+// reported rather than lengthened or replaced by the cap.
+func TestHardCapSurvivesRestart(t *testing.T) {
+	const cap12 = 12 * time.Hour
+	t.Run("12 h cap", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.SetTTL(48 * time.Hour)
+		p.AddPerson(testPrincipalID, runPrincipalName)
+		st := testStore(t)
+		def := newTestService(p)
+		policy := renewPolicyWithMaxAge(t, def, cap12)
+		c := newCoreWithPolicy(t, st, p, def, policy)
+		if err := c.Enable(runService, "admin"); err != nil {
+			t.Fatalf("enabling the service: %v", err)
+		}
+		started := p.Clock.Now()
+		completeLogin(t, c, p, testPrincipalID)
+		want := started.Add(cap12)
+
+		status := recoveryStatus(t, c)
+		if !status.ExpiresAt.Equal(want) {
+			t.Fatalf("capped expiry is %v after the login, want %v", status.ExpiresAt.Sub(started), cap12)
+		}
+		if status.ExpiryBasis != "capped" {
+			t.Fatalf("capped expiry basis = %q, want %q", status.ExpiryBasis, "capped")
+		}
+		row, err := st.LoadSession(runService)
+		if err != nil {
+			t.Fatalf("LoadSession returned an error: %v", err)
+		}
+		if row.ExpiresAt != want.Unix() || row.AuthAt != started.Unix() || row.Binding != "govsso" {
+			t.Fatalf("stored session does not hold the capped expiry and original anchor")
+		}
+
+		c.Close()
+		p.Clock.Advance(10 * time.Hour)
+		restarted := newCoreWithPolicy(t, st, p, def, policy)
+		fakeportal.Eventually(t, func() bool { return stateOf(testSvc(t, restarted)) == StateConnected })
+		status = recoveryStatus(t, restarted)
+		if !status.ExpiresAt.Equal(want) {
+			t.Fatalf("restarted capped expiry is %v after the login, want %v", status.ExpiresAt.Sub(started), cap12)
+		}
+		if status.ExpiryBasis != "capped" {
+			t.Fatalf("restarted capped expiry basis = %q, want %q", status.ExpiryBasis, "capped")
+		}
+		row, err = st.LoadSession(runService)
+		if err != nil {
+			t.Fatalf("LoadSession after restart returned an error: %v", err)
+		}
+		if row.ExpiresAt != want.Unix() || row.AuthAt != started.Unix() {
+			t.Fatalf("restart did not keep the capped expiry and original anchor")
+		}
+	})
+
+	t.Run("earlier portal deadline", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.SetTTL(2 * time.Hour)
+		p.AddPerson(testPrincipalID, runPrincipalName)
+		st := testStore(t)
+		def := newTestService(p)
+		policy := renewPolicyWithMaxAge(t, def, cap12)
+		c := newCoreWithPolicy(t, st, p, def, policy)
+		if err := c.Enable(runService, "admin"); err != nil {
+			t.Fatalf("enabling the service: %v", err)
+		}
+		started := p.Clock.Now()
+		completeLogin(t, c, p, testPrincipalID)
+
+		status := recoveryStatus(t, c)
+		if status.ExpiryBasis != "reported" {
+			t.Fatalf("earlier portal deadline basis = %q, want %q", status.ExpiryBasis, "reported")
+		}
+		want := portalReportedExpiry(t, p)
+		if !status.ExpiresAt.Equal(want) {
+			t.Fatalf("the session expires at the portal deadline plus %v, want the reported deadline",
+				status.ExpiresAt.Sub(want))
+		}
+		if !want.After(started.Add(2*time.Hour)) || !want.Before(started.Add(cap12)) {
+			t.Fatalf("the independent portal deadline is not in the expected range")
+		}
+		row, err := st.LoadSession(runService)
+		if err != nil {
+			t.Fatalf("LoadSession returned an error: %v", err)
+		}
+		if row.ExpiresAt != want.Unix() || row.AuthAt != started.Unix() {
+			t.Fatalf("stored session does not hold the reported expiry and original anchor")
+		}
+
+		c.Close()
+		p.Clock.Advance(time.Hour)
+		restarted := newCoreWithPolicy(t, st, p, def, policy)
+		fakeportal.Eventually(t, func() bool { return stateOf(testSvc(t, restarted)) == StateConnected })
+		status = recoveryStatus(t, restarted)
+		if !status.ExpiresAt.Equal(want) {
+			t.Fatalf("restart moved the earlier portal deadline by %v", status.ExpiresAt.Sub(want))
+		}
+		if status.ExpiryBasis != "reported" {
+			t.Fatalf("restarted earlier portal deadline basis = %q, want %q", status.ExpiryBasis, "reported")
+		}
+	})
 }

@@ -862,3 +862,101 @@ func TestBlockedRefreshSkipsSessionCheck(t *testing.T) {
 		t.Fatalf("a blocked refresh left the error %q, want %q", lastErr, CodeUpstream)
 	}
 }
+
+// shortRefreshService is a test plugin whose Refresh reports the expiry the
+// test sets and whose Liveness can be made to fail after it.
+type shortRefreshService struct {
+	*testService
+	refreshExp   time.Time
+	liveExp      time.Time
+	liveErr      error
+	livenessCall atomic.Int32
+}
+
+func (s *shortRefreshService) Refresh(context.Context, Client) (time.Time, error) {
+	return s.refreshExp, nil
+}
+
+func (s *shortRefreshService) Liveness(context.Context, Client) (time.Time, error) {
+	s.livenessCall.Add(1)
+	if s.liveErr != nil {
+		return time.Time{}, s.liveErr
+	}
+	return s.liveExp, nil
+}
+
+// TestRefreshRetainsShortExpiry checks that a verified expiry shorter than the
+// refresh reserve is still recorded when the confirmation fails, and that an
+// already elapsed verified expiry ends the session at once.
+func TestRefreshRetainsShortExpiry(t *testing.T) {
+	t.Run("shorter expiry survives failed confirmation", func(t *testing.T) {
+		var svc *shortRefreshService
+		f, start := newRefreshPluginTest(t, func(p *fakeportal.Portal) Service {
+			svc = &shortRefreshService{testService: newTestService(p)}
+			svc.refreshExp = startFrom(p).Add(30 * time.Second)
+			svc.liveErr = Errf(CodeUpstream, "the session check failed")
+			return svc
+		})
+		f.s.mu.Lock()
+		sess, gen := f.s.sess, f.s.gen
+		f.s.mu.Unlock()
+		f.c.refresh(f.s, sess, gen)
+
+		want := start.Add(30 * time.Second)
+		status := recoveryStatus(t, f.c)
+		if !status.ExpiresAt.Equal(want) {
+			t.Fatalf("the verified shorter expiry is %v after the start, want %v",
+				status.ExpiresAt.Sub(start), 30*time.Second)
+		}
+		if status.ExpiryBasis != "reported" {
+			t.Fatalf("the verified shorter expiry basis = %q, want %q", status.ExpiryBasis, "reported")
+		}
+		if got := svc.livenessCall.Load(); got != 1 {
+			t.Fatalf("the failed confirmation ran %d liveness check(s), want 1", got)
+		}
+		row, err := f.st.LoadSession(runService)
+		if err != nil {
+			t.Fatalf("LoadSession returned an error: %v", err)
+		}
+		if row.ExpiresAt != want.Unix() {
+			t.Fatal("the store did not keep the verified shorter expiry")
+		}
+		if got := stateOf(f.s); got != StateConnected {
+			t.Fatalf("a session with 30 s left is in state %q, want %q", got, StateConnected)
+		}
+	})
+	t.Run("elapsed expiry expires at once", func(t *testing.T) {
+		var svc *shortRefreshService
+		f, _ := newRefreshPluginTest(t, func(p *fakeportal.Portal) Service {
+			svc = &shortRefreshService{testService: newTestService(p)}
+			svc.refreshExp = startFrom(p)
+			svc.liveExp = startFrom(p).Add(time.Hour)
+			return svc
+		})
+		f.s.mu.Lock()
+		sess, gen := f.s.sess, f.s.gen
+		f.s.mu.Unlock()
+		f.c.refresh(f.s, sess, gen)
+
+		if got := stateOf(f.s); got != StateNotConnected {
+			t.Fatalf("an elapsed verified expiry left the service in state %q, want %q", got, StateNotConnected)
+		}
+		status := recoveryStatus(t, f.c)
+		if status.Reason != "expired" {
+			t.Fatalf("an elapsed verified expiry left reason %q, want %q", status.Reason, "expired")
+		}
+		if !status.ExpiresAt.IsZero() {
+			t.Fatal("an elapsed verified expiry still reports an expiry")
+		}
+		if got := svc.livenessCall.Load(); got != 0 {
+			t.Fatalf("an elapsed verified expiry ran %d liveness check(s), want 0", got)
+		}
+		if _, err := f.st.LoadSession(runService); !errors.Is(err, store.ErrNotFound) {
+			t.Fatal("an elapsed verified expiry left a stored session")
+		}
+	})
+}
+
+// startFrom returns the fake portal's current clock time, the time every
+// refresh test starts from.
+func startFrom(p *fakeportal.Portal) time.Time { return p.Clock.Now() }

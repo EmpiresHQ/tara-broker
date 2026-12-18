@@ -171,7 +171,9 @@ func (s *suite) runAll() {
 
 	s.run("stateless", s.checkStateless)
 	s.run("service/liveness", s.checkLiveness)
-	s.run("service/refresh", s.checkRefresh)
+	if s.requiresRefresh() {
+		s.run("service/refresh", s.checkRefresh)
+	}
 	s.run("service/complete-login", s.checkCompleteLogin)
 	if identity, ok := s.p.(tara.IdentityService); ok {
 		s.run("service/current", func() []string { return s.checkCurrent(identity) })
@@ -863,10 +865,25 @@ func (s *suite) checkLiveness() []string {
 	return r.msgs
 }
 
+// requiresRefresh reports whether the suite must run and require the refresh
+// row: a declared Plugin is checked only when its validated policy is Renew,
+// while a legacy fixture without a Manifest keeps the old renewing default.
+func (s *suite) requiresRefresh() bool {
+	if plug, ok := s.p.(service.Plugin); ok {
+		return plug.Manifest().Policy.Session.Mode == tara.Renew
+	}
+	return true
+}
+
 func (s *suite) checkRefresh() []string {
 	r := &findings{}
+	refresher, ok := s.p.(tara.Refresher)
+	if !ok {
+		r.add("the provider declares Renew but implements no Refresher")
+		return r.msgs
+	}
 	client := s.identityClient()
-	_, err := s.p.Refresh(context.Background(), client)
+	_, err := refresher.Refresh(context.Background(), client)
 	if err != nil {
 		r.add("Refresh returned an error: code %q", tara.CodeOf(err))
 	}

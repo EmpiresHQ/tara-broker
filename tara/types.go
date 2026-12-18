@@ -123,9 +123,6 @@ type Service interface {
 	// until when the session is valid.
 	CompleteLogin(ctx context.Context, c Client) (principal Actor, expiresAt time.Time, err error)
 
-	// Refresh extends the session and returns the new, verified expiry.
-	Refresh(ctx context.Context, c Client) (expiresAt time.Time, err error)
-
 	// Liveness reports the current expiry. It returns ErrExpired when the
 	// portal's own session check says the session is dead.
 	Liveness(ctx context.Context, c Client) (expiresAt time.Time, err error)

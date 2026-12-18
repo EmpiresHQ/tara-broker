@@ -13,16 +13,31 @@ const actExpire action = actJob + 1
 // distinct from actExpire.
 const actCare action = actJob + 2
 
-// setExpiry records a verified expiry and decides when to refresh next: at
-// exp - RefreshMargin, but never earlier than now + RetryMin, so that a portal
-// with a very short lifetime cannot make the worker refresh in a loop.
+// setExpiry records a verified expiry with the legacy refresh margin and
+// decides when to refresh next: at exp - RefreshMargin, but never earlier than
+// now + RetryMin, so that a portal with a very short lifetime cannot make the
+// worker refresh in a loop.
 func (sess *session) setExpiry(exp, now time.Time) {
+	sess.expiryBasis = ""
+	sess.setExpiryWithMargin(exp, now, RefreshMargin)
+}
+
+// setExpiryWithMargin records exp and the next refresh moment exp-margin,
+// floored at now+RetryMin.
+func (sess *session) setExpiryWithMargin(exp, now time.Time, margin time.Duration) {
 	sess.expiresAt = exp
-	next := exp.Add(-RefreshMargin)
+	next := exp.Add(-margin)
 	if earliest := now.Add(RetryMin); next.Before(earliest) {
 		next = earliest
 	}
 	sess.nextRefreshAt = next
+}
+
+// applyExpiry records the effective deadline and its basis, scheduling the next
+// renewal with the policy's own margin.
+func (sess *session) applyExpiry(p *Policy, exp, now time.Time, basis string) {
+	sess.expiryBasis = basis
+	sess.setExpiryWithMargin(exp, now, refreshMargin(p))
 }
 
 // next decides what the worker does now, in the priority order of the plan. It
@@ -60,7 +75,7 @@ func (c *Core) next(s *svc, now time.Time) (a action, j *job, wait time.Duration
 	if s.state == StateRecovering && s.needRecover && s.sess != nil && !now.Before(s.recoverRetryAt) {
 		return actRecover, nil, 0
 	}
-	if s.state == StateConnected && s.sess != nil &&
+	if s.state == StateConnected && s.sess != nil && s.refresh != nil &&
 		!now.Before(s.sess.nextRefreshAt) && !now.Before(s.refreshRetryAt) {
 		return actRefresh, nil, 0
 	}
@@ -109,12 +124,15 @@ func (c *Core) waitUntil(s *svc, now time.Time) time.Duration {
 		// refresh is far away behind a long retry backoff.
 		consider(s.sess.expiresAt)
 		// A refresh needs both the session's own moment and the retry gate, so
-		// the later of the two is when it can happen.
-		gate := s.sess.nextRefreshAt
-		if s.refreshRetryAt.After(gate) {
-			gate = s.refreshRetryAt
+		// the later of the two is when it can happen. A service with no
+		// refresher has no refresh timer to wait for.
+		if s.refresh != nil {
+			gate := s.sess.nextRefreshAt
+			if s.refreshRetryAt.After(gate) {
+				gate = s.refreshRetryAt
+			}
+			consider(gate)
 		}
-		consider(gate)
 		if c.careSourceFor(s) && !s.careDue.IsZero() {
 			consider(s.careDue)
 		}

@@ -139,6 +139,14 @@ func startCareSchedulerFor(t *testing.T, st *store.Store, p *fakeportal.Portal, 
 	t.Helper()
 	opts := testCoreOptions(st, p, def)
 	if policies := testLoginPoliciesFor(def); policies != nil {
+		// The care scheduler synthetic sessions outlive the 12 h GovSSO cap;
+		// this fixture uses the same bindings without a lifetime cap.
+		for name, policy := range policies {
+			for i := range policy.Login.Bindings {
+				policy.Login.Bindings[i].MaxAge = 0
+			}
+			policies[name] = policy
+		}
 		opts.Policies = policies
 	}
 	c, err := New(opts)

@@ -26,7 +26,7 @@ func backoff(prev time.Duration) time.Duration {
 // session no more time than it needs is a failure, not a success, and a session
 // the portal declares dead is ended here and nowhere else.
 func (c *Core) refresh(s *svc, sess *session, gen uint64) {
-	if s == nil || s.def == nil || sess == nil {
+	if s == nil || s.def == nil || s.refresh == nil || sess == nil {
 		return
 	}
 	name := s.def.Name()
@@ -41,10 +41,38 @@ func (c *Core) refresh(s *svc, sess *session, gen uint64) {
 	cl := &client{sess: sess, def: s.def, closed: closed}
 	exp, err := func() (time.Time, error) {
 		defer closed.Store(true)
-		return refreshCheck(ctx, s.def, cl)
+		return refreshCheck(ctx, s.refresh, cl)
 	}()
 	report, hasReport, reportConflict := cl.takeSelf()
 	now := c.clock.Now()
+	basis := ""
+	if err == nil {
+		effective, effectiveBasis, expErr := effectiveExpiry(s.policy, sess.binding, exp, sess.authAt, now)
+		if expErr != nil {
+			err = expErr
+		} else {
+			exp = effective
+			basis = effectiveBasis
+		}
+	}
+
+	// A verified expiry inside the reserve is still a real observation: keep the
+	// shorter bound even if the confirmation or the renewal later fails. An
+	// elapsed verified expiry ends the session at once.
+	if err == nil && !reportConflict && !exp.After(now.Add(RefreshReserve)) {
+		if !exp.After(now) {
+			c.expire(s, gen, "expired")
+			return
+		}
+		_, _ = s.publish(gen, func() error {
+			if s.sess != sess || s.state != StateConnected {
+				return nil
+			}
+			sess.applyExpiry(s.policy, exp, now, basis)
+			s.expiryDirty = true
+			return nil
+		})
+	}
 
 	success := err == nil && exp.After(now.Add(RefreshReserve))
 	rejected := false
@@ -90,7 +118,7 @@ func (c *Core) refresh(s *svc, sess *session, gen uint64) {
 				}
 			}
 			recovered = s.refreshBackoff > 0
-			sess.setExpiry(exp, now)
+			sess.applyExpiry(s.policy, exp, now, basis)
 			sess.refreshedAt = now
 			s.lastErr = ""
 			s.refreshRetryAt = time.Time{}
@@ -160,13 +188,13 @@ func (c *Core) logRefreshFailure(service string, err error, retryIn time.Duratio
 // contained: a fault in a plugin must not kill the worker. The attempt is then
 // an ordinary upstream failure, so it is retried and its state is written like
 // any other failed one.
-func refreshCheck(ctx context.Context, def Service, cl Client) (exp time.Time, err error) {
+func refreshCheck(ctx context.Context, refresher Refresher, cl Client) (exp time.Time, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			exp, err = time.Time{}, Errf(CodeUpstream, "could not refresh the session")
 		}
 	}()
-	return def.Refresh(ctx, cl)
+	return refresher.Refresh(ctx, cl)
 }
 
 // scheduleRefreshRetry puts a failed refresh off until its next attempt and

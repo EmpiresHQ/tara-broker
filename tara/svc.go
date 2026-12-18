@@ -15,8 +15,9 @@ import (
 // fields are fixed by docs/plan/E3-core.md: a later task adds behaviour, not a
 // field.
 type svc struct {
-	def   Service
-	ident IdentityService // nil when def does not implement it
+	def     Service
+	ident   IdentityService // nil when def does not implement it
+	refresh Refresher       // nil unless def implements Renew's refresher
 
 	// policy is the compiled policy this service runs on, copied out of
 	// Options.Policies by New; nil is the explicit test-only bare fixture
@@ -68,12 +69,13 @@ type svc struct {
 // them, and the times we know about it. Every field is guarded by the state
 // mutex of the service the session belongs to.
 type session struct {
-	gen       uint64
-	jar       *Jar
-	httpc     *http.Client
-	userAgent string
-	logger    *slog.Logger // the core's logger for block warnings; nil in a bare test session
-	expiresAt time.Time
+	gen         uint64
+	jar         *Jar
+	httpc       *http.Client
+	userAgent   string
+	logger      *slog.Logger // the core's logger for block warnings; nil in a bare test session
+	expiresAt   time.Time
+	expiryBasis string // reported, estimated or capped
 	// refreshedAt is when the portal last extended the session; it is not the
 	// same as expiresAt moving, which liveness also does.
 	refreshedAt   time.Time

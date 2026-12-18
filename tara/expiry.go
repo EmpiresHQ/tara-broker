@@ -94,6 +94,14 @@ func (c *Core) confirmExpiry(ctx context.Context, s *svc, sess *session, gen uin
 			}
 		}
 		now := c.clock.Now()
+		effective, basis, expErr := effectiveExpiry(s.policy, sess.binding, exp, sess.authAt, now)
+		if expErr != nil {
+			return false, expErr
+		}
+		if !effective.After(now) {
+			c.expire(s, gen, "expired")
+			return true, nil
+		}
 		var writeErr error
 		// The check is a verified expiry and nothing else: it does not refresh
 		// the session, so refreshedAt stays as it was. The write waits for the
@@ -112,7 +120,7 @@ func (c *Core) confirmExpiry(ctx context.Context, s *svc, sess *session, gen uin
 					return nil
 				}
 			}
-			sess.setExpiry(exp, now)
+			sess.applyExpiry(s.policy, effective, now, basis)
 			sess.unsettledCheckPrev = time.Time{}
 			sess.unsettledCheckLast = time.Time{}
 			s.expiryDirty = true

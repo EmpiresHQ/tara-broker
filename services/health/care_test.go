@@ -895,7 +895,7 @@ type refusalHealthEnv struct {
 
 // newRefusalHealthEnv builds the registry-backed health core without logging
 // in, so the test can script the portal before the connect care pass runs.
-func newRefusalHealthEnv(t *testing.T, withChild bool) *refusalHealthEnv {
+func newRefusalHealthEnv(t *testing.T, withChild bool, uncapped ...bool) *refusalHealthEnv {
 	t.Helper()
 	p := fakeportal.New(t)
 	p.AddPerson(integrationRegistryPrincipalID, integrationRegistryPrincipalName)
@@ -914,6 +914,11 @@ func newRefusalHealthEnv(t *testing.T, withChild bool) *refusalHealthEnv {
 
 	svc := New(Options{Origin: p.URL})
 	logs := &logCapture{}
+	refusalPolicy := svc.Manifest().Policy
+	if len(uncapped) > 0 && uncapped[0] {
+		// The late-refusal fixture advances past the production 12 h GovSSO cap.
+		refusalPolicy = uncappedTestPolicy(refusalPolicy)
+	}
 	c, err := tara.New(tara.Options{
 		Store:      st,
 		Services:   []tara.Service{svc},
@@ -921,7 +926,7 @@ func newRefusalHealthEnv(t *testing.T, withChild bool) *refusalHealthEnv {
 		Transport:  p.Transport(),
 		TARABase:   p.TARAURL,
 		GovSSOHost: "govsso.test",
-		Policies:   map[string]tara.Policy{svc.Name(): svc.Manifest().Policy},
+		Policies:   map[string]tara.Policy{svc.Name(): refusalPolicy},
 		Logger:     slog.New(logs),
 	})
 	if err != nil {
@@ -1253,7 +1258,7 @@ func TestNoFallbackOnExpiry(t *testing.T) {
 	})
 
 	t.Run("late refusal after disable", func(t *testing.T) {
-		env := newRefusalHealthEnv(t, false)
+		env := newRefusalHealthEnv(t, false, true)
 		env.login(t)
 		waitHealthCareAudits(t, env.st, 1)
 		env.logs.reset()
