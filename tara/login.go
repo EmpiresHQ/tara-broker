@@ -212,16 +212,17 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 	ctx, cancel := context.WithCancel(c.workCtx)
 	deadline := c.clock.Now().Add(LoginTimeout)
 	view := LoginView{
-		AttemptID: id,
-		Binding:   offer.Binding,
-		Provider:  offer.Provider,
-		Method:    offer.Method,
-		State:     loginStatePending,
-		Surface:   offer.Surface,
-		Need:      offer.Input,
-		Revision:  1,
-		Deadline:  deadline,
-		Source:    opt.Source,
+		AttemptID:    id,
+		Binding:      offer.Binding,
+		Provider:     offer.Provider,
+		Method:       offer.Method,
+		State:        loginStatePending,
+		Surface:      offer.Surface,
+		Need:         offer.Input,
+		Revision:     1,
+		Deadline:     deadline,
+		Source:       opt.Source,
+		PushRevision: pushRevision,
 	}
 	starterID := int64(0)
 	if opt.Source == Agent {
