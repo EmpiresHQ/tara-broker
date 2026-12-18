@@ -76,5 +76,8 @@ func agentByHashWith(hash []byte,
 	if current.ID != tok.ID {
 		return agent{}, false, nil
 	}
-	return agent{tokenID: tok.ID, label: tok.Label, hash: hash, grants: grants}, true, nil
+	return agent{
+		tokenID: tok.ID, label: tok.Label, hash: hash,
+		grants: grants, mayLogin: current.MayLogin,
+	}, true, nil
 }
