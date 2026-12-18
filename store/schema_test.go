@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -30,7 +31,7 @@ func legacyDir(t *testing.T, version int, setup func(db *sql.DB)) string {
 		version int
 		sql     string
 	}{
-		{1, schemaV1}, {2, schemaV2}, {3, schemaV3},
+		{1, schemaV1}, {2, schemaV2}, {3, schemaV3}, {4, schemaV4},
 	} {
 		if version >= step.version {
 			mustExec(step.sql)
@@ -46,6 +47,122 @@ func legacyDir(t *testing.T, version int, setup func(db *sql.DB)) string {
 		t.Fatalf("closing the raw database: %v", err)
 	}
 	return dir
+}
+
+// TestV5DefaultsOff migrates a version-4 database holding existing installer
+// tokens, exact grants, tool limits and a selector rule to version 5: the new
+// may_login flag defaults to off, every existing row stays exactly as it was,
+// and the legacy creation path still defaults off after the upgrade.
+func TestV5DefaultsOff(t *testing.T) {
+	const (
+		installerLabel = "installer-agent"
+		installerAt    = int64(1700000000)
+	)
+	installerHash := testTokenHash(70)
+	revokedHash := testTokenHash(71)
+	var installerID, revokedID int64
+	dir := legacyDir(t, 4, func(db *sql.DB) {
+		exec := func(query string, args ...any) int64 {
+			t.Helper()
+			res, err := db.Exec(query, args...)
+			if err != nil {
+				t.Fatalf("seeding the version-4 database: %v", err)
+			}
+			id, err := res.LastInsertId()
+			if err != nil {
+				t.Fatalf("reading a seeded row id: %v", err)
+			}
+			return id
+		}
+		installerID = exec(`INSERT INTO tokens(label, hash, created_at) VALUES(?, ?, ?)`,
+			installerLabel, installerHash, installerAt)
+		exec(`INSERT INTO grants(token_id, service, principal_id, actor_id, write, limited) VALUES(?, 'health', ?, ?, 1, 1)`,
+			installerID, identityOwnerCode, identityOwnerCode)
+		exec(`INSERT INTO grant_tools(token_id, service, principal_id, actor_id, tool, write) VALUES(?, 'health', ?, ?, 'appointments', 1)`,
+			installerID, identityOwnerCode, identityOwnerCode)
+		exec(`INSERT INTO grant_tools(token_id, service, principal_id, actor_id, tool, write) VALUES(?, 'health', ?, ?, 'prescriptions', 0)`,
+			installerID, identityOwnerCode, identityOwnerCode)
+		exec(`INSERT INTO grants(token_id, service, principal_id, actor_id, write, limited) VALUES(?, 'health', ?, ?, 0, 0)`,
+			installerID, identityOwnerCode, identityChildCode)
+		exec(`INSERT INTO grant_rules(token_id, service, selector, person_id, owner_id, write, limited) VALUES(?, 'health', 'self', NULL, NULL, 0, 0)`,
+			installerID)
+		revokedID = exec(`INSERT INTO tokens(label, hash, created_at, revoked_at) VALUES(?, ?, ?, ?)`,
+			"retired-agent", revokedHash, installerAt-10, installerAt-5)
+	})
+
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open of a version-4 database: %v", err)
+	}
+	defer s.Close()
+
+	if v := metaValue(t, s, "schema_version"); v != "5" {
+		t.Errorf("schema_version is %q after the upgrade, want \"5\"", v)
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM pragma_table_info('tokens') WHERE name = 'may_login'`); n != 1 {
+		t.Errorf("tokens has %d may_login columns after the upgrade, want 1", n)
+	}
+	for _, id := range []int64{installerID, revokedID} {
+		var flag int64
+		if err := queryOne(s, []any{&flag}, `SELECT may_login FROM tokens WHERE id = ?`, id); err != nil {
+			t.Fatalf("reading may_login of an upgraded token: %v", err)
+		}
+		if flag != 0 {
+			t.Errorf("may_login is %d for upgraded token %d, want the default 0", flag, id)
+		}
+	}
+
+	tokens, err := s.ListTokens()
+	if err != nil {
+		t.Fatalf("ListTokens: %v", err)
+	}
+	if len(tokens) != 2 {
+		t.Fatalf("ListTokens returned %d tokens after the upgrade, want 2", len(tokens))
+	}
+	for _, tok := range tokens {
+		if tok.MayLogin {
+			t.Errorf("ListTokens returned token %d with MayLogin true after the upgrade, want false", tok.ID)
+		}
+	}
+	found, err := s.FindToken(installerHash)
+	if err != nil {
+		t.Fatalf("FindToken of the installer token: %v", err)
+	}
+	if found.ID != installerID || found.Label != installerLabel || found.CreatedAt != installerAt || found.MayLogin {
+		t.Errorf("FindToken returned the installer token with unexpected id, label, creation time or MayLogin")
+	}
+
+	wantGrants := []Grant{
+		{
+			Service: "health", PrincipalID: identityOwnerCode, ActorID: identityOwnerCode, Write: true,
+			Tools: []ToolAccess{{Name: "appointments", Write: true}, {Name: "prescriptions"}},
+		},
+		{Service: "health", PrincipalID: identityOwnerCode, ActorID: identityChildCode},
+		{Service: "health", Selector: GrantSelf},
+	}
+	gotGrants, err := s.GrantsOf(installerID)
+	if err != nil {
+		t.Fatalf("GrantsOf: %v", err)
+	}
+	if diff := grantRowDiff(gotGrants, wantGrants); len(diff) > 0 {
+		t.Errorf("GrantsOf after the upgrade differs in %s", strings.Join(diff, ", "))
+	}
+	wantCounts := grantCounts{grants: 2, grantTools: 2, rules: 1, ruleTools: 0}
+	expectGrantCounts(t, "after the upgrade", readGrantCounts(t, s, installerID), wantCounts)
+
+	// The legacy creation path still defaults off, and the grant wrapper keeps
+	// that default through an edit.
+	fresh, err := s.CreateToken("fresh-agent", testTokenHash(72), testGrants(), installerAt+10, nil)
+	if err != nil {
+		t.Fatalf("CreateToken on the upgraded store: %v", err)
+	}
+	if fresh.MayLogin {
+		t.Error("CreateToken returned MayLogin true, want the default off")
+	}
+	if err := s.ReplaceGrants(fresh.ID, testGrants()[:1], installerAt+20, nil); err != nil {
+		t.Fatalf("ReplaceGrants on the upgraded store: %v", err)
+	}
+	expectMayLogin(t, s, fresh.ID, testTokenHash(72), false)
 }
 
 func TestIdentityMigrationRollback(t *testing.T) {
@@ -130,8 +247,8 @@ func TestIdentityMigrationRollback(t *testing.T) {
 		t.Fatalf("Open after removing the conflict: %v", err)
 	}
 	defer s.Close()
-	if v := metaValue(t, s, "schema_version"); v != "4" {
-		t.Errorf("schema_version is %q after the retried upgrade, want \"4\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "5" {
+		t.Errorf("schema_version is %q after the retried upgrade, want \"5\"", v)
 	}
 	byCode := identitiesByCode(t, s)
 	owner, ok := byCode[code]

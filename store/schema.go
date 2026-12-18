@@ -215,3 +215,9 @@ CREATE TABLE practitioner_refusals (
     PRIMARY KEY (owner_id,person_id)
 );
 `
+
+// schemaV5 adds the token-level MayLogin opt-in, as the whole step from
+// version 4 to version 5. Existing tokens default to off.
+const schemaV5 = `
+ALTER TABLE tokens ADD COLUMN may_login INTEGER NOT NULL DEFAULT 0 CHECK(may_login IN (0,1));
+`

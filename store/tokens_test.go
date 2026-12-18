@@ -1137,6 +1137,7 @@ func tokenDiff(got, want Token) []string {
 	add("Label", got.Label != want.Label)
 	add("CreatedAt", got.CreatedAt != want.CreatedAt)
 	add("RevokedAt", got.RevokedAt != want.RevokedAt)
+	add("MayLogin", got.MayLogin != want.MayLogin)
 	return diff
 }
 
@@ -1297,4 +1298,393 @@ func TestInitAdminHashOnce(t *testing.T) {
 	if n := auditRows(t, s); n != 1 {
 		t.Errorf("the audit holds %d rows after the second InitAdminHash, want still 1", n)
 	}
+}
+
+// expectMayLogin asserts the token's MayLogin flag through ListTokens, the raw
+// column and, when hash is given, FindToken. Failure messages never print
+// labels, hashes or whole structs.
+func expectMayLogin(t *testing.T, s *Store, id int64, hash []byte, want bool) {
+	t.Helper()
+	wantFlag := int64(0)
+	if want {
+		wantFlag = 1
+	}
+	var raw int64
+	if err := queryOne(s, []any{&raw}, `SELECT may_login FROM tokens WHERE id = ?`, id); err != nil {
+		t.Fatalf("reading may_login: %v", err)
+	}
+	if raw != wantFlag {
+		t.Errorf("tokens.may_login is %d for token %d, want %d", raw, id, wantFlag)
+	}
+	tokens, err := s.ListTokens()
+	if err != nil {
+		t.Fatalf("ListTokens: %v", err)
+	}
+	seen := false
+	for _, tok := range tokens {
+		if tok.ID != id {
+			continue
+		}
+		seen = true
+		if tok.MayLogin != want {
+			t.Errorf("ListTokens reports MayLogin %t for token %d, want %t", tok.MayLogin, id, want)
+		}
+	}
+	if !seen {
+		t.Fatalf("ListTokens did not return token %d", id)
+	}
+	if hash != nil {
+		found, err := s.FindToken(hash)
+		if err != nil {
+			t.Fatalf("FindToken of token %d: %v", id, err)
+		}
+		if found.ID != id {
+			t.Errorf("FindToken returned token %d, want %d", found.ID, id)
+		}
+		if found.MayLogin != want {
+			t.Errorf("FindToken reports MayLogin %t for token %d, want %t", found.MayLogin, id, want)
+		}
+	}
+}
+
+// TestReplaceAccessRollback forces the audit insert and the grant validation
+// to fail while changing MayLogin and the grants, and checks that neither the
+// flag nor any grant row changes until one whole transaction succeeds.
+func TestReplaceAccessRollback(t *testing.T) {
+	s := openTest(t)
+	seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
+	if err := s.SetServiceEnabled("health", true, nil); err != nil {
+		t.Fatalf("SetServiceEnabled: %v", err)
+	}
+
+	hash := testTokenHash(80)
+	initial := []Grant{
+		{
+			Service: "health", PrincipalID: identityOwnerCode, ActorID: identityOwnerCode,
+			Tools: []ToolAccess{{Name: "appointments"}},
+		},
+		{Service: "health", PrincipalID: identityOwnerCode, ActorID: identityChildCode},
+	}
+	tok, err := s.CreateTokenWithAccess("agent-laptop", hash,
+		Access{Grants: initial, MayLogin: true}, tokenTestAt, nil)
+	if err != nil {
+		t.Fatalf("CreateTokenWithAccess: %v", err)
+	}
+	if tok.ID <= 0 {
+		t.Fatalf("CreateTokenWithAccess returned non-positive id %d", tok.ID)
+	}
+	if !tok.MayLogin {
+		t.Fatal("CreateTokenWithAccess returned MayLogin false, want the value that was stored")
+	}
+	expectMayLogin(t, s, tok.ID, hash, true)
+
+	replacement := Access{
+		Grants: []Grant{{
+			Service: "health", PrincipalID: identityOwnerCode, ActorID: identityOwnerCode, Write: true,
+			Tools: []ToolAccess{{Name: "prescriptions", Write: true}},
+		}},
+		MayLogin: false,
+	}
+	at := tokenTestAt + 120
+	audit := &AuditRow{At: at, Kind: "admin", Agent: "admin", Service: "health", Tool: "edit-token", Outcome: "ok"}
+
+	if err := execRaw(s, `CREATE TEMP TRIGGER access_audit_fail BEFORE INSERT ON audit BEGIN SELECT RAISE(ABORT, 'test'); END`); err != nil {
+		t.Fatalf("installing the failing audit trigger: %v", err)
+	}
+	err = s.ReplaceAccess(tok.ID, replacement, at, audit)
+	if err == nil {
+		t.Fatal("ReplaceAccess returned nil while the audit insert failed")
+	}
+	if err := execRaw(s, `DROP TRIGGER access_audit_fail`); err != nil {
+		t.Fatalf("dropping the failing audit trigger: %v", err)
+	}
+	expectMayLogin(t, s, tok.ID, hash, true)
+	expectGrants(t, s, tok.ID, "after audit rollback", initial)
+	expectGrantCounts(t, "after audit rollback", readGrantCounts(t, s, tok.ID), grantCounts{grants: 2, grantTools: 1})
+	if n := auditRows(t, s); n != 0 {
+		t.Errorf("audit holds %d rows after a rolled back ReplaceAccess, want 0", n)
+	}
+
+	// A rejected grant list leaves the flag alone as well.
+	invalid := Access{
+		Grants:   []Grant{{Service: "health", PrincipalID: identityOwnerCode, ActorID: ""}},
+		MayLogin: false,
+	}
+	if err := s.ReplaceAccess(tok.ID, invalid, at, nil); err == nil {
+		t.Fatal("ReplaceAccess accepted a grant without an actor id")
+	}
+	expectMayLogin(t, s, tok.ID, hash, true)
+	expectGrants(t, s, tok.ID, "after rejected grants", initial)
+
+	// An unknown token id is ErrNotFound and writes nothing.
+	err = s.ReplaceAccess(tok.ID+1000, replacement, at, audit)
+	if !errors.Is(err, ErrNotFound) {
+		t.Errorf("ReplaceAccess for an unknown token returned %v, want ErrNotFound", err)
+	}
+	if n := auditRows(t, s); n != 0 {
+		t.Errorf("audit holds %d rows after a rejected ReplaceAccess, want 0", n)
+	}
+
+	// One successful call replaces the grants, flips the flag and writes the
+	// audit row together.
+	if err := s.ReplaceAccess(tok.ID, replacement, at, audit); err != nil {
+		t.Fatalf("ReplaceAccess: %v", err)
+	}
+	expectMayLogin(t, s, tok.ID, hash, false)
+	expectGrants(t, s, tok.ID, "after ReplaceAccess", replacement.Grants)
+	expectGrantCounts(t, "after ReplaceAccess", readGrantCounts(t, s, tok.ID), grantCounts{grants: 1, grantTools: 1})
+	if n := auditRows(t, s); n != 1 {
+		t.Fatalf("audit holds %d rows after ReplaceAccess with an audit row, want 1", n)
+	}
+	gotRow := lastAudit(t, s)
+	wantRow := auditRow{
+		ID: gotRow.ID, At: at, Kind: "admin", Agent: "admin",
+		Service: "health", Tool: "edit-token", Outcome: "ok", FinishedAt: at,
+	}
+	if gotRow != wantRow {
+		t.Errorf("the audit row after ReplaceAccess is %+v, want %+v", gotRow, wantRow)
+	}
+}
+
+// TestRevokedMayLogin checks the CanLogin predicate against revocation, flag
+// removal, a stale stored principal and a disabled service, and also covers
+// child-only grants, the registry principal source and invalid arguments.
+func TestRevokedMayLogin(t *testing.T) {
+	// childOnlyGrants grants only a represented child, never the principal's
+	// own actor: a login of the principal still needs no self grant.
+	childOnlyGrants := func() []Grant {
+		return []Grant{{Service: "health", PrincipalID: identityOwnerCode, ActorID: identityChildCode}}
+	}
+	seedHealth := func(t *testing.T) (*Store, Token, []byte) {
+		t.Helper()
+		s := openTest(t)
+		seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
+		if err := s.SetServiceEnabled("health", true, nil); err != nil {
+			t.Fatalf("SetServiceEnabled: %v", err)
+		}
+		hash := testTokenHash(81)
+		tok, err := s.CreateTokenWithAccess("agent-laptop", hash,
+			Access{Grants: childOnlyGrants(), MayLogin: true}, tokenTestAt, nil)
+		if err != nil {
+			t.Fatalf("CreateTokenWithAccess: %v", err)
+		}
+		return s, tok, hash
+	}
+	expectCanLogin := func(t *testing.T, s *Store, tokenID int64, service, principal string, want bool) {
+		t.Helper()
+		got, err := s.CanLogin(tokenID, service, principal)
+		if err != nil {
+			t.Fatalf("CanLogin returned an error: %v", err)
+		}
+		if got != want {
+			t.Errorf("CanLogin returned %t, want %t", got, want)
+		}
+	}
+
+	t.Run("child-only grant allows login", func(t *testing.T) {
+		s, tok, _ := seedHealth(t)
+		expectCanLogin(t, s, tok.ID, "health", identityOwnerCode, true)
+		// A grant for another principal or another service does not match.
+		expectCanLogin(t, s, tok.ID, "health", identityOtherCode, false)
+		expectCanLogin(t, s, tok.ID, "eesti", identityOwnerCode, false)
+	})
+
+	t.Run("revocation", func(t *testing.T) {
+		s, tok, hash := seedHealth(t)
+		expectCanLogin(t, s, tok.ID, "health", identityOwnerCode, true)
+		if err := s.RevokeToken(tok.ID, tokenTestAt+60, nil); err != nil {
+			t.Fatalf("RevokeToken: %v", err)
+		}
+		expectMayLogin(t, s, tok.ID, nil, true)
+		if _, err := s.FindToken(hash); !errors.Is(err, ErrNotFound) {
+			t.Errorf("FindToken of the revoked token returned %v, want ErrNotFound", err)
+		}
+		expectCanLogin(t, s, tok.ID, "health", identityOwnerCode, false)
+		// An unknown token id cannot log in either.
+		expectCanLogin(t, s, tok.ID+1000, "health", identityOwnerCode, false)
+	})
+
+	t.Run("flag removal", func(t *testing.T) {
+		s, tok, hash := seedHealth(t)
+		if err := s.ReplaceAccess(tok.ID, Access{Grants: childOnlyGrants(), MayLogin: false}, tokenTestAt+60, nil); err != nil {
+			t.Fatalf("ReplaceAccess to clear MayLogin: %v", err)
+		}
+		expectMayLogin(t, s, tok.ID, hash, false)
+		expectCanLogin(t, s, tok.ID, "health", identityOwnerCode, false)
+		// The flag alone is not enough: without any grant there is no login.
+		if err := s.ReplaceAccess(tok.ID, Access{Grants: nil, MayLogin: true}, tokenTestAt+120, nil); err != nil {
+			t.Fatalf("ReplaceAccess to clear grants: %v", err)
+		}
+		expectCanLogin(t, s, tok.ID, "health", identityOwnerCode, false)
+	})
+
+	t.Run("stale owner", func(t *testing.T) {
+		s, tok, hash := seedHealth(t)
+		expectCanLogin(t, s, tok.ID, "health", identityOwnerCode, true)
+		// A new verified login for another person replaces the stored principal.
+		seedPrincipal(t, s, "health", identityOtherCode, "Other Person", 200, "")
+		expectCanLogin(t, s, tok.ID, "health", identityOwnerCode, false)
+		expectCanLogin(t, s, tok.ID, "health", identityOtherCode, false)
+		// A grant bound to the new principal works; the old grant stays stale.
+		if err := s.ReplaceAccess(tok.ID, Access{
+			Grants:   []Grant{{Service: "health", PrincipalID: identityOtherCode, ActorID: identityOtherCode}},
+			MayLogin: true,
+		}, tokenTestAt+120, nil); err != nil {
+			t.Fatalf("ReplaceAccess for the new principal: %v", err)
+		}
+		expectMayLogin(t, s, tok.ID, hash, true)
+		expectCanLogin(t, s, tok.ID, "health", identityOtherCode, true)
+		expectCanLogin(t, s, tok.ID, "health", identityOwnerCode, false)
+	})
+
+	t.Run("disabled service", func(t *testing.T) {
+		s, tok, _ := seedHealth(t)
+		expectCanLogin(t, s, tok.ID, "health", identityOwnerCode, true)
+		if err := s.SetServiceEnabled("health", false, nil); err != nil {
+			t.Fatalf("SetServiceEnabled false: %v", err)
+		}
+		expectCanLogin(t, s, tok.ID, "health", identityOwnerCode, false)
+		if err := s.SetServiceEnabled("health", true, nil); err != nil {
+			t.Fatalf("SetServiceEnabled true: %v", err)
+		}
+		expectCanLogin(t, s, tok.ID, "health", identityOwnerCode, true)
+	})
+
+	t.Run("known matching principal", func(t *testing.T) {
+		s := openTest(t)
+		if err := s.SetServiceEnabled("eesti", true, nil); err != nil {
+			t.Fatalf("SetServiceEnabled: %v", err)
+		}
+		// A stored principal without a verified registry principal source is
+		// not a known matching principal yet.
+		if err := s.SaveLogin(Principal{ID: identityFinesCode, Name: "Unverified"}, Session{
+			Service: "eesti", UserAgent: "test", Cookies: testCookies(),
+			ExpiresAt: 1000, RefreshedAt: 900, CreatedAt: 800,
+		}); err != nil {
+			t.Fatalf("SaveLogin without LoginPerson: %v", err)
+		}
+		tok, err := s.CreateTokenWithAccess("agent-laptop", testTokenHash(82), Access{
+			Grants:   []Grant{{Service: "eesti", PrincipalID: identityFinesCode, ActorID: identityFinesCode}},
+			MayLogin: true,
+		}, tokenTestAt, nil)
+		if err != nil {
+			t.Fatalf("CreateTokenWithAccess: %v", err)
+		}
+		expectCanLogin(t, s, tok.ID, "eesti", identityFinesCode, false)
+		// Once a verified login records the principal source, the same token
+		// may start a login.
+		if err := s.SaveLogin(Principal{ID: identityFinesCode, Name: "Verified"}, Session{
+			Service: "eesti", UserAgent: "test", Cookies: testCookies(),
+			ExpiresAt: 1000, RefreshedAt: 900, CreatedAt: 800, LoginPerson: true,
+		}); err != nil {
+			t.Fatalf("SaveLogin with LoginPerson: %v", err)
+		}
+		expectCanLogin(t, s, tok.ID, "eesti", identityFinesCode, true)
+	})
+
+	t.Run("service without principal", func(t *testing.T) {
+		s := openTest(t)
+		if err := s.SetServiceEnabled("health", true, nil); err != nil {
+			t.Fatalf("SetServiceEnabled: %v", err)
+		}
+		tok, err := s.CreateTokenWithAccess("agent-laptop", testTokenHash(83),
+			Access{Grants: childOnlyGrants(), MayLogin: true}, tokenTestAt, nil)
+		if err != nil {
+			t.Fatalf("CreateTokenWithAccess: %v", err)
+		}
+		expectCanLogin(t, s, tok.ID, "health", identityOwnerCode, false)
+	})
+
+	t.Run("invalid arguments", func(t *testing.T) {
+		s, tok, _ := seedHealth(t)
+		if _, err := s.CanLogin(0, "health", identityOwnerCode); err == nil {
+			t.Error("CanLogin accepted a zero token id")
+		}
+		if _, err := s.CanLogin(tok.ID, "", identityOwnerCode); err == nil {
+			t.Error("CanLogin accepted an empty service")
+		}
+		if _, err := s.CanLogin(tok.ID, "health", ""); err == nil {
+			t.Error("CanLogin accepted an empty principal")
+		}
+		if !s.Healthy() {
+			t.Error("Healthy() is false after rejected CanLogin arguments: that is the caller's fault")
+		}
+	})
+}
+
+// TestGrantWrapperPreservesFlag checks that the legacy CreateToken path still
+// defaults MayLogin off, that ReplaceGrants preserves the flag while replacing
+// the grants, and that E13 tool and write limits survive both wrappers.
+func TestGrantWrapperPreservesFlag(t *testing.T) {
+	s := openTest(t)
+	seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
+	if err := s.SetServiceEnabled("health", true, nil); err != nil {
+		t.Fatalf("SetServiceEnabled: %v", err)
+	}
+
+	writing := []Grant{{
+		Service: "health", PrincipalID: identityOwnerCode, ActorID: identityOwnerCode, Write: true,
+	}}
+	legacyHash := testTokenHash(90)
+	legacy, err := s.CreateToken("legacy-agent", legacyHash, writing, tokenTestAt, nil)
+	if err != nil {
+		t.Fatalf("CreateToken: %v", err)
+	}
+	if legacy.MayLogin {
+		t.Error("CreateToken returned MayLogin true, want the default off even with a writing grant")
+	}
+	expectMayLogin(t, s, legacy.ID, legacyHash, false)
+
+	hash := testTokenHash(91)
+	initial := []Grant{
+		{
+			Service: "health", PrincipalID: identityOwnerCode, ActorID: identityOwnerCode,
+			Tools: []ToolAccess{{Name: "appointments"}, {Name: "prescriptions", Write: true}},
+		},
+		{Service: "health", PrincipalID: identityOwnerCode, ActorID: identityChildCode},
+	}
+	tok, err := s.CreateTokenWithAccess("login-agent", hash,
+		Access{Grants: initial, MayLogin: true}, tokenTestAt, nil)
+	if err != nil {
+		t.Fatalf("CreateTokenWithAccess: %v", err)
+	}
+	if !tok.MayLogin {
+		t.Fatal("CreateTokenWithAccess returned MayLogin false, want true")
+	}
+	expectMayLogin(t, s, tok.ID, hash, true)
+
+	next := []Grant{
+		{
+			Service: "health", PrincipalID: identityOwnerCode, ActorID: identityOwnerCode,
+			Tools: []ToolAccess{{Name: "appointments"}, {Name: "vaccinations", Write: true}},
+		},
+		{Service: "eesti", PrincipalID: identityOwnerCode, ActorID: identityOwnerCode},
+	}
+	if err := s.ReplaceGrants(tok.ID, next, tokenTestAt+60, nil); err != nil {
+		t.Fatalf("ReplaceGrants: %v", err)
+	}
+	expectMayLogin(t, s, tok.ID, hash, true)
+	want := []Grant{
+		{Service: "eesti", PrincipalID: identityOwnerCode, ActorID: identityOwnerCode},
+		{
+			Service: "health", PrincipalID: identityOwnerCode, ActorID: identityOwnerCode, Write: true,
+			Tools: []ToolAccess{{Name: "appointments"}, {Name: "vaccinations", Write: true}},
+		},
+	}
+	got, err := s.GrantsOf(tok.ID)
+	if err != nil {
+		t.Fatalf("GrantsOf: %v", err)
+	}
+	if diff := grantDiff(got, want); len(diff) > 0 {
+		t.Errorf("GrantsOf after ReplaceGrants differs in %s", strings.Join(diff, ", "))
+	}
+	expectGrantCounts(t, "after ReplaceGrants", readGrantCounts(t, s, tok.ID),
+		grantCounts{grants: 2, grantTools: 2})
+
+	// The legacy token stays off across the wrapper edit, even with a write
+	// grant: permission is never inferred from Write.
+	if err := s.ReplaceGrants(legacy.ID, writing, tokenTestAt+120, nil); err != nil {
+		t.Fatalf("ReplaceGrants on the legacy token: %v", err)
+	}
+	expectMayLogin(t, s, legacy.ID, legacyHash, false)
 }
