@@ -123,6 +123,7 @@ type serviceView struct {
 	// progress is the same attempt again.
 	NotConnected bool
 	Connected    bool
+	QuickQR      *loginOfferView
 	// Degraded is a connected service whose last refresh failed: it is still
 	// connected, but the next failure may end the session.
 	Degraded bool
@@ -701,6 +702,15 @@ func newServiceView(st tara.Status, now time.Time) serviceView {
 		// The two moments mean nothing for a service that has no session.
 		v.ExpiresAt = localTimeText(st.ExpiresAt)
 		v.RefreshedAt = localTimeText(st.RefreshedAt)
+	}
+	if v.NotConnected || v.Expired {
+		// The first usable QR offer is the service's default binding.
+		for _, offer := range st.Offers {
+			if isSmartIDQR(offer) {
+				v.QuickQR = &loginOfferView{Binding: offer.Binding, Method: string(offer.Method)}
+				break
+			}
+		}
 	}
 	return v
 }
