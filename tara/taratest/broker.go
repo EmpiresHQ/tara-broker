@@ -777,7 +777,8 @@ func (b *FakeBroker) Run(ctx context.Context, service, actorID string, hooks tar
 		opClient := client
 		var closeClient func()
 		if fc, ok := client.(*FakeClient); ok && fc != nil {
-			fc = fc.fork()
+			authority := tara.Authority{Agent: true, ToolName: hooks.ToolName, Write: hooks.Write}
+			fc = fc.forkWithAuthority(&authority)
 			opClient = fc
 			closeClient = fc.Close
 		}

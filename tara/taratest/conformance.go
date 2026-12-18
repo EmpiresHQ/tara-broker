@@ -211,14 +211,23 @@ func (s *suite) tools() (tools []service.Tool) {
 	return s.p.Tools()
 }
 
-// caseHandler finds the handler of the tool a case names.
-func (s *suite) caseHandler(c ToolCase) (service.Handler, bool) {
+// caseTool finds the declared tool a case names, including its handler.
+func (s *suite) caseTool(c ToolCase) (service.Tool, bool) {
 	for _, tool := range s.tools() {
 		if tool.Name == c.Tool && tool.Handler != nil {
-			return tool.Handler, true
+			return tool, true
 		}
 	}
-	return nil, false
+	return service.Tool{}, false
+}
+
+// caseHandler finds the handler of the tool a case names.
+func (s *suite) caseHandler(c ToolCase) (service.Handler, bool) {
+	tool, ok := s.caseTool(c)
+	if !ok {
+		return nil, false
+	}
+	return tool.Handler, true
 }
 
 // handlerOf returns the handler a case names. When the provider does not
@@ -464,10 +473,20 @@ func runToolCase(h service.Handler, client *FakeClient, subject, principal tara.
 	return h(context.Background(), op, json.RawMessage(args))
 }
 
-// caseClient is the agent-mode client of one case: the case's endpoints answer
-// 200 with the case's bodies.
+// caseClientBase is the tool-scoped client of one case without the case's
+// answers, for the refusal and default-answer rows.
+func (s *suite) caseClientBase(c ToolCase) *FakeClient {
+	if tool, ok := s.caseTool(c); ok {
+		return NewToolClient(s.p, tool.Name, tool.Write)
+	}
+	return NewFakeClient(s.p, true)
+}
+
+// caseClient is the tool-scoped client of one case: it carries the selected
+// tool's exact authority and the case's endpoint answers. Multiple endpoints
+// sharing one path are answered by their own endpoint names.
 func (s *suite) caseClient(c ToolCase) *FakeClient {
-	client := NewFakeClient(s.p, true)
+	client := s.caseClientBase(c)
 	for endpoint, body := range c.Responses {
 		client.On(endpoint, 200, body)
 	}
@@ -675,7 +694,7 @@ func (s *suite) checkCaseStatus(c ToolCase, status int) []string {
 		return r.msgs
 	}
 
-	client := NewFakeClient(s.p, true).Default(status, "")
+	client := s.caseClientBase(c).Default(status, "")
 	subject, principal := suiteActors()
 	_, err := runToolCase(h, client, subject, principal, c.Args)
 	r.want(errors.Is(err, tara.ErrMaybeExpired),
@@ -690,7 +709,7 @@ func (s *suite) checkCaseServerError(c ToolCase) []string {
 		return r.msgs
 	}
 
-	client := NewFakeClient(s.p, true).Default(500, conformanceMarker)
+	client := s.caseClientBase(c).Default(500, conformanceMarker)
 	subject, principal := suiteActors()
 	_, err := runToolCase(h, client, subject, principal, c.Args)
 	if err == nil {
@@ -712,7 +731,7 @@ func (s *suite) checkCaseTransport(c ToolCase) []string {
 		return r.msgs
 	}
 
-	client := NewFakeClient(s.p, true)
+	client := s.caseClient(c)
 	for _, ep := range s.p.Endpoints() {
 		client.FailTransport(ep.Name)
 	}
@@ -730,7 +749,7 @@ func (s *suite) checkCaseGarbage(c ToolCase) []string {
 		return r.msgs
 	}
 
-	client := NewFakeClient(s.p, true).Default(200, "not json")
+	client := s.caseClientBase(c).Default(200, "not json")
 	subject, principal := suiteActors()
 	_, err := runToolCase(h, client, subject, principal, c.Args)
 	var te *tara.Error

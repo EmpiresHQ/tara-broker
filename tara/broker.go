@@ -43,6 +43,10 @@ type Broker interface {
 //
 // No hook is called while the broker holds a lock.
 type RunHooks struct {
+	// ToolName and Write are the selected tool's authority. The core derives
+	// the operation client's Authority from them only after Authorize.
+	ToolName string
+	Write    bool
 	// Reject is called when the operation will never reach Authorize: the
 	// service is not connected, the queue is full, the caller gave up while it
 	// was queued, the session went away, storage failed, or too little time is

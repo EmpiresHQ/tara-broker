@@ -38,9 +38,11 @@ type answerFunc func(req tara.Request) (*tara.Response, error)
 // response rules of contracts section 5, and records what it was asked. It is
 // safe for concurrent use.
 type FakeClient struct {
-	endpoints []tara.Endpoint // fixed at construction
-	origin    string          // the declared portal origin, for SendOrigin
-	agent     bool            // agent mode: only agent-readable endpoints
+	endpoints     []tara.Endpoint // fixed at construction
+	origin        string          // the declared portal origin, for SendOrigin
+	agent         bool            // agent mode: only agent-readable endpoints
+	toolAuthority tara.Authority  // selected tool authority when hasAuthority is true
+	hasAuthority  bool            // explicit tool authority overrides the agent flag
 
 	mu           sync.Mutex
 	answers      map[string]answerFunc // by endpoint name
@@ -69,6 +71,21 @@ type FakeClient struct {
 	parent           *FakeClient             // original client when this is an operation clone
 }
 
+// NewToolClient builds a fake client for a tool handler bound to the selected
+// tool's exact name and write permission, as the core's operation client is.
+func NewToolClient(def tara.Service, name string, write bool) *FakeClient {
+	if def == nil {
+		panic("taratest: NewToolClient needs a service")
+	}
+	if strings.TrimSpace(name) == "" {
+		panic("taratest: NewToolClient needs a tool name")
+	}
+	c := NewFakeClient(def, true)
+	c.hasAuthority = true
+	c.toolAuthority = tara.Authority{Agent: true, ToolName: name, Write: write}
+	return c
+}
+
 // NewFakeClient builds a client for def's endpoints. agentMode is true for a
 // client handed to a tool handler, as in tara.CheckRequest.
 func NewFakeClient(def tara.Service, agentMode bool) *FakeClient {
@@ -83,6 +100,14 @@ func NewFakeClient(def tara.Service, agentMode bool) *FakeClient {
 		answers:     make(map[string]answerFunc),
 		careAllowed: careSource,
 	}
+}
+
+// authority returns the fake's derived request authority.
+func (c *FakeClient) authority() tara.Authority {
+	if c.hasAuthority {
+		return c.toolAuthority
+	}
+	return tara.Authority{Agent: c.agent}
 }
 
 // On sets the answer for an endpoint name: every request to it gets this
@@ -180,7 +205,7 @@ func (c *FakeClient) Do(ctx context.Context, req tara.Request) (*tara.Response, 
 	}
 	// Freeze the whole request, body included, before validation and sending.
 	req = copyRequest(req)
-	ep, path, err := tara.CheckRequest(c.endpoints, c.agent, req)
+	ep, path, err := tara.CheckAuthorized(c.endpoints, c.authority(), req)
 	if err != nil {
 		c.reject(req)
 		return nil, err
@@ -249,7 +274,11 @@ func (c *FakeClient) reject(req tara.Request) {
 
 // fork returns a fresh operation-scoped client with an independent close flag
 // and request counter, sharing the configured answers and parent request log.
-func (c *FakeClient) fork() *FakeClient {
+func (c *FakeClient) fork() *FakeClient { return c.forkWithAuthority(nil) }
+
+// forkWithAuthority forks the client and, when a is non-nil, binds the fork to
+// that authority like the core's operation client.
+func (c *FakeClient) forkWithAuthority(a *tara.Authority) *FakeClient {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	answers := make(map[string]answerFunc, len(c.answers))
@@ -260,10 +289,12 @@ func (c *FakeClient) fork() *FakeClient {
 	for k, v := range c.broken {
 		broken[k] = v
 	}
-	return &FakeClient{
+	out := &FakeClient{
 		endpoints:        append([]tara.Endpoint(nil), c.endpoints...),
 		origin:           c.origin,
 		agent:            c.agent,
+		toolAuthority:    c.toolAuthority,
+		hasAuthority:     c.hasAuthority,
 		answers:          answers,
 		broken:           broken,
 		def:              c.def,
@@ -284,6 +315,11 @@ func (c *FakeClient) fork() *FakeClient {
 		practiceEvidence: append([]tara.PracticeEvidence(nil), c.practiceEvidence...),
 		closed:           c.closed,
 	}
+	if a != nil {
+		out.hasAuthority = true
+		out.toolAuthority = *a
+	}
+	return out
 }
 
 // fakeRequestHeaderBlockSize mirrors the real client's request header budget,

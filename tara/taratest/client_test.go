@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -1997,4 +1998,187 @@ func TestBodyCopy(t *testing.T) {
 	if got := string(reqs[0].Body); got != wantBody {
 		t.Fatalf("recorded body = %q, want %q", got, wantBody)
 	}
+}
+
+// TestFakeEnforcesSamePolicy checks that NewToolClient binds a fake client to
+// the selected tool's name and write permission, rejects service-mode named
+// writes, validates its arguments, and that the conformance suite passes that
+// named authority through cases with multiple responses on one path.
+func TestFakeEnforcesSamePolicy(t *testing.T) {
+	def := stubService{
+		name:   "health",
+		title:  "Terviseportaal",
+		origin: "https://health.test",
+		endpoints: []tara.Endpoint{
+			{Name: "read", Method: "GET", Path: "/api/read", AgentReadable: true},
+			{Name: "context", Method: "GET", Path: "/api/context", AgentReadable: true, OnlyTool: "writer"},
+			{Name: "restricted", Method: "GET", Path: "/api/restricted", AgentReadable: true, OnlyTool: "reader"},
+			{Name: "write", Method: "PUT", Path: "/api/write", StateChanging: true, AgentWriteTool: "writer"},
+			{Name: "other", Method: "PUT", Path: "/api/other", StateChanging: true, AgentWriteTool: "other"},
+			{Name: "refresh", Method: "GET", Path: "/sso/refresh", StateChanging: true},
+		},
+	}
+	const denied = "bad_request: endpoint not available to tools"
+	requestEndpoints := func(c *FakeClient) []string {
+		var out []string
+		for _, req := range c.Requests() {
+			out = append(out, req.Endpoint)
+		}
+		return out
+	}
+	refusedEndpoints := func(c *FakeClient) []string {
+		var out []string
+		for _, req := range c.Refused() {
+			out = append(out, req.Endpoint)
+		}
+		return out
+	}
+	armed := func(t *testing.T, name string, write bool) *FakeClient {
+		t.Helper()
+		c := NewToolClient(def, name, write)
+		if c == nil {
+			t.Fatalf("NewToolClient(%q, %v) returned nil", name, write)
+		}
+		for _, ep := range def.endpoints {
+			c.On(ep.Name, 200, testBody)
+		}
+		return c
+	}
+	try := func(t *testing.T, c *FakeClient, endpoint string) (*tara.Response, error) {
+		t.Helper()
+		return c.Do(context.Background(), tara.Request{Endpoint: endpoint})
+	}
+
+	t.Run("reader cannot write", func(t *testing.T) {
+		c := armed(t, "reader", false)
+		for _, ep := range []string{"read", "restricted"} {
+			resp, err := try(t, c, ep)
+			if err != nil || resp == nil || resp.Status != 200 {
+				t.Fatalf("reader could not read endpoint %q", ep)
+			}
+		}
+		for _, ep := range []string{"context", "write", "other", "refresh"} {
+			if resp, err := try(t, c, ep); err == nil || err.Error() != denied || resp != nil {
+				t.Fatalf("reader was not refused endpoint %q with %q", ep, denied)
+			}
+		}
+		if got, want := requestEndpoints(c), []string{"read", "restricted"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("accepted endpoints = %v, want %v", got, want)
+		}
+		if got, want := refusedEndpoints(c), []string{"context", "write", "other", "refresh"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("refused endpoints = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("named write reaches its own endpoint and context only", func(t *testing.T) {
+		c := armed(t, "writer", true)
+		for _, ep := range []string{"context", "write", "read"} {
+			resp, err := try(t, c, ep)
+			if err != nil || resp == nil || resp.Status != 200 {
+				t.Fatalf("named write could not read endpoint %q", ep)
+			}
+		}
+		for _, ep := range []string{"restricted", "other", "refresh"} {
+			if resp, err := try(t, c, ep); err == nil || err.Error() != denied || resp != nil {
+				t.Fatalf("named write was not refused endpoint %q with %q", ep, denied)
+			}
+		}
+		if got, want := requestEndpoints(c), []string{"context", "write", "read"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("accepted endpoints = %v, want %v", got, want)
+		}
+		if got, want := refusedEndpoints(c), []string{"restricted", "other", "refresh"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("refused endpoints = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("spoofed tool name without write cannot write", func(t *testing.T) {
+		c := armed(t, "writer", false)
+		for _, ep := range []string{"write", "other", "refresh"} {
+			if resp, err := try(t, c, ep); err == nil || err.Error() != denied || resp != nil {
+				t.Fatalf("read authority naming writer was not refused endpoint %q with %q", ep, denied)
+			}
+		}
+	})
+
+	t.Run("service mode excludes named writes", func(t *testing.T) {
+		c := NewFakeClient(def, false)
+		for _, ep := range def.endpoints {
+			c.On(ep.Name, 200, testBody)
+		}
+		for _, ep := range []string{"refresh", "read"} {
+			resp, err := try(t, c, ep)
+			if err != nil || resp == nil || resp.Status != 200 {
+				t.Fatalf("service mode could not read endpoint %q", ep)
+			}
+		}
+		for _, ep := range []string{"write", "other"} {
+			if resp, err := try(t, c, ep); err == nil || err.Error() != denied || resp != nil {
+				t.Fatalf("service mode was not refused endpoint %q with %q", ep, denied)
+			}
+		}
+	})
+
+	t.Run("invalid arguments panic", func(t *testing.T) {
+		if msg := mustPanic(t, "NewToolClient with no service", func() {
+			NewToolClient(nil, "writer", true)
+		}); msg == "" {
+			t.Fatalf("NewToolClient nil service panic carried no message")
+		}
+		if msg := mustPanic(t, "NewToolClient with no tool name", func() {
+			NewToolClient(def, "", true)
+		}); msg == "" {
+			t.Fatalf("NewToolClient empty tool name panic carried no message")
+		}
+	})
+
+	t.Run("conformance passes named authority and multiple responses on one path", func(t *testing.T) {
+		failures, ran := runChecks(namedWriteProvider{}, namedWriteCases(), goodIdentity())
+		for _, f := range failures {
+			t.Errorf("conformance failed %q: %s", f.Subtest, f.Msg)
+		}
+		if len(failures) != 0 {
+			t.Fatalf("conformance reported %d failure(s) for the named write provider, want 0", len(failures))
+		}
+		sawWriter := false
+		for _, name := range ran {
+			if name == "cases/writer/ok" {
+				sawWriter = true
+			}
+		}
+		if !sawWriter {
+			t.Fatalf("conformance ran no cases/writer/ok subtest")
+		}
+		brokenFailures, _ := runChecks(badNamedWriteProvider{}, namedWriteCases(), goodIdentity())
+		if len(brokenFailures) == 0 {
+			t.Fatalf("conformance passed a read-only tool whose endpoint declares a named write")
+		}
+		sawBrokenWriter := false
+		for _, f := range brokenFailures {
+			if f.Subtest == "cases/writer/ok" {
+				sawBrokenWriter = true
+			}
+		}
+		if !sawBrokenWriter {
+			t.Fatalf("conformance did not fail cases/writer/ok for the read-only named write tool")
+		}
+		mismatchCases := namedWriteCases()
+		for i := range mismatchCases {
+			if mismatchCases[i].Name == "writer" {
+				mismatchCases[i].Responses["save"] = `{"fetch":true}`
+			}
+		}
+		mismatchFailures, _ := runChecks(namedWriteProvider{}, mismatchCases, goodIdentity())
+		if len(mismatchFailures) == 0 {
+			t.Fatalf("conformance passed when the save endpoint received the fetch response on a shared path")
+		}
+		sawMismatch := false
+		for _, f := range mismatchFailures {
+			if f.Subtest == "cases/writer/ok" {
+				sawMismatch = true
+			}
+		}
+		if !sawMismatch {
+			t.Fatalf("conformance did not fail cases/writer/ok when the save endpoint received the fetch response")
+		}
+	})
 }
