@@ -33,6 +33,11 @@ type Options struct {
 type Router struct {
 	opt Options
 
+	// platforms is the immutable validated index of the patient platform
+	// claims declared by the services this router knows. It routes care
+	// evidence to a plugin and never grants any authority by itself.
+	platforms *tara.PlatformIndex
+
 	// server holds the MCP tools; mcpHTTP is the transport that serves them.
 	server  *mcp.Server
 	mcpHTTP http.Handler
@@ -57,7 +62,12 @@ func New(opt Options) (*Router, error) {
 		return nil, errors.New("router.New: no hosts; the endpoint answers no Host header")
 	}
 
-	r := &Router{opt: opt}
+	platforms, err := buildPlatformIndex(opt.Services)
+	if err != nil {
+		return nil, err
+	}
+
+	r := &Router{opt: opt, platforms: platforms}
 	r.server = mcp.NewServer(&mcp.Implementation{Name: "tara-broker", Version: "1"}, nil)
 	r.registerTools()
 	r.mcpHTTP = mcp.NewStreamableHTTPHandler(
