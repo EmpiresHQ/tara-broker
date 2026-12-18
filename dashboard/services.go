@@ -13,7 +13,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/tara"
 )
 
-// The services page: one block per service, and the three POSTs that change a
+// The services page: one block per service, and the POSTs that change a
 // service's state. Every value on the page comes from tara.Broker and nothing
 // here reaches a portal.
 
@@ -49,8 +49,9 @@ type servicesPage struct {
 	// holds no token that is not revoked: the owner's next step is then to
 	// connect an agent.
 	NextStep bool
-	// Services are the enabled portals, in stable catalog order.
-	Services []serviceView
+	// Groups hold enabled portals, favorites first.
+	Groups       []catalogGroupView
+	Alphabetical bool
 	// Catalog holds the disabled portals under the searchable Add a portal
 	// area, grouped by category.
 	Catalog catalogView
@@ -121,9 +122,12 @@ type serviceView struct {
 	// that offers the Connect link: a disabled service has to be enabled
 	// first, a recovering one is already being restored, and a login in
 	// progress is the same attempt again.
-	NotConnected bool
-	Connected    bool
-	QuickQR      *loginOfferView
+	NotConnected      bool
+	Connected         bool
+	QuickQR           *loginOfferView
+	Favorite          bool
+	Granted           int
+	GrantsUnavailable bool
 	// Degraded is a connected service whose last refresh failed: it is still
 	// connected, but the next failure may end the session.
 	Degraded bool
@@ -170,8 +174,27 @@ func (d *Dashboard) getServices(w http.ResponseWriter, r *http.Request) {
 	d.render(w, r, http.StatusOK, "services", d.servicesPage())
 }
 
-// postEnable, postDisable and postRediscover are the three state changes of the
-// page. Each answers with a redirect, so a reload repeats nothing.
+func (d *Dashboard) postFavorite(w http.ResponseWriter, r *http.Request) {
+	d.changeService(w, r, func(name string) error {
+		if err := d.store.ToggleServiceFavorite(name, d.clock.Now().Unix()); err != nil {
+			return tara.Errf(tara.CodeStorage, "cannot update favorites")
+		}
+		return nil
+	})
+}
+
+func (d *Dashboard) postServiceSort(w http.ResponseWriter, r *http.Request) {
+	order := r.PostFormValue("sort")
+	if len(r.PostForm["sort"]) != 1 || (order != "name" && order != "recent") {
+		writeText(w, http.StatusBadRequest, "Unknown service order.")
+		return
+	}
+	if err := d.store.SetServiceSort(order == "name", d.clock.Now().Unix()); err != nil {
+		d.flashCode(r, tara.CodeStorage)
+	}
+	redirect(w, "/")
+}
+
 func (d *Dashboard) postEnable(w http.ResponseWriter, r *http.Request) {
 	d.changeService(w, r, func(name string) error { return d.broker.Enable(name, adminAgent) })
 }
@@ -279,18 +302,23 @@ func (d *Dashboard) pruneFlashesLocked(now time.Time) {
 // servicesPage reads every service's status and identities from the broker. A
 // service whose identities cannot be read is shown without them and with the
 // code that failed: one broken service must not cost the owner the page of the
-// others. Enabled services come first in stable catalog order; disabled ones
-// live in the searchable Add a portal catalog grouped by category.
+// others. Disabled services stay in the separately searchable catalog.
 func (d *Dashboard) servicesPage() servicesPage {
 	statuses := d.broker.Statuses()
 	now := d.clock.Now()
-	page := servicesPage{Update: d.updateBox()}
+	list, err := d.store.ServiceList()
+	if err != nil {
+		d.logger.Error("dashboard: cannot read service preferences")
+	}
+	page := servicesPage{Update: d.updateBox(), Alphabetical: list.Alphabetical}
+	grants, noTokens := d.serviceGrants()
 	views := make(map[string]serviceView, len(statuses))
 	people := d.registryPeople()
 	var enabledEntries, disabledEntries []catalogEntry
 	connected := false
 	for i, st := range statuses {
 		view := newServiceView(st, now)
+		view.Favorite = list.Favorites[st.Service]
 		if strings.TrimSpace(view.PrincipalName) == "" && st.Principal != nil {
 			name, _ := resolveActorIdentity(st.Service, st.Principal.ID, st.Principal.Kind, st.Principal.Name, people)
 			if name == "" {
@@ -301,15 +329,10 @@ func (d *Dashboard) servicesPage() servicesPage {
 		meta := d.portalMeta(st.Service)
 		view.Icon = meta.Icon
 		view.IconText = catalogIconText(view.Title, view.Name)
-		if st.State == tara.StateDisabled {
-			// A disabled portal has no session to read identities from, and
-			// rendering the page must not contact it.
-			view.Actors = nil
-			view.CareChanges = nil
-			view.OwnerCare = nil
-			view.ActorsError = ""
-		} else {
-			view.Actors, view.CareChanges, view.OwnerCare, view.ActorsError = d.serviceActors(st, people)
+		// Disabled portals belong only to the catalog. Never query their actors.
+		if !view.Disabled {
+			view.GrantsUnavailable = grants == nil
+			d.serviceActors(st, people, grants[grantKey{st.Service, st.PrincipalID()}], &view)
 		}
 		if st.State == tara.StateConnected {
 			connected = true
@@ -322,21 +345,64 @@ func (d *Dashboard) servicesPage() servicesPage {
 			enabledEntries = append(enabledEntries, entry)
 		}
 	}
-	for _, entry := range sortCatalogEntries(enabledEntries) {
-		page.Services = append(page.Services, views[entry.Name])
-	}
-	for _, group := range groupCatalogEntries(disabledEntries) {
-		view := catalogGroupView{Key: group.Key, Label: group.Label}
-		for _, entry := range group.Entries {
-			view.Services = append(view.Services, views[entry.Name])
-		}
-		page.Catalog.Groups = append(page.Catalog.Groups, view)
-	}
+	page.Groups = serviceGroups(enabledEntries, views, list)
+	page.Catalog.Groups = catalogGroups(disabledEntries, views)
 	page.Catalog.Show = len(page.Catalog.Groups) > 0
 	if connected {
-		page.NextStep = d.noLiveToken()
+		page.NextStep = noTokens
 	}
 	return page
+}
+
+// serviceGroups keeps catalog order for ties and services with no activity.
+func serviceGroups(entries []catalogEntry, views map[string]serviceView, list store.ServiceList) []catalogGroupView {
+	entries = sortCatalogEntries(entries)
+	sort.SliceStable(entries, func(i, j int) bool {
+		a, b := entries[i], entries[j]
+		if list.Alphabetical {
+			if x, y := strings.ToLower(a.Title), strings.ToLower(b.Title); x != y {
+				return x < y
+			}
+			return a.Name < b.Name
+		}
+		return list.LastUsed[a.Name] > list.LastUsed[b.Name]
+	})
+	var groups []catalogGroupView
+	for _, group := range []catalogGroupView{{Key: "favorites", Label: "Favorites"}, {Key: "other", Label: "Your services"}} {
+		for _, entry := range entries {
+			v := views[entry.Name]
+			if v.Favorite == (group.Key == "favorites") {
+				group.Services = append(group.Services, v)
+			}
+		}
+		if len(group.Services) > 0 {
+			groups = append(groups, group)
+		}
+	}
+	return groups
+}
+
+// catalogGroups puts disabled favorites first, without enabling or duplicating them.
+func catalogGroups(entries []catalogEntry, views map[string]serviceView) []catalogGroupView {
+	groups := []catalogGroupView{{Key: "favorites", Label: "Favorites"}}
+	for _, group := range groupCatalogEntries(entries) {
+		view := catalogGroupView{Key: group.Key, Label: group.Label}
+		for _, entry := range group.Entries {
+			v := views[entry.Name]
+			if v.Favorite {
+				groups[0].Services = append(groups[0].Services, v)
+			} else {
+				view.Services = append(view.Services, v)
+			}
+		}
+		if len(view.Services) > 0 {
+			groups = append(groups, view)
+		}
+	}
+	if len(groups[0].Services) == 0 {
+		return groups[1:]
+	}
+	return groups
 }
 
 // portalMeta reads the catalog metadata of one service when its provider
@@ -492,21 +558,35 @@ func groupCatalogEntries(entries []catalogEntry) []catalogGroup {
 	return groups
 }
 
-// noLiveToken reports whether the store holds no token that is not revoked. A
-// failed read is logged and the next step is left out: without the answer the
-// page cannot claim the owner has no token.
-func (d *Dashboard) noLiveToken() bool {
+// serviceGrants indexes effective access once per live token. Multiple tools,
+// rules or tokens granting the same local identity count only once.
+func (d *Dashboard) serviceGrants() (map[grantKey]map[string]bool, bool) {
 	tokens, err := d.store.ListTokens()
 	if err != nil {
-		d.logger.Error("dashboard: cannot read the tokens", "error", err)
-		return false
+		d.logger.Error("dashboard: cannot read the tokens")
+		return nil, false
 	}
+	grants := make(map[grantKey]map[string]bool)
+	empty := true
 	for _, tok := range tokens {
-		if tok.RevokedAt == 0 {
-			return false
+		if tok.RevokedAt != 0 {
+			continue
+		}
+		empty = false
+		effective, err := d.store.EffectiveGrants(tok.ID)
+		if err != nil {
+			d.logger.Error("dashboard: cannot read effective grants")
+			return nil, false
+		}
+		for _, g := range effective {
+			key := grantKey{g.Service, g.PrincipalID}
+			if grants[key] == nil {
+				grants[key] = make(map[string]bool)
+			}
+			grants[key][g.ActorID] = true
 		}
 	}
-	return true
+	return grants, empty
 }
 
 // identitiesOutcome is how a confirmed identity read ended.
@@ -591,22 +671,25 @@ func (d *Dashboard) confirmedActors(service string, offlineActors bool) identiti
 // services page. A service that is not connected is still accepted: the page
 // shows whatever identities its broker read returns for the principal the
 // status list named.
-func (d *Dashboard) serviceActors(st tara.Status, people map[string]store.KnownIdentity) ([]actorView, []careChangeView, []ownerCareView, tara.Code) {
+func (d *Dashboard) serviceActors(st tara.Status, people map[string]store.KnownIdentity, grants map[string]bool, v *serviceView) {
 	res := d.confirmedActors(st.Service, true)
-	switch res.Outcome {
-	case identitiesFailed:
+	if res.Outcome == identitiesFailed {
 		d.logger.Error("dashboard: cannot read the identities of a service",
 			"service", st.Service, "code", string(res.Code))
-		return nil, nil, nil, res.Code
-	case identitiesChanged:
-		return nil, nil, nil, ""
+		v.ActorsError = res.Code
+		return
 	}
-	if res.Principal != st.PrincipalID() {
-		return nil, nil, nil, ""
+	if res.Outcome == identitiesChanged || res.Principal != st.PrincipalID() {
+		return
 	}
-	return actorViews(st.Service, res.Actors, people),
-		d.careChanges(st.Service, res.Actors, people),
-		d.ownerCareViews(st, res.Actors, people), ""
+	for _, actor := range res.Actors {
+		if grants[actor.ID] {
+			v.Granted++
+		}
+	}
+	v.Actors = actorViews(st.Service, res.Actors, people)
+	v.CareChanges = d.careChanges(st.Service, res.Actors, people)
+	v.OwnerCare = d.ownerCareViews(st, res.Actors, people)
 }
 
 // careSourceName is the one enabled service that owns stored care evidence:

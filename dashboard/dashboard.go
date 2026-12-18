@@ -284,6 +284,8 @@ func (d *Dashboard) routes() {
 	// The root page: the pattern is "/{$}" and not "/", which would match
 	// every unknown path and leave no 404.
 	d.mux.HandleFunc("GET /{$}", d.getServices)
+	d.mux.HandleFunc("POST /services/sort", d.postServiceSort)
+	d.mux.HandleFunc("POST /services/{name}/favorite", d.postFavorite)
 	d.mux.HandleFunc("POST /services/{name}/enable", d.postEnable)
 	d.mux.HandleFunc("POST /services/{name}/disable", d.postDisable)
 	d.mux.HandleFunc("POST /services/{name}/rediscover", d.postRediscover)
