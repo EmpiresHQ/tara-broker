@@ -378,15 +378,17 @@ func testGovssoBinding(def Service, viaGovSSO bool, allowed ...authn.Method) (au
 	return binding, true
 }
 
-// testLoginPolicy builds one passive login policy around the given bindings.
+// testLoginPolicy builds one renewing login policy around the given bindings.
+// The shared test fixture always behaved as Renew; tests that need Passive
+// declare it explicitly.
 func testLoginPolicy(bindings ...authn.Binding) Policy {
 	return Policy{
 		Login:   LoginPlan{Bindings: bindings},
-		Session: SessionPolicy{Mode: Passive},
+		Session: SessionPolicy{Mode: Renew, Margin: RefreshMargin},
 	}
 }
 
-// testLoginPoliciesFor builds explicit passive login policies for every
+// testLoginPoliciesFor builds explicit renewing login policies for every
 // service in defs that carries the concrete login start hook. It returns nil
 // when a service has none, leaving that core on the bare fixture.
 func testLoginPoliciesFor(defs ...Service) map[string]Policy {

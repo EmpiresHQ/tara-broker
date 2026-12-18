@@ -2,6 +2,7 @@ package tara
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"time"
 )
@@ -27,6 +28,17 @@ func backoff(prev time.Duration) time.Duration {
 // the portal declares dead is ended here and nowhere else.
 func (c *Core) refresh(s *svc, sess *session, gen uint64) {
 	if s == nil || s.def == nil || s.refresh == nil || sess == nil {
+		return
+	}
+	if maintenanceMode(s.policy) != Renew {
+		return
+	}
+	// An absolute cap that controls the deadline cannot be moved by a refresh;
+	// do not ask the portal for one.
+	s.mu.Lock()
+	capped := sess.expiryBasis == expiryBasisCapped
+	s.mu.Unlock()
+	if capped {
 		return
 	}
 	name := s.def.Name()
@@ -56,14 +68,34 @@ func (c *Core) refresh(s *svc, sess *session, gen uint64) {
 		}
 	}
 
+	// The current bound the refresh would have to move, read under the state
+	// mutex.
+	s.mu.Lock()
+	prevExpiry := sess.expiresAt
+	s.mu.Unlock()
+
 	// A verified expiry inside the reserve is still a real observation: keep the
 	// shorter bound even if the confirmation or the renewal later fails. An
 	// elapsed verified expiry ends the session at once.
 	if err == nil && !reportConflict && !exp.After(now.Add(RefreshReserve)) {
 		if !exp.After(now) {
-			c.expire(s, gen, "expired")
+			c.expire(s, gen, expiryCauseDeadline)
 			return
 		}
+		if exp.Before(prevExpiry) {
+			_, _ = s.publish(gen, func() error {
+				if s.sess != sess || s.state != StateConnected {
+					return nil
+				}
+				sess.applyExpiry(s.policy, exp, now, basis)
+				s.expiryDirty = true
+				return nil
+			})
+		}
+	} else if err == nil && !reportConflict && exp.Before(prevExpiry) {
+		// A verified expiry shorter than the current bound but beyond the
+		// reserve is still a real observation: keep the shorter bound. It did
+		// not extend the session, so the attempt still backs off below.
 		_, _ = s.publish(gen, func() error {
 			if s.sess != sess || s.state != StateConnected {
 				return nil
@@ -74,7 +106,15 @@ func (c *Core) refresh(s *svc, sess *session, gen uint64) {
 		})
 	}
 
-	success := err == nil && exp.After(now.Add(RefreshReserve))
+	noProgress := err == nil && !reportConflict &&
+		exp.After(now.Add(RefreshReserve)) && !exp.After(prevExpiry)
+	success := err == nil && exp.After(now.Add(RefreshReserve)) && exp.After(prevExpiry)
+	// A confirmation may not move a failed or no-progress renewal later than
+	// the previous usable deadline or a shorter verified observation.
+	confirmCeiling := prevExpiry
+	if err == nil && !reportConflict && exp.After(now) && exp.Before(prevExpiry) {
+		confirmCeiling = exp
+	}
 	rejected := false
 	switch {
 	case reportConflict:
@@ -137,20 +177,176 @@ func (c *Core) refresh(s *svc, sess *session, gen uint64) {
 		if delay, sran := c.scheduleRefreshRetry(s, gen, c.clock.Now()); sran {
 			c.logRefreshFailure(name, refreshLogError(err), delay)
 		}
+	case errors.Is(err, ErrExpired):
+		// The portal's own session check already said the session is dead.
+		c.expire(s, gen, expiryCauseConfirmed)
+		c.logRefreshFailure(name, refreshLogError(err), 0)
+	case noProgress:
+		// The portal answered but did not move the verified bound: confirm the
+		// session without letting that confirmation extend it, and back off
+		// without advancing the success time.
+		failErr := refreshLogError(nil)
+		expired, _ := c.confirmExpiryWithin(c.workCtx, s, sess, gen, confirmCeiling)
+		if expired {
+			c.logRefreshFailure(name, failErr, 0)
+		} else if delay, ran := c.scheduleRefreshRetry(s, gen, c.clock.Now()); ran {
+			c.logRefreshFailure(name, failErr, delay)
+		}
+	case err == nil:
+		// The portal answered with a bound inside the reserve or without enough
+		// time to run an operation. Ask the session check whether the session
+		// is dead and back off either way, keeping the earlier bound.
+		failErr := refreshLogError(nil)
+		expired, _ := c.confirmExpiryWithin(c.workCtx, s, sess, gen, confirmCeiling)
+		if expired {
+			c.logRefreshFailure(name, failErr, 0)
+		} else if delay, ran := c.scheduleRefreshRetry(s, gen, c.clock.Now()); ran {
+			c.logRefreshFailure(name, failErr, delay)
+		}
 	default:
 		// Every other answer is a failure. The portal's own session check is the
 		// authority on whether the session is really dead; a check that cannot
 		// tell leaves the session to the retry and to the clock expiry. The check
 		// may take time of its own, so the retry delay starts after it.
 		failErr := refreshLogError(err)
+		// A failed renewal never proves an extension: the confirmation may keep
+		// a shorter verified bound but must not move the previous usable deadline
+		// later. An ErrMaybeExpired refusal keeps its separate ordinary
+		// confirmation behaviour.
+		var ceiling time.Time
+		if !errors.Is(err, ErrMaybeExpired) {
+			ceiling = confirmCeiling
+		}
 		// The refresh has its own timeout and it may be the very thing that
 		// expired: the session check gets a fresh one from the work context.
-		expired, _ := c.confirmExpiry(c.workCtx, s, sess, gen)
+		expired, _ := c.confirmExpiryWithin(c.workCtx, s, sess, gen, ceiling)
 		if expired {
 			c.logRefreshFailure(name, failErr, 0)
 		} else if delay, ran := c.scheduleRefreshRetry(s, gen, c.clock.Now()); ran {
 			c.logRefreshFailure(name, failErr, delay)
 		}
+	}
+	c.persist(s, sess, gen)
+}
+
+// probe performs one Probe maintenance check: the portal's own session check
+// (Liveness) on the declared interval, with no renewal claim. A live answer
+// updates the verified expiry and clears the retry backoff while leaving the
+// success time alone; a confirmed expiry ends the session; any other failure
+// keeps the previous bound, backs off and counts as an unsettled check.
+func (c *Core) probe(s *svc, sess *session, gen uint64) {
+	if s == nil || s.def == nil || sess == nil {
+		return
+	}
+	if maintenanceMode(s.policy) != Probe {
+		return
+	}
+	name := s.def.Name()
+	ctx, cancel := context.WithTimeout(c.workCtx, RequestTimeout)
+	defer cancel()
+
+	principal, hasPrincipal := s.selfPrincipal()
+	closed := &atomic.Bool{}
+	cl := &client{sess: sess, def: s.def, closed: closed}
+	exp, err := func() (time.Time, error) {
+		defer closed.Store(true)
+		return sessionCheck(ctx, s.def, cl)
+	}()
+	report, hasReport, reportConflict := cl.takeSelf()
+	now := c.clock.Now()
+	s.mu.Lock()
+	staleEstimate := estimateExhausted(s.policy, sess, now)
+	s.mu.Unlock()
+	if staleEstimate {
+		c.expire(s, gen, expiryCauseEstimate)
+		c.persist(s, sess, gen)
+		return
+	}
+
+	rejected := false
+	if err == nil {
+		switch {
+		case reportConflict:
+			err = selfConflictError()
+			rejected = true
+		case hasReport && ctx.Err() != nil:
+			err = selfCanceledError()
+			rejected = true
+		case hasReport:
+			if !hasPrincipal {
+				hasReport = false
+			} else if verr := validateSelfReport(name, principal, report); verr != nil {
+				err = verr
+				rejected = true
+			}
+		}
+	}
+	basis := ""
+	if err == nil {
+		effective, effectiveBasis, expErr := effectiveExpiry(s.policy, sess.binding, exp, sess.authAt, now)
+		if expErr != nil {
+			err = expErr
+		} else if !effective.After(now) {
+			// The reported deadline has run out.
+			c.expire(s, gen, expiryCauseDeadline)
+			c.persist(s, sess, gen)
+			return
+		} else {
+			exp = effective
+			basis = effectiveBasis
+		}
+	}
+	if err == nil {
+		var writeErr error
+		_, _ = s.publish(gen, func() error {
+			if hasReport && ctx.Err() != nil {
+				writeErr = selfCanceledError()
+				return nil
+			}
+			if s.sess != sess || s.state != StateConnected {
+				return nil
+			}
+			if hasReport {
+				if rerr := c.recordSelf(name, principal, report, now); rerr != nil {
+					writeErr = rerr
+					return nil
+				}
+			}
+			sess.applyExpiry(s.policy, exp, now, basis)
+			sess.unsettledCheckPrev = time.Time{}
+			sess.unsettledCheckLast = time.Time{}
+			s.expiryDirty = true
+			s.lastErr = ""
+			s.refreshRetryAt = time.Time{}
+			s.refreshBackoff = 0
+			return nil
+		})
+		if writeErr != nil {
+			if delay, ran := c.scheduleRefreshRetry(s, gen, c.clock.Now()); ran {
+				c.logRefreshFailure(name, writeErr, delay)
+			}
+		}
+		c.persist(s, sess, gen)
+		return
+	}
+	if errors.Is(err, ErrExpired) {
+		c.expire(s, gen, expiryCauseConfirmed)
+		c.logRefreshFailure(name, refreshLogError(err), 0)
+		c.persist(s, sess, gen)
+		return
+	}
+	failErr := refreshLogError(err)
+	if !rejected && CodeOf(err) != CodeBlocked {
+		if c.noteUnsettledCheck(s, sess, gen, c.clock.Now()) {
+			if c.expire(s, gen, expiryCauseUnsettled) {
+				c.logUnsettledExpired(name)
+			}
+			c.persist(s, sess, gen)
+			return
+		}
+	}
+	if delay, ran := c.scheduleRefreshRetry(s, gen, c.clock.Now()); ran {
+		c.logRefreshFailure(name, failErr, delay)
 	}
 	c.persist(s, sess, gen)
 }
@@ -204,13 +400,24 @@ func refreshCheck(ctx context.Context, refresher Refresher, cl Client) (exp time
 func (c *Core) scheduleRefreshRetry(s *svc, gen uint64, now time.Time) (time.Duration, bool) {
 	var delay time.Duration
 	ran, _ := s.publish(gen, func() error {
+		if s.sess != nil && s.sess.expiryBasis == expiryBasisCapped {
+			// An absolute cap controls the deadline: a renewal cannot move it,
+			// so rearming a retry would only make the worker select a refresh
+			// that immediately returns and starve queued operations.
+			s.refreshBackoff = 0
+			s.refreshRetryAt = time.Time{}
+			s.sess.nextRefreshAt = time.Time{}
+			s.sess.nextRefreshSet = false
+			return nil
+		}
 		s.refreshBackoff = backoff(s.refreshBackoff)
 		delay = s.refreshBackoff
 		s.refreshRetryAt = now.Add(delay)
 		if s.sess != nil {
 			// A retry after a failure is due at refreshRetryAt, not at the
-			// next refresh moment an alive session check may have set.
-			s.sess.nextRefreshAt = time.Time{}
+			// next maintenance moment an alive session check may have set.
+			s.sess.nextRefreshAt = s.refreshRetryAt
+			s.sess.nextRefreshSet = true
 		}
 		s.lastErr = CodeUpstream
 		return nil

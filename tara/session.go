@@ -91,6 +91,48 @@ func authenticationAnchor(deadline, now time.Time) time.Time {
 	return time.Unix(deadline.Add(-LoginTimeout).Unix(), 0)
 }
 
+// maintenanceMode returns the maintenance mode a service runs on: its declared
+// policy mode, or Renew for the legacy bare test fixture without a policy.
+func maintenanceMode(p *Policy) Maintenance {
+	if p == nil {
+		return Renew
+	}
+	return p.Session.Mode
+}
+
+// scheduleMaintenance records the next maintenance action of a session whose
+// effective expiry is exp, with the state mutex held (or before publication).
+// Renew refreshes at max(now+RetryMin, exp-Margin), unless an absolute cap
+// controls the expiry: a refresh cannot move a cap, so no renewal is scheduled.
+// Probe checks liveness every Every. Passive has no maintenance timer at all.
+// nextRefreshSet is explicit so a zero time is never read as "due now".
+func (sess *session) scheduleMaintenance(p *Policy, exp, now time.Time, basis string) {
+	sess.nextRefreshAt = time.Time{}
+	sess.nextRefreshSet = false
+	switch maintenanceMode(p) {
+	case Renew:
+		if basis == expiryBasisCapped {
+			return
+		}
+		next := exp.Add(-refreshMargin(p))
+		if earliest := now.Add(RetryMin); next.Before(earliest) {
+			next = earliest
+		}
+		sess.nextRefreshAt = next
+		sess.nextRefreshSet = true
+	case Probe:
+		var every time.Duration
+		if p != nil {
+			every = p.Session.Every
+		}
+		if every <= 0 {
+			return
+		}
+		sess.nextRefreshAt = now.Add(every)
+		sess.nextRefreshSet = true
+	}
+}
+
 // newSession builds a session from stored cookies: a jar holding them, and an
 // HTTP client that carries that jar, follows no redirect, and gives up after
 // one request timeout.

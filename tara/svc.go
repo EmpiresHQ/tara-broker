@@ -24,15 +24,16 @@ type svc struct {
 	// (login disabled, legacy maintenance defaults).
 	policy *Policy
 
-	mu        sync.Mutex // the state mutex: guards every field below
-	gen       uint64     // moves whenever sess is replaced or removed
-	state     State
-	reason    string
-	sess      *session // non-nil only in StateConnected and StateRecovering
-	principal *Actor
-	lastErr   Code
-	login     *loginAttempt
-	closing   bool // Close was called: admit nothing
+	mu          sync.Mutex // the state mutex: guards every field below
+	gen         uint64     // moves whenever sess is replaced or removed
+	state       State
+	reason      string
+	expireCause expiryCause // internal cause of the last expiry, guarded by mu
+	sess        *session    // non-nil only in StateConnected and StateRecovering
+	principal   *Actor
+	lastErr     Code
+	login       *loginAttempt
+	closing     bool // Close was called: admit nothing
 
 	pending []*job // waiting agent operations, oldest first, at most QueueSize
 	running *job
@@ -78,10 +79,14 @@ type session struct {
 	expiryBasis string // reported, estimated or capped
 	// refreshedAt is when the portal last extended the session; it is not the
 	// same as expiresAt moving, which liveness also does.
-	refreshedAt   time.Time
-	nextRefreshAt time.Time // when the worker refreshes next; set by setExpiry
-	binding       string
-	authAt        time.Time
+	refreshedAt time.Time
+	// nextRefreshAt is when the next maintenance action is due (a Renew
+	// refresh or a Probe liveness check), and nextRefreshSet says whether one
+	// is scheduled at all: the zero time is never a "due now" action.
+	nextRefreshAt  time.Time
+	nextRefreshSet bool
+	binding        string
+	authAt         time.Time
 	// unsettledSince is when an identity switch became ambiguous; zero when the
 	// session is not flagged.
 	unsettledSince time.Time
