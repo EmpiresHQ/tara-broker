@@ -15,6 +15,14 @@ type Token struct {
 	Label     string
 	CreatedAt int64
 	RevokedAt int64 // 0 while valid
+	MayLogin  bool
+}
+
+// Access is one token's complete permission state: its grants and the
+// MayLogin flag. Both are written in one transaction.
+type Access struct {
+	Grants   []Grant
+	MayLogin bool
 }
 
 // ToolAccess is one tool of a grant's tool list, with the write permission of
@@ -46,9 +54,18 @@ type Grant struct {
 }
 
 // ReplaceGrants replaces every grant of a token with grants and writes the
-// audit row, all in one transaction. A token that does not exist or is revoked
-// is ErrNotFound and changes nothing.
+// audit row, all in one transaction. The token's MayLogin flag is preserved.
+// A token that does not exist or is revoked is ErrNotFound and changes nothing.
 func (s *Store) ReplaceGrants(tokenID int64, grants []Grant, at int64, audit *AuditRow) error {
+	return s.replaceAccess(tokenID, grants, nil, at, audit)
+}
+
+// replaceAccess is the shared transaction of ReplaceGrants and ReplaceAccess.
+// mayLogin nil preserves the stored flag; a non-nil value sets it explicitly.
+func (s *Store) replaceAccess(tokenID int64, grants []Grant, mayLogin *bool, at int64, audit *AuditRow) error {
+	if tokenID <= 0 {
+		return userError(errors.New("token id is invalid"))
+	}
 	return s.write(func(tx *sql.Tx) error {
 		var n int64
 		if err := tx.QueryRow(
@@ -71,16 +88,31 @@ func (s *Store) ReplaceGrants(tokenID int64, grants []Grant, at int64, audit *Au
 		if err := insertGrants(tx, tokenID, grants, pins); err != nil {
 			return err
 		}
+		if mayLogin != nil {
+			flag := 0
+			if *mayLogin {
+				flag = 1
+			}
+			if _, err := tx.Exec(`UPDATE tokens SET may_login = ? WHERE id = ?`, flag, tokenID); err != nil {
+				return err
+			}
+		}
 		return insertAudit(tx, audit)
 	})
 }
 
 // CreateToken inserts the token, its grants and the audit row in one
-// transaction and returns the token with its id. A malformed or already used
-// hash and a label that is already in use are the caller's fault, not the
-// database's.
+// transaction and returns the token with its id. MayLogin defaults off.
 func (s *Store) CreateToken(label string, hash []byte, grants []Grant, at int64, audit *AuditRow) (Token, error) {
-	token := Token{Label: label, CreatedAt: at}
+	return s.CreateTokenWithAccess(label, hash, Access{Grants: grants}, at, audit)
+}
+
+// CreateTokenWithAccess inserts the token with its MayLogin flag, its grants,
+// their tool rows and the supplied audit row in one transaction and returns the
+// token with its id. A malformed or already used hash and a label that is
+// already in use are the caller's fault, not the database's.
+func (s *Store) CreateTokenWithAccess(label string, hash []byte, a Access, at int64, audit *AuditRow) (Token, error) {
+	token := Token{Label: label, CreatedAt: at, MayLogin: a.MayLogin}
 	err := s.write(func(tx *sql.Tx) error {
 		if err := validateTokenHash(tx, hash); err != nil {
 			return err
@@ -88,12 +120,12 @@ func (s *Store) CreateToken(label string, hash []byte, grants []Grant, at int64,
 		if err := validateTokenLabel(tx, label); err != nil {
 			return err
 		}
-		id, err := insertToken(tx, label, hash, at)
+		id, err := insertToken(tx, label, hash, at, a.MayLogin)
 		if err != nil {
 			return err
 		}
 		token.ID = id
-		if err := insertGrants(tx, id, grants, nil); err != nil {
+		if err := insertGrants(tx, id, a.Grants, nil); err != nil {
 			return err
 		}
 		return insertAudit(tx, audit)
@@ -102,6 +134,91 @@ func (s *Store) CreateToken(label string, hash []byte, grants []Grant, at int64,
 		return Token{}, err
 	}
 	return token, nil
+}
+
+// ReplaceAccess replaces the grants of one token and sets its MayLogin flag,
+// writing the supplied audit row in the same transaction. A token that does
+// not exist or is revoked is ErrNotFound and changes nothing.
+func (s *Store) ReplaceAccess(id int64, a Access, at int64, audit *AuditRow) error {
+	return s.replaceAccess(id, a.Grants, &a.MayLogin, at, audit)
+}
+
+// CanLogin reports whether the token may start a login for the stored
+// principal of service. It requires a live token with MayLogin set, an enabled
+// service, a current nonempty stored principal matching principal with a
+// verified registry principal source, and at least one effective grant bound
+// to that principal (a child-only grant suffices). It never writes anything.
+func (s *Store) CanLogin(id int64, service, principal string) (bool, error) {
+	if id <= 0 {
+		return false, userError(errors.New("token id is invalid"))
+	}
+	if service == "" {
+		return false, userError(errors.New("login check has no service"))
+	}
+	if principal == "" {
+		return false, userError(errors.New("login check has no principal"))
+	}
+	allowed := false
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err := s.readLocked(func(tx *sql.Tx) error {
+		allowed = false
+		var mayLogin int64
+		err := tx.QueryRow(
+			`SELECT may_login FROM tokens WHERE id = ? AND revoked_at IS NULL`, id).Scan(&mayLogin)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if mayLogin == 0 {
+			return nil
+		}
+		var enabled int64
+		err = tx.QueryRow(`SELECT enabled FROM services WHERE name = ?`, service).Scan(&enabled)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if enabled == 0 {
+			return nil
+		}
+		var stored string
+		err = tx.QueryRow(`SELECT id FROM principals WHERE service = ?`, service).Scan(&stored)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if stored == "" || stored != principal {
+			return nil
+		}
+		if _, err := loginPersonTx(tx, service, principal); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return nil
+			}
+			return err
+		}
+		grants, err := effectiveGrantsTx(tx, id, s.suppressed)
+		if err != nil {
+			return err
+		}
+		for _, g := range grants {
+			if g.Service == service && g.PrincipalID == principal {
+				allowed = true
+				return nil
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return allowed, nil
 }
 
 // validateTokenHash checks the hash before it is inserted. Both violations are
@@ -135,10 +252,14 @@ func validateTokenLabel(tx *sql.Tx, label string) error {
 	return nil
 }
 
-// insertToken writes the token row and reports its id.
-func insertToken(tx *sql.Tx, label string, hash []byte, at int64) (int64, error) {
+// insertToken writes the token row with its MayLogin flag and reports its id.
+func insertToken(tx *sql.Tx, label string, hash []byte, at int64, mayLogin bool) (int64, error) {
+	flag := 0
+	if mayLogin {
+		flag = 1
+	}
 	res, err := tx.Exec(
-		`INSERT INTO tokens(label, hash, created_at) VALUES(?, ?, ?)`, label, hash, at)
+		`INSERT INTO tokens(label, hash, created_at, may_login) VALUES(?, ?, ?, ?)`, label, hash, at, flag)
 	if err != nil {
 		return 0, err
 	}
@@ -281,7 +402,7 @@ func validateGrantTools(tools []ToolAccess) error {
 func (s *Store) ListTokens() ([]Token, error) {
 	var tokens []Token
 	err := s.read(func(tx *sql.Tx) error {
-		rows, err := tx.Query(`SELECT id, label, created_at, revoked_at FROM tokens ORDER BY created_at DESC, id DESC`)
+		rows, err := tx.Query(`SELECT id, label, created_at, revoked_at, may_login FROM tokens ORDER BY created_at DESC, id DESC`)
 		if err != nil {
 			return err
 		}
@@ -433,7 +554,7 @@ func (s *Store) FindToken(hash []byte) (Token, error) {
 	err := s.read(func(tx *sql.Tx) error {
 		var scanErr error
 		tok, scanErr = scanToken(tx.QueryRow(
-			`SELECT id, label, created_at, revoked_at FROM tokens WHERE hash = ? AND revoked_at IS NULL`,
+			`SELECT id, label, created_at, revoked_at, may_login FROM tokens WHERE hash = ? AND revoked_at IS NULL`,
 			hash).Scan)
 		return scanErr
 	})
@@ -448,7 +569,8 @@ func (s *Store) FindToken(hash []byte) (Token, error) {
 func scanToken(scan func(dest ...any) error) (Token, error) {
 	var tok Token
 	var revokedAt sql.NullInt64
-	if err := scan(&tok.ID, &tok.Label, &tok.CreatedAt, &revokedAt); err != nil {
+	var mayLogin int64
+	if err := scan(&tok.ID, &tok.Label, &tok.CreatedAt, &revokedAt, &mayLogin); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Token{}, ErrNotFound
 		}
@@ -457,6 +579,7 @@ func scanToken(scan func(dest ...any) error) (Token, error) {
 	if revokedAt.Valid {
 		tok.RevokedAt = revokedAt.Int64
 	}
+	tok.MayLogin = mayLogin != 0
 	return tok, nil
 }
 
