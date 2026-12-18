@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"strings"
+	"unicode"
 )
 
 // CareRecord is one verified family-doctor observation as stored in the care
@@ -26,6 +27,15 @@ type CarePage struct {
 	Current    *CareRecord
 	Previous   []CareRecord
 	NextBefore int64
+}
+
+// PracticeCheck is one practice observation of a matched target portal,
+// bound at the start of the target operation to the verified person's current
+// care assignment, route and check sequence.
+type PracticeCheck struct {
+	PersonID, AssignmentID, RouteID, CheckSeq int64
+	Service, LocalPractice, LocalGP           string
+	PracticeReg, GPCode, Membership           string
 }
 
 // careMaxLimit bounds one page of previous routes.
@@ -135,6 +145,176 @@ func (s *Store) RecordCare(service, principalID, actorID string, data CareRecord
 			return err
 		}
 		return insertCareRoute(tx, assignmentID, data, at)
+	})
+}
+
+// validPracticeIdentifier reports whether one reported identifier is trimmed
+// and free of control characters. An empty identifier is allowed: it means
+// the namespace was not measured by the reporting portal.
+func validPracticeIdentifier(v string) bool {
+	if v != strings.TrimSpace(v) {
+		return false
+	}
+	for _, r := range v {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// ApplyPracticeEvidence applies evidence reported by a matched target portal
+// to the current route it was bound to when the target operation started. It
+// validates every argument, checks in one transaction that the route, check
+// sequence and person still match, and then either links reviewed local keys
+// from a positive same-namespace observation or sets only the stale hint flag.
+// Nothing else is changed and a stale snapshot is refused with ErrNotFound.
+func (s *Store) ApplyPracticeEvidence(check PracticeCheck) error {
+	if check.PersonID <= 0 {
+		return userError(errors.New("practice evidence has no person"))
+	}
+	if check.AssignmentID <= 0 {
+		return userError(errors.New("practice evidence has no assignment"))
+	}
+	if check.RouteID <= 0 {
+		return userError(errors.New("practice evidence has no route"))
+	}
+	if check.CheckSeq <= 0 {
+		return userError(errors.New("practice evidence has no check sequence"))
+	}
+	if check.Service == "" {
+		return userError(errors.New("practice evidence has no service"))
+	}
+	if !validPracticeIdentifier(check.Service) {
+		return userError(errors.New("practice evidence has an invalid service"))
+	}
+	switch check.Membership {
+	case "", "member", "former":
+	default:
+		return userError(errors.New("practice evidence has an invalid membership"))
+	}
+	if check.PracticeReg != "" && !validPracticeReg(check.PracticeReg) {
+		return userError(errors.New("practice evidence has an invalid practice registration"))
+	}
+	if !validPracticeIdentifier(check.GPCode) {
+		return userError(errors.New("practice evidence has an invalid GP code"))
+	}
+	if !validPracticeIdentifier(check.LocalPractice) {
+		return userError(errors.New("practice evidence has an invalid local practice"))
+	}
+	if !validPracticeIdentifier(check.LocalGP) {
+		return userError(errors.New("practice evidence has an invalid local GP"))
+	}
+	if (check.Membership == "member" || check.Membership == "former") && check.LocalPractice == "" {
+		return userError(errors.New("practice evidence has no local practice"))
+	}
+
+	return s.write(func(tx *sql.Tx) error {
+		var personID, checkSeq, latestRoute int64
+		var source, storedGP, storedReg string
+		var validTo sql.NullInt64
+		var stale int64
+		err := tx.QueryRow(
+			`SELECT a.person_id, a.source, a.gp_code, a.check_seq, a.valid_to,
+			        r.practice_reg, r.stale_hint,
+			        (SELECT MAX(r2.route_id) FROM care_routes r2
+			         WHERE r2.assignment_id = a.assignment_id)
+			 FROM care_assignments a
+			 JOIN care_routes r ON r.assignment_id = a.assignment_id
+			 WHERE a.assignment_id = ? AND r.route_id = ?`,
+			check.AssignmentID, check.RouteID).
+			Scan(&personID, &source, &storedGP, &checkSeq, &validTo, &storedReg, &stale, &latestRoute)
+		if errors.Is(err, sql.ErrNoRows) {
+			return userError(ErrNotFound)
+		}
+		if err != nil {
+			return err
+		}
+		if check.Service == source {
+			return userError(errors.New("practice evidence names the care source"))
+		}
+		if personID != check.PersonID || checkSeq != check.CheckSeq || validTo.Valid ||
+			latestRoute != check.RouteID || source == "" {
+			return userError(ErrNotFound)
+		}
+
+		var linkedPractice, linkedGP string
+		err = tx.QueryRow(
+			`SELECT local_practice, local_gp FROM care_targets WHERE route_id = ? AND service = ?`,
+			check.RouteID, check.Service).Scan(&linkedPractice, &linkedGP)
+		linked := true
+		if errors.Is(err, sql.ErrNoRows) {
+			linked = false
+		} else if err != nil {
+			return err
+		}
+
+		// Only corresponding identifier namespaces are compared: the reported
+		// national practice registration against the stored route practice
+		// registration, and the reported GP code against the stored GP code.
+		different := (check.PracticeReg != "" && check.PracticeReg != storedReg) ||
+			(check.GPCode != "" && check.GPCode != storedGP)
+		samePractice := check.PracticeReg != "" && check.PracticeReg == storedReg
+		sameGP := check.GPCode != "" && check.GPCode == storedGP
+
+		hint := false
+		bind := false
+		switch check.Membership {
+		case "former":
+			// Negative evidence must identify the previously linked practice.
+			if linked && check.LocalPractice == linkedPractice {
+				hint = true
+			}
+		case "member", "":
+			if different {
+				hint = true
+			} else if samePractice {
+				bind = true
+			}
+		}
+
+		// A registration-only observation has no local practice key and must
+		// not create an empty link. A verified observation may fill missing
+		// local keys of an existing link but never overwrite a non-empty key.
+		if bind && check.LocalPractice != "" {
+			localGP := ""
+			if sameGP {
+				localGP = check.LocalGP
+			}
+			switch {
+			case !linked:
+				if _, err := tx.Exec(
+					`INSERT INTO care_targets(route_id, service, local_practice, local_gp)
+					 VALUES(?, ?, ?, ?)`,
+					check.RouteID, check.Service, check.LocalPractice, localGP); err != nil {
+					return err
+				}
+			default:
+				newPractice := linkedPractice
+				if newPractice == "" {
+					newPractice = check.LocalPractice
+				}
+				newGP := linkedGP
+				if newGP == "" && localGP != "" {
+					newGP = localGP
+				}
+				if newPractice != linkedPractice || newGP != linkedGP {
+					if _, err := tx.Exec(
+						`UPDATE care_targets SET local_practice = ?, local_gp = ?
+						 WHERE route_id = ? AND service = ?`,
+						newPractice, newGP, check.RouteID, check.Service); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if hint {
+			if _, err := tx.Exec(
+				`UPDATE care_routes SET stale_hint = 1 WHERE route_id = ?`, check.RouteID); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 

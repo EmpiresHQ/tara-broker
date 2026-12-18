@@ -203,6 +203,8 @@ func (c *Core) handle(s *svc, sess *session, gen uint64, j *job, opCtx context.C
 			principal: principal, subject: subject,
 			unsettled: wasUnsettled,
 		}
+	} else {
+		cl.practice = c.bindPracticeTarget(s, sess, gen, principal, subject, wasUnsettled)
 	}
 	result, err = j.fn(opCtx, &Op{Client: cl, Subject: subject, Principal: principal, Now: now, refusal: st})
 	return subject, result, err

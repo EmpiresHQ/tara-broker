@@ -993,3 +993,259 @@ func TestFakeCareParity(t *testing.T) {
 		}
 	})
 }
+
+// FakeClient must implement the optional practice reporter as well as Client.
+var _ tara.PracticeReporter = (*FakeClient)(nil)
+
+// practiceFixture is one valid synthetic practice observation for the fake
+// tests.
+func practiceFixture() tara.PracticeEvidence {
+	return tara.PracticeEvidence{
+		PracticeReg: "12345678", GPCode: "G1",
+		LocalPractice: "L1", LocalGP: "LG1", Membership: "member",
+	}
+}
+
+// boundPracticeFake is an agent-mode fake explicitly declared as the matched
+// target for the verified subject and bound to that operation by NewOp.
+func boundPracticeFake() *FakeClient {
+	c := NewFakeClient(stubDef(), true)
+	subject := tara.Actor{ID: "SYNTHETIC-SUBJ-1", Name: "Jaan", Kind: "person", Relation: "CHILD1"}
+	if err := c.BindPracticeTarget(subject); err != nil {
+		panic("taratest test helper: BindPracticeTarget failed")
+	}
+	NewOp(c, subject,
+		tara.Actor{ID: "SYNTHETIC-PRIN-1", Name: "Mari", Kind: "person", Relation: "SELF"})
+	return c
+}
+
+// TestFakePracticeParity checks that the fake client captures and refuses
+// practice evidence like the real scoped client: only on a bound matched
+// target operation with a verified person subject, and never on closed,
+// unbound or malformed reports.
+func TestFakePracticeParity(t *testing.T) {
+	t.Run("captures and normalizes", func(t *testing.T) {
+		c := boundPracticeFake()
+		ev := practiceFixture()
+		ev.PracticeReg = " " + ev.PracticeReg + " "
+		ev.GPCode = " " + ev.GPCode + " "
+		ev.LocalPractice = " " + ev.LocalPractice + " "
+		ev.LocalGP = " " + ev.LocalGP + " "
+		if err := c.ReportPractice(ev); err != nil {
+			t.Fatalf("ReportPractice on a bound target fake returned %v, want acceptance", err)
+		}
+		if len(c.practiceEvidence) != 1 {
+			t.Fatalf("the fake captured %d practice report(s), want 1", len(c.practiceEvidence))
+		}
+		got := c.practiceEvidence[0]
+		want := practiceFixture()
+		if got.PracticeReg != want.PracticeReg || got.GPCode != want.GPCode ||
+			got.LocalPractice != want.LocalPractice || got.LocalGP != want.LocalGP ||
+			got.Membership != want.Membership {
+			t.Fatal("the fake did not capture the normalized practice evidence")
+		}
+	})
+
+	t.Run("accepts repeated evidence", func(t *testing.T) {
+		c := boundPracticeFake()
+		first := practiceFixture()
+		second := tara.PracticeEvidence{LocalPractice: "L1", Membership: "former"}
+		if err := c.ReportPractice(first); err != nil {
+			t.Fatalf("the first practice report returned %v, want acceptance", err)
+		}
+		if err := c.ReportPractice(second); err != nil {
+			t.Fatalf("the second practice report returned %v, want acceptance", err)
+		}
+		if len(c.practiceEvidence) != 2 {
+			t.Fatalf("the fake captured %d practice report(s), want 2", len(c.practiceEvidence))
+		}
+		if c.practiceEvidence[1].Membership != "former" ||
+			c.practiceEvidence[1].LocalPractice != "L1" {
+			t.Fatal("the fake did not keep the second practice report")
+		}
+	})
+
+	t.Run("unbound and service-mode", func(t *testing.T) {
+		c := NewFakeClient(stubDef(), true)
+		if err := c.ReportPractice(practiceFixture()); err == nil ||
+			err.Error() != "bad_request: practice reporting is not enabled" {
+			t.Fatal("ReportPractice before NewOp did not give the not-enabled error")
+		}
+		mode := NewFakeClient(stubDef(), false)
+		if err := mode.ReportPractice(practiceFixture()); err == nil ||
+			err.Error() != "bad_request: practice reporting is not enabled" {
+			t.Fatal("ReportPractice on a service-mode fake did not give the not-enabled error")
+		}
+	})
+
+	t.Run("unmatched plugin refuses practice", func(t *testing.T) {
+		c := NewFakeClient(stubDef(), true)
+		person := tara.Actor{ID: "SYNTHETIC-SUBJ-1", Name: "Jaan", Kind: "person", Relation: "CHILD1"}
+		NewOp(c, person, person)
+		if err := c.ReportPractice(practiceFixture()); err == nil ||
+			err.Error() != "bad_request: practice reporting is not enabled" {
+			t.Fatal("ReportPractice on an unmatched plugin did not give the not-enabled error")
+		}
+		if len(c.practiceEvidence) != 0 {
+			t.Fatal("an unmatched plugin captured practice evidence")
+		}
+	})
+
+	t.Run("mismatched subject refuses practice", func(t *testing.T) {
+		c := NewFakeClient(stubDef(), true)
+		matched := tara.Actor{ID: "SYNTHETIC-SUBJ-1", Name: "Jaan", Kind: "person", Relation: "CHILD1"}
+		if err := c.BindPracticeTarget(matched); err != nil {
+			t.Fatalf("BindPracticeTarget returned %v, want acceptance", err)
+		}
+		other := tara.Actor{ID: "SYNTHETIC-SUBJ-2", Name: "Kadi", Kind: "person", Relation: "CHILD2"}
+		NewOp(c, other, tara.Actor{ID: "SYNTHETIC-PRIN-1", Name: "Mari", Kind: "person", Relation: "SELF"})
+		if err := c.ReportPractice(practiceFixture()); err == nil ||
+			err.Error() != "bad_request: practice reporting is not enabled" {
+			t.Fatal("ReportPractice for a mismatched subject did not give the not-enabled error")
+		}
+		if len(c.practiceEvidence) != 0 {
+			t.Fatal("a mismatched subject captured practice evidence")
+		}
+	})
+
+	t.Run("practice target binding validates its subject", func(t *testing.T) {
+		c := NewFakeClient(stubDef(), true)
+		if err := c.BindPracticeTarget(tara.Actor{ID: "SYNTHETIC-SUBJ-1", Name: "Jaan", Kind: "company"}); err == nil ||
+			err.Error() != "bad_request: practice target needs a verified person" {
+			t.Fatal("BindPracticeTarget accepted a company subject")
+		}
+		if err := c.BindPracticeTarget(tara.Actor{Name: "Jaan", Kind: "person"}); err == nil ||
+			err.Error() != "bad_request: practice target needs a verified person" {
+			t.Fatal("BindPracticeTarget accepted a subject without an id")
+		}
+		care := NewFakeClient(careStubService{stubDef()}, true)
+		person := tara.Actor{ID: "SYNTHETIC-SUBJ-1", Name: "Jaan", Kind: "person"}
+		if err := care.BindPracticeTarget(person); err == nil ||
+			err.Error() != "bad_request: practice reporting is not enabled" {
+			t.Fatal("BindPracticeTarget accepted the care source as a target")
+		}
+	})
+
+	t.Run("care source fake refuses practice", func(t *testing.T) {
+		c := NewFakeClient(careStubService{stubDef()}, true)
+		NewOp(c,
+			tara.Actor{ID: "SYNTHETIC-SUBJ-1", Name: "Jaan", Kind: "person", Relation: "CHILD1"},
+			tara.Actor{ID: "SYNTHETIC-PRIN-1", Name: "Mari", Kind: "person", Relation: "SELF"})
+		if err := c.ReportPractice(practiceFixture()); err == nil ||
+			err.Error() != "bad_request: practice reporting is not enabled" {
+			t.Fatal("ReportPractice on a care-source fake did not give the not-enabled error")
+		}
+		if len(c.practiceEvidence) != 0 {
+			t.Fatal("a care-source fake captured practice evidence")
+		}
+	})
+
+	t.Run("closed client", func(t *testing.T) {
+		c := boundPracticeFake()
+		c.Close()
+		if err := c.ReportPractice(practiceFixture()); err == nil ||
+			err.Error() != "bad_request: operation is over" {
+			t.Fatal("ReportPractice after Close did not give the operation-over error")
+		}
+		if len(c.practiceEvidence) != 0 {
+			t.Fatal("a closed fake captured practice evidence")
+		}
+	})
+
+	t.Run("unauthenticated rebinding resets scope", func(t *testing.T) {
+		c := boundPracticeFake()
+		if err := c.ReportPractice(practiceFixture()); err != nil {
+			t.Fatalf("the first practice report returned %v, want acceptance", err)
+		}
+		NewOp(c,
+			tara.Actor{ID: "SYNTHETIC-SUBJ-2", Name: "Jaan", Kind: "person", Relation: "CHILD1"},
+			tara.Actor{Name: "Mari", Kind: "person"})
+		if err := c.ReportPractice(practiceFixture()); err == nil ||
+			err.Error() != "bad_request: practice reporting is not enabled" {
+			t.Fatal("ReportPractice after an unauthenticated rebinding did not give the not-enabled error")
+		}
+		if len(c.practiceEvidence) != 0 {
+			t.Fatal("the new binding did not reset the per-operation practice state")
+		}
+	})
+
+	t.Run("valid rebinding resets state", func(t *testing.T) {
+		c := boundPracticeFake()
+		if err := c.ReportPractice(practiceFixture()); err != nil {
+			t.Fatalf("the first practice report returned %v, want acceptance", err)
+		}
+		subject := tara.Actor{ID: "SYNTHETIC-SUBJ-2", Name: "Kadi", Kind: "person", Relation: "CHILD2"}
+		if err := c.BindPracticeTarget(subject); err != nil {
+			t.Fatalf("BindPracticeTarget for the new subject returned %v, want acceptance", err)
+		}
+		NewOp(c, subject,
+			tara.Actor{ID: "SYNTHETIC-PRIN-1", Name: "Mari", Kind: "person", Relation: "SELF"})
+		if len(c.practiceEvidence) != 0 {
+			t.Fatal("the new bound operation did not start with fresh practice state")
+		}
+		other := practiceFixture()
+		other.LocalPractice = "L2"
+		if err := c.ReportPractice(other); err != nil {
+			t.Fatalf("a different report in a new bound operation returned %v, want acceptance", err)
+		}
+		if len(c.practiceEvidence) != 1 || c.practiceEvidence[0].LocalPractice != "L2" {
+			t.Fatal("the new bound operation did not capture the new practice report")
+		}
+	})
+
+	t.Run("invalid evidence", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			ev      tara.PracticeEvidence
+			wantErr string
+		}{
+			{
+				name:    "bad membership",
+				ev:      tara.PracticeEvidence{LocalPractice: "L1", Membership: "left"},
+				wantErr: "bad_request: practice report has an invalid membership",
+			},
+			{
+				name:    "bad practice registration",
+				ev:      tara.PracticeEvidence{PracticeReg: "1234", LocalPractice: "L1", Membership: "member"},
+				wantErr: "bad_request: practice report has an invalid practice registration",
+			},
+			{
+				name:    "member without local practice",
+				ev:      tara.PracticeEvidence{PracticeReg: "12345678", Membership: "member"},
+				wantErr: "bad_request: practice report has no local practice",
+			},
+			{
+				name:    "control in local practice",
+				ev:      tara.PracticeEvidence{LocalPractice: "L1\n2", Membership: "member"},
+				wantErr: "bad_request: practice report has an invalid local practice",
+			},
+			{
+				name:    "control in GP code",
+				ev:      tara.PracticeEvidence{GPCode: "G1\n2", LocalPractice: "L1", Membership: "member"},
+				wantErr: "bad_request: practice report has an invalid GP code",
+			},
+			{
+				name:    "control in local GP",
+				ev:      tara.PracticeEvidence{LocalPractice: "L1", LocalGP: "LG\n1", Membership: "member"},
+				wantErr: "bad_request: practice report has an invalid local GP",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				c := boundPracticeFake()
+				if err := c.ReportPractice(tc.ev); err == nil || err.Error() != tc.wantErr {
+					t.Fatalf("malformed practice evidence gave %v, want %q", err, tc.wantErr)
+				}
+				if len(c.practiceEvidence) != 0 {
+					t.Fatal("a malformed practice report was captured")
+				}
+			})
+		}
+	})
+
+	t.Run("legacy client", func(t *testing.T) {
+		if err := tara.ReportPractice(legacyClient{}, practiceFixture()); err != nil {
+			t.Fatal("ReportPractice without the optional interface returned an error")
+		}
+	})
+}

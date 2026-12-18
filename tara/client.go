@@ -35,7 +35,8 @@ type client struct {
 	obs         selfReport
 	obsConflict bool // a report contradicted the staged one
 
-	care *careTarget // core-supplied binding; nil when reporting is not enabled
+	care     *careTarget     // core-supplied binding; nil when reporting is not enabled
+	practice *practiceTarget // core-supplied binding; nil when practice reporting is not enabled
 
 	careMu       sync.Mutex // guards the staged care observation state
 	hasCare      bool
@@ -47,9 +48,10 @@ type client struct {
 }
 
 var (
-	_ Client       = (*client)(nil)
-	_ SelfReporter = (*client)(nil)
-	_ CareReporter = (*client)(nil)
+	_ Client           = (*client)(nil)
+	_ SelfReporter     = (*client)(nil)
+	_ CareReporter     = (*client)(nil)
+	_ PracticeReporter = (*client)(nil)
 )
 
 // Do sends one request to the portal and returns its answer. It returns an

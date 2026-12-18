@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"strconv"
 	"testing"
 )
@@ -17,6 +18,11 @@ const (
 	carePlatformHostTwo = "two.example"
 	careBaseTime        = int64(1700000000)
 	careMonth           = int64(30 * 24 * 60 * 60)
+	practiceTarget      = "target"
+	practiceOther       = "other"
+	practiceLocalOne    = "L1"
+	practiceLocalTwo    = "L2"
+	practiceLocalGP     = "LG1"
 )
 
 // careObs builds one care observation with only observation fields filled in.
@@ -880,4 +886,425 @@ func TestCarePerPatient(t *testing.T) {
 			t.Error("care history leaked rows across sources")
 		}
 	}
+}
+
+// practiceCheckFor builds one target practice observation bound to the given
+// route snapshot.
+func practiceCheckFor(rec CareRecord, service, localPractice, localGP, practiceReg, gpCode, membership string) PracticeCheck {
+	return PracticeCheck{
+		PersonID: rec.PersonID, AssignmentID: rec.AssignmentID,
+		RouteID: rec.RouteID, CheckSeq: rec.CheckSeq,
+		Service: service, LocalPractice: localPractice, LocalGP: localGP,
+		PracticeReg: practiceReg, GPCode: gpCode, Membership: membership,
+	}
+}
+
+// mustApplyPractice applies one practice check and fails on error without
+// printing the check.
+func mustApplyPractice(t *testing.T, s *Store, check PracticeCheck) {
+	t.Helper()
+	if err := s.ApplyPracticeEvidence(check); err != nil {
+		t.Fatalf("ApplyPracticeEvidence returned an error: %v", err)
+	}
+}
+
+// careTargetCount reports how many linked target rows one route and service
+// has.
+func careTargetCount(t *testing.T, s *Store, routeID int64, service string) int64 {
+	t.Helper()
+	return rowCount(t, s, `SELECT count(*) FROM care_targets WHERE route_id = ? AND service = ?`, routeID, service)
+}
+
+// careTargetKeys reads the linked local keys of one route and service.
+func careTargetKeys(t *testing.T, s *Store, routeID int64, service string) (string, string) {
+	t.Helper()
+	var localPractice, localGP string
+	if err := queryOne(s, []any{&localPractice, &localGP},
+		`SELECT local_practice, local_gp FROM care_targets WHERE route_id = ? AND service = ?`,
+		routeID, service); err != nil {
+		t.Fatalf("reading care_targets: %v", err)
+	}
+	return localPractice, localGP
+}
+
+// linkedPracticeStore seeds one health route and binds the target's local
+// practice keys to it with a positive same-namespace observation.
+func linkedPracticeStore(t *testing.T, at int64) (*Store, int64, CareRecord) {
+	t.Helper()
+	s, person := seedCareStore(t, at)
+	mustRecordCare(t, s, identityOwnerCode, careDefaultObs(careGPOne), at)
+	snap := expectCurrent(t, "seeded route", carePageAt(t, s, person, 0, 1))
+	mustApplyPractice(t, s, practiceCheckFor(snap, practiceTarget, practiceLocalOne, practiceLocalGP, carePracticeOne, careGPOne, "member"))
+	if n := careTargetCount(t, s, snap.RouteID, practiceTarget); n != 1 {
+		t.Fatalf("the positive crosswalk linked %d target rows, want 1", n)
+	}
+	return s, person, snap
+}
+
+// TestPracticeHintOnly checks that former membership of the linked practice
+// or a proven different current GP or practice sets only the stale hint flag.
+// GP, route, timestamps and history stay untouched.
+func TestPracticeHintOnly(t *testing.T) {
+	t.Run("former membership of the linked practice", func(t *testing.T) {
+		s, person, before := linkedPracticeStore(t, careBaseTime)
+		if before.StaleHint {
+			t.Fatal("a fresh route already has a stale hint")
+		}
+		lp, lg := careTargetKeys(t, s, before.RouteID, practiceTarget)
+		if lp != practiceLocalOne || lg != practiceLocalGP {
+			t.Fatalf("linked keys are %q/%q, want %q/%q", lp, lg, practiceLocalOne, practiceLocalGP)
+		}
+
+		mustApplyPractice(t, s, practiceCheckFor(before, practiceTarget, practiceLocalOne, practiceLocalGP, "", "", "former"))
+		after := expectCurrent(t, "after former membership", carePageAt(t, s, person, 0, 1))
+		want := before
+		want.StaleHint = true
+		expectCare(t, "after former membership", after, want)
+		if n := rowCount(t, s, `SELECT count(*) FROM care_assignments WHERE person_id = ?`, person); n != 1 {
+			t.Errorf("former evidence left %d assignments, want 1", n)
+		}
+		if n := rowCount(t, s, `SELECT count(*) FROM care_routes WHERE assignment_id = ?`, before.AssignmentID); n != 1 {
+			t.Errorf("former evidence left %d routes, want 1", n)
+		}
+		if page := carePageAt(t, s, person, 0, 5); len(page.Previous) != 0 || page.NextBefore != 0 {
+			t.Error("former evidence created care history")
+		}
+
+		// Repeating the same evidence is idempotent.
+		mustApplyPractice(t, s, practiceCheckFor(before, practiceTarget, practiceLocalOne, "", "", "", "former"))
+		repeat := expectCurrent(t, "after repeated former membership", carePageAt(t, s, person, 0, 1))
+		expectCare(t, "after repeated former membership", repeat, want)
+	})
+
+	t.Run("registration-only observation does not block verified linkage", func(t *testing.T) {
+		s, person := seedCareStore(t, careBaseTime)
+		mustRecordCare(t, s, identityOwnerCode, careDefaultObs(careGPOne), careBaseTime)
+		snap := expectCurrent(t, "seeded route", carePageAt(t, s, person, 0, 1))
+
+		// A registration-only observation has no local practice key to bind and
+		// must neither insert an empty link nor set a hint.
+		mustApplyPractice(t, s, practiceCheckFor(snap, practiceTarget, "", "", carePracticeOne, "", ""))
+		after := expectCurrent(t, "after registration-only evidence", carePageAt(t, s, person, 0, 1))
+		expectCare(t, "after registration-only evidence", after, snap)
+		if n := careTargetCount(t, s, snap.RouteID, practiceTarget); n != 0 {
+			t.Fatalf("registration-only evidence linked %d target rows, want 0", n)
+		}
+
+		// A verified member observation then binds the reviewed local keys.
+		mustApplyPractice(t, s, practiceCheckFor(snap, practiceTarget, practiceLocalOne, practiceLocalGP, carePracticeOne, careGPOne, "member"))
+		if n := careTargetCount(t, s, snap.RouteID, practiceTarget); n != 1 {
+			t.Fatalf("verified member evidence linked %d target rows, want 1", n)
+		}
+		lp, lg := careTargetKeys(t, s, snap.RouteID, practiceTarget)
+		if lp != practiceLocalOne || lg != practiceLocalGP {
+			t.Fatalf("linked keys are %q/%q, want %q/%q", lp, lg, practiceLocalOne, practiceLocalGP)
+		}
+
+		// Former membership of that now-linked clinic sets the hint.
+		mustApplyPractice(t, s, practiceCheckFor(snap, practiceTarget, practiceLocalOne, practiceLocalGP, "", "", "former"))
+		hinted := expectCurrent(t, "after former evidence", carePageAt(t, s, person, 0, 1))
+		want := snap
+		want.StaleHint = true
+		expectCare(t, "after former evidence", hinted, want)
+	})
+
+	t.Run("verified evidence fills missing keys of an existing link", func(t *testing.T) {
+		s, person := seedCareStore(t, careBaseTime)
+		mustRecordCare(t, s, identityOwnerCode, careDefaultObs(careGPOne), careBaseTime)
+		snap := expectCurrent(t, "seeded route", carePageAt(t, s, person, 0, 1))
+		if err := execRaw(s,
+			`INSERT INTO care_targets(route_id, service, local_practice, local_gp) VALUES(?, ?, ?, ?)`,
+			snap.RouteID, practiceTarget, "", ""); err != nil {
+			t.Fatalf("seeding an empty link returned an error: %v", err)
+		}
+
+		mustApplyPractice(t, s, practiceCheckFor(snap, practiceTarget, practiceLocalOne, practiceLocalGP, carePracticeOne, careGPOne, "member"))
+		lp, lg := careTargetKeys(t, s, snap.RouteID, practiceTarget)
+		if lp != practiceLocalOne || lg != practiceLocalGP {
+			t.Fatalf("filled keys are %q/%q, want %q/%q", lp, lg, practiceLocalOne, practiceLocalGP)
+		}
+		mustApplyPractice(t, s, practiceCheckFor(snap, practiceTarget, practiceLocalOne, practiceLocalGP, "", "", "former"))
+		hinted := expectCurrent(t, "after former evidence", carePageAt(t, s, person, 0, 1))
+		want := snap
+		want.StaleHint = true
+		expectCare(t, "after former evidence", hinted, want)
+	})
+
+	t.Run("proven different current practice", func(t *testing.T) {
+		s, person, before := linkedPracticeStore(t, careBaseTime)
+		mustApplyPractice(t, s, practiceCheckFor(before, practiceTarget, practiceLocalTwo, practiceLocalGP, carePracticeTwo, careGPOne, "member"))
+		after := expectCurrent(t, "after different practice", carePageAt(t, s, person, 0, 1))
+		want := before
+		want.StaleHint = true
+		expectCare(t, "after different practice", after, want)
+		lp, lg := careTargetKeys(t, s, before.RouteID, practiceTarget)
+		if lp != practiceLocalOne || lg != practiceLocalGP {
+			t.Fatalf("different practice evidence changed the linked keys to %q/%q", lp, lg)
+		}
+	})
+
+	t.Run("proven different current GP", func(t *testing.T) {
+		s, person := seedCareStore(t, careBaseTime)
+		mustRecordCare(t, s, identityOwnerCode, careDefaultObs(careGPOne), careBaseTime)
+		before := expectCurrent(t, "seeded route", carePageAt(t, s, person, 0, 1))
+		mustApplyPractice(t, s, practiceCheckFor(before, practiceTarget, practiceLocalOne, practiceLocalGP, carePracticeOne, careGPTwo, "member"))
+		after := expectCurrent(t, "after different GP", carePageAt(t, s, person, 0, 1))
+		want := before
+		want.StaleHint = true
+		expectCare(t, "after different GP", after, want)
+		if n := careTargetCount(t, s, before.RouteID, practiceTarget); n != 0 {
+			t.Errorf("different GP evidence linked %d target rows, want 0", n)
+		}
+	})
+}
+
+// TestWrongClinicNoHint checks that evidence about another clinic, another
+// service or an unmeasured identifier namespace neither binds local keys nor
+// sets the hint flag.
+func TestWrongClinicNoHint(t *testing.T) {
+	t.Run("other local clinic as former", func(t *testing.T) {
+		s, person, snap := linkedPracticeStore(t, careBaseTime)
+		mustApplyPractice(t, s, practiceCheckFor(snap, practiceTarget, practiceLocalTwo, "", carePracticeOne, careGPOne, "former"))
+		after := expectCurrent(t, "after other clinic", carePageAt(t, s, person, 0, 1))
+		expectCare(t, "after other clinic", after, snap)
+		lp, lg := careTargetKeys(t, s, snap.RouteID, practiceTarget)
+		if lp != practiceLocalOne || lg != practiceLocalGP {
+			t.Fatalf("other clinic evidence changed the linked keys to %q/%q", lp, lg)
+		}
+	})
+
+	t.Run("other target service was never linked", func(t *testing.T) {
+		s, person, snap := linkedPracticeStore(t, careBaseTime)
+		mustApplyPractice(t, s, practiceCheckFor(snap, practiceOther, practiceLocalOne, practiceLocalGP, carePracticeOne, careGPOne, "former"))
+		after := expectCurrent(t, "after other service", carePageAt(t, s, person, 0, 1))
+		expectCare(t, "after other service", after, snap)
+		if n := careTargetCount(t, s, snap.RouteID, practiceOther); n != 0 {
+			t.Errorf("other service evidence linked %d target rows, want 0", n)
+		}
+	})
+
+	t.Run("unmeasured practice namespace cannot link or hint", func(t *testing.T) {
+		s, person := seedCareStore(t, careBaseTime)
+		mustRecordCare(t, s, identityOwnerCode, careDefaultObs(careGPOne), careBaseTime)
+		snap := expectCurrent(t, "seeded route", carePageAt(t, s, person, 0, 1))
+
+		// A local practice id alone is a different namespace from the stored
+		// national practice registration, even when the strings happen to match.
+		mustApplyPractice(t, s, practiceCheckFor(snap, practiceTarget, carePracticeOne, practiceLocalGP, "", "", "member"))
+		after := expectCurrent(t, "after unmeasured practice", carePageAt(t, s, person, 0, 1))
+		expectCare(t, "after unmeasured practice", after, snap)
+		if n := careTargetCount(t, s, snap.RouteID, practiceTarget); n != 0 {
+			t.Errorf("unmeasured local keys linked %d target rows, want 0", n)
+		}
+
+		mustApplyPractice(t, s, practiceCheckFor(snap, practiceTarget, carePracticeOne, practiceLocalGP, "", "", "former"))
+		afterFormer := expectCurrent(t, "after unlinked former", carePageAt(t, s, person, 0, 1))
+		expectCare(t, "after unlinked former", afterFormer, snap)
+	})
+
+	t.Run("matching GP alone does not bind a local practice", func(t *testing.T) {
+		s, person := seedCareStore(t, careBaseTime)
+		mustRecordCare(t, s, identityOwnerCode, careDefaultObs(careGPOne), careBaseTime)
+		snap := expectCurrent(t, "seeded route", carePageAt(t, s, person, 0, 1))
+		mustApplyPractice(t, s, practiceCheckFor(snap, practiceTarget, practiceLocalOne, practiceLocalGP, "", careGPOne, "member"))
+		after := expectCurrent(t, "after GP-only evidence", carePageAt(t, s, person, 0, 1))
+		expectCare(t, "after GP-only evidence", after, snap)
+		if n := careTargetCount(t, s, snap.RouteID, practiceTarget); n != 0 {
+			t.Errorf("GP-only evidence linked %d target rows, want 0", n)
+		}
+	})
+}
+
+// TestHintRaceHealthWins checks that evidence bound to an older assignment,
+// route, check sequence or person is rejected and sets no hint.
+func TestHintRaceHealthWins(t *testing.T) {
+	t.Run("newer same-GP check", func(t *testing.T) {
+		s, person, snap := linkedPracticeStore(t, careBaseTime)
+		later := careBaseTime + 500
+		mustRecordCare(t, s, identityOwnerCode, careDefaultObs(careGPOne), later)
+		fresh := expectCurrent(t, "after newer check", carePageAt(t, s, person, 0, 1))
+		if fresh.CheckSeq != 2 {
+			t.Fatalf("newer check advanced the sequence to %d, want 2", fresh.CheckSeq)
+		}
+		err := s.ApplyPracticeEvidence(practiceCheckFor(snap, practiceTarget, practiceLocalOne, practiceLocalGP, "", "", "former"))
+		if err == nil {
+			t.Fatal("delayed former evidence after a newer check was accepted")
+		}
+		if !errors.Is(err, ErrNotFound) {
+			t.Fatalf("delayed evidence error is %v, want ErrNotFound", err)
+		}
+		after := expectCurrent(t, "after rejected former", carePageAt(t, s, person, 0, 1))
+		expectCare(t, "after rejected former", after, fresh)
+	})
+
+	t.Run("newer route for the same GP", func(t *testing.T) {
+		s, person := seedCareStore(t, careBaseTime)
+		mustRecordCare(t, s, identityOwnerCode, careDefaultObs(careGPOne), careBaseTime)
+		snap := expectCurrent(t, "seeded route", carePageAt(t, s, person, 0, 1))
+		moved := careObs(careGPOne, carePracticeTwo, "Clinic Two", carePlatformCodeTwo, "Platform Two", carePlatformHostTwo)
+		mustRecordCare(t, s, identityOwnerCode, moved, careBaseTime+500)
+		err := s.ApplyPracticeEvidence(practiceCheckFor(snap, practiceTarget, practiceLocalOne, practiceLocalGP, carePracticeOne, careGPOne, "member"))
+		if err == nil {
+			t.Fatal("delayed evidence for an older route was accepted")
+		}
+		if !errors.Is(err, ErrNotFound) {
+			t.Fatalf("delayed route evidence error is %v, want ErrNotFound", err)
+		}
+		page := carePageAt(t, s, person, 0, 5)
+		current := expectCurrent(t, "after route move", page)
+		if current.StaleHint {
+			t.Error("the rejected older route evidence set a hint on the new route")
+		}
+		if len(page.Previous) != 1 {
+			t.Fatalf("route move kept %d previous routes, want 1", len(page.Previous))
+		}
+		if page.Previous[0].StaleHint {
+			t.Error("the rejected older route evidence set a hint on the old route")
+		}
+	})
+
+	t.Run("closed assignment", func(t *testing.T) {
+		s, person := seedCareStore(t, careBaseTime)
+		mustRecordCare(t, s, identityOwnerCode, careDefaultObs(careGPOne), careBaseTime)
+		snap := expectCurrent(t, "seeded route", carePageAt(t, s, person, 0, 1))
+		mustRecordCare(t, s, identityOwnerCode, careDefaultObs(careGPTwo), careBaseTime+500)
+		err := s.ApplyPracticeEvidence(practiceCheckFor(snap, practiceTarget, practiceLocalOne, practiceLocalGP, "", "", "former"))
+		if err == nil {
+			t.Fatal("delayed evidence for a closed assignment was accepted")
+		}
+		if !errors.Is(err, ErrNotFound) {
+			t.Fatalf("closed assignment evidence error is %v, want ErrNotFound", err)
+		}
+		page := carePageAt(t, s, person, 0, 5)
+		if current := expectCurrent(t, "after GP change", page); current.StaleHint {
+			t.Error("rejected evidence set a hint on the new assignment")
+		}
+		if len(page.Previous) != 1 || page.Previous[0].StaleHint {
+			t.Error("rejected evidence set a hint on the closed assignment")
+		}
+	})
+
+	t.Run("mismatched person", func(t *testing.T) {
+		s, person, snap := linkedPracticeStore(t, careBaseTime)
+		check := practiceCheckFor(snap, practiceTarget, practiceLocalOne, practiceLocalGP, "", "", "former")
+		check.PersonID = snap.PersonID + 1
+		err := s.ApplyPracticeEvidence(check)
+		if err == nil {
+			t.Fatal("evidence naming another person was accepted")
+		}
+		if !errors.Is(err, ErrNotFound) {
+			t.Fatalf("mismatched person error is %v, want ErrNotFound", err)
+		}
+		after := expectCurrent(t, "after mismatched person", carePageAt(t, s, person, 0, 1))
+		expectCare(t, "after mismatched person", after, snap)
+	})
+}
+
+// TestHealthConfirmsOrClears checks that a later valid Health observation
+// clears a stale hint when the GP is unchanged and records a verified change
+// when a different GP is observed.
+func TestHealthConfirmsOrClears(t *testing.T) {
+	t.Run("same GP confirms and clears the hint", func(t *testing.T) {
+		s, person, snap := linkedPracticeStore(t, careBaseTime)
+		mustApplyPractice(t, s, practiceCheckFor(snap, practiceTarget, practiceLocalOne, practiceLocalGP, "", "", "former"))
+		hinted := expectCurrent(t, "after former evidence", carePageAt(t, s, person, 0, 1))
+		if !hinted.StaleHint {
+			t.Fatal("former evidence did not set the hint")
+		}
+		later := careBaseTime + 100
+		mustRecordCare(t, s, identityOwnerCode, careDefaultObs(careGPOne), later)
+		page := carePageAt(t, s, person, 0, 5)
+		after := expectCurrent(t, "after Health confirmation", page)
+		want := snap
+		want.CheckSeq = 2
+		want.LastCheckedAt = later
+		want.LastSeen = later
+		want.StaleHint = false
+		expectCare(t, "after Health confirmation", after, want)
+		if len(page.Previous) != 0 {
+			t.Error("a confirming Health check created history")
+		}
+	})
+
+	t.Run("practice move clears the hint and opens a new route", func(t *testing.T) {
+		s, person, snap := linkedPracticeStore(t, careBaseTime)
+		mustApplyPractice(t, s, practiceCheckFor(snap, practiceTarget, practiceLocalOne, practiceLocalGP, "", "", "former"))
+		later := careBaseTime + 100
+		moved := careObs(careGPOne, carePracticeTwo, "Clinic Two", carePlatformCodeTwo, "Platform Two", carePlatformHostTwo)
+		mustRecordCare(t, s, identityOwnerCode, moved, later)
+		page := carePageAt(t, s, person, 0, 5)
+		after := expectCurrent(t, "after practice move", page)
+		if after.RouteID == snap.RouteID {
+			t.Fatal("a practice move did not open a new route")
+		}
+		want := snap
+		want.RouteID = after.RouteID
+		want.CheckSeq = 2
+		want.PracticeReg = carePracticeTwo
+		want.PracticeName = "Clinic Two"
+		want.PlatformCode = carePlatformCodeTwo
+		want.PlatformName = "Platform Two"
+		want.PlatformHost = carePlatformHostTwo
+		want.LastCheckedAt = later
+		want.FirstSeen = later
+		want.LastSeen = later
+		want.StaleHint = false
+		expectCare(t, "after practice move", after, want)
+		if len(page.Previous) != 1 {
+			t.Fatalf("practice move kept %d previous routes, want 1", len(page.Previous))
+		}
+		previous := page.Previous[0]
+		if previous.RouteID != snap.RouteID {
+			t.Fatalf("previous route is %d, want %d", previous.RouteID, snap.RouteID)
+		}
+		if previous.StaleHint {
+			t.Error("the old route kept its stale hint after a valid Health check")
+		}
+	})
+
+	t.Run("actual GP change records a verified change", func(t *testing.T) {
+		s, person, snap := linkedPracticeStore(t, careBaseTime)
+		mustApplyPractice(t, s, practiceCheckFor(snap, practiceTarget, practiceLocalOne, practiceLocalGP, "", "", "former"))
+		later := careBaseTime + 100
+		mustRecordCare(t, s, identityOwnerCode, careDefaultObs(careGPTwo), later)
+		page := carePageAt(t, s, person, 0, 5)
+		after := expectCurrent(t, "after GP change", page)
+		if after.AssignmentID == snap.AssignmentID {
+			t.Fatal("a different GP did not open a new assignment")
+		}
+		if after.GPCode != careGPTwo {
+			t.Fatalf("new current GP is %q, want %q", after.GPCode, careGPTwo)
+		}
+		if after.CheckSeq != 1 {
+			t.Fatalf("new assignment check sequence is %d, want 1", after.CheckSeq)
+		}
+		if after.ValidFrom != later || after.LastCheckedAt != later || after.FirstSeen != later || after.LastSeen != later {
+			t.Errorf("new assignment times are %d/%d/%d/%d, want all %d",
+				after.ValidFrom, after.LastCheckedAt, after.FirstSeen, after.LastSeen, later)
+		}
+		if after.ValidTo != nil {
+			t.Error("the new assignment is not open")
+		}
+		if after.ChangedAt == nil || *after.ChangedAt != later {
+			t.Fatalf("change detection time is %s, want %d", int64PtrText(after.ChangedAt), later)
+		}
+		if after.StaleHint {
+			t.Error("a verified GP change kept a stale hint")
+		}
+		if len(page.Previous) != 1 {
+			t.Fatalf("GP change kept %d previous routes, want 1", len(page.Previous))
+		}
+		previous := page.Previous[0]
+		if previous.StaleHint {
+			t.Error("the closed route kept a stale hint")
+		}
+		if previous.ValidTo == nil || *previous.ValidTo != careBaseTime {
+			t.Fatalf("closed assignment valid_to is %s, want %d", int64PtrText(previous.ValidTo), careBaseTime)
+		}
+		wantPrevious := snap
+		wantPrevious.StaleHint = false
+		v := careBaseTime
+		wantPrevious.ValidTo = &v
+		expectCare(t, "closed route after GP change", previous, wantPrevious)
+	})
 }
