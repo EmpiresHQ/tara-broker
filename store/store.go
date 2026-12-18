@@ -285,6 +285,7 @@ func (s *Store) migrate() error {
 		{from: 3, to: 4, sql: schemaV4, after: seedKnownIdentities},
 		{from: 4, to: 5, sql: schemaV5},
 		{from: 5, to: 6, sql: schemaV6},
+		{from: 6, to: 7, sql: schemaV7},
 	}
 	latest := steps[len(steps)-1].to
 	if version > latest {

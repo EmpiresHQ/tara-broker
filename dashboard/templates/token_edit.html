@@ -19,39 +19,3 @@
 {{template "access" .Data.Kept}}
 {{end}}</section>
 {{end}}
-{{define "catalog-icon"}}{{if eq .Icon "cross"}}<svg class="service-icon" aria-hidden="true" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><path d="M9 3h6v6h6v6h-6v6H9v-6H3V9h6Z"/></svg>{{else if eq .Icon "car"}}<svg class="service-icon" aria-hidden="true" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><path d="M3 13l2-5h14l2 5v5h-3m-12 0H3v-5m4 5a2 2 0 1 0 4 0 2 2 0 1 0-4 0m8 0a2 2 0 1 0 4 0 2 2 0 1 0-4 0"/></svg>{{else if eq .Icon "flag"}}<svg class="service-icon" aria-hidden="true" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><path d="M6 21V4m0 0h11l-2 4 2 4H6"/></svg>{{else}}<span class="icon-text" aria-hidden="true">{{.IconText}}</span>{{end}}{{end}}
-{{define "grant-form"}}<input type="hidden" name="shown" value="{{.Digest}}">
-{{template "rule-list" .Rules}}
-{{if .Unavailable}}<fieldset class="unavailable-rules">
-<legend>Unavailable rules</legend>
-{{range .Unavailable}}<label class="remove-rule"><input type="checkbox" name="remove" value="{{.Value}}">Remove <span class="rule-label">{{.Label}}</span> <span class="rule-scope">{{.Scope}}</span> <span class="svc{{if .Write}} write{{end}}">{{.Service}}{{if and .Tools (not .AllTools)}}: {{range $i, $tool := .Tools}}{{if $i}}, {{end}}{{$tool.Name}} ({{if $tool.Write}}write{{else}}read{{end}}){{end}}{{else}}{{if .Write}} · write{{end}}{{end}}</span></label>
-{{end}}</fieldset>{{end}}
-{{if gt (len .OwnerChoices) 1}}<fieldset class="owner-pick">
-<legend>Verified owner for new rules</legend>
-{{range .OwnerChoices}}<label class="owner-choice"><input type="radio" name="owner" value="{{.PersonID}}"><span>{{.Label}}</span></label>
-{{end}}</fieldset>{{end}}
-{{range .Catalog}}<div class="grant-category" data-grant-category="{{.Key}}">
-<h3>{{.Label}}</h3>
-{{range .Services}}<fieldset class="grant-service">
-<legend>{{template "catalog-icon" .}} {{.Title}} <code>{{.Name}}</code>{{if .Disabled}} <span class="meta">disabled</span>{{end}}</legend>
-<div class="pick-list">
-{{range .Choices}}<div class="pick{{if .Saved}} saved{{end}}" data-grant-pick>
-<label class="pick-who"><input type="checkbox" name="grant" value="{{.Value}}"{{if .Saved}} checked{{end}}><span class="who">{{.Label}}</span><span class="scope">{{.Scope}}</span></label>
-<label class="pick-write"><input type="checkbox" name="write" value="{{.Value}}"{{if and .Write .AllTools}} checked{{end}}{{if not .Saved}} disabled{{end}}>write</label>
-{{if .Saved}}{{if .Active}}<span class="rule-state active">Active ({{.ActiveMatches}})</span>{{else}}<span class="rule-state dormant">Dormant: {{.DormantReason}}</span>{{end}}{{end}}
-{{$choice := .}}{{if .Tools}}<details class="pick-tools">
-<summary>{{.ToolSummary}}</summary>
-<label class="pick-alltools"><input type="checkbox" name="alltools" value="{{.Value}}"{{if .AllTools}} checked{{end}}{{if not .Saved}} disabled{{end}}>All tools</label>
-{{range .Tools}}<div class="pick-tool">
-<code>{{.Name}}</code><span class="meta">{{.Description}}</span>
-<label class="pick-use"><input type="checkbox" name="tool" value="{{.Value}}"{{if .Checked}} checked{{end}}{{if not $choice.Saved}} disabled{{end}}>Use</label>
-{{if .Write}}<label class="pick-toolwrite"><input type="checkbox" name="toolwrite" value="{{.Value}}"{{if .WriteChecked}} checked{{end}}{{if not $choice.Saved}} disabled{{end}}>write</label>{{end}}
-</div>
-{{end}}</details>{{else}}<div class="pick-tools">
-<label class="pick-alltools"><input type="checkbox" name="alltools" value="{{.Value}}"{{if .AllTools}} checked{{end}}{{if not .Saved}} disabled{{end}}>All tools</label>
-</div>{{end}}
-</div>
-{{end}}</div>
-</fieldset>
-{{end}}</div>
-{{end}}{{end}}
