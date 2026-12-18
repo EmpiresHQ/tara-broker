@@ -19,9 +19,10 @@ const (
 	// testHost is the Host header of every request here that is not testing
 	// the host check itself.
 	testHost = "dashboard.local:8788"
-	// testAdminHash is a stored password hash of the right shape. This task
-	// never checks a password, so it is neither derived nor printed.
-	testAdminHash = "pbkdf2-sha256$600000$c2FsdA$a2V5"
+	// testAdminHash is a stored password hash of the right shape with the cheap
+	// test iteration count. This task never checks a password, so it is neither
+	// derived nor printed.
+	testAdminHash = "pbkdf2-sha256$1000$c2FsdA$a2V5"
 )
 
 // header is one response header the tests expect, listed in a fixed order so
@@ -72,10 +73,11 @@ func newDashboardWithStore(t *testing.T, s *store.Store, hosts ...string) *Dashb
 		hosts = []string{testHost}
 	}
 	d, err := New(Options{
-		Broker: taratest.NewFakeBroker(),
-		Store:  s,
-		Clock:  tara.RealClock{},
-		Hosts:  hosts,
+		Broker:             taratest.NewFakeBroker(),
+		Store:              s,
+		Clock:              tara.RealClock{},
+		Hosts:              hosts,
+		PasswordIterations: testPasswordIterations,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -123,10 +125,11 @@ func body(t *testing.T, rec *httptest.ResponseRecorder) string {
 func TestNewValidates(t *testing.T) {
 	s := openStore(t)
 	valid := Options{
-		Broker: taratest.NewFakeBroker(),
-		Store:  s,
-		Clock:  tara.RealClock{},
-		Hosts:  []string{testHost},
+		Broker:             taratest.NewFakeBroker(),
+		Store:              s,
+		Clock:              tara.RealClock{},
+		Hosts:              []string{testHost},
+		PasswordIterations: testPasswordIterations,
 	}
 	if _, err := New(valid); err != nil {
 		t.Fatalf("New with complete options returned an error: %v", err)

@@ -25,6 +25,7 @@ const (
 	loginMsgNotSaved        = "could not save the session"
 	loginMsgDetailsChanged  = "the owner login details changed"
 	loginMsgDifferentPerson = "the login was confirmed by a different person"
+	loginMsgFirewallBlocked = "the portal's firewall refused the login; try again in a minute"
 )
 
 // The states a login view reports: "done" is reached by the completion that
@@ -165,6 +166,8 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 	jar := NewJar(c.clock.Now, c.opts.AllowInsecureHTTP)
 	rt, err := newLoginRuntime(ctx, loginRuntimeConfig{
 		Clock:            c.clock,
+		Logger:           c.opts.Logger,
+		Service:          s.def.Name(),
 		Jar:              jar,
 		Transport:        c.opts.Transport,
 		AllowInsecure:    c.opts.AllowInsecureHTTP,
@@ -420,9 +423,10 @@ func (c *Core) loginUpdate(s *svc, a *loginAttempt, fn func()) bool {
 }
 
 // loginFail marks the attempt failed with one of the fixed messages and puts
-// the service back to not connected. It does not lock the state mutex itself.
-func (c *Core) loginFail(s *svc, a *loginAttempt, msg string) {
-	c.loginUpdate(s, a, func() {
+// the service back to not connected. It reports whether the attempt was still
+// the service's own, so a replaced or cancelled attempt changes nothing.
+func (c *Core) loginFail(s *svc, a *loginAttempt, msg string) bool {
+	return c.loginUpdate(s, a, func() {
 		a.view.State = loginStateFailed
 		a.view.Error = msg
 		s.state = StateNotConnected
@@ -448,7 +452,7 @@ func (l *loginRun) run(ctx context.Context) {
 	// everything else must survive a fault of one plugin.
 	defer func() {
 		if r := recover(); r != nil {
-			l.fail(loginMsgUnreachable)
+			l.fail(loginMsgUnreachable, nil)
 		}
 	}()
 	defer l.rt.Close()
@@ -488,7 +492,18 @@ func (l *loginRun) run(ctx context.Context) {
 		return
 	}
 	l.rt.Close()
-	l.c.completePortal(ctx, l.s, l.a, l.jar, l.deadline)
+	if published, detail := l.c.completePortalAttempt(ctx, l.s, l.a, l.jar, l.deadline); !published {
+		if reason, failed := l.attemptFailure(); failed {
+			// A proof timeout has no step of its own: name the step the
+			// attempt's runtime last reached, without claiming an answer.
+			if detail.step == "" && detail.class == "timeout" && l.rt != nil {
+				if step, _ := l.rt.lastHTTPStep(); step != "" {
+					detail.step = step
+				}
+			}
+			l.logFailure(reason, detail)
+		}
+	}
 }
 
 // validateProof checks the proof shape and that it is supported by what the
@@ -512,9 +527,179 @@ func (l *loginRun) validateProof(proof authn.Proof) error {
 	return nil
 }
 
-// fail records the attempt's failure and goes no further.
-func (l *loginRun) fail(msg string) {
-	l.c.loginFail(l.s, l.a, msg)
+// loginLogDetail is what the failure log line reports about the failing step:
+// its loggable host and path, the HTTP status of the answer (0 when there was
+// no HTTP answer) and the fixed error class, logged when status is 0.
+type loginLogDetail struct {
+	step   string
+	status int
+	class  string
+}
+
+// loginTimeoutDetail is the detail of a failure that had no HTTP answer because
+// the attempt deadline passed or the answer came too late.
+func loginTimeoutDetail() loginLogDetail {
+	return loginLogDetail{class: "timeout"}
+}
+
+// loginClientTimeoutDetail is the detail of a proof timeout: the proof
+// client's own last request step, with no HTTP answer and the timeout class.
+func loginClientTimeoutDetail(cl *client) loginLogDetail {
+	step := ""
+	if cl != nil {
+		step, _ = cl.lastRequest()
+	}
+	return loginLogDetail{step: step, class: "timeout"}
+}
+
+// loginClientDetail builds the detail of a failure of the proof client: its
+// last request's loggable step and status, and the fixed class of err. A class
+// that by nature has no HTTP answer reports status 0.
+func loginClientDetail(cl *client, err error) loginLogDetail {
+	step, status := "", 0
+	if cl != nil {
+		step, status = cl.lastRequest()
+	}
+	class := loginErrorClass(err)
+	if loginFailureWithoutAnswer(class) {
+		status = 0
+	}
+	return loginLogDetail{step: step, status: status, class: class}
+}
+
+// fail records the attempt's failure and goes no further. A failure that was
+// recorded for the attempt logs its one warning line.
+func (l *loginRun) fail(msg string, err error) {
+	if l.c.loginFail(l.s, l.a, msg) {
+		l.logFailure(msg, l.runtimeFailureDetail(msg, err))
+	}
+}
+
+// runtimeFailureDetail builds the detail of a runner failure from the last
+// step the attempt's runtime reached. A failure class that by nature has no
+// HTTP answer reports status 0, and a deadline failure is always a timeout
+// with no answer, whatever the previous request answered.
+func (l *loginRun) runtimeFailureDetail(msg string, err error) loginLogDetail {
+	step, status := "", 0
+	if l.rt != nil {
+		step, status = l.rt.lastHTTPStep()
+	}
+	class := loginErrorClass(err)
+	if msg == loginMsgTimedOut {
+		class = "timeout"
+	}
+	if loginFailureWithoutAnswer(class) {
+		status = 0
+	}
+	return loginLogDetail{step: step, status: status, class: class}
+}
+
+// loginFailureWithoutAnswer reports whether a failure class means the failing
+// step itself had no HTTP answer.
+func loginFailureWithoutAnswer(class string) bool {
+	switch class {
+	case "transport", "timeout", "cancelled", "url", "request", "prompt", "card", "contact", "input":
+		return true
+	}
+	return false
+}
+
+// attemptFailure reports the fixed reason of a failure already recorded for
+// the attempt, when the attempt is still the service's own and has failed.
+func (l *loginRun) attemptFailure() (string, bool) {
+	if l == nil || l.s == nil || l.a == nil {
+		return "", false
+	}
+	l.s.mu.Lock()
+	defer l.s.mu.Unlock()
+	if l.s.login != l.a || l.a.view.State != loginStateFailed {
+		return "", false
+	}
+	return l.a.view.Error, true
+}
+
+// logFailure writes the single warning line of a failed attempt: the service,
+// the selected method, the loggable host and path of the failing step, its
+// HTTP status (0 without an HTTP answer) and the owner-facing reason. A
+// failure without an HTTP answer also names the error class. No query, body,
+// cookie, token, dynamic path segment, personal code or phone ever enters the
+// line.
+func (l *loginRun) logFailure(reason string, detail loginLogDetail) {
+	if l == nil || l.c == nil || l.c.opts.Logger == nil || l.s == nil || l.s.def == nil {
+		return
+	}
+	attrs := []any{
+		"service", l.s.def.Name(),
+		"method", string(l.offer.Method),
+		"step", detail.step,
+		"status", detail.status,
+		"reason", reason,
+	}
+	if detail.status == 0 {
+		attrs = append(attrs, "class", detail.class)
+	}
+	l.c.opts.Logger.Warn("login failed", attrs...)
+}
+
+// loginErrorClass names the fixed class of a failure. It is one of a small set
+// of words written here, never a portal value.
+func loginErrorClass(err error) string {
+	switch {
+	case err == nil:
+		return "login"
+	case errors.Is(err, errLoginRuntimeTransport):
+		return "transport"
+	case errors.Is(err, errLoginRuntimeBlocked):
+		return "blocked"
+	case errors.Is(err, errLoginRuntimeExpired), errors.Is(err, errLoginRuntimeLateLanding):
+		return "timeout"
+	case errors.Is(err, errLoginRuntimeOver):
+		return "cancelled"
+	case errors.Is(err, errLoginRuntimeRedirects):
+		return "redirects"
+	case errors.Is(err, errLoginRuntimeURL), errors.Is(err, errLoginRuntimeRoute),
+		errors.Is(err, errLoginRuntimeKey):
+		return "url"
+	case errors.Is(err, errLoginRuntimeBody), errors.Is(err, errLoginRuntimeEncoding),
+		errors.Is(err, errLoginRuntimeImage):
+		return "body"
+	case errors.Is(err, errLoginRuntimeStatus):
+		return "status"
+	case errors.Is(err, errLoginRuntimeDecode):
+		return "decode"
+	case errors.Is(err, errLoginRuntimeRequest), errors.Is(err, errLoginRuntimeArgs):
+		return "request"
+	case errors.Is(err, errLoginRuntimePrompt):
+		return "prompt"
+	case errors.Is(err, errLoginRuntimeNoCard):
+		return "card"
+	case errors.Is(err, errLoginRuntimeContact):
+		return "contact"
+	case errors.Is(err, errLoginRuntimeInput), errors.Is(err, errLoginRuntimeUsed):
+		return "input"
+	case errors.Is(err, errProofLanding):
+		return "landing"
+	}
+	var taraErr *Error
+	if errors.As(err, &taraErr) {
+		switch taraErr.Code {
+		case CodeTimeout:
+			return "timeout"
+		case CodeUpstream:
+			if errors.Is(err, ErrTransport) {
+				return "transport"
+			}
+			return "upstream"
+		case CodeBadRequest:
+			return "request"
+		case CodeResourceDenied, CodeDenied:
+			return "denied"
+		case CodeStorage:
+			return "storage"
+		}
+		return "provider"
+	}
+	return "provider"
 }
 
 // handleError records the fixed failure of one runner step. A cancelled
@@ -523,19 +708,18 @@ func (l *loginRun) handleError(ctx context.Context, err error) {
 	if ctx != nil && ctx.Err() != nil {
 		return
 	}
-	if errors.Is(err, errLoginRuntimeLateLanding) {
-		l.fail(loginMsgNotCompleted)
-		return
+	var msg string
+	switch {
+	case errors.Is(err, errLoginRuntimeLateLanding):
+		msg = loginMsgNotCompleted
+	case errors.Is(err, errLoginRuntimeContact):
+		msg = loginMsgDetailsChanged
+	case l.c.clock != nil && !l.c.clock.Now().Before(l.deadline):
+		msg = loginMsgTimedOut
+	default:
+		msg = loginFailureMessage(err)
 	}
-	if errors.Is(err, errLoginRuntimeContact) {
-		l.fail(loginMsgDetailsChanged)
-		return
-	}
-	if l.c.clock != nil && !l.c.clock.Now().Before(l.deadline) {
-		l.fail(loginMsgTimedOut)
-		return
-	}
-	l.fail(loginFailureMessage(err))
+	l.fail(msg, err)
 }
 
 // loginFailureMessage maps a runtime or provider failure to the fixed message
@@ -546,6 +730,8 @@ func loginFailureMessage(err error) string {
 		return loginMsgNotCompleted
 	case errors.Is(err, errLoginRuntimeExpired):
 		return loginMsgTimedOut
+	case errors.Is(err, errLoginRuntimeBlocked):
+		return loginMsgFirewallBlocked
 	case errors.Is(err, errLoginRuntimeContact):
 		return loginMsgDetailsChanged
 	case errors.Is(err, errLoginRuntimeURL):

@@ -2,6 +2,7 @@ package tara
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
@@ -71,6 +72,7 @@ type session struct {
 	jar       *Jar
 	httpc     *http.Client
 	userAgent string
+	logger    *slog.Logger // the core's logger for block warnings; nil in a bare test session
 	expiresAt time.Time
 	// refreshedAt is when the portal last extended the session; it is not the
 	// same as expiresAt moving, which liveness also does.

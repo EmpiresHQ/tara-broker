@@ -39,13 +39,13 @@ func newAuthFixture(t *testing.T) *authFixture {
 }
 
 // newAuthFixtureCheckingPasswords builds a dashboard whose admin password
-// really is testPassword, for the tests that drive CheckPassword itself. One
-// HashPassword derivation costs seconds, so only those tests pay it.
+// really is testPassword, for the tests that drive CheckPassword itself. The
+// hash uses testPasswordIterations so the check stays cheap.
 func newAuthFixtureCheckingPasswords(t *testing.T) *authFixture {
 	t.Helper()
-	hash, err := HashPassword(testPassword)
+	hash, err := hashPassword(testPassword, testPasswordIterations)
 	if err != nil {
-		t.Fatalf("HashPassword returned an error: %v", err)
+		t.Fatalf("hashPassword returned an error: %v", err)
 	}
 	return newAuthFixtureWithHash(t, hash)
 }
@@ -60,10 +60,11 @@ func newAuthFixtureWithHash(t *testing.T, hash string) *authFixture {
 	broker := taratest.NewFakeBroker()
 	clock := fakeportal.NewFakeClock(testStart)
 	d, err := New(Options{
-		Broker: broker,
-		Store:  s,
-		Clock:  clock,
-		Hosts:  []string{testHost},
+		Broker:             broker,
+		Store:              s,
+		Clock:              clock,
+		Hosts:              []string{testHost},
+		PasswordIterations: testPasswordIterations,
 	})
 	if err != nil {
 		t.Fatalf("New returned an error: %v", err)

@@ -105,6 +105,7 @@ const (
 	CodeDenied         Code = "denied"          // the token may not do this
 	CodeActorRefused   Code = "actor_refused"   // the portal refuses to act as this identity
 	CodeResourceDenied Code = "resource_denied" // the portal refuses this data for this identity
+	CodeBlocked        Code = "blocked"         // the portal's firewall refused the request; retry later
 	CodeBadRequest     Code = "bad_request"     // unknown service, tool or argument
 	CodeQueueFull      Code = "queue_full"
 	CodeTimeout        Code = "timeout"
@@ -124,6 +125,8 @@ func CodeOf(err error) Code           // errors.As to *Error; any other non-nil 
 ```
 
 Rule: `Msg` is written by us. It never includes a response body, a cookie, a token or a personal code. Log lines follow the same rule: they contain codes, service names, endpoint names and task names only.
+
+A response is a Cloudflare block when its status is 403, 429 or 503 and it either carries the header `cf-mitigated`, or its `Content-Type` is `text/html` and the first 64 KiB of the body contain `cf-error-details` (not `challenge-platform`, which Cloudflare also injects into a site's own pages); nothing else counts, so a portal's own 403 behind Cloudflare stays the portal's. A block never reaches a plugin as a response: the core client returns `Errf(CodeBlocked, "the portal's firewall refused the request; retry later")`, which is neither `ErrExpired` nor `ErrMaybeExpired`, starts no session check and counts as no unsettled check. In the login runtime a block on any hop fails the attempt with the owner-facing message "the portal's firewall refused the login; try again in a minute", after HF9-T2's single first-hop retry has applied. Every block logs one WARN line `portal firewall blocked a request service=<name> host=<host> path=<path as HF9-T2 logs it> status=<code> cf_ray=<cf-ray header or empty>`, never a body, cookie, query or token, and the agent is told to wait a little and retry once.
 
 ## 4. Identities
 

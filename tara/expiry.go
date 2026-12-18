@@ -123,6 +123,11 @@ func (c *Core) confirmExpiry(ctx context.Context, s *svc, sess *session, gen uin
 		}
 		return false, nil
 	default:
+		// A Cloudflare block is the firewall's answer, not a verdict about the
+		// session: it neither starts nor counts as an unsettled check.
+		if CodeOf(err) == CodeBlocked {
+			return false, err
+		}
 		if c.noteUnsettledCheck(s, sess, gen, c.clock.Now()) {
 			if c.expire(s, gen, "unsettled") {
 				c.logUnsettledExpired(name)

@@ -22,7 +22,7 @@ Source, live on the owner's MacBook (v0.3.2), 2026-12-17:
 
 ## HF9-T2. Say where a login failed, and retry a first-hop 403 once
 
-**Files:** `tara/login.go`, `tara/login_runtime.go`, `tara/*_test.go`
+**Files:** `tara/login.go`, `tara/login_runtime.go`, `tara/client.go`, `tara/login_finish.go`, `tara/*_test.go`
 
 **Do:**
 1. When an attempt fails, log one WARN line: `login failed service=<name> method=<method> step=<host><path> status=<code> reason=<the owner-facing message>`. Never a query string, body, cookie, token, personal code or phone. If the failure had no HTTP answer, `status=0` and the error class.
