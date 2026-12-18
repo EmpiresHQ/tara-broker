@@ -439,6 +439,7 @@ func (s *svc) clearWorkLocked() {
 	s.cookiesDirty = false
 	s.unsettledDirty = false
 	s.persistRetryAt = time.Time{}
+	s.clearCareLocked()
 }
 
 // answerAll delivers err to every waiting caller. Each channel has room for

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/EmpiresHQ/tara-broker/store"
 )
@@ -60,6 +61,23 @@ func (c *Core) careSourceName() string {
 		found = name
 	}
 	return found
+}
+
+// careSourceFor reports whether s is the registered care source without
+// calling any method of the plugin, so it is safe while the state mutex is
+// held.
+func (c *Core) careSourceFor(s *svc) bool {
+	if c == nil || s == nil || s.def == nil {
+		return false
+	}
+	name := ""
+	for _, candidate := range c.order {
+		if c.svcs[candidate] == s {
+			name = candidate
+			break
+		}
+	}
+	return name != "" && c.careSourceName() == name
 }
 
 // normalizeCareData validates one care observation and normalizes its textual
@@ -562,4 +580,264 @@ func (c *Core) logCareFailure(service string, err error) {
 		code = CodeUpstream
 	}
 	c.opts.Logger.Warn("care check failed", "service", service, "code", string(code))
+}
+
+// carePassInterval is the daily cadence of the background care
+// change-detection pass while the service stays connected.
+const carePassInterval = 24 * time.Hour
+
+// armCarePassLocked schedules one immediate, generation-bound background care
+// pass for the service's new session. It resets any earlier pass state and
+// clears the discovery marker until a fresh principal-scoped discovery
+// succeeds in this generation. Call it with s.mu held.
+func (c *Core) armCarePassLocked(s *svc, now time.Time) {
+	if !c.careSourceFor(s) {
+		return
+	}
+	s.careDue = now
+	s.careStart = time.Time{}
+	s.careRemaining = nil
+	s.careTried = nil
+	s.careActive = false
+	s.careRosterOK = false
+}
+
+// clearCareLocked drops any scheduled or running background care pass. Call it
+// with s.mu held.
+func (s *svc) clearCareLocked() {
+	s.careDue = time.Time{}
+	s.careStart = time.Time{}
+	s.careRemaining = nil
+	s.careTried = nil
+	s.careActive = false
+	s.careRosterOK = false
+}
+
+// careDueLocked reports whether a care check is due right now: either a pass
+// is in progress (its pending actors still need a turn or reconciling) or the
+// next pass's due time has come. Call it with s.mu held.
+func (s *svc) careDueLocked(now time.Time) bool {
+	if s.careActive {
+		return true
+	}
+	return !s.careDue.IsZero() && !now.Before(s.careDue)
+}
+
+// finishCarePassLocked marks the current pass over and anchors the next one
+// 24 h after anchor (the pass that just ran), or clears the schedule when the
+// anchor is zero. Call it with s.mu held.
+func (s *svc) finishCarePassLocked(anchor time.Time) {
+	s.careActive = false
+	s.careRemaining = nil
+	s.careTried = nil
+	s.careStart = time.Time{}
+	if anchor.IsZero() {
+		s.careDue = time.Time{}
+		return
+	}
+	s.careDue = anchor.Add(carePassInterval)
+}
+
+// careOverdueLocked reports whether the active pass's daily anchor has been
+// reached or passed, so the daily work that became due must be coalesced with
+// recovery into one fresh pass anchored at the new time. Ordinary foreground
+// delays under the daily interval never qualify. Call it with s.mu held.
+func (s *svc) careOverdueLocked(now time.Time) bool {
+	return !s.careStart.IsZero() && !now.Before(s.careStart.Add(carePassInterval))
+}
+
+// careActors lists the principal followed by the distinct verified eligible
+// people of the current authorized actor cache. Only the independently proved
+// principal is included when no principal-scoped discovery succeeded in this
+// generation. Nothing is read while the state mutex is held.
+func (c *Core) careActors(s *svc, gen uint64) (actors []string, principal Actor, ready, havePrincipal bool) {
+	s.mu.Lock()
+	if s.gen != gen || s.state != StateConnected || s.sess == nil || s.closing {
+		s.mu.Unlock()
+		return nil, Actor{}, false, false
+	}
+	if s.principal == nil || s.principal.ID == "" {
+		s.mu.Unlock()
+		return nil, Actor{}, true, false
+	}
+	principal = *s.principal
+	rosterOK := s.careRosterOK
+	s.mu.Unlock()
+
+	actors = []string{principal.ID}
+	if !rosterOK {
+		return actors, principal, true, true
+	}
+	rows, err := c.opts.Store.ListActors(s.def.Name(), principal.ID)
+	if err != nil {
+		return actors, principal, true, true
+	}
+	seen := map[string]bool{principal.ID: true}
+	for _, row := range rows {
+		if row.ID == "" || seen[row.ID] || row.Kind != "person" ||
+			Switchable(row.Switchable) == SwitchNo {
+			continue
+		}
+		seen[row.ID] = true
+		actors = append(actors, row.ID)
+	}
+	return actors, principal, true, true
+}
+
+// careTurn starts the next background pass when its due time has come, or
+// continues the active pass. It runs on the service's worker, so the state
+// mutex is not held; everything it changes goes through publish with the
+// generation it was decided for. Between actors the worker returns to next, so
+// expiry, recovery, persistence, refresh, discovery and queued work all get
+// their turn first.
+func (c *Core) careTurn(s *svc, gen uint64) {
+	if !c.careSourceFor(s) {
+		return
+	}
+
+	s.mu.Lock()
+	if s.gen != gen || s.state != StateConnected || s.sess == nil || s.closing {
+		s.mu.Unlock()
+		return
+	}
+	if s.careActive {
+		s.mu.Unlock()
+		c.continueCarePass(s, gen)
+		return
+	}
+	if s.careDue.IsZero() || c.clock.Now().Before(s.careDue) {
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+
+	actors, principal, ready, havePrincipal := c.careActors(s, gen)
+	if !ready {
+		return
+	}
+	now := c.clock.Now()
+	if !havePrincipal {
+		s.publish(gen, func() error {
+			if s.state == StateConnected && s.sess != nil {
+				s.careDue = now.Add(carePassInterval)
+			}
+			return nil
+		})
+		return
+	}
+
+	started := false
+	ran, _ := s.publish(gen, func() error {
+		if s.state != StateConnected || s.sess == nil || s.closing {
+			return nil
+		}
+		if s.principal == nil || s.principal.ID != principal.ID {
+			return nil
+		}
+		if s.careActive || s.careDue.IsZero() || now.Before(s.careDue) {
+			return nil
+		}
+		s.careActive = true
+		s.careStart = now
+		s.careDue = time.Time{}
+		s.careRemaining = actors
+		s.careTried = make(map[string]bool)
+		started = true
+		return nil
+	})
+	if !ran || !started {
+		return
+	}
+	c.continueCarePass(s, gen)
+}
+
+// continueCarePass reconciles the pending roster of the active pass with the
+// current authorized cache and discovery outcome, dropping actors already
+// attempted in this pass, and performs at most one actor's check. A clock jump
+// that left the pass overdue is coalesced with recovery and one fresh pass
+// anchored at the new time instead of finishing the overdue roster and
+// starting another pass right away.
+func (c *Core) continueCarePass(s *svc, gen uint64) {
+	now := c.clock.Now()
+	s.mu.Lock()
+	if s.gen != gen || s.state != StateConnected || s.sess == nil || s.closing || !s.careActive {
+		s.mu.Unlock()
+		return
+	}
+	if s.careOverdueLocked(now) {
+		s.mu.Unlock()
+		c.timeJump(s, gen)
+		return
+	}
+	s.mu.Unlock()
+
+	actors, principal, ready, havePrincipal := c.careActors(s, gen)
+	if !ready {
+		return
+	}
+	nextActor := ""
+	ran, _ := s.publish(gen, func() error {
+		if s.state != StateConnected || s.sess == nil || s.closing || !s.careActive {
+			return nil
+		}
+		if s.principal == nil || s.principal.ID != principal.ID {
+			return nil
+		}
+		if !havePrincipal {
+			s.finishCarePassLocked(s.careStart)
+			return nil
+		}
+		// Reconcile the pending actors with the current authorized cache and
+		// the latest discovery outcome, never repeating an actor already
+		// attempted in this pass.
+		pending := make([]string, 0, len(actors))
+		for _, id := range actors {
+			if id == "" || s.careTried[id] {
+				continue
+			}
+			pending = append(pending, id)
+		}
+		if len(pending) == 0 {
+			s.finishCarePassLocked(s.careStart)
+			return nil
+		}
+		nextActor = pending[0]
+		if s.careTried == nil {
+			s.careTried = make(map[string]bool)
+		}
+		s.careTried[nextActor] = true
+		s.careRemaining = pending[1:]
+		return nil
+	})
+	if !ran || nextActor == "" {
+		return
+	}
+	c.runCareActor(s, gen, nextActor)
+}
+
+// runCareActor performs one background care lookup and closes the pass when
+// that was its last actor, anchoring the next pass one day after this one. If
+// the last actor's read crossed the pass's daily anchor, the overdue work goes
+// through the same recovery and coalesced fresh pass as a jump during an
+// earlier actor instead of postponing it until tomorrow.
+func (c *Core) runCareActor(s *svc, gen uint64, actorID string) {
+	_ = c.careWorkerCheck(s, gen, actorID)
+	now := c.clock.Now()
+	overdue := false
+	last := false
+	ran, _ := s.publish(gen, func() error {
+		if !s.careActive || len(s.careRemaining) > 0 {
+			return nil
+		}
+		last = true
+		if s.careOverdueLocked(now) {
+			overdue = true
+			return nil
+		}
+		s.finishCarePassLocked(s.careStart)
+		return nil
+	})
+	if ran && last && overdue {
+		c.timeJump(s, gen)
+	}
 }

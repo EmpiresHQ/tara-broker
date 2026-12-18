@@ -204,6 +204,7 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 		s.lastErr = ""
 		s.needDiscover = true
 		s.clearWorkLocked()
+		c.armCarePassLocked(s, fresh)
 		a.view.State = loginStateDone
 		published = true
 	})
