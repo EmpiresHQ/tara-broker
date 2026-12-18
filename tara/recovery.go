@@ -86,6 +86,16 @@ func (c *Core) sessionFromStored(gen uint64, row store.Session, now time.Time, p
 	return sess, nil
 }
 
+// recoveryCause names why a failing recovery gave the session up at its bound:
+// an estimated or estimate-capable bound is estimate exhaustion, any other
+// bound is a recovery failure.
+func recoveryCause(p *Policy, sess *session) expiryCause {
+	if sess != nil && (sess.expiryBasis == expiryBasisEstimated || (p != nil && p.Session.Estimate > 0)) {
+		return expiryCauseEstimate
+	}
+	return expiryCauseRecovery
+}
+
 // recover is the worker's first look at a session the core did not see the
 // login of: the store handed it over, and only the portal's own session check
 // says whether it is still alive. A dead session is dropped; one the portal
@@ -117,7 +127,7 @@ func (c *Core) recover(s *svc, sess *session, gen uint64) {
 			s.mu.Unlock()
 			if !now.Before(expiresAt) {
 				c.clearRosterRetry(name)
-				c.expire(s, gen, "expired")
+				c.expire(s, gen, recoveryCause(s.policy, sess))
 				return
 			}
 			_, _ = s.publish(gen, func() error {
@@ -143,6 +153,13 @@ func (c *Core) recover(s *svc, sess *session, gen uint64) {
 	}()
 	report, hasReport, reportConflict := cl.takeSelf()
 	now := c.clock.Now()
+	s.mu.Lock()
+	staleEstimate := estimateExhausted(s.policy, sess, now)
+	s.mu.Unlock()
+	if staleEstimate {
+		c.expire(s, gen, expiryCauseEstimate)
+		return
+	}
 
 	switch {
 	case reportConflict:
@@ -169,7 +186,7 @@ func (c *Core) recover(s *svc, sess *session, gen uint64) {
 		if expErr != nil {
 			err = expErr
 		} else if !effective.After(now) {
-			c.expire(s, gen, "expired")
+			c.expire(s, gen, expiryCauseDeadline)
 			return
 		}
 	}
@@ -179,7 +196,7 @@ func (c *Core) recover(s *svc, sess *session, gen uint64) {
 		expiresAt := sess.expiresAt
 		s.mu.Unlock()
 		if !now.Before(expiresAt) {
-			c.expire(s, gen, "expired")
+			c.expire(s, gen, recoveryCause(s.policy, sess))
 			return
 		}
 		_, _ = s.publish(gen, func() error {
@@ -248,7 +265,7 @@ func (c *Core) recover(s *svc, sess *session, gen uint64) {
 			retry()
 		}
 	case errors.Is(err, ErrExpired):
-		c.expire(s, gen, "expired")
+		c.expire(s, gen, expiryCauseConfirmed)
 	default:
 		retry()
 	}
@@ -262,9 +279,17 @@ func (c *Core) recover(s *svc, sess *session, gen uint64) {
 // was replaced meanwhile is left alone.
 func (c *Core) timeJump(s *svc, gen uint64) {
 	name := s.def.Name()
+	now := c.clock.Now()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.state != StateConnected || s.gen != gen {
+		s.mu.Unlock()
+		return
+	}
+	if estimateExhausted(s.policy, s.sess, now) {
+		s.mu.Unlock()
+		// An estimate that ran out during the jump is exhausted: recovery must
+		// not revive it with a later liveness answer.
+		c.expire(s, gen, expiryCauseEstimate)
 		return
 	}
 	// A new recovery generation clears represented readiness before entering the
@@ -283,6 +308,7 @@ func (c *Core) timeJump(s *svc, gen uint64) {
 	s.state = StateRecovering
 	s.needRecover = true
 	s.recoverRetryAt = time.Time{}
+	s.mu.Unlock()
 }
 
 // markRosterRetry records that a service's time-jump readiness reset failed and

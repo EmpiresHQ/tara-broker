@@ -8,15 +8,65 @@ import (
 	"time"
 )
 
+// expiryCause is why the core ended a session. It distinguishes the causes
+// internally; the public Status.Reason contract still sees only "expired" or
+// "unsettled".
+type expiryCause uint8
+
+const (
+	expiryCauseDeadline  expiryCause = iota + 1 // the recorded effective deadline elapsed
+	expiryCauseConfirmed                        // the portal's own check declared the session dead
+	expiryCauseEstimate                         // the estimated deadline ran out
+	expiryCauseRecovery                         // recovery could not prove the session before its bound
+	expiryCauseUnsettled                        // three session checks gave no verdict
+)
+
+// reason maps the internal cause to the public Status.Reason string.
+func (e expiryCause) reason() string {
+	if e == expiryCauseUnsettled {
+		return "unsettled"
+	}
+	return "expired"
+}
+
+// elapsedCause names why an already elapsed deadline ended a session: an
+// estimate is estimate exhaustion, any other bound is the recorded deadline.
+func elapsedCause(sess *session) expiryCause {
+	if sess != nil && sess.expiryBasis == expiryBasisEstimated {
+		return expiryCauseEstimate
+	}
+	return expiryCauseDeadline
+}
+
+// estimateExhausted reports whether a session's deadline has already run out
+// and no later liveness answer may revive it. A live estimate is exhausted at
+// its bound, and a stored deadline under a policy that can estimate is enforced
+// the same way because the store keeps only the deadline, not its basis. An
+// exhausted estimate is not a confirmed portal logout, but the session must not
+// serve past it.
+func estimateExhausted(p *Policy, sess *session, now time.Time) bool {
+	if sess == nil || now.Before(sess.expiresAt) {
+		return false
+	}
+	if sess.expiryBasis == expiryBasisEstimated {
+		return true
+	}
+	return p != nil && p.Session.Estimate > 0
+}
+
 // expire ends a session the portal has declared dead. The verdict is the
 // portal's, so it is taken as it is: the session is forgotten at once, its row
 // is removed and every operation that waited for it is answered. A row that
 // cannot be removed does not keep a dead session alive; the storage failure is
 // recorded instead.
-func (c *Core) expire(s *svc, gen uint64, reason string) bool {
+func (c *Core) expire(s *svc, gen uint64, cause expiryCause) bool {
 	if s == nil || s.def == nil {
 		return false
 	}
+	if cause == 0 {
+		cause = expiryCauseDeadline
+	}
+	reason := cause.reason()
 	name := s.def.Name()
 	dead := Errf(CodeNotConnected, "session expired")
 	var waiters []chan error
@@ -29,6 +79,7 @@ func (c *Core) expire(s *svc, gen uint64, reason string) bool {
 		s.sess = nil
 		s.state = StateNotConnected
 		s.reason = reason
+		s.expireCause = cause
 		s.needRecover = false
 		s.needDiscover = false
 		s.clearWorkLocked()
@@ -51,6 +102,14 @@ func (c *Core) expire(s *svc, gen uint64, reason string) bool {
 // else leaves the session alone and is our upstream failure, because a check
 // that could not be read proves nothing either way.
 func (c *Core) confirmExpiry(ctx context.Context, s *svc, sess *session, gen uint64) (expired bool, err error) {
+	return c.confirmExpiryWithin(ctx, s, sess, gen, time.Time{})
+}
+
+// confirmExpiryWithin is confirmExpiry with an optional deadline ceiling. When
+// ceiling is non-zero the confirmed live check may keep the session but must
+// not move its deadline later than ceiling: a shorter valid observation is
+// still applied, a later one leaves the previous usable deadline in place.
+func (c *Core) confirmExpiryWithin(ctx context.Context, s *svc, sess *session, gen uint64, ceiling time.Time) (expired bool, err error) {
 	switch {
 	case s == nil || s.def == nil:
 		return false, Errf(CodeBadRequest, "service is missing")
@@ -75,7 +134,7 @@ func (c *Core) confirmExpiry(ctx context.Context, s *svc, sess *session, gen uin
 	report, hasReport, reportConflict := cl.takeSelf()
 	switch {
 	case errors.Is(err, ErrExpired):
-		c.expire(s, gen, "expired")
+		c.expire(s, gen, expiryCauseConfirmed)
 		return true, nil
 	case err == nil:
 		if reportConflict {
@@ -94,14 +153,23 @@ func (c *Core) confirmExpiry(ctx context.Context, s *svc, sess *session, gen uin
 			}
 		}
 		now := c.clock.Now()
+		if estimateExhausted(s.policy, sess, now) {
+			c.expire(s, gen, expiryCauseEstimate)
+			return true, nil
+		}
 		effective, basis, expErr := effectiveExpiry(s.policy, sess.binding, exp, sess.authAt, now)
 		if expErr != nil {
 			return false, expErr
 		}
 		if !effective.After(now) {
-			c.expire(s, gen, "expired")
+			c.expire(s, gen, expiryCauseDeadline)
 			return true, nil
 		}
+		if !ceiling.IsZero() && !ceiling.After(now) {
+			c.expire(s, gen, elapsedCause(sess))
+			return true, nil
+		}
+		keepPrevious := !ceiling.IsZero() && effective.After(ceiling)
 		var writeErr error
 		// The check is a verified expiry and nothing else: it does not refresh
 		// the session, so refreshedAt stays as it was. The write waits for the
@@ -120,10 +188,12 @@ func (c *Core) confirmExpiry(ctx context.Context, s *svc, sess *session, gen uin
 					return nil
 				}
 			}
-			sess.applyExpiry(s.policy, effective, now, basis)
+			if !keepPrevious {
+				sess.applyExpiry(s.policy, effective, now, basis)
+				s.expiryDirty = true
+			}
 			sess.unsettledCheckPrev = time.Time{}
 			sess.unsettledCheckLast = time.Time{}
-			s.expiryDirty = true
 			return nil
 		})
 		if writeErr != nil {
@@ -137,7 +207,7 @@ func (c *Core) confirmExpiry(ctx context.Context, s *svc, sess *session, gen uin
 			return false, err
 		}
 		if c.noteUnsettledCheck(s, sess, gen, c.clock.Now()) {
-			if c.expire(s, gen, "unsettled") {
+			if c.expire(s, gen, expiryCauseUnsettled) {
 				c.logUnsettledExpired(name)
 			}
 			return true, nil

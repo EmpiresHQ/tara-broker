@@ -13,6 +13,10 @@ const actExpire action = actJob + 1
 // distinct from actExpire.
 const actCare action = actJob + 2
 
+// actProbe runs one Probe maintenance check: the portal's own session check on
+// its declared interval, never a renewal.
+const actProbe action = actJob + 3
+
 // setExpiry records a verified expiry with the legacy refresh margin and
 // decides when to refresh next: at exp - RefreshMargin, but never earlier than
 // now + RetryMin, so that a portal with a very short lifetime cannot make the
@@ -31,13 +35,17 @@ func (sess *session) setExpiryWithMargin(exp, now time.Time, margin time.Duratio
 		next = earliest
 	}
 	sess.nextRefreshAt = next
+	sess.nextRefreshSet = true
 }
 
-// applyExpiry records the effective deadline and its basis, scheduling the next
-// renewal with the policy's own margin.
+// applyExpiry records the effective deadline and its basis and schedules the
+// maintenance action of the policy's mode: renewal for Renew, liveness for
+// Probe, nothing for Passive, and none when an absolute cap controls the
+// deadline.
 func (sess *session) applyExpiry(p *Policy, exp, now time.Time, basis string) {
+	sess.expiresAt = exp
 	sess.expiryBasis = basis
-	sess.setExpiryWithMargin(exp, now, refreshMargin(p))
+	sess.scheduleMaintenance(p, exp, now, basis)
 }
 
 // next decides what the worker does now, in the priority order of the plan. It
@@ -75,9 +83,16 @@ func (c *Core) next(s *svc, now time.Time) (a action, j *job, wait time.Duration
 	if s.state == StateRecovering && s.needRecover && s.sess != nil && !now.Before(s.recoverRetryAt) {
 		return actRecover, nil, 0
 	}
-	if s.state == StateConnected && s.sess != nil && s.refresh != nil &&
+	if s.state == StateConnected && s.sess != nil && s.sess.nextRefreshSet &&
 		!now.Before(s.sess.nextRefreshAt) && !now.Before(s.refreshRetryAt) {
-		return actRefresh, nil, 0
+		switch maintenanceMode(s.policy) {
+		case Renew:
+			if s.refresh != nil {
+				return actRefresh, nil, 0
+			}
+		case Probe:
+			return actProbe, nil, 0
+		}
 	}
 	if s.state == StateConnected && s.sess != nil && s.needDiscover {
 		return actDiscover, nil, 0
@@ -123,10 +138,11 @@ func (c *Core) waitUntil(s *svc, now time.Time) time.Duration {
 		// The clock must wake the worker at the expiry even when the next
 		// refresh is far away behind a long retry backoff.
 		consider(s.sess.expiresAt)
-		// A refresh needs both the session's own moment and the retry gate, so
-		// the later of the two is when it can happen. A service with no
-		// refresher has no refresh timer to wait for.
-		if s.refresh != nil {
+		// A maintenance action needs both the session's own moment and the
+		// retry gate, so the later of the two is when it can happen. A session
+		// with no scheduled maintenance (Passive, or a controlling cap) has no
+		// maintenance timer to wait for at all.
+		if s.sess.nextRefreshSet {
 			gate := s.sess.nextRefreshAt
 			if s.refreshRetryAt.After(gate) {
 				gate = s.refreshRetryAt
@@ -208,11 +224,13 @@ func (c *Core) worker(s *svc) {
 		case actPersist:
 			c.persist(s, snap.sess, snap.gen)
 		case actExpire:
-			if c.expire(s, snap.gen, "expired") {
+			if c.expire(s, snap.gen, elapsedCause(snap.sess)) {
 				c.opts.Logger.Warn("session expired by the clock", "service", s.def.Name())
 			}
 		case actRefresh:
 			c.refresh(s, snap.sess, snap.gen)
+		case actProbe:
+			c.probe(s, snap.sess, snap.gen)
 		case actDiscover:
 			// The callers of Rediscover are answered only now, when the work they
 			// asked for is over.
