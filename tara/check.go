@@ -64,6 +64,17 @@ func ValidateService(def Service, allowInsecureHTTP bool) error {
 		if problem := pathArgProblem(ep.Path); problem != "" {
 			return Errf(CodeBadRequest, "endpoint %q: %s", ep.Name, problem)
 		}
+		if ep.AgentWriteTool != "" {
+			if ep.AgentReadable {
+				return Errf(CodeBadRequest, "endpoint %q: agent write endpoint cannot be agent-readable", ep.Name)
+			}
+			if !ep.StateChanging {
+				return Errf(CodeBadRequest, "endpoint %q: agent write endpoint must be state-changing", ep.Name)
+			}
+		}
+		if ep.OnlyTool != "" && !ep.AgentReadable {
+			return Errf(CodeBadRequest, "endpoint %q: only-tool restriction requires an agent-readable endpoint", ep.Name)
+		}
 		if ep.AgentReadable && ep.StateChanging {
 			return Errf(CodeBadRequest, "endpoint %q: endpoint is both agent-readable and state-changing", ep.Name)
 		}
@@ -201,11 +212,11 @@ func pathArgNames(path string) []string {
 	return names
 }
 
-// CheckRequest applies the request rules of docs/plan/contracts.md section 5,
-// in order, and returns the endpoint and the path with its arguments filled in
-// and escaped. agentMode is true for a client handed to a tool handler. A
-// violation is a CodeBadRequest error and means nothing is sent.
-func CheckRequest(endpoints []Endpoint, agentMode bool, req Request) (ep Endpoint, path string, err error) {
+// CheckAuthorized applies the request rules of docs/plan/contracts.md section
+// 5 for the given authority, in order, and returns the endpoint and the path
+// with its arguments filled in and escaped. A violation is a CodeBadRequest
+// error and means nothing is sent.
+func CheckAuthorized(endpoints []Endpoint, a Authority, req Request) (ep Endpoint, path string, err error) {
 	found := false
 	epIndex := -1
 	for i, candidate := range endpoints {
@@ -217,7 +228,7 @@ func CheckRequest(endpoints []Endpoint, agentMode bool, req Request) (ep Endpoin
 	if !found {
 		return Endpoint{}, "", Errf(CodeBadRequest, "undeclared endpoint")
 	}
-	if agentMode && !ep.AgentReadable {
+	if !endpointAllowed(ep, a) {
 		return Endpoint{}, "", Errf(CodeBadRequest, "endpoint not available to tools")
 	}
 	names := pathArgNames(ep.Path)
@@ -295,6 +306,31 @@ func CheckRequest(endpoints []Endpoint, agentMode bool, req Request) (ep Endpoin
 		}
 	}
 	return ep, path, nil
+}
+
+// endpointAllowed reports whether an authority permits one declared endpoint.
+// A named write endpoint belongs only to its exact AgentWriteTool with Write;
+// service mode can never call one. Agent reads require AgentReadable and any
+// OnlyTool match. Service mode keeps ordinary service operations and reads.
+func endpointAllowed(ep Endpoint, a Authority) bool {
+	if !a.Agent {
+		return ep.AgentWriteTool == ""
+	}
+	if ep.AgentWriteTool != "" {
+		return a.Write && a.ToolName != "" && a.ToolName == ep.AgentWriteTool
+	}
+	if !ep.AgentReadable {
+		return false
+	}
+	return ep.OnlyTool == "" || ep.OnlyTool == a.ToolName
+}
+
+// CheckRequest applies the request rules of docs/plan/contracts.md section 5,
+// in order, and returns the endpoint and the path with its arguments filled in
+// and escaped. agentMode is true for a client handed to a tool handler. A
+// violation is a CodeBadRequest error and means nothing is sent.
+func CheckRequest(endpoints []Endpoint, agentMode bool, req Request) (ep Endpoint, path string, err error) {
+	return CheckAuthorized(endpoints, Authority{Agent: agentMode}, req)
 }
 
 // safePathArg reports whether a path argument is a single safe segment: not

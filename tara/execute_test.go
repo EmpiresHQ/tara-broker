@@ -1000,3 +1000,116 @@ func TestActorOtherThanPrincipalRefused(t *testing.T) {
 		t.Fatalf("Finish got code %q, want %q", code, CodeActorRefused)
 	}
 }
+
+// authorityService is the test service with named write and restricted read
+// endpoints, so that an operation client's authority can be observed.
+type authorityService struct {
+	*testService
+}
+
+func (s *authorityService) Endpoints() []Endpoint {
+	endpoints := s.testService.Endpoints()
+	return append(endpoints,
+		Endpoint{Name: "write-a", Method: "PUT", Path: "/api/write-a", StateChanging: true, AgentWriteTool: "writer"},
+		Endpoint{Name: "write-b", Method: "PUT", Path: "/api/write-b", StateChanging: true, AgentWriteTool: "other"},
+		Endpoint{Name: "context", Method: "GET", Path: "/api/context", AgentReadable: true, OnlyTool: "writer"},
+		Endpoint{Name: "restricted", Method: "GET", Path: "/api/restricted", AgentReadable: true, OnlyTool: "reader"},
+	)
+}
+
+// TestNamedWriteOnly checks that the handler client is bound to the selected
+// tool: a named write may use its own AgentWriteTool and declared context
+// reads, but not another write, a restricted read, refresh or switch; a read
+// tool cannot reach a write either.
+func TestNamedWriteOnly(t *testing.T) {
+	newAuthorityTest := func(t *testing.T) *execTest {
+		t.Helper()
+		f := newPluginExecTest(t, func(p *fakeportal.Portal) Service {
+			return &authorityService{testService: newTestService(p)}
+		})
+		f.p.SetData("/api/data", testPrincipalID, `{"read":true}`)
+		f.p.SetData("/api/context", testPrincipalID, `{"context":true}`)
+		f.p.SetData("/api/restricted", testPrincipalID, `{"restricted":true}`)
+		f.p.ResetRequests()
+		return f
+	}
+	personalHeader := func() http.Header {
+		return http.Header{"x-upp-personal-code": []string{testPrincipalID}}
+	}
+	expectDenied := func(ep string, err error) bool {
+		return err != nil && err.Error() == "bad_request: endpoint not available to tools"
+	}
+
+	t.Run("named write reaches its own endpoint and declared context only", func(t *testing.T) {
+		f := newAuthorityTest(t)
+		result, subject, err := f.c.Run(context.Background(), runService, "",
+			RunHooks{ToolName: "writer", Write: true},
+			func(ctx context.Context, op *Op) (any, error) {
+				resp, derr := op.Client.Do(ctx, Request{Endpoint: "write-a"})
+				if derr != nil || resp == nil {
+					return nil, Errf(CodeUpstream, "named write endpoint was refused")
+				}
+				resp, derr = op.Client.Do(ctx, Request{Endpoint: "context", Header: personalHeader()})
+				if derr != nil || resp == nil || resp.Status != http.StatusOK {
+					return nil, Errf(CodeUpstream, "declared context read failed")
+				}
+				for _, ep := range []string{"write-b", "refresh", "switch", "restricted"} {
+					if _, derr := op.Client.Do(ctx, Request{Endpoint: ep}); !expectDenied(ep, derr) {
+						return nil, Errf(CodeUpstream, "forbidden endpoint was not refused")
+					}
+				}
+				return "ok", nil
+			})
+		if err != nil {
+			t.Fatalf("named write operation failed: %v", err)
+		}
+		if result != "ok" {
+			t.Fatalf("named write result = %v, want %q", result, "ok")
+		}
+		if subject != wantPrincipal {
+			t.Fatalf("named write returned a different subject than the verified principal")
+		}
+		want := []string{
+			"GET /api/auth/current-user",
+			"PUT /api/write-a",
+			"GET /api/context",
+		}
+		if got := requestLog(f.p); !reflect.DeepEqual(got, want) {
+			t.Fatalf("named write sent %v, want %v", got, want)
+		}
+	})
+
+	t.Run("read tool cannot write or use another tool's read", func(t *testing.T) {
+		f := newAuthorityTest(t)
+		result, _, err := f.c.Run(context.Background(), runService, "",
+			RunHooks{ToolName: "reader"},
+			func(ctx context.Context, op *Op) (any, error) {
+				if resp, derr := op.Client.Do(ctx, Request{Endpoint: "data", Header: personalHeader()}); derr != nil || resp == nil || resp.Status != http.StatusOK {
+					return nil, Errf(CodeUpstream, "declared read failed")
+				}
+				if resp, derr := op.Client.Do(ctx, Request{Endpoint: "restricted", Header: personalHeader()}); derr != nil || resp == nil || resp.Status != http.StatusOK {
+					return nil, Errf(CodeUpstream, "OnlyTool read failed")
+				}
+				for _, ep := range []string{"write-a", "context", "refresh", "switch"} {
+					if _, derr := op.Client.Do(ctx, Request{Endpoint: ep}); !expectDenied(ep, derr) {
+						return nil, Errf(CodeUpstream, "forbidden endpoint was not refused")
+					}
+				}
+				return "ok", nil
+			})
+		if err != nil {
+			t.Fatalf("read operation failed: %v", err)
+		}
+		if result != "ok" {
+			t.Fatalf("read result = %v, want %q", result, "ok")
+		}
+		want := []string{
+			"GET /api/auth/current-user",
+			"GET /api/data",
+			"GET /api/restricted",
+		}
+		if got := requestLog(f.p); !reflect.DeepEqual(got, want) {
+			t.Fatalf("read operation sent %v, want %v", got, want)
+		}
+	})
+}

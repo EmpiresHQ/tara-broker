@@ -63,7 +63,11 @@ func Compile(providers []Provider) (map[string]tara.Policy, error) {
 			}
 			careSource = name
 		}
-		if err := checkTools(name, p.Tools(), isCareSource); err != nil {
+		tools := p.Tools()
+		if err := checkTools(name, tools, isCareSource); err != nil {
+			return nil, err
+		}
+		if err := checkEndpointTools(name, p.Endpoints(), tools); err != nil {
 			return nil, err
 		}
 		plugin, ok := p.(Plugin)
@@ -116,6 +120,34 @@ func checkTools(service string, tools []Tool, careSource bool) error {
 		}
 		if err := checkStoredRead(service, tl, careSource); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// checkEndpointTools binds endpoint tool references to exact declared tools:
+// AgentWriteTool must name a declared write tool and OnlyTool must name a
+// declared tool. Names are compared exactly, including case.
+func checkEndpointTools(service string, endpoints []tara.Endpoint, tools []Tool) error {
+	byName := make(map[string]Tool, len(tools))
+	for _, tool := range tools {
+		byName[tool.Name] = tool
+	}
+	for _, ep := range endpoints {
+		if ep.AgentWriteTool != "" {
+			tool, ok := byName[ep.AgentWriteTool]
+			if !ok || !tool.Write {
+				return tara.Errf(tara.CodeBadRequest,
+					"service %s: endpoint %q names tool %q, which is not a declared write tool",
+					service, ep.Name, ep.AgentWriteTool)
+			}
+		}
+		if ep.OnlyTool != "" {
+			if _, ok := byName[ep.OnlyTool]; !ok {
+				return tara.Errf(tara.CodeBadRequest,
+					"service %s: endpoint %q names only tool %q, which is not declared",
+					service, ep.Name, ep.OnlyTool)
+			}
 		}
 	}
 	return nil

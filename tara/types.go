@@ -35,18 +35,30 @@ type KnownActor struct {
 
 // Endpoint is one request a service will ever make.
 type Endpoint struct {
-	Name          string   // unique within the service, e.g. "prescriptions"
-	Method        string   // "GET", "PUT" or "POST"
-	Path          string   // "/api/health-history/{id}": {name} is one path segment
-	Query         []string // names of the query parameters that may be sent
-	AgentReadable bool     // may be requested from inside a tool handler
-	StateChanging bool     // true for refresh and identity switch
-	SendOrigin    bool     // synthesize Origin from the declared portal origin
-	MaxBody       int      // request body limit in bytes; zero means 64 KiB
+	Name           string   // unique within the service, e.g. "prescriptions"
+	Method         string   // "GET", "PUT" or "POST"
+	Path           string   // "/api/health-history/{id}": {name} is one path segment
+	Query          []string // names of the query parameters that may be sent
+	AgentReadable  bool     // may be requested from inside a tool handler
+	StateChanging  bool     // true for refresh and identity switch
+	AgentWriteTool string   // the one declared write tool allowed to call this endpoint
+	OnlyTool       string   // narrows an AgentReadable endpoint to this one tool
+	SendOrigin     bool     // synthesize Origin from the declared portal origin
+	MaxBody        int      // request body limit in bytes; zero means 64 KiB
 	// ValidateBody validates the exact body of this operation before it is
 	// sent. Every endpoint sharing a POST path must declare its own validator,
 	// and one operation's validator must never accept another's payload.
 	ValidateBody func([]byte) error
+}
+
+// Authority is the selected tool's authority over a client. It is derived by
+// the core from the actual selected tool after Authorize; a service-mode
+// client has Agent false and no tool. Write permits only the named tool's
+// AgentWriteTool endpoints, never another tool's write or maintenance.
+type Authority struct {
+	Agent    bool
+	ToolName string
+	Write    bool
 }
 
 // Request is one request through the client.

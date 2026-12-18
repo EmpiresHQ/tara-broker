@@ -87,11 +87,13 @@ func logPortalBlock(logger *slog.Logger, service, host, path string, status int,
 // contracts section 5 says. agent is true for a client handed to a tool
 // handler; closed and opCtx belong to the operation such a client lives in.
 type client struct {
-	sess   *session
-	def    Service
-	agent  bool            // agent mode
-	closed *atomic.Bool    // set when the operation is over; nil for service-mode clients
-	opCtx  context.Context // the operation's context; nil for service-mode clients
+	sess      *session
+	def       Service
+	agent     bool            // agent mode
+	toolName  string          // selected tool name in agent mode
+	toolWrite bool            // selected tool's write authority
+	closed    *atomic.Bool    // set when the operation is over; nil for service-mode clients
+	opCtx     context.Context // the operation's context; nil for service-mode clients
 
 	refusedMu       sync.Mutex // guards the two fields below
 	refusedEndpoint string     // endpoint of the last refusal, "" when none
@@ -128,6 +130,12 @@ var (
 	_ PracticeReporter = (*client)(nil)
 )
 
+// authority returns the client's derived authority: the selected tool for an
+// agent-mode client, or a service-mode authority with no tool.
+func (c *client) authority() Authority {
+	return Authority{Agent: c.agent, ToolName: c.toolName, Write: c.toolWrite}
+}
+
 // newCallbackClient binds a service-mode client to one plugin callback's
 // context and returns the function that closes it on return or panic.
 func newCallbackClient(ctx context.Context, sess *session, def Service) (*client, func()) {
@@ -160,7 +168,7 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	// Freeze the body before validation and sending: a later mutation of the
 	// caller's slice cannot change the exact bytes that go on the wire.
 	req.Body = bytes.Clone(req.Body)
-	ep, path, err := CheckRequest(c.def.Endpoints(), c.agent, req)
+	ep, path, err := CheckAuthorized(c.def.Endpoints(), c.authority(), req)
 	if err != nil {
 		return nil, err
 	}

@@ -94,6 +94,10 @@ func (r *Router) handleCall(ctx context.Context, req *mcp.CallToolRequest) (*mcp
 	// into a shared error.
 	var rejectAuditFailed atomic.Bool
 	result, _, err := r.opt.Broker.Run(ctx, in.Service, in.As, tara.RunHooks{
+		// The selected tool's authority is handed to the core after the E13
+		// checks above; nothing from the request metadata can change it.
+		ToolName: tool.Name,
+		Write:    tool.Write,
 		// The operation never reached Authorize - the service is not connected,
 		// the queue is full, the caller gave up, the session went away - so this
 		// is the only place its refusal is audited.

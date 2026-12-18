@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1480,5 +1481,259 @@ func TestRemovedActorWhileQueued(t *testing.T) {
 	}
 	if row.VerifiedActor != "" {
 		t.Error("verified_actor is set on a call denied before execution")
+	}
+}
+
+// authorityProvider is a provider with a named write tool, an unrestricted
+// read tool and an OnlyTool-restricted read endpoint. Its handlers use the
+// operation client so that the authority checks are visible in the answers.
+type authorityProvider struct {
+	testProvider
+}
+
+func (authorityProvider) Endpoints() []tara.Endpoint {
+	return []tara.Endpoint{
+		{Name: "read", Method: "GET", Path: "/api/read", AgentReadable: true},
+		{Name: "context", Method: "GET", Path: "/api/context", AgentReadable: true, OnlyTool: "writer"},
+		{Name: "write", Method: "PUT", Path: "/api/write", StateChanging: true, AgentWriteTool: "writer"},
+	}
+}
+
+func (authorityProvider) Tools() []service.Tool {
+	return []service.Tool{
+		{
+			Name:        "reader",
+			Description: "reads the portal context only",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`),
+			Handler: func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+				var in struct{}
+				if err := service.DecodeArgs(args, &in); err != nil {
+					return nil, err
+				}
+				if resp, err := op.Client.Do(ctx, tara.Request{Endpoint: "read"}); err != nil || resp == nil {
+					return nil, tara.Errf(tara.CodeUpstream, "read context failed")
+				}
+				for _, ep := range []string{"context", "write"} {
+					if _, err := op.Client.Do(ctx, tara.Request{Endpoint: ep}); err == nil ||
+						err.Error() != "bad_request: endpoint not available to tools" {
+						return nil, tara.Errf(tara.CodeUpstream, "write endpoint was not refused")
+					}
+				}
+				return map[string]any{"read": true}, nil
+			},
+		},
+		{
+			Name:        "writer",
+			Description: "writes the portal record with its declared context",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`),
+			Write:       true,
+			Handler: func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+				var in struct{}
+				if err := service.DecodeArgs(args, &in); err != nil {
+					return nil, err
+				}
+				if resp, err := op.Client.Do(ctx, tara.Request{Endpoint: "context"}); err != nil || resp == nil {
+					return nil, tara.Errf(tara.CodeUpstream, "context read failed")
+				}
+				if resp, err := op.Client.Do(ctx, tara.Request{Endpoint: "write"}); err != nil || resp == nil {
+					return nil, tara.Errf(tara.CodeUpstream, "named write failed")
+				}
+				return map[string]any{"written": true}, nil
+			},
+		},
+	}
+}
+
+// fakeClientRequestEndpoints returns the endpoint names of accepted requests.
+func fakeClientRequestEndpoints(c *taratest.FakeClient) []string {
+	var out []string
+	for _, req := range c.Requests() {
+		out = append(out, req.Endpoint)
+	}
+	return out
+}
+
+// fakeClientRefusedEndpoints returns the endpoint names of refused requests.
+func fakeClientRefusedEndpoints(c *taratest.FakeClient) []string {
+	var out []string
+	for _, req := range c.Refused() {
+		out = append(out, req.Endpoint)
+	}
+	return out
+}
+
+// newAuthorityCallFixture builds a router over the authority provider with a
+// FakeClient behind the FakeBroker, so the handler's requests pass through the
+// same authority checks as the core's client.
+func newAuthorityCallFixture(t *testing.T, grants []store.Grant) (*callFixture, *taratest.FakeClient) {
+	t.Helper()
+	def := authorityProvider{}
+	fc := taratest.NewFakeClient(def, true).
+		On("read", 200, `{}`).
+		On("context", 200, `{}`).
+		On("write", 200, `{}`)
+	principal := tara.Actor{ID: metaPrincipal, Name: "Mari", Kind: "person", Relation: "SELF"}
+	broker := taratest.NewFakeBroker(taratest.FakeService{
+		Name:      testProviderName,
+		Title:     "Terviseportaal",
+		State:     tara.StateConnected,
+		Principal: &principal,
+		Actors:    metaActors,
+		Client:    fc,
+	})
+	return newCallFixtureWith(t, broker, []service.Provider{def}, grants), fc
+}
+
+// TestReadCannotWrite checks that an unrestricted read grant cannot turn a
+// read tool into a write, including when the MCP request carries spoofed
+// metadata claiming a writer tool, and that the selected write tool still has
+// its own named write and declared context read.
+func TestReadCannotWrite(t *testing.T) {
+	t.Run("unrestricted read cannot write", func(t *testing.T) {
+		f, fc := newAuthorityCallFixture(t, metaGrants(metaPrincipal))
+		res := f.call(toolCall, callPayload(testProviderName, "reader", nil, ""))
+		if res.IsError {
+			t.Fatalf("the reader tool failed: %s", resultText(t, res))
+		}
+		var out struct {
+			Data map[string]bool `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(resultText(t, res)), &out); err != nil {
+			t.Fatalf("the reader answer is not the call shape: %v", err)
+		}
+		if !out.Data["read"] {
+			t.Fatalf("the reader did not report its read")
+		}
+		if got, want := fakeClientRequestEndpoints(fc), []string{"read"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("accepted request endpoints = %v, want %v", got, want)
+		}
+		if got, want := fakeClientRefusedEndpoints(fc), []string{"context", "write"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("refused request endpoints = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("spoofed MCP metadata cannot add write", func(t *testing.T) {
+		f, fc := newAuthorityCallFixture(t, metaGrants(metaPrincipal))
+		res, err := f.sess.CallTool(context.Background(), &mcp.CallToolParams{
+			Meta:      mcp.Meta{"tool": "writer", "write": true, "endpoint": "write"},
+			Name:      toolCall,
+			Arguments: callPayload(testProviderName, "reader", nil, ""),
+		})
+		if err != nil {
+			t.Fatalf("CallTool with spoofed metadata: %v", err)
+		}
+		if res == nil || res.IsError {
+			t.Fatalf("the reader tool failed under spoofed metadata")
+		}
+		if got, want := fakeClientRequestEndpoints(fc), []string{"read"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("accepted request endpoints = %v, want %v", got, want)
+		}
+		if got, want := fakeClientRefusedEndpoints(fc), []string{"context", "write"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("refused request endpoints = %v, want %v", got, want)
+		}
+		row := requireOneAuditRow(t, f.auditRows())
+		if row.Tool != "reader" || row.Outcome != "ok" {
+			t.Fatalf("audit row tool = %q outcome = %q, want reader/ok", row.Tool, row.Outcome)
+		}
+	})
+
+	t.Run("named write still reads its context", func(t *testing.T) {
+		f, fc := newAuthorityCallFixture(t, metaWriteGrants(metaPrincipal))
+		res := f.call(toolCall, callPayload(testProviderName, "writer", nil, ""))
+		if res.IsError {
+			t.Fatalf("the writer tool failed: %s", resultText(t, res))
+		}
+		if got, want := fakeClientRequestEndpoints(fc), []string{"context", "write"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("accepted request endpoints = %v, want %v", got, want)
+		}
+		if got := fakeClientRefusedEndpoints(fc); len(got) != 0 {
+			t.Fatalf("accepted named write refused endpoints %v, want none", got)
+		}
+	})
+}
+
+// recordingRunBroker wraps the fake broker and keeps the hooks of the last Run.
+type recordingRunBroker struct {
+	*taratest.FakeBroker
+	mu       sync.Mutex
+	hooks    tara.RunHooks
+	recorded bool
+}
+
+func (b *recordingRunBroker) Run(ctx context.Context, service, actorID string, hooks tara.RunHooks,
+	fn func(context.Context, *tara.Op) (any, error),
+) (any, tara.Actor, error) {
+	b.mu.Lock()
+	b.hooks = hooks
+	b.recorded = true
+	b.mu.Unlock()
+	return b.FakeBroker.Run(ctx, service, actorID, hooks, fn)
+}
+
+func (b *recordingRunBroker) recordedHooks() (tara.RunHooks, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.hooks, b.recorded
+}
+
+// TestGrantRevokedInQueue checks that a write grant taken away while the call
+// waits refuses the operation at Authorize before any handler request and that
+// the hooks carried the selected tool's name and write authority.
+func TestGrantRevokedInQueue(t *testing.T) {
+	def := authorityProvider{}
+	fc := taratest.NewFakeClient(def, true).
+		On("read", 200, `{}`).
+		On("context", 200, `{}`).
+		On("write", 200, `{}`)
+	principal := tara.Actor{ID: metaPrincipal, Name: "Mari", Kind: "person", Relation: "SELF"}
+	fake := taratest.NewFakeBroker(taratest.FakeService{
+		Name:      testProviderName,
+		Title:     "Terviseportaal",
+		State:     tara.StateConnected,
+		Principal: &principal,
+		Actors:    metaActors,
+		Client:    fc,
+	})
+	broker := &recordingRunBroker{FakeBroker: fake}
+	f := newCallFixtureOver(t, broker, []service.Provider{def}, metaWriteGrants(metaPrincipal))
+
+	release := fake.BlockRun()
+	defer release()
+	done := f.callInBackground(context.Background(),
+		callPayload(testProviderName, "writer", nil, ""))
+	waitFor(t, "the queued write", func() bool { return runCalls(fake) == 1 })
+
+	hooks, recorded := broker.recordedHooks()
+	if !recorded {
+		t.Fatalf("the broker recorded no Run")
+	}
+	if hooks.ToolName != "writer" || !hooks.Write {
+		t.Fatalf("RunHooks authority = name %q write %v, want writer/true", hooks.ToolName, hooks.Write)
+	}
+	if err := clearGrantWrite(f.s, testProviderName, metaPrincipal, metaPrincipal); err != nil {
+		t.Fatalf("clearing the write grant: %v", err)
+	}
+	release()
+
+	got := <-done
+	if got.err != nil {
+		t.Fatalf("the call failed in the protocol: %v", got.err)
+	}
+	if got.res == nil || !got.res.IsError {
+		t.Fatalf("the call succeeded after its write grant was revoked")
+	}
+	if text, want := resultText(t, got.res), "denied: this token may only read here"; text != want {
+		t.Fatalf("the answer = %q, want %q", text, want)
+	}
+	if n := len(fc.Requests()); n != 0 {
+		t.Fatalf("a revoked handler made %d accepted request(s), want 0", n)
+	}
+	if n := len(fc.Refused()); n != 0 {
+		t.Fatalf("a revoked handler attempted %d refused request(s), want 0", n)
+	}
+	row := requireOneAuditRow(t, f.auditRows())
+	if row.Kind != "denied" || row.Outcome != "denied" || row.Tool != "writer" {
+		t.Fatalf("audit row = kind %q outcome %q tool %q, want denied/denied/writer",
+			row.Kind, row.Outcome, row.Tool)
 	}
 }

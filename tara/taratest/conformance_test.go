@@ -1463,3 +1463,108 @@ func TestStoredToolConformance(t *testing.T) {
 		onlyRowWithCases(t, badMalformedClientProvider{}, storedCases(), "stored/care/malformed")
 	})
 }
+
+// namedWriteProvider is a tiny provider with a named write tool that reads
+// declared context and two responses on one shared POST path.
+type namedWriteProvider struct{ tinyProvider }
+
+func (namedWriteProvider) Endpoints() []tara.Endpoint {
+	return append(tinyProvider{}.Endpoints(),
+		tara.Endpoint{Name: "context", Method: "GET", Path: "/api/context", AgentReadable: true, OnlyTool: "writer"},
+		tara.Endpoint{
+			Name: "fetch", Method: "POST", Path: "/api/save", AgentReadable: true, OnlyTool: "writer",
+			ValidateBody: func(body []byte) error {
+				if string(body) != `{"mode":"fetch"}` {
+					return errors.New("fetch payload only")
+				}
+				return nil
+			},
+		},
+		tara.Endpoint{
+			Name: "save", Method: "POST", Path: "/api/save", StateChanging: true, AgentWriteTool: "writer",
+			ValidateBody: func(body []byte) error {
+				if string(body) != `{"mode":"save"}` {
+					return errors.New("save payload only")
+				}
+				return nil
+			},
+		},
+	)
+}
+
+func namedWriteStep(ctx context.Context, c tara.Client, endpoint string, body []byte) (map[string]any, error) {
+	resp, err := c.Do(ctx, tara.Request{Endpoint: endpoint, Body: body})
+	if err != nil {
+		return nil, err
+	}
+	switch resp.Status {
+	case 401, 403:
+		return nil, tara.ErrMaybeExpired
+	}
+	if resp.Status < 200 || resp.Status >= 300 {
+		return nil, tara.Errf(tara.CodeUpstream, "unexpected portal status")
+	}
+	var out map[string]any
+	if err := json.Unmarshal(resp.Body, &out); err != nil {
+		return nil, tara.Errf(tara.CodeUpstream, "malformed portal answer")
+	}
+	marker, ok := out[endpoint]
+	if !ok || marker != true {
+		return nil, tara.Errf(tara.CodeUpstream, "unexpected portal answer")
+	}
+	return out, nil
+}
+
+func namedWriterTool() service.Tool {
+	return service.Tool{
+		Name:        "writer",
+		Description: "Reads declared context and saves one record with both shared-path steps.",
+		InputSchema: json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{}}`),
+		OutputSchema: json.RawMessage(`{"type":"object","additionalProperties":false,` +
+			`"properties":{"fetched":{"type":"boolean"},"saved":{"type":"boolean"}}}`),
+		Write: true,
+		Handler: func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+			var in struct{}
+			if err := service.DecodeArgs(args, &in); err != nil {
+				return nil, err
+			}
+			if _, err := namedWriteStep(ctx, op.Client, "context", nil); err != nil {
+				return nil, err
+			}
+			if _, err := namedWriteStep(ctx, op.Client, "fetch", []byte(`{"mode":"fetch"}`)); err != nil {
+				return nil, err
+			}
+			if _, err := namedWriteStep(ctx, op.Client, "save", []byte(`{"mode":"save"}`)); err != nil {
+				return nil, err
+			}
+			return map[string]any{"fetched": true, "saved": true}, nil
+		},
+	}
+}
+
+func (namedWriteProvider) Tools() []service.Tool {
+	return []service.Tool{recordTool(), namedWriterTool()}
+}
+
+func namedWriteCases() []ToolCase {
+	return append(goodCases(), ToolCase{
+		Name: "writer",
+		Tool: "writer",
+		Args: `{}`,
+		Responses: map[string]string{
+			"context": `{"context":true}`,
+			"fetch":   `{"fetch":true}`,
+			"save":    `{"save":true}`,
+		},
+	})
+}
+
+// badNamedWriteProvider marks the writer tool as read-only, so its named write
+// endpoint is denied when the suite uses the declared tool authority.
+type badNamedWriteProvider struct{ namedWriteProvider }
+
+func (badNamedWriteProvider) Tools() []service.Tool {
+	tool := namedWriterTool()
+	tool.Write = false
+	return []service.Tool{recordTool(), tool}
+}

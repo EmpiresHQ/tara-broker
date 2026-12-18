@@ -717,3 +717,78 @@ func TestCompileRequiresMultiplexedValidators(t *testing.T) {
 	bad.endpoints = missing
 	wantCompileFails(t, []Provider{bad}, "multiplexed POST requires a body validator")
 }
+
+// TestNamedWriteOnly checks that Compile binds endpoint tool references to
+// exact declared tools: AgentWriteTool must name a declared write tool and
+// OnlyTool must name a declared tool, spelling included.
+func TestNamedWriteOnly(t *testing.T) {
+	readTool := validTool("reader")
+	writeTool := validTool("writer")
+	writeTool.Write = true
+
+	base := func() *fakePlugin {
+		p := validPlugin("a")
+		p.tools = []Tool{readTool, writeTool}
+		p.endpoints = []tara.Endpoint{
+			{Name: "read", Method: "GET", Path: "/api/read", AgentReadable: true},
+			{Name: "restricted", Method: "GET", Path: "/api/restricted", AgentReadable: true, OnlyTool: "reader"},
+			{Name: "context", Method: "GET", Path: "/api/context", AgentReadable: true, OnlyTool: "writer"},
+			{Name: "save", Method: "PUT", Path: "/api/save", StateChanging: true, AgentWriteTool: "writer"},
+		}
+		return p
+	}
+	if _, err := Compile([]Provider{base()}); err != nil {
+		t.Fatalf("Compile() of exact endpoint tool references = %v, want nil", err)
+	}
+
+	cases := []struct {
+		name string
+		mut  func(*fakePlugin)
+		want string
+	}{
+		{
+			name: "write endpoint names an undeclared tool",
+			mut:  func(p *fakePlugin) { p.endpoints[3].AgentWriteTool = "missing" },
+			want: `bad_request: service a: endpoint "save" names tool "missing", which is not a declared write tool`,
+		},
+		{
+			name: "write endpoint names a read tool",
+			mut:  func(p *fakePlugin) { p.endpoints[3].AgentWriteTool = "reader" },
+			want: `bad_request: service a: endpoint "save" names tool "reader", which is not a declared write tool`,
+		},
+		{
+			name: "write endpoint reference is case-sensitive",
+			mut:  func(p *fakePlugin) { p.endpoints[3].AgentWriteTool = "Writer" },
+			want: `bad_request: service a: endpoint "save" names tool "Writer", which is not a declared write tool`,
+		},
+		{
+			name: "only-tool reference names an undeclared tool",
+			mut:  func(p *fakePlugin) { p.endpoints[2].OnlyTool = "missing" },
+			want: `bad_request: service a: endpoint "context" names only tool "missing", which is not declared`,
+		},
+		{
+			name: "only-tool reference is case-sensitive",
+			mut:  func(p *fakePlugin) { p.endpoints[1].OnlyTool = "Reader" },
+			want: `bad_request: service a: endpoint "restricted" names only tool "Reader", which is not declared`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := base()
+			tc.mut(p)
+			got, err := Compile([]Provider{p})
+			if err == nil {
+				t.Fatalf("Compile(%s) returned no error, want %q", tc.name, tc.want)
+			}
+			if got != nil {
+				t.Fatalf("Compile(%s) returned policies together with an error", tc.name)
+			}
+			if code := tara.CodeOf(err); code != tara.CodeBadRequest {
+				t.Fatalf("Compile(%s) code = %q, want %q", tc.name, code, tara.CodeBadRequest)
+			}
+			if err.Error() != tc.want {
+				t.Fatalf("Compile(%s) = %q, want %q", tc.name, err.Error(), tc.want)
+			}
+		})
+	}
+}

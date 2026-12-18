@@ -58,14 +58,9 @@ func (c *Core) execute(s *svc, j *job) {
 		}
 	}
 
-	cl := &client{
-		sess:   sess,
-		def:    s.def,
-		agent:  true,
-		closed: new(atomic.Bool),
-		opCtx:  opCtx,
-	}
-	subject, result, err := c.handle(s, sess, gen, j, opCtx, principal, now, st, cl, wasUnsettled)
+	// The client is handed out only after Authorize and after the session has
+	// been proven to resolve to the wanted identity.
+	subject, cl, result, err := c.handle(s, sess, gen, j, opCtx, principal, now, st, wasUnsettled)
 	if wasUnsettled && s.ident != nil {
 		if err == nil {
 			// The switch we could not read may have landed while the handler ran.
@@ -76,18 +71,22 @@ func (c *Core) execute(s *svc, j *job) {
 			result = nil
 		}
 	}
-	// A care storage failure latched during the handler is surfaced even when
-	// the handler itself returned another error or ignored the report error.
-	if cerr := c.consumeToolCare(cl); cerr != nil {
-		result = nil
-		err = cerr
-	}
-	if err == nil && principal.ID != "" && sameSelfID(name, principal.ID, subject.ID) {
-		// A verified self report belongs only to an operation that was proven
-		// to act as the principal, after the final identity validation passed.
-		if cerr := c.consumeToolSelf(opCtx, s, sess, gen, principal, cl); cerr != nil {
+	if cl != nil {
+		// A care storage failure latched during the handler is surfaced even
+		// when the handler itself returned another error or ignored the report
+		// error.
+		if cerr := c.consumeToolCare(cl); cerr != nil {
 			result = nil
 			err = cerr
+		}
+		if err == nil && principal.ID != "" && sameSelfID(name, principal.ID, subject.ID) {
+			// A verified self report belongs only to an operation that was
+			// proven to act as the principal, after the final identity
+			// validation passed.
+			if cerr := c.consumeToolSelf(opCtx, s, sess, gen, principal, cl); cerr != nil {
+				result = nil
+				err = cerr
+			}
 		}
 	}
 	if err != nil {
@@ -175,15 +174,16 @@ func (c *Core) operationBudget(s *svc, sess *session, gen uint64, allowRefresh b
 	return remaining, now, nil
 }
 
-// handle resolves the identity the operation acts as and runs the job's
-// function with the agent-mode client it may use. The client stops working in
-// every case, a panic in the handler included, and such a panic becomes
-// CodeUpstream.
-func (c *Core) handle(s *svc, sess *session, gen uint64, j *job, opCtx context.Context, principal Actor, now time.Time, st *refusalState, cl *client, wasUnsettled bool) (subject Actor, result any, err error) {
+// handle verifies the operation's subject, creates the selected tool's agent
+// client only after that check, and runs the job's function with it. The client
+// stops working in every case, a panic in the handler included, and such a
+// panic becomes CodeUpstream.
+func (c *Core) handle(s *svc, sess *session, gen uint64, j *job, opCtx context.Context, principal Actor, now time.Time, st *refusalState, wasUnsettled bool) (subject Actor, cl *client, result any, err error) {
 	name := s.def.Name()
-	st.cl = cl
 	defer func() {
-		cl.closed.Store(true)
+		if cl != nil {
+			cl.closed.Store(true)
+		}
 		if r := recover(); r != nil {
 			result = nil
 			err = Errf(CodeUpstream, "internal error")
@@ -191,11 +191,21 @@ func (c *Core) handle(s *svc, sess *session, gen uint64, j *job, opCtx context.C
 	}()
 
 	// The session must be proven to resolve to the wanted identity before the
-	// handler sees any of the portal's data.
+	// client exists or the handler sees any of the portal's data.
 	subject, err = c.ensureSubject(opCtx, s, sess, gen, principal, j.actorID)
 	if err != nil {
-		return Actor{}, nil, err
+		return Actor{}, nil, nil, err
 	}
+	cl = &client{
+		sess:      sess,
+		def:       s.def,
+		agent:     true,
+		toolName:  j.hooks.ToolName,
+		toolWrite: j.hooks.Write,
+		closed:    new(atomic.Bool),
+		opCtx:     opCtx,
+	}
+	st.cl = cl
 	// Care reporting is enabled only for the one registered care source, with
 	// the generation, principal, verified subject and source supplied here by
 	// the core and never by the plugin.
@@ -209,7 +219,7 @@ func (c *Core) handle(s *svc, sess *session, gen uint64, j *job, opCtx context.C
 		cl.practice = c.bindPracticeTarget(s, sess, gen, principal, subject, wasUnsettled)
 	}
 	result, err = j.fn(opCtx, &Op{Client: cl, Subject: subject, Principal: principal, Now: now, refusal: st})
-	return subject, result, err
+	return subject, cl, result, err
 }
 
 // shapeError turns what a handler returned into an error an agent may see. An

@@ -1429,3 +1429,132 @@ func TestSearchPostRemainsRead(t *testing.T) {
 		t.Fatalf("ValidateService() error = %q, want %q", got, want)
 	}
 }
+
+// TestReadCannotWrite checks the authority rules of contracts section 5:
+// an unrestricted read cannot use a write endpoint, a named write only reaches
+// its own AgentWriteTool endpoint plus declared context reads, OnlyTool narrows
+// a read to one tool, and service mode excludes every tool write.
+func TestReadCannotWrite(t *testing.T) {
+	endpoints := []Endpoint{
+		{Name: "read", Method: "GET", Path: "/api/read", AgentReadable: true},
+		{Name: "context", Method: "GET", Path: "/api/context", AgentReadable: true, OnlyTool: "writer"},
+		{Name: "restricted", Method: "GET", Path: "/api/restricted", AgentReadable: true, OnlyTool: "reader"},
+		{Name: "save", Method: "PUT", Path: "/api/save", StateChanging: true, AgentWriteTool: "writer"},
+		{Name: "other-save", Method: "PUT", Path: "/api/other", StateChanging: true, AgentWriteTool: "other"},
+		{Name: "refresh", Method: "GET", Path: "/sso/refresh", StateChanging: true},
+		{Name: "switch", Method: "PUT", Path: "/api/auth/current-user", StateChanging: true},
+	}
+	pathOf := map[string]string{}
+	for _, ep := range endpoints {
+		pathOf[ep.Name] = ep.Path
+	}
+	reader := Authority{Agent: true, ToolName: "reader"}
+	writerNoWrite := Authority{Agent: true, ToolName: "writer"}
+	writer := Authority{Agent: true, ToolName: "writer", Write: true}
+	service := Authority{}
+
+	cases := []struct {
+		name     string
+		auth     Authority
+		endpoint string
+		allowed  bool
+	}{
+		{"unrestricted read reads", reader, "read", true},
+		{"unrestricted read reads its OnlyTool read", reader, "restricted", true},
+		{"unrestricted read blocked on another tool's read", reader, "context", false},
+		{"unrestricted read blocked on its name without write", writerNoWrite, "save", false},
+		{"unrestricted read blocked on save", reader, "save", false},
+		{"unrestricted read blocked on another save", reader, "other-save", false},
+		{"unrestricted read blocked on refresh", reader, "refresh", false},
+		{"unrestricted read blocked on switch", reader, "switch", false},
+		{"named write may call its own endpoint", writer, "save", true},
+		{"named write may read context", writer, "read", true},
+		{"named write may read its OnlyTool context", writer, "context", true},
+		{"named write denied another tool's read", writer, "restricted", false},
+		{"named write denied another write", writer, "other-save", false},
+		{"named write denied refresh", writer, "refresh", false},
+		{"named write denied switch", writer, "switch", false},
+		{"service mode reads", service, "read", true},
+		{"service mode refreshes", service, "refresh", true},
+		{"service mode switches", service, "switch", true},
+		{"service mode excluded from save", service, "save", false},
+		{"service mode excluded from another save", service, "other-save", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ep, path, err := CheckAuthorized(endpoints, tc.auth, Request{Endpoint: tc.endpoint})
+			if !tc.allowed {
+				if err == nil {
+					t.Fatalf("CheckAuthorized allowed endpoint %q, want a refusal", tc.endpoint)
+				}
+				if code := CodeOf(err); code != CodeBadRequest {
+					t.Fatalf("CodeOf(refusal) = %q, want %q", code, CodeBadRequest)
+				}
+				if got, want := err.Error(), "bad_request: endpoint not available to tools"; got != want {
+					t.Fatalf("refusal = %q, want %q", got, want)
+				}
+				if ep.Name != "" || ep.Method != "" || ep.Path != "" || path != "" {
+					t.Fatalf("a refused request returned endpoint %q, method %q, path %q and request path %q, want zero values",
+						ep.Name, ep.Method, ep.Path, path)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("CheckAuthorized refused endpoint %q: %v", tc.endpoint, err)
+			}
+			if ep.Name != tc.endpoint {
+				t.Fatalf("CheckAuthorized returned endpoint %q, want %q", ep.Name, tc.endpoint)
+			}
+			if want := pathOf[tc.endpoint]; path != want {
+				t.Fatalf("CheckAuthorized returned path %q, want %q", path, want)
+			}
+		})
+	}
+
+	t.Run("declarations", func(t *testing.T) {
+		valid := declService{
+			name: "auth", title: "Auth test", origin: "https://auth.example",
+			endpoints: []Endpoint{
+				{Name: "read", Method: "GET", Path: "/api/read", AgentReadable: true},
+				{Name: "save", Method: "PUT", Path: "/api/save", StateChanging: true, AgentWriteTool: "writer"},
+				{Name: "context", Method: "GET", Path: "/api/context", AgentReadable: true, OnlyTool: "writer"},
+			},
+		}
+		if err := ValidateService(valid, false); err != nil {
+			t.Fatalf("ValidateService(valid authority declarations) = %v, want nil", err)
+		}
+		badCases := []struct {
+			name string
+			ep   Endpoint
+			want string
+		}{
+			{
+				name: "write tool cannot be agent-readable",
+				ep:   Endpoint{Name: "save", Method: "PUT", Path: "/api/save", StateChanging: true, AgentReadable: true, AgentWriteTool: "writer"},
+				want: `bad_request: endpoint "save": agent write endpoint cannot be agent-readable`,
+			},
+			{
+				name: "write tool must be state-changing",
+				ep:   Endpoint{Name: "save", Method: "PUT", Path: "/api/save", AgentWriteTool: "writer"},
+				want: `bad_request: endpoint "save": agent write endpoint must be state-changing`,
+			},
+			{
+				name: "only-tool needs an agent-readable endpoint",
+				ep:   Endpoint{Name: "context", Method: "GET", Path: "/api/context", OnlyTool: "writer"},
+				want: `bad_request: endpoint "context": only-tool restriction requires an agent-readable endpoint`,
+			},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				def := declService{name: "auth", title: "Auth test", origin: "https://auth.example", endpoints: []Endpoint{tc.ep}}
+				err := ValidateService(def, false)
+				if err == nil {
+					t.Fatalf("ValidateService(%s) = nil, want an error", tc.name)
+				}
+				if got := err.Error(); got != tc.want {
+					t.Fatalf("ValidateService(%s) = %q, want %q", tc.name, got, tc.want)
+				}
+			})
+		}
+	})
+}
