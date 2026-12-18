@@ -231,7 +231,16 @@ body:has(.token-layout) { max-width: 1280px; }
 .tokens { table-layout: fixed; }
 .tokens th:first-child { width: 200px; }
 .tokens th:last-child { width: 190px; }
-.tokens td { vertical-align: top; }
+.tokens td { vertical-align: middle; padding-block: 10px; }
+.tokens tr:has(.token-access[open]) td { vertical-align: top; }
+.token-access > summary { cursor: pointer; color: #d3cbff; font-size: 14px; }
+.token-access[open] > summary { margin-bottom: 12px; }
+.token-access .rule { margin-top: 6px; }
+.token-access .rule-label { color: #f2f4ff; }
+.token-access .rule-scope { display: block; }
+.token-access .svc { display: inline-block; max-width: 100%; white-space: normal; }
+.token-access .rule-state { font-size: 12px; }
+.tokens .login { font-size: 12px; color: var(--green); }
 .tokens .meta { font-weight: 400; }
 .create-token { min-width: 0; }
 .create-token .check, .edit-token .check { display: flex; align-items: center; gap: 10px; }
@@ -290,8 +299,62 @@ tr:has(.revoked) { opacity: .55; }
 }
 .pick { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 0 14px; }
 .pick + .pick { border-top: 1px solid var(--line); }
-.grant-service legend { max-width: 100%; }
-.grant-service .pick-list { background: #070d213d; }
+.grant-filter { margin-top: 18px; }
+.grant-filter label { font-weight: 600; }
+.grant-filter .meta { margin: 4px 0 10px; }
+.grant-catalog {
+	max-height: clamp(360px, 51vh, 620px);
+	overflow-y: auto;
+	margin-block: 16px;
+	scroll-padding-block: 8px;
+	scrollbar-width: thin;
+	scrollbar-color: #59617b transparent;
+}
+.grant-service {
+	position: relative;
+	background: #070d213d;
+	border: 1px solid var(--line);
+	border-radius: 10px;
+	margin-top: 6px;
+}
+.grant-service:has(.grant-everyone :is(:checked, :indeterminate)) {
+	background: #897afa12;
+	border-color: #a795ff55;
+}
+.grant-options > summary {
+	display: flex;
+	align-items: center;
+	gap: 9px;
+	padding: 10px 46px 10px 12px;
+	min-height: 46px;
+	cursor: pointer;
+	font-size: 14px;
+}
+.grant-options > summary::-webkit-details-marker { display: none; }
+.grant-options > summary::before {
+	content: "";
+	width: 6px;
+	height: 6px;
+	flex: none;
+	border: solid var(--muted);
+	border-width: 0 1.5px 1.5px 0;
+	transform: rotate(-45deg);
+}
+.grant-options[open] > summary::before { transform: rotate(45deg); }
+.grant-everyone {
+	position: absolute;
+	top: 0;
+	right: 0;
+	width: 46px;
+	height: 46px;
+	display: grid;
+	place-items: center;
+	cursor: pointer;
+}
+.grant-everyone input { cursor: pointer; }
+.grant-everyone[hidden] { display: none; }
+.grant-options > summary:focus-visible { outline-offset: -3px; border-radius: 10px; }
+.grant-service .pick-list { margin: 0; border: 0; border-top: 1px solid var(--line); border-radius: 0; background: transparent; }
 .grant-service .pick {
 	display: grid;
 	grid-template-columns: auto minmax(0, 1fr) auto;
@@ -445,12 +508,13 @@ input:not([type=checkbox]):not([type=radio]) {
 	.actors :is(td,th):first-child { width: auto; }
 	.tokens thead { position: absolute; clip-path: inset(100%); width: 1px; overflow: hidden; }
 	table.tokens, .tokens tbody { display: block; }
-	.tokens tr { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 14px; }
+	.tokens tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; padding: 12px; }
 	.tokens tr + tr { border-top: 1px solid var(--line); }
-	.tokens td { border: none; padding: 3px; grid-column: 1 / -1; }
+	.tokens td { border: none; padding: 0; }
+	.tokens td:nth-child(2) { grid-column: 1 / -1; }
 	.tokens td:first-child { font-weight: 650; font-size: 16px; }
-	.tokens td.row-actions { text-align: left; }
-	.tokens .small-button { min-height: 44px; align-items: center; }
+	.tokens td.row-actions { grid-area: 1 / 2; }
+	.row-actions button, .row-actions .small-button { font-size: 13px; padding: 7px 9px; min-height: 38px; align-items: center; }
 }
 @media (max-width: 460px) {
 	.nav a { flex-basis: 26%; }
@@ -495,7 +559,7 @@ input:not([type=checkbox]):not([type=radio]) {
 	font-weight: 700;
 	font-size: 20px;
 }
-.grant-category legend .service-icon, .grant-category legend .icon-text {
+.grant-options .service-icon, .grant-options .icon-text {
 	width: 20px;
 	height: 20px;
 	padding: 2px;
