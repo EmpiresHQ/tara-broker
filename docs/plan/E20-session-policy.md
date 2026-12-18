@@ -350,3 +350,7 @@ The 12 h GovSSO cap is an owner decision (E18) and E20-T2a enforces it as writte
 - Keep each test's intent (a daily care pass 24 h later, a late refusal after disable). Take the smallest honest change per fixture: log in again before the pass, or seed the session on a binding without a cap. No test may assert that a GovSSO-bound session serves past its 12 h cap.
 - Name every adapted fixture and why in the commit message (rule 1).
 - Also add `tara/care_test.go` to E20-T2a's files, only to give its synthetic care targets explicit bindings, so legacy-binding inference stays limited to the known historic routes (review finding on `tara/session.go`).
+
+## Additions (senior, 2026-12-18): E20-T2b makes the shared test fixture renew
+
+- Add `tara/testsvc_test.go` to E20-T2b's files, only to change `testLoginPolicy` to a renewing policy (`Mode: Renew` with a positive `Margin` and whatever Refresher the test service already provides). The fixture always behaved as Renew; it only declared Passive. Tests that need Passive declare it explicitly. Passive keeps no maintenance as contracts §6 says; option 3 (Passive with a Refresher still refreshing) is rejected.
