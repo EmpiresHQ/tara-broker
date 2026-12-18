@@ -138,6 +138,9 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	if ctx == nil {
 		return nil, Errf(CodeBadRequest, "context is nil")
 	}
+	if c.sess.jar != nil && (c.sess.jar.Invalid() || c.sess.jar.RequiredMissing()) {
+		return nil, ErrExpired
+	}
 	ep, path, err := CheckRequest(c.def.Endpoints(), c.agent, req)
 	if err != nil {
 		return nil, err
@@ -171,6 +174,9 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	}
 	c.recordAnswer(resp.StatusCode)
 	defer resp.Body.Close()
+	if c.sess.jar != nil && (c.sess.jar.Invalid() || c.sess.jar.RequiredMissing()) {
+		return nil, ErrExpired
+	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return nil, Errf(CodeUpstream, "unexpected redirect")
 	}

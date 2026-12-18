@@ -16,8 +16,11 @@ const (
 
 	// The two cookies the portal leaves behind after the GovSSO chain,
 	// measured 2026-12-15 (docs/plan/E12-eesti.md): JWTTOKEN scoped to the
-	// whole origin and SESSION scoped to /timur. The twelve-hour cap belongs
-	// to the GovSSO binding itself (providers/govsso), not to this policy.
+	// whole origin and SESSION scoped to /timur. E20-T4 enforces both exact
+	// paths, the trusted origin and the Secure attributes recorded in the
+	// sanitized evidence fixture in portal_test.go at receipt, promotion,
+	// rotation and reload. The twelve-hour cap belongs to the GovSSO binding
+	// itself (providers/govsso), not to this policy.
 	jwtCookie     = "JWTTOKEN"
 	jwtCookiePath = "/"
 	sessionCookie = "SESSION"

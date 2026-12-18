@@ -24,11 +24,17 @@ func (c *Core) completePortalAttempt(ctx context.Context, s *svc, a *loginAttemp
 		return false, loginLogDetail{}
 	}
 
-	// Only the service's own cookies belong to the session it will carry: the
-	// ones TARA and GovSSO handed out during the chain stay with the login.
-	jar.KeepOnly(hostOf(s.def.Origin()))
-	sess := newSession(0, DefaultUserAgent, jar.Snapshot(), c.opts.Transport,
-		c.clock.Now, c.opts.AllowInsecureHTTP)
+	// Only the service's own declared cookies, issued by the portal's exact
+	// origin, belong to the session it will carry: cookies TARA, GovSSO or a
+	// sibling handed out during the chain stay with the attempt.
+	legacyCookies := legacyCookiePolicy(s.policy, s.def)
+	promoted, ok := promoteCookies(s.def.Origin(), s.policy, jar.Snapshot(), c.clock.Now(), legacyCookies)
+	if !ok {
+		c.loginFail(s, a, loginMsgNotCompleted)
+		return false, loginLogDetail{}
+	}
+	sess := newScopedSessionWithLegacy(0, DefaultUserAgent, promoted, s.def.Origin(), s.policy, legacyCookies,
+		c.opts.Transport, c.clock.Now, c.opts.AllowInsecureHTTP)
 	sess.logger = c.opts.Logger
 
 	// The chain may have ended after the deadline: a late landing answer is not
@@ -69,6 +75,10 @@ func (c *Core) completePortalAttempt(ctx context.Context, s *svc, a *loginAttemp
 			return false, loginClientTimeoutDetail(proved)
 		}
 		return false, loginClientDetail(proved, err)
+	}
+	if sess.jar.RequiredMissing() {
+		c.loginFail(s, a, loginMsgNotCompleted)
+		return false, loginClientDetail(proved, nil)
 	}
 	if reportConflict {
 		c.loginFail(s, a, loginMsgNotCompleted)
@@ -220,6 +230,12 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 
 		s.gen++
 		sess.gen = s.gen
+		sessGeneration := s.gen
+		if sess.jar != nil {
+			sess.jar.setRequiredLoss(func() {
+				c.expire(s, sessGeneration, expiryCauseConfirmed)
+			})
+		}
 		sess.binding = a.view.Binding
 		sess.authAt = authAt
 		s.sess = sess

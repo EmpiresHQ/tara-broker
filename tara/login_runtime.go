@@ -203,6 +203,7 @@ func newLoginRuntime(parent context.Context, cfg loginRuntimeConfig) (*loginRunt
 	if err != nil {
 		return nil, errLoginRuntimeArgs
 	}
+	cfg.Jar.requireExactIssuer()
 	rt := &loginRuntime{
 		clock:            cfg.Clock,
 		logger:           cfg.Logger,

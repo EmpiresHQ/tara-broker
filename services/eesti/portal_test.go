@@ -131,3 +131,37 @@ func TestEestiManifest(t *testing.T) {
 		t.Errorf("service.Compile: %v", err)
 	}
 }
+
+// sanitizedCookieEvidence is the senior-confirmed Set-Cookie shape of the two
+// eesti.ee session cookies from docs/plan/E12-eesti.md and sanitized capture
+// evidence: both host-only on www.eesti.ee, Secure, JWTTOKEN at / and SESSION
+// at /timur. No real value is recorded.
+var sanitizedCookieEvidence = []struct {
+	Name, Host, Domain, Path string
+	Secure                   bool
+}{
+	{Name: "JWTTOKEN", Host: "www.eesti.ee", Domain: "", Path: "/", Secure: true},
+	{Name: "SESSION", Host: "www.eesti.ee", Domain: "", Path: "/timur", Secure: true},
+}
+
+// TestEestiCookieEvidence checks that the manifest's declared cookie rules
+// match the sanitized portal evidence.
+func TestEestiCookieEvidence(t *testing.T) {
+	svc := New(Options{})
+	m := svc.Manifest()
+	if len(m.Policy.Cookies) != len(sanitizedCookieEvidence) {
+		t.Fatalf("Cookies has %d rules, want %d", len(m.Policy.Cookies), len(sanitizedCookieEvidence))
+	}
+	for i, want := range sanitizedCookieEvidence {
+		got := m.Policy.Cookies[i]
+		if got.Name != want.Name || got.Path != want.Path || got.Domain != want.Domain || !got.Required {
+			t.Fatalf("cookie rule %d does not match the sanitized evidence", i)
+		}
+		if !want.Secure {
+			t.Fatal("sanitized eesti cookie evidence lost its Secure flag")
+		}
+		if svc.Origin() != "https://"+want.Host {
+			t.Fatalf("service origin %q does not match the sanitized evidence host", svc.Origin())
+		}
+	}
+}

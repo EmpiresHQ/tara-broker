@@ -59,6 +59,13 @@ func readStoredSession(st *store.Store, name string, havePrincipal bool, policy 
 	} else if !exp.After(now) {
 		return storedSession{reason: "expired", drop: true}, nil
 	}
+	if policy != nil && len(policy.Cookies) > 0 {
+		accepted, ok := validateStoredShape(policy, row.Cookies, now, false)
+		if !ok {
+			return storedSession{reason: "unreadable", drop: true}, nil
+		}
+		row.Cookies = accepted
+	}
 	return storedSession{row: &row}, nil
 }
 
@@ -70,7 +77,36 @@ func (c *Core) sessionFromStored(gen uint64, row store.Session, now time.Time, p
 	if userAgent == "" {
 		userAgent = DefaultUserAgent
 	}
-	sess := newSession(gen, userAgent, row.Cookies, c.opts.Transport, c.clock.Now, c.opts.AllowInsecureHTTP)
+	origin := ""
+	s := c.svcs[row.Service]
+	var def Service
+	if s != nil && s.def != nil {
+		def = s.def
+		origin = def.Origin()
+	}
+	legacy := legacyCookiePolicy(policy, def)
+	accepted, ok := admitStoredCookiesAt(origin, policy, row.Cookies, now, legacy)
+	if !ok {
+		if row.Service != "" {
+			_ = c.opts.Store.DeleteSession(row.Service)
+		}
+		dead := newScopedSessionWithLegacy(gen, userAgent, nil, origin, policy, false,
+			c.opts.Transport, c.clock.Now, c.opts.AllowInsecureHTTP)
+		dead.logger = c.opts.Logger
+		if dead.jar != nil {
+			dead.jar.invalidate()
+		}
+		dead.expiresAt = now.Add(-time.Second)
+		return dead, nil
+	}
+	row.Cookies = accepted
+	sess := newScopedSessionWithLegacy(gen, userAgent, accepted, origin, policy, legacy,
+		c.opts.Transport, c.clock.Now, c.opts.AllowInsecureHTTP)
+	if sess.jar != nil && s != nil {
+		sess.jar.setRequiredLoss(func() {
+			c.expire(s, gen, expiryCauseConfirmed)
+		})
+	}
 	sess.logger = c.opts.Logger
 	sess.refreshedAt = time.Unix(row.RefreshedAt, 0)
 	sess.binding = row.Binding

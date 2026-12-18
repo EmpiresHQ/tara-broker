@@ -139,6 +139,26 @@ func (sess *session) scheduleMaintenance(p *Policy, exp, now time.Time, basis st
 func newSession(gen uint64, userAgent string, cookies []store.Cookie, transport http.RoundTripper, now func() time.Time, allowInsecure bool) *session {
 	jar := NewJar(now, allowInsecure)
 	jar.Load(cookies)
+	return sessionWithJar(gen, userAgent, jar, transport)
+}
+
+// newScopedSession builds a session whose jar enforces one portal's trusted
+// issuer and declared cookie rules at receipt, rotation and reload.
+func newScopedSession(gen uint64, userAgent string, cookies []store.Cookie, origin string, policy *Policy, transport http.RoundTripper, now func() time.Time, allowInsecure bool) *session {
+	return newScopedSessionWithLegacy(gen, userAgent, cookies, origin, policy, false, transport, now, allowInsecure)
+}
+
+// newScopedSessionWithLegacy is newScopedSession with the explicit test
+// fixture compatibility flag.
+func newScopedSessionWithLegacy(gen uint64, userAgent string, cookies []store.Cookie, origin string, policy *Policy, legacy bool, transport http.RoundTripper, now func() time.Time, allowInsecure bool) *session {
+	jar := newScopedJarWithLegacy(now, allowInsecure, origin, policy, legacy)
+	jar.Load(cookies)
+	return sessionWithJar(gen, userAgent, jar, transport)
+}
+
+// sessionWithJar wraps one jar into the session's HTTP client: no redirects,
+// one request timeout, and the browser's user agent.
+func sessionWithJar(gen uint64, userAgent string, jar *Jar, transport http.RoundTripper) *session {
 	return &session{
 		gen:       gen,
 		jar:       jar,
