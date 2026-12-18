@@ -1,0 +1,636 @@
+{
+ "_synthetic": "All values invented. Key sets follow the sanitized 2026-12-16 captures (anonymous, self). representative, terms_missing and malformed_missing_flag were never observed live.",
+ "anonymous": {
+  "http_status": 200,
+  "body": {
+   "activeRegister": null,
+   "application": null,
+   "authSessionId": null,
+   "authenticationType": null,
+   "databaseTraceSessionFinal": false,
+   "employee": null,
+   "enableRestrictUnderageUsers": null,
+   "googleAuthenticateData": null,
+   "gp": null,
+   "hasPaidService": null,
+   "isAuthorizedUser": null,
+   "isUnderage": null,
+   "jSessionId": "test-jsession-anon-0001",
+   "language": null,
+   "partnership": null,
+   "patientInstitution": null,
+   "patientRole": null,
+   "personalCode": null,
+   "principal": null,
+   "register": null,
+   "representedInstitution": null,
+   "representerPerson": null,
+   "sessionId": "test-session-anon-0001",
+   "termsOutput": null,
+   "uImodule": null
+  }
+ },
+ "self": {
+  "http_status": 200,
+  "body": {
+   "activeRegister": null,
+   "application": "PATIENT",
+   "authSessionId": "test-auth-session-0001",
+   "authenticationType": "EE_SMART_ID",
+   "databaseTraceSessionFinal": true,
+   "employee": null,
+   "enableRestrictUnderageUsers": "2026-03-01T08:00:00.000+0000",
+   "googleAuthenticateData": null,
+   "gp": {
+    "type": "employee",
+    "employeeCode": "D99999",
+    "id": 600001,
+    "lastMedreDataUpdateTime": "2026-03-01T08:00:00.000+0000",
+    "manuallyInserted": false,
+    "person": {
+     "type": "person",
+     "birthDate": "1990-01-01T00:00:00.000+0000",
+     "firstName": "Test",
+     "genderCodeId": 800001,
+     "id": 500101,
+     "insertTime": "2026-03-01T08:00:00.000+0000",
+     "lastName": "Doctor",
+     "manuallyInserted": false,
+     "personalCode": "39001010000",
+     "updateTime": "2026-03-01T08:00:00.000+0000"
+    },
+    "profession": "Test profession",
+    "registerChangeDate": "2026-03-01T08:00:00.000+0000",
+    "registerInsertDate": "2026-03-01T08:00:00.000+0000",
+    "speciality": "Test speciality"
+   },
+   "hasPaidService": null,
+   "isAuthorizedUser": true,
+   "isUnderage": false,
+   "jSessionId": "test-jsession-self-0001",
+   "language": null,
+   "partnership": {
+    "showPartnershipOffer": false,
+    "url": null
+   },
+   "patientInstitution": null,
+   "patientRole": "EXTERNAL",
+   "personalCode": "60001019906",
+   "principal": {
+    "type": "person",
+    "birthDate": "1990-01-01T00:00:00.000+0000",
+    "firstName": "Test",
+    "genderCodeId": 800001,
+    "hasInsurance": true,
+    "id": 500001,
+    "insertTime": "2026-03-01T08:00:00.000+0000",
+    "insurance": true,
+    "lastName": "Patient",
+    "patientRegisterList": [
+     {
+      "type": "patientRegister",
+      "id": 710001,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "kirstSyncTime": "2026-03-01T08:00:00.000+0000",
+      "patientId": 720001,
+      "personId": 500001,
+      "register": {
+       "type": "register",
+       "code": "TST001",
+       "id": 700001,
+       "insertTime": "2026-03-01T08:00:00.000+0000",
+       "lastMedreDataUpdateTime": "2026-03-01T08:00:00.000+0000",
+       "updateTime": "2026-03-01T08:00:00.000+0000",
+       "valid": true,
+       "validFrom": "2026-03-01T08:00:00.000+0000"
+      },
+      "registerId": 700001,
+      "representerPersonId": 500001,
+      "updateTime": "2026-03-01T08:00:00.000+0000",
+      "valid": true
+     }
+    ],
+    "personalCode": "60001019906",
+    "updateTime": "2026-03-01T08:00:00.000+0000"
+   },
+   "register": {
+    "type": "register",
+    "code": "TST001",
+    "id": 700001,
+    "insertTime": "2026-03-01T08:00:00.000+0000",
+    "lastMedreDataUpdateTime": "2026-03-01T08:00:00.000+0000",
+    "updateTime": "2026-03-01T08:00:00.000+0000",
+    "valid": true,
+    "validFrom": "2026-03-01T08:00:00.000+0000"
+   },
+   "representedInstitution": null,
+   "representerPerson": {
+    "type": "person",
+    "birthDate": "1990-01-01T00:00:00.000+0000",
+    "firstName": "Test",
+    "genderCodeId": 800001,
+    "hasInsurance": true,
+    "id": 500001,
+    "insertTime": "2026-03-01T08:00:00.000+0000",
+    "insurance": true,
+    "lastName": "Patient",
+    "patientRegisterList": [
+     {
+      "type": "patientRegister",
+      "id": 710001,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "kirstSyncTime": "2026-03-01T08:00:00.000+0000",
+      "patientId": 720001,
+      "personId": 500001,
+      "register": {
+       "type": "register",
+       "code": "TST001",
+       "id": 700001,
+       "insertTime": "2026-03-01T08:00:00.000+0000",
+       "lastMedreDataUpdateTime": "2026-03-01T08:00:00.000+0000",
+       "updateTime": "2026-03-01T08:00:00.000+0000",
+       "valid": true,
+       "validFrom": "2026-03-01T08:00:00.000+0000"
+      },
+      "registerId": 700001,
+      "representerPersonId": 500001,
+      "updateTime": "2026-03-01T08:00:00.000+0000",
+      "valid": true
+     }
+    ],
+    "personalCode": "60001019906",
+    "updateTime": "2026-03-01T08:00:00.000+0000"
+   },
+   "sessionId": "test-session-self-0001",
+   "termsOutput": {
+    "acceptedTermsId": 730001,
+    "acceptedTermsValid": true,
+    "enTermsTextId": 740001,
+    "etTermsTextId": 740002,
+    "insuranceConsentReference": "test-consent-ref-0001",
+    "personId": 500001,
+    "prescriptionConsentReference": null,
+    "prescriptionsAccepted": null,
+    "prescriptionsConsentId": null,
+    "prescriptionsConsentValid": null,
+    "ruTermsTextId": 740003,
+    "termsAccepted": true,
+    "tosChanged": null,
+    "validTermsId": 730001
+   },
+   "uImodule": "DESKTOP"
+  }
+ },
+ "representative": {
+  "http_status": 200,
+  "body": {
+   "activeRegister": null,
+   "application": "PATIENT",
+   "authSessionId": "test-auth-session-0001",
+   "authenticationType": "EE_SMART_ID",
+   "databaseTraceSessionFinal": true,
+   "employee": null,
+   "enableRestrictUnderageUsers": "2026-03-01T08:00:00.000+0000",
+   "googleAuthenticateData": null,
+   "gp": {
+    "type": "employee",
+    "employeeCode": "D99999",
+    "id": 600001,
+    "lastMedreDataUpdateTime": "2026-03-01T08:00:00.000+0000",
+    "manuallyInserted": false,
+    "person": {
+     "type": "person",
+     "birthDate": "1990-01-01T00:00:00.000+0000",
+     "firstName": "Test",
+     "genderCodeId": 800001,
+     "id": 500101,
+     "insertTime": "2026-03-01T08:00:00.000+0000",
+     "lastName": "Doctor",
+     "manuallyInserted": false,
+     "personalCode": "39001010000",
+     "updateTime": "2026-03-01T08:00:00.000+0000"
+    },
+    "profession": "Test profession",
+    "registerChangeDate": "2026-03-01T08:00:00.000+0000",
+    "registerInsertDate": "2026-03-01T08:00:00.000+0000",
+    "speciality": "Test speciality"
+   },
+   "hasPaidService": null,
+   "isAuthorizedUser": true,
+   "isUnderage": false,
+   "jSessionId": "test-jsession-self-0001",
+   "language": null,
+   "partnership": {
+    "showPartnershipOffer": false,
+    "url": null
+   },
+   "patientInstitution": null,
+   "patientRole": "EXTERNAL",
+   "personalCode": "60001019906",
+   "principal": {
+    "type": "person",
+    "birthDate": "1990-01-01T00:00:00.000+0000",
+    "firstName": "Test",
+    "genderCodeId": 800001,
+    "hasInsurance": true,
+    "id": 500002,
+    "insertTime": "2026-03-01T08:00:00.000+0000",
+    "insurance": true,
+    "lastName": "Child",
+    "patientRegisterList": [
+     {
+      "type": "patientRegister",
+      "id": 710001,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "kirstSyncTime": "2026-03-01T08:00:00.000+0000",
+      "patientId": 720001,
+      "personId": 500002,
+      "register": {
+       "type": "register",
+       "code": "TST001",
+       "id": 700001,
+       "insertTime": "2026-03-01T08:00:00.000+0000",
+       "lastMedreDataUpdateTime": "2026-03-01T08:00:00.000+0000",
+       "updateTime": "2026-03-01T08:00:00.000+0000",
+       "valid": true,
+       "validFrom": "2026-03-01T08:00:00.000+0000"
+      },
+      "registerId": 700001,
+      "representerPersonId": 500001,
+      "updateTime": "2026-03-01T08:00:00.000+0000",
+      "valid": true
+     }
+    ],
+    "personalCode": "51203011234",
+    "updateTime": "2026-03-01T08:00:00.000+0000"
+   },
+   "register": {
+    "type": "register",
+    "code": "TST001",
+    "id": 700001,
+    "insertTime": "2026-03-01T08:00:00.000+0000",
+    "lastMedreDataUpdateTime": "2026-03-01T08:00:00.000+0000",
+    "updateTime": "2026-03-01T08:00:00.000+0000",
+    "valid": true,
+    "validFrom": "2026-03-01T08:00:00.000+0000"
+   },
+   "representedInstitution": null,
+   "representerPerson": {
+    "type": "person",
+    "birthDate": "1990-01-01T00:00:00.000+0000",
+    "firstName": "Test",
+    "genderCodeId": 800001,
+    "hasInsurance": true,
+    "id": 500001,
+    "insertTime": "2026-03-01T08:00:00.000+0000",
+    "insurance": true,
+    "lastName": "Patient",
+    "patientRegisterList": [
+     {
+      "type": "patientRegister",
+      "id": 710001,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "kirstSyncTime": "2026-03-01T08:00:00.000+0000",
+      "patientId": 720001,
+      "personId": 500001,
+      "register": {
+       "type": "register",
+       "code": "TST001",
+       "id": 700001,
+       "insertTime": "2026-03-01T08:00:00.000+0000",
+       "lastMedreDataUpdateTime": "2026-03-01T08:00:00.000+0000",
+       "updateTime": "2026-03-01T08:00:00.000+0000",
+       "valid": true,
+       "validFrom": "2026-03-01T08:00:00.000+0000"
+      },
+      "registerId": 700001,
+      "representerPersonId": 500001,
+      "updateTime": "2026-03-01T08:00:00.000+0000",
+      "valid": true
+     }
+    ],
+    "personalCode": "60001019906",
+    "updateTime": "2026-03-01T08:00:00.000+0000"
+   },
+   "sessionId": "test-session-self-0001",
+   "termsOutput": {
+    "acceptedTermsId": 730001,
+    "acceptedTermsValid": true,
+    "enTermsTextId": 740001,
+    "etTermsTextId": 740002,
+    "insuranceConsentReference": "test-consent-ref-0001",
+    "personId": 500002,
+    "prescriptionConsentReference": null,
+    "prescriptionsAccepted": null,
+    "prescriptionsConsentId": null,
+    "prescriptionsConsentValid": null,
+    "ruTermsTextId": 740003,
+    "termsAccepted": true,
+    "tosChanged": null,
+    "validTermsId": 730001
+   },
+   "uImodule": "DESKTOP"
+  }
+ },
+ "terms_missing": {
+  "http_status": 200,
+  "body": {
+   "activeRegister": null,
+   "application": "PATIENT",
+   "authSessionId": "test-auth-session-0001",
+   "authenticationType": "EE_SMART_ID",
+   "databaseTraceSessionFinal": true,
+   "employee": null,
+   "enableRestrictUnderageUsers": "2026-03-01T08:00:00.000+0000",
+   "googleAuthenticateData": null,
+   "gp": {
+    "type": "employee",
+    "employeeCode": "D99999",
+    "id": 600001,
+    "lastMedreDataUpdateTime": "2026-03-01T08:00:00.000+0000",
+    "manuallyInserted": false,
+    "person": {
+     "type": "person",
+     "birthDate": "1990-01-01T00:00:00.000+0000",
+     "firstName": "Test",
+     "genderCodeId": 800001,
+     "id": 500101,
+     "insertTime": "2026-03-01T08:00:00.000+0000",
+     "lastName": "Doctor",
+     "manuallyInserted": false,
+     "personalCode": "39001010000",
+     "updateTime": "2026-03-01T08:00:00.000+0000"
+    },
+    "profession": "Test profession",
+    "registerChangeDate": "2026-03-01T08:00:00.000+0000",
+    "registerInsertDate": "2026-03-01T08:00:00.000+0000",
+    "speciality": "Test speciality"
+   },
+   "hasPaidService": null,
+   "isAuthorizedUser": true,
+   "isUnderage": false,
+   "jSessionId": "test-jsession-self-0001",
+   "language": null,
+   "partnership": {
+    "showPartnershipOffer": false,
+    "url": null
+   },
+   "patientInstitution": null,
+   "patientRole": "EXTERNAL",
+   "personalCode": "60001019906",
+   "principal": {
+    "type": "person",
+    "birthDate": "1990-01-01T00:00:00.000+0000",
+    "firstName": "Test",
+    "genderCodeId": 800001,
+    "hasInsurance": true,
+    "id": 500001,
+    "insertTime": "2026-03-01T08:00:00.000+0000",
+    "insurance": true,
+    "lastName": "Patient",
+    "patientRegisterList": [
+     {
+      "type": "patientRegister",
+      "id": 710001,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "kirstSyncTime": "2026-03-01T08:00:00.000+0000",
+      "patientId": 720001,
+      "personId": 500001,
+      "register": {
+       "type": "register",
+       "code": "TST001",
+       "id": 700001,
+       "insertTime": "2026-03-01T08:00:00.000+0000",
+       "lastMedreDataUpdateTime": "2026-03-01T08:00:00.000+0000",
+       "updateTime": "2026-03-01T08:00:00.000+0000",
+       "valid": true,
+       "validFrom": "2026-03-01T08:00:00.000+0000"
+      },
+      "registerId": 700001,
+      "representerPersonId": 500001,
+      "updateTime": "2026-03-01T08:00:00.000+0000",
+      "valid": true
+     }
+    ],
+    "personalCode": "60001019906",
+    "updateTime": "2026-03-01T08:00:00.000+0000"
+   },
+   "register": {
+    "type": "register",
+    "code": "TST001",
+    "id": 700001,
+    "insertTime": "2026-03-01T08:00:00.000+0000",
+    "lastMedreDataUpdateTime": "2026-03-01T08:00:00.000+0000",
+    "updateTime": "2026-03-01T08:00:00.000+0000",
+    "valid": true,
+    "validFrom": "2026-03-01T08:00:00.000+0000"
+   },
+   "representedInstitution": null,
+   "representerPerson": {
+    "type": "person",
+    "birthDate": "1990-01-01T00:00:00.000+0000",
+    "firstName": "Test",
+    "genderCodeId": 800001,
+    "hasInsurance": true,
+    "id": 500001,
+    "insertTime": "2026-03-01T08:00:00.000+0000",
+    "insurance": true,
+    "lastName": "Patient",
+    "patientRegisterList": [
+     {
+      "type": "patientRegister",
+      "id": 710001,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "kirstSyncTime": "2026-03-01T08:00:00.000+0000",
+      "patientId": 720001,
+      "personId": 500001,
+      "register": {
+       "type": "register",
+       "code": "TST001",
+       "id": 700001,
+       "insertTime": "2026-03-01T08:00:00.000+0000",
+       "lastMedreDataUpdateTime": "2026-03-01T08:00:00.000+0000",
+       "updateTime": "2026-03-01T08:00:00.000+0000",
+       "valid": true,
+       "validFrom": "2026-03-01T08:00:00.000+0000"
+      },
+      "registerId": 700001,
+      "representerPersonId": 500001,
+      "updateTime": "2026-03-01T08:00:00.000+0000",
+      "valid": true
+     }
+    ],
+    "personalCode": "60001019906",
+    "updateTime": "2026-03-01T08:00:00.000+0000"
+   },
+   "sessionId": "test-session-self-0001",
+   "termsOutput": {
+    "acceptedTermsId": null,
+    "acceptedTermsValid": false,
+    "enTermsTextId": 740001,
+    "etTermsTextId": 740002,
+    "insuranceConsentReference": "test-consent-ref-0001",
+    "personId": 500001,
+    "prescriptionConsentReference": null,
+    "prescriptionsAccepted": null,
+    "prescriptionsConsentId": null,
+    "prescriptionsConsentValid": null,
+    "ruTermsTextId": 740003,
+    "termsAccepted": false,
+    "tosChanged": null,
+    "validTermsId": 730001
+   },
+   "uImodule": "DESKTOP"
+  }
+ },
+ "malformed_missing_flag": {
+  "http_status": 200,
+  "body": {
+   "activeRegister": null,
+   "application": "PATIENT",
+   "authSessionId": "test-auth-session-0001",
+   "authenticationType": "EE_SMART_ID",
+   "databaseTraceSessionFinal": true,
+   "employee": null,
+   "enableRestrictUnderageUsers": "2026-03-01T08:00:00.000+0000",
+   "googleAuthenticateData": null,
+   "gp": {
+    "type": "employee",
+    "employeeCode": "D99999",
+    "id": 600001,
+    "lastMedreDataUpdateTime": "2026-03-01T08:00:00.000+0000",
+    "manuallyInserted": false,
+    "person": {
+     "type": "person",
+     "birthDate": "1990-01-01T00:00:00.000+0000",
+     "firstName": "Test",
+     "genderCodeId": 800001,
+     "id": 500101,
+     "insertTime": "2026-03-01T08:00:00.000+0000",
+     "lastName": "Doctor",
+     "manuallyInserted": false,
+     "personalCode": "39001010000",
+     "updateTime": "2026-03-01T08:00:00.000+0000"
+    },
+    "profession": "Test profession",
+    "registerChangeDate": "2026-03-01T08:00:00.000+0000",
+    "registerInsertDate": "2026-03-01T08:00:00.000+0000",
+    "speciality": "Test speciality"
+   },
+   "hasPaidService": null,
+   "isUnderage": false,
+   "jSessionId": "test-jsession-self-0001",
+   "language": null,
+   "partnership": {
+    "showPartnershipOffer": false,
+    "url": null
+   },
+   "patientInstitution": null,
+   "patientRole": "EXTERNAL",
+   "personalCode": "60001019906",
+   "principal": {
+    "type": "person",
+    "birthDate": "1990-01-01T00:00:00.000+0000",
+    "firstName": "Test",
+    "genderCodeId": 800001,
+    "hasInsurance": true,
+    "id": 500001,
+    "insertTime": "2026-03-01T08:00:00.000+0000",
+    "insurance": true,
+    "lastName": "Patient",
+    "patientRegisterList": [
+     {
+      "type": "patientRegister",
+      "id": 710001,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "kirstSyncTime": "2026-03-01T08:00:00.000+0000",
+      "patientId": 720001,
+      "personId": 500001,
+      "register": {
+       "type": "register",
+       "code": "TST001",
+       "id": 700001,
+       "insertTime": "2026-03-01T08:00:00.000+0000",
+       "lastMedreDataUpdateTime": "2026-03-01T08:00:00.000+0000",
+       "updateTime": "2026-03-01T08:00:00.000+0000",
+       "valid": true,
+       "validFrom": "2026-03-01T08:00:00.000+0000"
+      },
+      "registerId": 700001,
+      "representerPersonId": 500001,
+      "updateTime": "2026-03-01T08:00:00.000+0000",
+      "valid": true
+     }
+    ],
+    "personalCode": "60001019906",
+    "updateTime": "2026-03-01T08:00:00.000+0000"
+   },
+   "register": {
+    "type": "register",
+    "code": "TST001",
+    "id": 700001,
+    "insertTime": "2026-03-01T08:00:00.000+0000",
+    "lastMedreDataUpdateTime": "2026-03-01T08:00:00.000+0000",
+    "updateTime": "2026-03-01T08:00:00.000+0000",
+    "valid": true,
+    "validFrom": "2026-03-01T08:00:00.000+0000"
+   },
+   "representedInstitution": null,
+   "representerPerson": {
+    "type": "person",
+    "birthDate": "1990-01-01T00:00:00.000+0000",
+    "firstName": "Test",
+    "genderCodeId": 800001,
+    "hasInsurance": true,
+    "id": 500001,
+    "insertTime": "2026-03-01T08:00:00.000+0000",
+    "insurance": true,
+    "lastName": "Patient",
+    "patientRegisterList": [
+     {
+      "type": "patientRegister",
+      "id": 710001,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "kirstSyncTime": "2026-03-01T08:00:00.000+0000",
+      "patientId": 720001,
+      "personId": 500001,
+      "register": {
+       "type": "register",
+       "code": "TST001",
+       "id": 700001,
+       "insertTime": "2026-03-01T08:00:00.000+0000",
+       "lastMedreDataUpdateTime": "2026-03-01T08:00:00.000+0000",
+       "updateTime": "2026-03-01T08:00:00.000+0000",
+       "valid": true,
+       "validFrom": "2026-03-01T08:00:00.000+0000"
+      },
+      "registerId": 700001,
+      "representerPersonId": 500001,
+      "updateTime": "2026-03-01T08:00:00.000+0000",
+      "valid": true
+     }
+    ],
+    "personalCode": "60001019906",
+    "updateTime": "2026-03-01T08:00:00.000+0000"
+   },
+   "sessionId": "test-session-self-0001",
+   "termsOutput": {
+    "acceptedTermsId": 730001,
+    "acceptedTermsValid": true,
+    "enTermsTextId": 740001,
+    "etTermsTextId": 740002,
+    "insuranceConsentReference": "test-consent-ref-0001",
+    "personId": 500001,
+    "prescriptionConsentReference": null,
+    "prescriptionsAccepted": null,
+    "prescriptionsConsentId": null,
+    "prescriptionsConsentValid": null,
+    "ruTermsTextId": 740003,
+    "termsAccepted": true,
+    "tosChanged": null,
+    "validTermsId": 730001
+   },
+   "uImodule": "DESKTOP"
+  }
+ }
+}

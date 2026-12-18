@@ -1,0 +1,667 @@
+{
+ "_synthetic": "All values invented. principal.id 500001 matches context.json self. Numeric code IDs differ between the two classificator sessions on purpose.",
+ "classificators_request": [
+  "MESSAGE_TYPE",
+  "MESSAGE_DIRECTION",
+  "MESSAGE_STATUS"
+ ],
+ "classificators_session_a": {
+  "http_status": 200,
+  "body": [
+   {
+    "classificatorCodes": [
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1000,
+      "code": "QUESTION",
+      "id": 101,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name QUESTION"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1000,
+      "code": "LICENSE",
+      "id": 102,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name LICENSE"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1000,
+      "code": "PRESCRIPTION",
+      "id": 103,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name PRESCRIPTION"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1000,
+      "code": "MESSAGE",
+      "id": 104,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name MESSAGE"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1000,
+      "code": "REGISTRATION",
+      "id": 105,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name REGISTRATION"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1000,
+      "code": "SICK_LEAVE",
+      "id": 106,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name SICK_LEAVE"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1000,
+      "code": "QUICK_QUESTION",
+      "id": 107,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name QUICK_QUESTION"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1000,
+      "code": "FORWARD",
+      "id": 108,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name FORWARD"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1000,
+      "code": "OVERWEIGHT",
+      "id": 109,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name OVERWEIGHT"
+     }
+    ],
+    "systemCode": "MESSAGE_TYPE"
+   },
+   {
+    "classificatorCodes": [
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1001,
+      "code": "PATIENT_HCP",
+      "id": 110,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name PATIENT_HCP"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1001,
+      "code": "HCP_PATIENT",
+      "id": 111,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name HCP_PATIENT"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1001,
+      "code": "SYSTEM_HCP",
+      "id": 112,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name SYSTEM_HCP"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1001,
+      "code": "SYSTEM_PATIENT",
+      "id": 113,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name SYSTEM_PATIENT"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1001,
+      "code": "HCP_STANDBY",
+      "id": 114,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name HCP_STANDBY"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1001,
+      "code": "HCP_HCP",
+      "id": 115,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name HCP_HCP"
+     }
+    ],
+    "systemCode": "MESSAGE_DIRECTION"
+   },
+   {
+    "classificatorCodes": [
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1002,
+      "code": "NEW",
+      "id": 116,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name NEW"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1002,
+      "code": "IN_PROGRESS",
+      "id": 117,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name IN_PROGRESS"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1002,
+      "code": "COMPLETED",
+      "id": 118,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name COMPLETED"
+     }
+    ],
+    "systemCode": "MESSAGE_STATUS"
+   }
+  ]
+ },
+ "classificators_session_b": {
+  "http_status": 200,
+  "body": [
+   {
+    "classificatorCodes": [
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1200,
+      "code": "QUESTION",
+      "id": 301,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name QUESTION"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1200,
+      "code": "LICENSE",
+      "id": 302,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name LICENSE"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1200,
+      "code": "PRESCRIPTION",
+      "id": 303,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name PRESCRIPTION"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1200,
+      "code": "MESSAGE",
+      "id": 304,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name MESSAGE"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1200,
+      "code": "REGISTRATION",
+      "id": 305,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name REGISTRATION"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1200,
+      "code": "SICK_LEAVE",
+      "id": 306,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name SICK_LEAVE"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1200,
+      "code": "QUICK_QUESTION",
+      "id": 307,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name QUICK_QUESTION"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1200,
+      "code": "FORWARD",
+      "id": 308,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name FORWARD"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1200,
+      "code": "OVERWEIGHT",
+      "id": 309,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name OVERWEIGHT"
+     }
+    ],
+    "systemCode": "MESSAGE_TYPE"
+   },
+   {
+    "classificatorCodes": [
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1201,
+      "code": "PATIENT_HCP",
+      "id": 310,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name PATIENT_HCP"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1201,
+      "code": "HCP_PATIENT",
+      "id": 311,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name HCP_PATIENT"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1201,
+      "code": "SYSTEM_HCP",
+      "id": 312,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name SYSTEM_HCP"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1201,
+      "code": "SYSTEM_PATIENT",
+      "id": 313,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name SYSTEM_PATIENT"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1201,
+      "code": "HCP_STANDBY",
+      "id": 314,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name HCP_STANDBY"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1201,
+      "code": "HCP_HCP",
+      "id": 315,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name HCP_HCP"
+     }
+    ],
+    "systemCode": "MESSAGE_DIRECTION"
+   },
+   {
+    "classificatorCodes": [
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1202,
+      "code": "NEW",
+      "id": 316,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name NEW"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1202,
+      "code": "IN_PROGRESS",
+      "id": 317,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name IN_PROGRESS"
+     },
+     {
+      "type": "classificatorCode",
+      "classificatorSystemId": 1202,
+      "code": "COMPLETED",
+      "id": 318,
+      "insertTime": "2026-03-01T08:00:00.000+0000",
+      "name": "Synthetic name COMPLETED"
+     }
+    ],
+    "systemCode": "MESSAGE_STATUS"
+   }
+  ]
+ },
+ "request_inbound": {
+  "mode": "FETCH",
+  "application": "PATIENT",
+  "filter": {
+   "type": "filter",
+   "element": [
+    {
+     "type": "field",
+     "name": "Message.directionCodeId",
+     "value": [
+      "111"
+     ],
+     "partial": null
+    },
+    {
+     "type": "and",
+     "element": [
+      {
+       "type": "field",
+       "name": "Message.sentToPersonId",
+       "value": [
+        "500001"
+       ],
+       "partial": null
+      }
+     ]
+    },
+    {
+     "type": "sort",
+     "name": "Message.insertTime",
+     "order": "desc"
+    }
+   ],
+   "includeRelation": [
+    "masterMessage",
+    "attachmentList",
+    "sentByPerson",
+    "sentToPerson",
+    "typeCode",
+    "insertedBy"
+   ]
+  },
+  "pagination": {
+   "limit": 10,
+   "offset": 0
+  }
+ },
+ "request_outbound": {
+  "mode": "FETCH",
+  "application": "PATIENT",
+  "filter": {
+   "type": "filter",
+   "element": [
+    {
+     "type": "field",
+     "name": "Message.directionCodeId",
+     "value": [
+      "110"
+     ],
+     "partial": null
+    },
+    {
+     "type": "and",
+     "element": [
+      {
+       "type": "field",
+       "name": "Message.sentByPersonId",
+       "value": [
+        "500001"
+       ],
+       "partial": null
+      }
+     ]
+    },
+    {
+     "type": "sort",
+     "name": "Message.insertTime",
+     "order": "desc"
+    }
+   ],
+   "includeRelation": [
+    "masterMessage",
+    "attachmentList",
+    "sentByPerson",
+    "sentToPerson",
+    "typeCode",
+    "insertedBy"
+   ]
+  },
+  "pagination": {
+   "limit": 10,
+   "offset": 0
+  }
+ },
+ "request_inbox": {
+  "mode": "FETCH",
+  "application": "PATIENT",
+  "filter": {
+   "type": "filter",
+   "element": [
+    {
+     "type": "field",
+     "name": "Message.directionCodeId",
+     "value": [
+      "111"
+     ],
+     "partial": null
+    },
+    {
+     "type": "and",
+     "element": [
+      {
+       "type": "field",
+       "name": "Message.sentToPersonId",
+       "value": [
+        "500001"
+       ],
+       "partial": null
+      },
+      {
+       "type": "field",
+       "name": "Message.threadTop",
+       "value": [
+        "true"
+       ],
+       "partial": null
+      },
+      {
+       "type": "field",
+       "name": "Message.statusCodeId",
+       "value": [
+        "117"
+       ],
+       "partial": null
+      }
+     ]
+    },
+    {
+     "type": "sort",
+     "name": "Message.insertTime",
+     "order": "desc"
+    }
+   ],
+   "includeRelation": [
+    "masterMessage",
+    "attachmentList",
+    "sentByPerson",
+    "sentToPerson",
+    "typeCode",
+    "insertedBy"
+   ]
+  },
+  "pagination": {
+   "limit": 10,
+   "offset": 0
+  }
+ },
+ "request_detail": {
+  "mode": "FETCH",
+  "application": "PATIENT",
+  "filter": {
+   "type": "filter",
+   "element": [
+    {
+     "type": "field",
+     "name": "Message.id",
+     "value": [
+      "910001"
+     ],
+     "partial": null
+    },
+    {
+     "type": "sort",
+     "name": "Message.insertTime",
+     "order": "desc"
+    }
+   ],
+   "includeRelation": [
+    "masterMessage",
+    "attachmentList",
+    "sentByPerson",
+    "sentToPerson",
+    "typeCode",
+    "insertedBy"
+   ]
+  },
+  "pagination": {
+   "limit": 1,
+   "offset": 0
+  }
+ },
+ "request_rejected_unscoped": {
+  "mode": "FETCH",
+  "application": "PATIENT",
+  "filter": {
+   "type": "filter",
+   "element": [
+    {
+     "type": "sort",
+     "name": "Message.insertTime",
+     "order": "desc"
+    }
+   ],
+   "includeRelation": [
+    "masterMessage",
+    "attachmentList",
+    "sentByPerson",
+    "sentToPerson",
+    "typeCode",
+    "insertedBy"
+   ]
+  },
+  "pagination": {
+   "limit": 10,
+   "offset": 0
+  }
+ },
+ "anonymous": {
+  "http_status": 403,
+  "content_type": "text/html",
+  "body": "<html><body>Synthetic forbidden page</body></html>"
+ },
+ "accepted_empty": {
+  "http_status": 200,
+  "body": {
+   "acknowledgment": {
+    "acknowledgmentDetailList": null,
+    "responseCode": "ACC"
+   },
+   "filter": {
+    "type": "filter",
+    "element": [
+     {
+      "type": "field",
+      "element": null,
+      "fieldName": "directionCodeId",
+      "high": null,
+      "isNull": null,
+      "joinTableKeys": null,
+      "low": null,
+      "name": "Message.directionCodeId",
+      "partial": null,
+      "tableName": "message",
+      "value": [
+       "111"
+      ]
+     },
+     {
+      "type": "and",
+      "element": [
+       {
+        "type": "field",
+        "element": null,
+        "fieldName": "sentToPersonId",
+        "high": null,
+        "isNull": null,
+        "joinTableKeys": null,
+        "low": null,
+        "name": "Message.sentToPersonId",
+        "partial": null,
+        "tableName": "message",
+        "value": [
+         "500001"
+        ]
+       }
+      ],
+      "exclude": null,
+      "excludeRelation": null,
+      "include": null,
+      "includeRelation": null
+     }
+    ],
+    "exclude": null,
+    "excludeRelation": null,
+    "include": null,
+    "includeRelation": []
+   },
+   "items": [],
+   "mode": "OK",
+   "pagination": {
+    "count": null,
+    "limit": 10,
+    "offset": 0,
+    "totalCount": null,
+    "useCount": false
+   }
+  }
+ },
+ "rejected_unscoped": {
+  "http_status": 200,
+  "body": {
+   "acknowledgment": {
+    "acknowledgmentDetailList": [
+     {
+      "message": "Synthetic rejection text.",
+      "messageCode": "TEST_REJ_CODE",
+      "personalCode": null,
+      "responseCode": "REJ"
+     }
+    ],
+    "responseCode": "REJ"
+   },
+   "filter": {
+    "type": "filter",
+    "element": [
+     {
+      "type": "sort",
+      "fieldName": "insertTime",
+      "joinTableKeys": null,
+      "name": "Message.insertTime",
+      "nullsLast": null,
+      "order": "desc",
+      "tableName": "message"
+     }
+    ],
+    "exclude": null,
+    "excludeRelation": null,
+    "include": null,
+    "includeRelation": null
+   },
+   "items": [],
+   "mode": "FETCH",
+   "pagination": {
+    "count": null,
+    "limit": 10,
+    "offset": 0,
+    "totalCount": null,
+    "useCount": false
+   }
+  }
+ }
+}

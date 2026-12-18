@@ -1,0 +1,37 @@
+{
+  "_note": "Redacted synthetic wire examples. Request shapes come from the site's code; none was exercised live. Every success and error response is UNKNOWN; the 'fake' outcomes below are fake-portal scripts only, mapped by the local conservative rule in README.md, not portal evidence. Text bodies are markers for leak checks.",
+  "info": {
+    "precondition": "contact 5003 in self list, status SUBMITTED",
+    "request": {"method": "POST", "path": "/api/prm/patient/e-contacts/5003/info", "body": {"infoText": "SYNTHETIC-BODY-MARKER-INFO", "infoFileIds": []}},
+    "response": "unknown"
+  },
+  "reopen": {
+    "precondition": "contact 5001 in self list, status COMPLETED",
+    "request": {"method": "POST", "path": "/api/prm/patient/e-contacts/5001/reopen", "body": {"infoText": "SYNTHETIC-BODY-MARKER-REOPEN", "infoFileIds": []}},
+    "response": "unknown"
+  },
+  "inquiry_complete": {
+    "precondition": "contact 5002 waitingFor PATIENT, timeline latestAction 6004 = INQUIRY/CLINIC action of 5002",
+    "request": {"method": "POST", "path": "/api/prm/patient/actions/6004/inquiry/complete", "body": {"answer": "SYNTHETIC-BODY-MARKER-ANSWER", "answerFileIds": []}},
+    "response": "unknown"
+  },
+  "fallback": {
+    "precondition": "config self personId 800002; clinic 7001 member:true; OTHER_PROBLEM in its eContactTypes",
+    "request": {"method": "POST", "path": "/api/prm/patient/e-contacts/fallback", "body": {"eContactType": "OTHER_PROBLEM", "patientPersonId": 800002, "clinicId": 7001, "text": "SYNTHETIC-BODY-MARKER-NEW", "fileIds": [], "aiQuestionnaireId": null, "sickLeaveType": null}},
+    "response": "unknown; may refuse while clinic open:false (meaning unknown)"
+  },
+  "denied_no_request": [
+    {"_expect": "foreign contact", "tool": "send_message", "args": {"conversation_id": "5999", "text": "SYNTHETIC-BODY-MARKER-X"}},
+    {"_expect": "non-member clinic", "tool": "new_conversation", "args": {"clinic_id": "7002", "e_contact_type": "OTHER_PROBLEM", "text": "SYNTHETIC-BODY-MARKER-X"}},
+    {"_expect": "type not allowed at clinic", "tool": "new_conversation", "args": {"clinic_id": "7001", "e_contact_type": "SYNTHETIC_OTHER_TYPE", "text": "SYNTHETIC-BODY-MARKER-X"}},
+    {"_expect": "stale action", "tool": "answer_question", "args": {"conversation_id": "5002", "action_id": "6003", "text": "SYNTHETIC-BODY-MARKER-X"}},
+    {"_expect": "whitespace-only text", "tool": "send_message", "args": {"conversation_id": "5003", "text": "   "}},
+    {"_expect": "unknown key", "tool": "new_conversation", "args": {"clinic_id": "7001", "e_contact_type": "OTHER_PROBLEM", "text": "SYNTHETIC-BODY-MARKER-X", "patientPersonId": "800102"}}
+  ],
+  "fake_outcomes": {
+    "accepted": {"status": 200, "body": {}, "maps_to": "submitted"},
+    "refused": {"status": 400, "body": {"message": "SYNTHETIC-PORTAL-TEXT-MARKER"}, "maps_to": "refused"},
+    "server_error": {"status": 500, "maps_to": "delivery_unknown"},
+    "lost_reply": {"transport": "timeout after dispatch", "maps_to": "delivery_unknown"}
+  }
+}

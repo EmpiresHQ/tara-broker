@@ -1,0 +1,88 @@
+{
+  "_note": "Synthetic GET /api/prm/patient/e-contacts/{id}/timeline responses. files[].url must be stripped and never fetched.",
+  "waiting_inquiry": {
+    "request": {"method": "GET", "path": "/api/prm/patient/e-contacts/5002/timeline"},
+    "response": {
+      "status": 200,
+      "body": {
+        "eContact": {"status": "SUBMITTED", "type": "OTHER_PROBLEM", "clinicName": "Synthetic Family Clinic", "waitingFor": "PATIENT", "flow": "PATIENT_TO_CLINIC", "canClose": true, "createdAt": "2026-12-10T08:00:00Z", "creator": {"firstName": "Testi", "surname": "Omanik"}},
+        "timelinePoints": [
+          {
+            "type": "PATIENT",
+            "text": "SYNTHETIC-PATIENT-TEXT-1",
+            "actorName": "Testi Omanik",
+            "createdAt": "2026-12-10T08:00:00Z",
+            "creator": {"firstName": "Testi", "surname": "Omanik"},
+            "patient": {"firstName": "Testi", "surname": "Omanik"},
+            "files": [
+              {"id": 8001, "name": "synthetic-photo.jpg", "mimeType": "image/jpeg", "url": "https://www.perearst24.ee/synthetic-file-url-must-not-appear", "pending": false, "scanResult": "SYNTHETIC_SCAN"}
+            ]
+          },
+          {
+            "type": "CLINIC",
+            "text": "SYNTHETIC-CLINIC-TEXT-1",
+            "actorName": "Doctor Synthetic",
+            "createdAt": "2026-12-11T12:30:00Z",
+            "creator": {"firstName": "Doctor", "surname": "Synthetic"},
+            "patient": {"firstName": "Testi", "surname": "Omanik"},
+            "files": []
+          }
+        ],
+        "latestAction": {"id": 6004}
+      }
+    }
+  },
+  "stale_action": {
+    "_expect": "caller asks to answer action 6004 but latestAction is now 6006: refuse, no POST",
+    "callerActionId": "6004",
+    "response": {
+      "status": 200,
+      "body": {
+        "eContact": {"status": "SUBMITTED", "type": "OTHER_PROBLEM", "clinicName": "Synthetic Family Clinic", "waitingFor": "PATIENT", "flow": "PATIENT_TO_CLINIC", "canClose": true, "createdAt": "2026-12-10T08:00:00Z", "creator": {"firstName": "Testi", "surname": "Omanik"}},
+        "timelinePoints": [],
+        "latestAction": {"id": 6006}
+      }
+    }
+  },
+  "cross_contact_action": {
+    "_expect": "latestAction 6001 belongs to contact 5001, not 5002: refuse, no POST",
+    "conversationId": "5002",
+    "response": {
+      "status": 200,
+      "body": {
+        "eContact": {"status": "SUBMITTED", "type": "OTHER_PROBLEM", "clinicName": "Synthetic Family Clinic", "waitingFor": "PATIENT", "flow": "PATIENT_TO_CLINIC", "canClose": true, "createdAt": "2026-12-10T08:00:00Z", "creator": {"firstName": "Testi", "surname": "Omanik"}},
+        "timelinePoints": [],
+        "latestAction": {"id": 6001}
+      }
+    }
+  },
+  "not_waiting": {
+    "_expect": "waitingFor null: answer_question refuses; send_message may use info",
+    "request": {"method": "GET", "path": "/api/prm/patient/e-contacts/5003/timeline"},
+    "response": {
+      "status": 200,
+      "body": {
+        "eContact": {"status": "SUBMITTED", "type": "OTHER_PROBLEM", "clinicName": "Synthetic Family Clinic", "waitingFor": null, "flow": "PATIENT_TO_CLINIC", "canClose": true, "createdAt": "2026-12-12T14:45:00Z", "creator": {"firstName": "Testi", "surname": "Omanik"}},
+        "timelinePoints": [
+          {"type": "PATIENT", "text": "SYNTHETIC-PATIENT-TEXT-2", "actorName": "Testi Omanik", "createdAt": "2026-12-12T14:45:00Z", "creator": {"firstName": "Testi", "surname": "Omanik"}, "patient": {"firstName": "Testi", "surname": "Omanik"}, "files": []}
+        ],
+        "latestAction": {"id": 6005}
+      }
+    }
+  },
+  "completed": {
+    "request": {"method": "GET", "path": "/api/prm/patient/e-contacts/5001/timeline"},
+    "response": {
+      "status": 200,
+      "body": {
+        "eContact": {"status": "COMPLETED", "type": "REQUEST_LABS", "clinicName": "Synthetic Family Clinic", "waitingFor": null, "flow": "PATIENT_TO_CLINIC", "canClose": false, "createdAt": "2026-11-02T09:15:00Z", "creator": {"firstName": "Testi", "surname": "Omanik"}},
+        "timelinePoints": [],
+        "latestAction": {"id": 6002}
+      }
+    }
+  },
+  "foreign_contact": {
+    "_expect": "5999 is not a member: this request must never be issued",
+    "request": {"method": "GET", "path": "/api/prm/patient/e-contacts/5999/timeline"}
+  }
+}

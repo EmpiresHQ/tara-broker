@@ -1,0 +1,44 @@
+{
+  "_note": "Synthetic. personId (800002) differs from loggedInUser.id (900001); the query must use personId. Whether eContactTypes[] entries are plain id strings is unknown. Meaning of open:false is unknown.",
+  "clinics": {
+    "request": {"method": "GET", "path": "/api/prm/patient/clinics?personId=800002&locale=et"},
+    "response": {
+      "status": 200,
+      "body": {
+        "clinics": [
+          {"id": 7001, "name": "Synthetic Family Clinic", "slug": "synthetic-family-clinic", "open": false, "member": true, "websites": [], "eContactTypes": ["OTHER_PROBLEM", "REQUEST_LABS"]},
+          {"id": 7002, "name": "Invented Health Centre", "slug": "invented-health-centre", "open": true, "member": false, "websites": [], "eContactTypes": ["OTHER_PROBLEM", "SYNTHETIC_OTHER_TYPE"]}
+        ]
+      }
+    }
+  },
+  "clinics_multiple_members": {
+    "_expect": "two member clinics: caller must name clinic_id explicitly",
+    "response": {
+      "status": 200,
+      "body": {
+        "clinics": [
+          {"id": 7001, "name": "Synthetic Family Clinic", "slug": "synthetic-family-clinic", "open": true, "member": true, "websites": [], "eContactTypes": ["OTHER_PROBLEM"]},
+          {"id": 7003, "name": "Made-up Practice", "slug": "made-up-practice", "open": true, "member": true, "websites": [], "eContactTypes": ["REQUEST_LABS"]}
+        ]
+      }
+    }
+  },
+  "wrong_person_query": {
+    "_expect": "must never be issued: uses loggedInUser.id instead of personId",
+    "request": {"method": "GET", "path": "/api/prm/patient/clinics?personId=900001&locale=et"}
+  },
+  "types": {
+    "request": {"method": "GET", "path": "/api/prm/patient/e-contact-types?locale=et"},
+    "response": {
+      "status": 200,
+      "body": {
+        "eContactTypesImproved": [
+          {"id": "OTHER_PROBLEM", "label": "Synthetic label: other problem"},
+          {"id": "REQUEST_LABS", "label": "Synthetic label: lab request"},
+          {"id": "SYNTHETIC_OTHER_TYPE", "label": "Synthetic label: not allowed at member clinic"}
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,83 @@
+{
+  "_note": "Synthetic GET /api/prm/patient/e-contacts responses. Page base, size limits and server order are unknown; entries here are deliberately not newest-first so tests sort locally.",
+  "self_page": {
+    "request": {"method": "GET", "path": "/api/prm/patient/e-contacts?size=20&page=0"},
+    "response": {
+      "status": 200,
+      "body": {
+        "eContacts": [
+          {
+            "id": 5001,
+            "clinicId": 7001,
+            "clinicName": "Synthetic Family Clinic",
+            "patientName": "Testi Omanik",
+            "status": "COMPLETED",
+            "type": "REQUEST_LABS",
+            "waitingFor": null,
+            "flow": "PATIENT_TO_CLINIC",
+            "feedbackNeeded": false,
+            "createdAt": "2026-11-02T09:15:00Z",
+            "creator": {"firstName": "Testi", "surname": "Omanik"},
+            "actions": [
+              {"id": 6001, "type": "INFO", "party": "PATIENT", "question": null, "createdAt": "2026-11-02T09:15:00Z", "creator": {"firstName": "Testi", "surname": "Omanik"}},
+              {"id": 6002, "type": "INFO", "party": "CLINIC", "question": null, "createdAt": "2026-11-03T10:00:00Z", "creator": {"firstName": "Nurse", "surname": "Synthetic"}}
+            ]
+          },
+          {
+            "id": 5002,
+            "clinicId": 7001,
+            "clinicName": "Synthetic Family Clinic",
+            "patientName": "Testi Omanik",
+            "status": "SUBMITTED",
+            "type": "OTHER_PROBLEM",
+            "waitingFor": "PATIENT",
+            "flow": "PATIENT_TO_CLINIC",
+            "feedbackNeeded": false,
+            "createdAt": "2026-12-10T08:00:00Z",
+            "creator": {"firstName": "Testi", "surname": "Omanik"},
+            "actions": [
+              {"id": 6003, "type": "INFO", "party": "PATIENT", "question": null, "createdAt": "2026-12-10T08:00:00Z", "creator": {"firstName": "Testi", "surname": "Omanik"}},
+              {"id": 6004, "type": "INQUIRY", "party": "CLINIC", "question": "SYNTHETIC-QUESTION-MARKER", "createdAt": "2026-12-11T12:30:00Z", "creator": {"firstName": "Doctor", "surname": "Synthetic"}}
+            ]
+          },
+          {
+            "id": 5003,
+            "clinicId": 7001,
+            "clinicName": "Synthetic Family Clinic",
+            "patientName": "Testi Omanik",
+            "status": "SUBMITTED",
+            "type": "OTHER_PROBLEM",
+            "waitingFor": null,
+            "flow": "PATIENT_TO_CLINIC",
+            "feedbackNeeded": false,
+            "createdAt": "2026-12-12T14:45:00Z",
+            "creator": {"firstName": "Testi", "surname": "Omanik"},
+            "actions": [
+              {"id": 6005, "type": "INFO", "party": "PATIENT", "question": null, "createdAt": "2026-12-12T14:45:00Z", "creator": {"firstName": "Testi", "surname": "Omanik"}}
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "empty_page": {
+    "request": {"method": "GET", "path": "/api/prm/patient/e-contacts?size=20&page=1"},
+    "response": {"status": 200, "body": {"eContacts": []}}
+  },
+  "foreign_id_lookup": {
+    "_expect": "conversation 5999 is not in self_page: refuse, issue no timeline or write request",
+    "conversationId": "5999"
+  },
+  "foreign_patient_session": {
+    "_expect": "config.json other_person is the principal: refuse before listing; never match by patientName",
+    "config": "other_person"
+  },
+  "malformed_missing_list": {
+    "_expect": "malformed: no eContacts key",
+    "response": {"status": 200, "body": {}}
+  },
+  "anonymous": {
+    "_expect": "expired / not logged in",
+    "response": {"status": 401}
+  }
+}

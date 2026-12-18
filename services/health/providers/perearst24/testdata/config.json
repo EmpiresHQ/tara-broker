@@ -1,0 +1,95 @@
+{
+  "_note": "Synthetic. Responses of GET /api/config. IDs as JSON numbers are an assumption (wire type unknown). Enum values of sex/state/permissions are invented.",
+  "anonymous": {
+    "status": 200,
+    "body": {
+      "dokobitApiPath": "https://id.dokobit.com",
+      "prmFeatures": {"DOKOBIT_LOGIN_ENABLED": true, "EIDEASY_LOGIN_ENABLED": false},
+      "loggedInUser": null
+    }
+  },
+  "self": {
+    "status": 200,
+    "body": {
+      "dokobitApiPath": "https://id.dokobit.com",
+      "prmFeatures": {"DOKOBIT_LOGIN_ENABLED": true, "EIDEASY_LOGIN_ENABLED": false},
+      "loggedInUser": {
+        "id": 900001,
+        "personId": 800002,
+        "firstName": "Testi",
+        "surname": "Omanik",
+        "personalCode": "60001019906",
+        "birthDate": "2000-01-01",
+        "sex": "SYNTHETIC_SEX",
+        "email": "owner@example.invalid",
+        "phoneNumber": "+3720000000",
+        "locale": "et",
+        "permissions": [],
+        "state": "SYNTHETIC_STATE",
+        "incompleteProfile": false,
+        "mfaEnabled": false,
+        "countryCode": "EE"
+      }
+    }
+  },
+  "other_person": {
+    "_expect": "principal mismatch: refuse, promote nothing",
+    "status": 200,
+    "body": {
+      "dokobitApiPath": "https://id.dokobit.com",
+      "prmFeatures": {"DOKOBIT_LOGIN_ENABLED": true, "EIDEASY_LOGIN_ENABLED": false},
+      "loggedInUser": {
+        "id": 900101,
+        "personId": 800102,
+        "firstName": "Vooras",
+        "surname": "Patsient",
+        "personalCode": "51203011234",
+        "birthDate": "2012-03-01",
+        "sex": "SYNTHETIC_SEX",
+        "email": "other@example.invalid",
+        "phoneNumber": "+3720000001",
+        "locale": "et",
+        "permissions": [],
+        "state": "SYNTHETIC_STATE",
+        "incompleteProfile": false,
+        "mfaEnabled": false,
+        "countryCode": "EE"
+      }
+    }
+  },
+  "missing_logged_in_user": {
+    "_expect": "malformed, not anonymous",
+    "status": 200,
+    "body": {
+      "dokobitApiPath": "https://id.dokobit.com",
+      "prmFeatures": {"DOKOBIT_LOGIN_ENABLED": true, "EIDEASY_LOGIN_ENABLED": false}
+    }
+  },
+  "missing_person_id": {
+    "_expect": "malformed: incomplete patient proof",
+    "status": 200,
+    "body": {
+      "dokobitApiPath": "https://id.dokobit.com",
+      "prmFeatures": {"DOKOBIT_LOGIN_ENABLED": true, "EIDEASY_LOGIN_ENABLED": false},
+      "loggedInUser": {"id": 900001, "personalCode": "60001019906", "firstName": "Testi", "surname": "Omanik"}
+    }
+  },
+  "dokobit_disabled": {
+    "_expect": "no offer, no mint",
+    "status": 200,
+    "body": {
+      "dokobitApiPath": "https://id.dokobit.com",
+      "prmFeatures": {"DOKOBIT_LOGIN_ENABLED": false, "EIDEASY_LOGIN_ENABLED": false},
+      "loggedInUser": null
+    }
+  },
+  "wrong_dokobit_path": {
+    "_expect": "wrong issuer: no offer, no mint",
+    "status": 200,
+    "body": {
+      "dokobitApiPath": "https://id.dokobit.example",
+      "prmFeatures": {"DOKOBIT_LOGIN_ENABLED": true, "EIDEASY_LOGIN_ENABLED": false},
+      "loggedInUser": null
+    }
+  }
+}
