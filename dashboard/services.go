@@ -133,6 +133,10 @@ type serviceView struct {
 	Unsettled     bool
 	LastError     tara.Code
 
+	// CareChanges are the stored actual family-doctor transitions of this
+	// service's actors, shown as the owner's change notices.
+	CareChanges []careChangeView
+
 	Actors []actorView
 	// ActorsError is the code of a failed identity read; the block then shows
 	// the code instead of a list that may belong to another principal.
@@ -144,6 +148,14 @@ type actorView struct {
 	Name       string
 	Relation   string
 	Switchable string
+}
+
+// careChangeView is one stored actual GP transition shown as a notice. Person
+// is the resolved actor name; ChangedAt is the transition time formatted the
+// way the page shows times.
+type careChangeView struct {
+	Person    string
+	ChangedAt string
 }
 
 // getServices renders the services page.
@@ -286,9 +298,10 @@ func (d *Dashboard) servicesPage() servicesPage {
 			// A disabled portal has no session to read identities from, and
 			// rendering the page must not contact it.
 			view.Actors = nil
+			view.CareChanges = nil
 			view.ActorsError = ""
 		} else {
-			view.Actors, view.ActorsError = d.serviceActors(st, people)
+			view.Actors, view.CareChanges, view.ActorsError = d.serviceActors(st, people)
 		}
 		if st.State == tara.StateConnected {
 			connected = true
@@ -570,20 +583,80 @@ func (d *Dashboard) confirmedActors(service string, offlineActors bool) identiti
 // services page. A service that is not connected is still accepted: the page
 // shows whatever identities its broker read returns for the principal the
 // status list named.
-func (d *Dashboard) serviceActors(st tara.Status, people map[string]store.KnownIdentity) ([]actorView, tara.Code) {
+func (d *Dashboard) serviceActors(st tara.Status, people map[string]store.KnownIdentity) ([]actorView, []careChangeView, tara.Code) {
 	res := d.confirmedActors(st.Service, true)
 	switch res.Outcome {
 	case identitiesFailed:
 		d.logger.Error("dashboard: cannot read the identities of a service",
 			"service", st.Service, "code", string(res.Code))
-		return nil, res.Code
+		return nil, nil, res.Code
 	case identitiesChanged:
-		return nil, ""
+		return nil, nil, ""
 	}
 	if res.Principal != st.PrincipalID() {
-		return nil, ""
+		return nil, nil, ""
 	}
-	return actorViews(st.Service, res.Actors, people), ""
+	return actorViews(st.Service, res.Actors, people),
+		d.careChanges(st.Service, res.Actors, people), ""
+}
+
+// careSourceName is the one enabled service that owns stored care evidence:
+// the only provider implementing tara.CareSource. Two providers claiming it,
+// or none, leave no source for the notice.
+func (d *Dashboard) careSourceName() string {
+	source := ""
+	for name, provider := range d.services {
+		if _, ok := provider.(tara.CareSource); !ok {
+			continue
+		}
+		if source != "" {
+			return ""
+		}
+		source = name
+	}
+	return source
+}
+
+// careChanges reads the latest stored route of every distinct verified person
+// of the care source service and returns one notice for each whose current
+// assignment records an actual GP transition. A first observation, a practice
+// or platform move, a stale hint and a repeat check all have a nil ChangedAt
+// (or keep the previous transition time) and never invent another notice. The
+// returned names are escaped by the template; nothing is logged or put in a
+// URL.
+func (d *Dashboard) careChanges(service string, actors []tara.KnownActor, people map[string]store.KnownIdentity) []careChangeView {
+	source := d.careSourceName()
+	if source == "" || service != source {
+		return nil
+	}
+	seen := make(map[int64]bool, len(actors))
+	var out []careChangeView
+	for _, actor := range actors {
+		if actor.Kind != "person" {
+			continue
+		}
+		name, personID := resolveActorIdentity(service, actor.ID, actor.Kind, actor.Name, people)
+		if personID <= 0 || seen[personID] {
+			continue
+		}
+		seen[personID] = true
+		page, err := d.store.CareHistory(personID, source, 0, 1)
+		if err != nil {
+			d.logger.Error("dashboard: cannot read the care history", "service", service)
+			continue
+		}
+		if page.Current == nil || page.Current.ChangedAt == nil {
+			continue
+		}
+		if strings.TrimSpace(name) == "" {
+			name = "a person"
+		}
+		out = append(out, careChangeView{
+			Person:    name,
+			ChangedAt: localTimeText(time.Unix(*page.Current.ChangedAt, 0)),
+		})
+	}
+	return out
 }
 
 // newServiceView turns a status into what one block of the page shows. A
