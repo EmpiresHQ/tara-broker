@@ -2,7 +2,9 @@ package tara
 
 import (
 	"context"
+	"database/sql"
 	"net/http"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1024,6 +1026,293 @@ func TestUnknownProviderNoHint(t *testing.T) {
 					t.Fatal("malformed practice evidence set a hint")
 				}
 			})
+		}
+	})
+}
+
+// refusalWorkerPlugin is the synthetic care source of the practitioner
+// refusal tests, enrolled under the Health service name the refusal table
+// belongs to.
+type refusalWorkerPlugin struct {
+	*careWorkerPlugin
+}
+
+func (s *refusalWorkerPlugin) Name() string { return "health" }
+
+// refusalWorkerEnv is a connected care-source core whose service is enrolled
+// as health, with the owner and one child and a store file the test can read
+// after closing it.
+type refusalWorkerEnv struct {
+	c           *Core
+	p           *fakeportal.Portal
+	st          *store.Store
+	dir         string
+	def         *refusalWorkerPlugin
+	s           *svc
+	now         time.Time
+	ownerPerson int64
+	childPerson int64
+	gen         uint64
+}
+
+func newRefusalWorkerEnv(t *testing.T) *refusalWorkerEnv {
+	t.Helper()
+	p := fakeportal.New(t)
+	p.AddPerson(registryOwnerCode, registryOwnerName)
+	p.AddPerson(registryChildCode, registryChildName)
+	p.AddChild(registryOwnerCode, registryChildCode)
+	p.SetTTL(48 * time.Hour)
+
+	dir := filepath.Join(t.TempDir(), "state")
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open returned an error")
+	}
+	t.Cleanup(func() { st.Close() })
+
+	def := &refusalWorkerPlugin{careWorkerPlugin: &careWorkerPlugin{testService: newTestService(p)}}
+	opts := testCoreOptions(st, p, def)
+	if policies := testLoginPoliciesFor(def); policies != nil {
+		opts.Policies = policies
+	}
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New returned an error")
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error")
+	}
+	t.Cleanup(c.Close)
+	if err := c.Enable("health", "admin"); err != nil {
+		t.Fatalf("enabling the refusal test service returned an error")
+	}
+	adoptCareSession(t, c, p, "health", true)
+
+	now := p.Clock.Now()
+	rows := []store.ActorRow{
+		{ID: registryOwnerCode, Name: registryOwnerName, Kind: "person", Relation: "SELF", Switchable: "yes", CheckedAt: now.Unix()},
+		{ID: registryChildCode, Name: registryChildName, Kind: "person", Relation: "CHILD1", Switchable: "yes", CheckedAt: now.Unix()},
+	}
+	if err := st.ReplaceActors("health", registryOwnerCode, rows); err != nil {
+		t.Fatalf("seeding the refusal actor cache returned an error")
+	}
+	ownerPerson, err := st.LoginPerson("health", registryOwnerCode)
+	if err != nil {
+		t.Fatalf("resolving the owner person reference returned an error")
+	}
+	child, err := st.KnownIdentity(registryChildCode)
+	if err != nil {
+		t.Fatalf("resolving the child person reference returned an error")
+	}
+	s := c.svcs["health"]
+	if s == nil {
+		t.Fatalf("the core holds no state for the refusal test service")
+	}
+	s.mu.Lock()
+	gen := s.gen
+	s.mu.Unlock()
+	p.ResetRequests()
+	return &refusalWorkerEnv{
+		c: c, p: p, st: st, dir: dir, def: def, s: s,
+		now: now, ownerPerson: ownerPerson, childPerson: child.PersonID, gen: gen,
+	}
+}
+
+// refusalRecord is one stored row of the refusal table without identity text.
+type refusalRecord struct {
+	Owner, Person, At int64
+}
+
+// refusalRowsForTest closes the core and store and reads every stored
+// practitioner refusal row directly from the database file.
+func refusalRowsForTest(t *testing.T, c *Core, st *store.Store, dir string) []refusalRecord {
+	t.Helper()
+	c.Close()
+	if err := st.Close(); err != nil {
+		t.Fatalf("closing the store returned an error")
+	}
+	db, err := sql.Open("sqlite", filepath.Join(dir, "broker.db"))
+	if err != nil {
+		t.Fatalf("opening the store file returned an error")
+	}
+	defer db.Close()
+	rows, err := db.Query(`SELECT owner_id, person_id, refused_at FROM practitioner_refusals
+		ORDER BY owner_id, person_id`)
+	if err != nil {
+		t.Fatalf("reading practitioner refusals failed")
+	}
+	defer rows.Close()
+	var out []refusalRecord
+	for rows.Next() {
+		var r refusalRecord
+		if err := rows.Scan(&r.Owner, &r.Person, &r.At); err != nil {
+			t.Fatalf("scanning a practitioner refusal failed")
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("reading practitioner refusals failed")
+	}
+	return out
+}
+
+// TestNoFallbackOnExpiry checks that no practitioner refusal is recorded when
+// the background check cannot reach a confirmed live denial, when the session
+// is dead or its check fails, when the switch fails, when the data is
+// malformed, and when a callback races a disable, shutdown or closed client.
+func TestNoFallbackOnExpiry(t *testing.T) {
+	t.Run("callback race after disable", func(t *testing.T) {
+		env := newRefusalWorkerEnv(t)
+		ready := make(chan struct{})
+		proceed := make(chan struct{})
+		done := make(chan struct{})
+		var reportErr error
+		go func() {
+			defer close(done)
+			_, _, _ = env.c.Run(context.Background(), "health", "", RunHooks{},
+				func(ctx context.Context, op *Op) (any, error) {
+					close(ready)
+					<-proceed
+					reportErr = ReportPractitionerRefusal(op.Client)
+					return "ok", nil
+				})
+		}()
+		waitCareSignal(t, ready, "the refusal callback start")
+		if err := env.c.Disable("health", "admin"); err != nil {
+			close(proceed)
+			t.Fatalf("Disable returned an error")
+		}
+		close(proceed)
+		waitCareSignal(t, done, "the refusal callback finish")
+		wantCareError(t, reportErr, "not_connected: session changed", CodeNotConnected)
+		if rows := refusalRowsForTest(t, env.c, env.st, env.dir); len(rows) != 0 {
+			t.Fatalf("a late refusal stored %d row(s), want 0", len(rows))
+		}
+	})
+
+	t.Run("closed client", func(t *testing.T) {
+		env := newRefusalWorkerEnv(t)
+		var captured Client
+		_, _, err := env.c.Run(context.Background(), "health", "", RunHooks{},
+			func(ctx context.Context, op *Op) (any, error) {
+				captured = op.Client
+				return "ok", nil
+			})
+		if err != nil {
+			t.Fatalf("the operation returned code %q, want none", CodeOf(err))
+		}
+		got := ReportPractitionerRefusal(captured)
+		wantCareError(t, got, "bad_request: operation is over", CodeBadRequest)
+		if rows := refusalRowsForTest(t, env.c, env.st, env.dir); len(rows) != 0 {
+			t.Fatalf("a closed-client refusal stored %d row(s), want 0", len(rows))
+		}
+	})
+
+	t.Run("unsettled subject", func(t *testing.T) {
+		env := newRefusalWorkerEnv(t)
+		env.s.mu.Lock()
+		if env.s.sess == nil {
+			env.s.mu.Unlock()
+			t.Fatal("the refusal test service has no live session")
+		}
+		env.s.sess.unsettledSince = env.now
+		env.s.mu.Unlock()
+		var got error
+		_, _, _ = env.c.Run(context.Background(), "health", "", RunHooks{},
+			func(ctx context.Context, op *Op) (any, error) {
+				got = ReportPractitionerRefusal(op.Client)
+				return "ok", nil
+			})
+		wantCareError(t, got, "upstream_failure: identity is not settled", CodeUpstream)
+		if rows := refusalRowsForTest(t, env.c, env.st, env.dir); len(rows) != 0 {
+			t.Fatalf("an unsettled refusal stored %d row(s), want 0", len(rows))
+		}
+	})
+
+	t.Run("worker switch failure", func(t *testing.T) {
+		env := newRefusalWorkerEnv(t)
+		env.p.FailNext("PUT", "/api/auth/current-user", http.StatusNotFound, "")
+		env.p.ResetRequests()
+		err := env.c.careWorkerCheck(env.s, env.gen, registryChildCode)
+		wantCareError(t, err, "actor_refused: the portal does not allow acting as this identity", CodeActorRefused)
+		if got := env.def.readCount(); got != 0 {
+			t.Fatalf("the care source was read %d time(s), want 0", got)
+		}
+		if got := countCarePath(env.p.Requests(), "/api/settings/practitioner"); got != 0 {
+			t.Fatalf("a practitioner GET was sent after a failed switch, want 0")
+		}
+		if rows := refusalRowsForTest(t, env.c, env.st, env.dir); len(rows) != 0 {
+			t.Fatalf("a failed switch stored %d refusal row(s), want 0", len(rows))
+		}
+	})
+
+	t.Run("worker dead session", func(t *testing.T) {
+		env := newRefusalWorkerEnv(t)
+		env.p.FailNext("GET", "/api/settings/practitioner", http.StatusForbidden, "")
+		env.p.FailNext("GET", "/sso/token-info", http.StatusUnauthorized, "")
+		env.def.setHook(func(ctx context.Context, op *Op) (CareData, error) {
+			resp, err := op.Client.Do(ctx, Request{
+				Endpoint: "practitioner",
+				Header:   http.Header{"x-upp-personal-code": []string{op.Subject.ID}},
+			})
+			if err != nil {
+				return CareData{}, err
+			}
+			if resp.Status == http.StatusForbidden {
+				return CareData{}, ErrMaybeExpired
+			}
+			return careTestData(), nil
+		})
+		env.p.ResetRequests()
+		err := env.c.careWorkerCheck(env.s, env.gen, "")
+		wantCareError(t, err, "not_connected: session expired", CodeNotConnected)
+		if stateOf(env.s) != StateNotConnected {
+			t.Error("a dead session stayed connected")
+		}
+		if rows := refusalRowsForTest(t, env.c, env.st, env.dir); len(rows) != 0 {
+			t.Fatalf("a dead session stored %d refusal row(s), want 0", len(rows))
+		}
+	})
+
+	t.Run("worker failed check", func(t *testing.T) {
+		env := newRefusalWorkerEnv(t)
+		env.p.FailNext("GET", "/api/settings/practitioner", http.StatusForbidden, "")
+		env.p.FailNext("GET", "/sso/token-info", http.StatusInternalServerError, "")
+		env.def.setHook(func(ctx context.Context, op *Op) (CareData, error) {
+			resp, err := op.Client.Do(ctx, Request{
+				Endpoint: "practitioner",
+				Header:   http.Header{"x-upp-personal-code": []string{op.Subject.ID}},
+			})
+			if err != nil {
+				return CareData{}, err
+			}
+			if resp.Status == http.StatusForbidden {
+				return CareData{}, ErrMaybeExpired
+			}
+			return careTestData(), nil
+		})
+		env.p.ResetRequests()
+		err := env.c.careWorkerCheck(env.s, env.gen, "")
+		wantCareError(t, err, "upstream_failure: could not check the session", CodeUpstream)
+		if stateOf(env.s) != StateConnected {
+			t.Error("a failed check ended a live session")
+		}
+		if rows := refusalRowsForTest(t, env.c, env.st, env.dir); len(rows) != 0 {
+			t.Fatalf("a failed session check stored %d refusal row(s), want 0", len(rows))
+		}
+	})
+
+	t.Run("worker malformed data", func(t *testing.T) {
+		env := newRefusalWorkerEnv(t)
+		env.def.setHook(func(ctx context.Context, op *Op) (CareData, error) {
+			return CareData{}, nil
+		})
+		err := env.c.careWorkerCheck(env.s, env.gen, "")
+		if err == nil {
+			t.Fatal("a malformed care answer was accepted")
+		}
+		if rows := refusalRowsForTest(t, env.c, env.st, env.dir); len(rows) != 0 {
+			t.Fatalf("malformed data stored %d refusal row(s), want 0", len(rows))
 		}
 	})
 }

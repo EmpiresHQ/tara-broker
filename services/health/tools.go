@@ -220,9 +220,16 @@ func collectResults(ctx context.Context, op *tara.Op, calls ...portalCall) (any,
 			value, present, err = fetchResult(ctx, op, call.endpoint, call.query)
 		}
 		if err != nil {
+			// Only an expiry sentinel converted to a live resource denial is
+			// a confirmed refusal; a raw 404 keeps its projection and never
+			// records refusal evidence.
+			wasExpiry := errors.Is(err, tara.ErrMaybeExpired) || errors.Is(err, tara.ErrExpired)
 			err = op.Refusal(ctx, err)
 			if tara.CodeOf(err) != tara.CodeResourceDenied {
 				return nil, err
+			}
+			if wasExpiry && call.endpoint == "practitioner" {
+				_ = tara.ReportPractitionerRefusal(op.Client)
 			}
 			result[call.endpoint] = map[string]any{"error": string(tara.CodeResourceDenied)}
 			continue

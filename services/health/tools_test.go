@@ -12,9 +12,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
+	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
 
@@ -437,4 +439,117 @@ func TestRefusalLogsToleratedPart(t *testing.T) {
 	if len(rec.Attrs) != 4 {
 		t.Errorf("the refusal log line has %d attribute(s), want 4", len(rec.Attrs))
 	}
+}
+
+// TestToolRefusalPerPart checks that only the practitioner part reports a
+// confirmed refusal, that a denied sibling reports none, and that the whole
+// tool's final result is never used to classify a refusal.
+func TestToolRefusalPerPart(t *testing.T) {
+	t.Run("profile practitioner denied", func(t *testing.T) {
+		fc := newToolClient(t)
+		fc.On("practitioner", http.StatusNotFound, "TOPSECRET")
+		fc.On("contact-details", http.StatusOK, contactDetailsBody)
+		fc.On("ehic", http.StatusOK, ehicBody)
+		rec := &careRecorder{Client: fc}
+		op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+		op.Client = rec
+		got, err := callTool(t, op, "profile", "")
+		if err != nil {
+			t.Fatalf("profile with a denied practitioner returned an error (code %q)", tara.CodeOf(err))
+		}
+		output, ok := got.(map[string]any)
+		if !ok {
+			t.Fatal("profile did not return an object")
+		}
+		if !reflect.DeepEqual(output["practitioner"], decodeJSON(t, `{"error":"resource_denied"}`)) {
+			t.Error("profile practitioner is not the resource_denied placeholder")
+		}
+		if rec.refusals != 0 {
+			t.Errorf("profile reported %d refusal(s), want 0 for a raw 404", rec.refusals)
+		}
+		if len(rec.reports) != 0 {
+			t.Errorf("profile with a denied practitioner reported %d care observation(s), want 0", len(rec.reports))
+		}
+	})
+
+	t.Run("profile sibling denied", func(t *testing.T) {
+		fc := newToolClient(t)
+		fc.On("practitioner", http.StatusOK, testdata(t, "practitioner.json"))
+		fc.On("contact-details", http.StatusOK, contactDetailsBody)
+		fc.On("ehic", http.StatusNotFound, "TOPSECRET")
+		rec := &careRecorder{Client: fc}
+		op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+		op.Client = rec
+		got, err := callTool(t, op, "profile", "")
+		if err != nil {
+			t.Fatalf("profile with a denied sibling returned an error (code %q)", tara.CodeOf(err))
+		}
+		output, ok := got.(map[string]any)
+		if !ok {
+			t.Fatal("profile did not return an object")
+		}
+		if !reflect.DeepEqual(output["ehic"], decodeJSON(t, `{"error":"resource_denied"}`)) {
+			t.Error("profile ehic is not the resource_denied placeholder")
+		}
+		if rec.refusals != 0 {
+			t.Errorf("a denied sibling reported %d refusal(s), want 0", rec.refusals)
+		}
+		if len(rec.reports) != 1 {
+			t.Errorf("profile with a denied sibling reported %d care observation(s), want 1", len(rec.reports))
+		}
+	})
+
+	t.Run("overview practitioner denied", func(t *testing.T) {
+		fc := newToolClient(t)
+		overviewOKBodies(fc)
+		fc.On("practitioner", http.StatusNotFound, "TOPSECRET")
+		rec := &careRecorder{Client: fc}
+		op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+		op.Now = time.Date(2026, time.March, 15, 12, 0, 0, 0, time.UTC)
+		op.Client = rec
+		got, err := callTool(t, op, "overview", "")
+		if err != nil {
+			t.Fatalf("overview with a denied practitioner returned an error (code %q)", tara.CodeOf(err))
+		}
+		output, ok := got.(map[string]any)
+		if !ok {
+			t.Fatal("overview did not return an object")
+		}
+		if !reflect.DeepEqual(output["practitioner"], decodeJSON(t, `{"error":"resource_denied"}`)) {
+			t.Error("overview practitioner is not the resource_denied placeholder")
+		}
+		if rec.refusals != 0 {
+			t.Errorf("overview reported %d refusal(s), want 0 for a raw 404", rec.refusals)
+		}
+		if len(rec.reports) != 0 {
+			t.Errorf("overview with a denied practitioner reported %d care observation(s), want 0", len(rec.reports))
+		}
+	})
+
+	t.Run("overview sibling denied", func(t *testing.T) {
+		fc := newToolClient(t)
+		overviewOKBodies(fc)
+		fc.On("dental-benefit", http.StatusNotFound, "TOPSECRET")
+		rec := &careRecorder{Client: fc}
+		op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+		op.Now = time.Date(2026, time.March, 15, 12, 0, 0, 0, time.UTC)
+		op.Client = rec
+		got, err := callTool(t, op, "overview", "")
+		if err != nil {
+			t.Fatalf("overview with a denied sibling returned an error (code %q)", tara.CodeOf(err))
+		}
+		output, ok := got.(map[string]any)
+		if !ok {
+			t.Fatal("overview did not return an object")
+		}
+		if !reflect.DeepEqual(output["dental-benefit"], decodeJSON(t, `{"error":"resource_denied"}`)) {
+			t.Error("overview dental-benefit is not the resource_denied placeholder")
+		}
+		if rec.refusals != 0 {
+			t.Errorf("a denied sibling reported %d refusal(s), want 0", rec.refusals)
+		}
+		if len(rec.reports) != 1 {
+			t.Errorf("overview with a denied sibling reported %d care observation(s), want 1", len(rec.reports))
+		}
+	})
 }

@@ -147,6 +147,9 @@ func (s *Service) ReadCare(ctx context.Context, op *tara.Op) (tara.CareData, err
 	}
 	value, present, ambiguous, err := fetchResultRaw(ctx, op, "practitioner", nil)
 	if err != nil {
+		// The background worker classifies this sentinel through its guarded
+		// refusal decision and reports a confirmed denial before closing the
+		// operation client.
 		return tara.CareData{}, err
 	}
 	if ambiguous {

@@ -1308,3 +1308,121 @@ func TestHealthConfirmsOrClears(t *testing.T) {
 		expectCare(t, "closed route after GP change", previous, wantPrevious)
 	})
 }
+
+// refusalRow returns the stored refusal time of one owner and patient pair and
+// whether a row exists.
+func refusalRow(t *testing.T, s *Store, ownerID, personID int64) (int64, bool) {
+	t.Helper()
+	var n, at int64
+	if err := queryOne(s, []any{&n, &at},
+		`SELECT count(*), COALESCE(MAX(refused_at), 0) FROM practitioner_refusals
+		 WHERE owner_id = ? AND person_id = ?`, ownerID, personID); err != nil {
+		t.Fatalf("reading practitioner refusal: %v", err)
+	}
+	return at, n > 0
+}
+
+// refusalTotal counts every stored practitioner refusal row.
+func refusalTotal(t *testing.T, s *Store) int64 {
+	t.Helper()
+	var n int64
+	if err := queryOne(s, []any{&n}, `SELECT count(*) FROM practitioner_refusals`); err != nil {
+		t.Fatalf("counting practitioner refusals: %v", err)
+	}
+	return n
+}
+
+// TestRefusalKeepsOpenGP checks that a confirmed practitioner refusal advances
+// monotonically and leaves the open assignment, its dates and previous routes
+// untouched, and that a subsequent accepted Health observation clears the
+// refusal for that owner and patient pair only.
+func TestRefusalKeepsOpenGP(t *testing.T) {
+	s, person := seedCareStore(t, careBaseTime)
+	child := seedCareChild(t, s, careBaseTime)
+
+	t.Run("arguments are validated", func(t *testing.T) {
+		cases := []struct {
+			name             string
+			principal, actor string
+			at               int64
+		}{
+			{"empty principal", "", identityOwnerCode, careBaseTime},
+			{"empty actor", identityOwnerCode, "", careBaseTime},
+			{"negative time", identityOwnerCode, identityOwnerCode, -1},
+			{"unknown actor", identityOwnerCode, "UNKNOWN-SYNTHETIC-ACTOR", careBaseTime},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if err := s.RecordPractitionerRefusal(tc.principal, tc.actor, tc.at); err == nil {
+					t.Fatal("an invalid practitioner refusal was accepted")
+				}
+			})
+		}
+		if got := refusalTotal(t, s); got != 0 {
+			t.Fatalf("invalid practitioner refusals stored %d row(s), want 0", got)
+		}
+	})
+
+	mustRecordCare(t, s, identityOwnerCode, careDefaultObs(careGPOne), careBaseTime)
+	t1 := careBaseTime + careMonth
+	moved := careObs(careGPOne, carePracticeTwo, "Clinic Two",
+		carePlatformCodeTwo, "Platform Two", carePlatformHostTwo)
+	mustRecordCare(t, s, identityOwnerCode, moved, t1)
+	beforePage := carePageAt(t, s, person, 0, 5)
+	before := expectCurrent(t, "before refusal", beforePage)
+	if len(beforePage.Previous) != 1 {
+		t.Fatalf("before refusal: history has %d previous routes, want 1", len(beforePage.Previous))
+	}
+
+	t2 := t1 + careMonth
+	if err := s.RecordPractitionerRefusal(identityOwnerCode, identityOwnerCode, t2); err != nil {
+		t.Fatalf("RecordPractitionerRefusal: %v", err)
+	}
+	at, ok := refusalRow(t, s, person, person)
+	if !ok {
+		t.Fatal("a confirmed refusal stored no row for the owner")
+	}
+	if at != t2 {
+		t.Fatalf("stored refusal time is %d, want %d", at, t2)
+	}
+	if err := s.RecordPractitionerRefusal(identityOwnerCode, identityOwnerCode, t1); err != nil {
+		t.Fatalf("an older refusal returned an error: %v", err)
+	}
+	if at, _ := refusalRow(t, s, person, person); at != t2 {
+		t.Fatalf("an older refusal moved the time to %d, want %d", at, t2)
+	}
+
+	afterPage := carePageAt(t, s, person, 0, 5)
+	after := expectCurrent(t, "after refusal", afterPage)
+	expectCare(t, "after refusal", after, before)
+	if after.ValidTo != nil {
+		t.Error("a practitioner refusal closed the open assignment")
+	}
+	if len(afterPage.Previous) != 1 {
+		t.Fatalf("after refusal: history has %d previous routes, want 1", len(afterPage.Previous))
+	}
+	expectCare(t, "previous route after refusal", afterPage.Previous[0], beforePage.Previous[0])
+
+	if err := s.RecordPractitionerRefusal(identityOwnerCode, identityChildCode, t2); err != nil {
+		t.Fatalf("child RecordPractitionerRefusal: %v", err)
+	}
+	if at, ok := refusalRow(t, s, person, child); !ok || at != t2 {
+		t.Fatalf("child refusal row is missing or has the wrong time")
+	}
+
+	t3 := t2 + careMonth
+	mustRecordCare(t, s, identityOwnerCode, careDefaultObs(careGPOne), t3)
+	if _, ok := refusalRow(t, s, person, person); ok {
+		t.Fatal("a successful Health observation did not clear the owner refusal")
+	}
+	if at, ok := refusalRow(t, s, person, child); !ok || at != t2 {
+		t.Fatal("an owner Health observation cleared the child's refusal")
+	}
+	mustRecordCare(t, s, identityChildCode, careDefaultObs(careGPOne), t3)
+	if _, ok := refusalRow(t, s, person, child); ok {
+		t.Fatal("a successful child Health observation did not clear the child refusal")
+	}
+	if got := refusalTotal(t, s); got != 0 {
+		t.Fatalf("after successful observations %d refusal row(s) remain, want 0", got)
+	}
+}

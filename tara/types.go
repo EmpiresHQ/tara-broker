@@ -93,6 +93,7 @@ type CareSource interface {
 // practitioner data of the operation's subject reports it here.
 type CareReporter interface {
 	ReportCare(CareData) error
+	ReportPractitionerRefusal() error
 }
 
 // PracticeEvidence is one observation of a matched target portal about the

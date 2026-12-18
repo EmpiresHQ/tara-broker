@@ -84,6 +84,17 @@ func (s *Store) RecordCare(service, principalID, actorID string, data CareRecord
 		if err != nil {
 			return err
 		}
+		if service == practitionerRefusalService {
+			ownerID, err := loginPersonTx(tx, service, principalID)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(
+				`DELETE FROM practitioner_refusals WHERE owner_id = ? AND person_id = ?`,
+				ownerID, personID); err != nil {
+				return err
+			}
+		}
 		var assignmentID, checkSeq, lastChecked int64
 		var gpCode string
 		err = tx.QueryRow(
@@ -465,4 +476,41 @@ func (s *Store) CareHistory(personID int64, source string, before int64, limit i
 		return CarePage{}, err
 	}
 	return page, nil
+}
+
+// practitionerRefusalService is the single portal whose practitioner part can
+// produce a confirmed practitioner refusal (contracts section 9).
+const practitionerRefusalService = "health"
+
+// RecordPractitionerRefusal records one confirmed practitioner refusal of the
+// verified Health owner and patient pair at the injected time at. It uses the
+// same verified scope as RecordCare, advances refused_at monotonically and
+// leaves every open assignment, route, hint and date untouched.
+func (s *Store) RecordPractitionerRefusal(principalID, actorID string, at int64) error {
+	if principalID == "" {
+		return userError(errors.New("practitioner refusal has no principal"))
+	}
+	if actorID == "" {
+		return userError(errors.New("practitioner refusal has no actor"))
+	}
+	if at < 0 {
+		return userError(errors.New("practitioner refusal has a negative time"))
+	}
+	return s.write(func(tx *sql.Tx) error {
+		personID, err := verifiedActorPersonTx(tx, practitionerRefusalService, principalID, actorID)
+		if err != nil {
+			return err
+		}
+		ownerID, err := loginPersonTx(tx, practitionerRefusalService, principalID)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(
+			`INSERT INTO practitioner_refusals(owner_id, person_id, refused_at)
+			 VALUES(?, ?, ?)
+			 ON CONFLICT(owner_id, person_id)
+			 DO UPDATE SET refused_at = MAX(refused_at, excluded.refused_at)`,
+			ownerID, personID, at)
+		return err
+	})
 }

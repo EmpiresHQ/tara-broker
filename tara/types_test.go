@@ -75,3 +75,47 @@ func TestReportPracticeDelegates(t *testing.T) {
 		t.Fatalf("ReportPractice gave %v, want the reporter's error", got)
 	}
 }
+
+// refusalStubClient is a Client that also implements CareReporter.
+type refusalStubClient struct {
+	calls int
+	err   error
+}
+
+func (s *refusalStubClient) Do(context.Context, Request) (*Response, error) { return nil, nil }
+
+func (s *refusalStubClient) ReportCare(CareData) error { return nil }
+
+func (s *refusalStubClient) ReportPractitionerRefusal() error {
+	s.calls++
+	return s.err
+}
+
+var _ CareReporter = (*refusalStubClient)(nil)
+
+// TestReportPractitionerRefusalDelegates checks that ReportPractitionerRefusal
+// reaches the optional reporter of a scoped client, propagates its error, and
+// does nothing for a nil client or a client without the interface.
+func TestReportPractitionerRefusalDelegates(t *testing.T) {
+	if err := ReportPractitionerRefusal(nil); err != nil {
+		t.Fatalf("ReportPractitionerRefusal on a nil client returned %v, want nil", err)
+	}
+	if err := ReportPractitionerRefusal(bareStubClient{}); err != nil {
+		t.Fatalf("ReportPractitionerRefusal without the optional interface returned %v, want nil", err)
+	}
+	ok := &refusalStubClient{}
+	if err := ReportPractitionerRefusal(ok); err != nil {
+		t.Fatalf("ReportPractitionerRefusal on a supporting client returned %v, want nil", err)
+	}
+	if ok.calls != 1 {
+		t.Fatalf("ReportPractitionerRefusal called the reporter %d time(s), want 1", ok.calls)
+	}
+	refusing := &refusalStubClient{err: Errf(CodeBadRequest, "fixed refusal")}
+	got := ReportPractitionerRefusal(refusing)
+	if refusing.calls != 1 {
+		t.Fatalf("ReportPractitionerRefusal called the reporter %d time(s), want 1", refusing.calls)
+	}
+	if got == nil || got.Error() != "bad_request: fixed refusal" {
+		t.Fatalf("ReportPractitionerRefusal gave %v, want the reporter's error", got)
+	}
+}
