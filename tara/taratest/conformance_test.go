@@ -970,6 +970,200 @@ func (badListActors) ListActors(context.Context, tara.Client) ([]tara.Actor, err
 	}, nil
 }
 
+// storedQueryTool is the one stored read descriptor of a synthetic care
+// source: a pure CareQuery decoder with the section 11 bounds.
+func storedQueryTool() service.Tool {
+	return service.Tool{
+		Name:        "care_team",
+		Description: "Returns the stored family doctor evidence.",
+		InputSchema: json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{"before":{"type":"integer","description":"Exclusive history cursor."},"limit":{"type":"integer","description":"Whole routes to return."}}}`),
+		StoredRead:  "care_team",
+		Handler:     handleStoredQuery,
+	}
+}
+
+// newStoredQuery is the contract decoder of the stored care query: it
+// distinguishes omitted fields from explicit zero values.
+func newStoredQuery(args json.RawMessage) (service.CareQuery, error) {
+	var q service.CareQuery
+	if err := service.DecodeArgs(args, &q); err != nil {
+		return service.CareQuery{}, err
+	}
+	bad := func() (service.CareQuery, error) {
+		return service.CareQuery{}, tara.Errf(tara.CodeBadRequest, "invalid arguments")
+	}
+	hasBefore, hasLimit := false, false
+	body := strings.TrimSpace(string(args))
+	if body != "" && body != "null" {
+		var members map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(body), &members); err != nil || members == nil {
+			return bad()
+		}
+		_, hasBefore = members["before"]
+		_, hasLimit = members["limit"]
+	}
+	if hasBefore {
+		if q.Before <= 0 {
+			return bad()
+		}
+	} else {
+		q.Before = 0
+	}
+	if hasLimit {
+		if q.Limit < 1 || q.Limit > 20 {
+			return bad()
+		}
+	} else {
+		q.Limit = 5
+	}
+	return q, nil
+}
+
+// oldStoredQuery is the previous decoder that accepts explicit zero values.
+func oldStoredQuery(args json.RawMessage) (service.CareQuery, error) {
+	var q service.CareQuery
+	if err := service.DecodeArgs(args, &q); err != nil {
+		return service.CareQuery{}, err
+	}
+	if q.Before < 0 || q.Limit < 0 || q.Limit > 20 {
+		return service.CareQuery{}, tara.Errf(tara.CodeBadRequest, "invalid arguments")
+	}
+	if q.Limit == 0 {
+		q.Limit = 5
+	}
+	return q, nil
+}
+
+// handleStoredQuery is a pure stored query decoder: it never touches an
+// operation or a client.
+func handleStoredQuery(_ context.Context, _ *tara.Op, args json.RawMessage) (any, error) {
+	q, err := newStoredQuery(args)
+	if err != nil {
+		return nil, err
+	}
+	return q, nil
+}
+
+// badExplicitZeroProvider still decodes explicit zero cursor and page size as
+// omitted values.
+type badExplicitZeroProvider struct{ storedProvider }
+
+func (badExplicitZeroProvider) Tools() []service.Tool {
+	tool := storedQueryTool()
+	tool.Handler = func(_ context.Context, _ *tara.Op, args json.RawMessage) (any, error) {
+		q, err := oldStoredQuery(args)
+		if err != nil {
+			return nil, err
+		}
+		return q, nil
+	}
+	return []service.Tool{recordTool(), tool}
+}
+
+// badEmptyClientProvider uses an optional reporter only when the arguments are
+// empty, which a stored handler must never do.
+type badEmptyClientProvider struct{ storedProvider }
+
+func (badEmptyClientProvider) Tools() []service.Tool {
+	tool := storedQueryTool()
+	tool.Handler = func(_ context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		q, err := newStoredQuery(args)
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(string(args)) == "" && op != nil && op.Client != nil {
+			_ = tara.ReportSelf(op.Client, tara.Actor{ID: "P-1", Name: "Person", Kind: "person", Relation: "SELF"}, "")
+		}
+		return q, nil
+	}
+	return []service.Tool{recordTool(), tool}
+}
+
+// badMalformedClientProvider uses the client only after malformed bounded
+// arguments, before returning the fixed bad_request.
+type badMalformedClientProvider struct{ storedProvider }
+
+func (badMalformedClientProvider) Tools() []service.Tool {
+	tool := storedQueryTool()
+	tool.Handler = func(_ context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		q, err := newStoredQuery(args)
+		if err != nil {
+			var decoded service.CareQuery
+			if service.DecodeArgs(args, &decoded) == nil && op != nil && op.Client != nil {
+				_ = tara.ReportCare(op.Client, tara.CareData{GPCode: "G1", PracticeReg: "00000001"})
+			}
+			return nil, err
+		}
+		return q, nil
+	}
+	return []service.Tool{recordTool(), tool}
+}
+
+// storedProvider is a correct tiny provider that also implements CareSource
+// and offers one stored read.
+type storedProvider struct{ tinyProvider }
+
+var _ tara.CareSource = storedProvider{}
+
+func (storedProvider) ReadCare(context.Context, *tara.Op) (tara.CareData, error) {
+	return tara.CareData{}, nil
+}
+
+func (storedProvider) Tools() []service.Tool {
+	return []service.Tool{recordTool(), storedQueryTool()}
+}
+
+func careToolCase() ToolCase {
+	return ToolCase{Name: "care", Tool: "care_team", Args: `{"before":7,"limit":3}`, Responses: map[string]string{}}
+}
+
+func storedCases() []ToolCase {
+	return append(goodCases(), careToolCase())
+}
+
+// badSecondStoredProvider offers a second stored read: a second way around
+// the ordinary HTTP path.
+type badSecondStoredProvider struct{ storedProvider }
+
+func (badSecondStoredProvider) Tools() []service.Tool {
+	second := storedQueryTool()
+	second.Name = "care_team_extra"
+	second.StoredRead = "care_team_extra"
+	return []service.Tool{recordTool(), storedQueryTool(), second}
+}
+
+func secondStoredCases() []ToolCase {
+	return append(storedCases(), ToolCase{
+		Name: "care-extra", Tool: "care_team_extra", Args: `{"limit":2}`, Responses: map[string]string{},
+	})
+}
+
+// badBypassProvider offers a stored read without being the care source.
+type badBypassProvider struct{ tinyProvider }
+
+func (badBypassProvider) Tools() []service.Tool {
+	return []service.Tool{recordTool(), storedQueryTool()}
+}
+
+// badStoredQueryProvider normalizes the default page size but does not
+// enforce the bounds, so it accepts a malformed query.
+type badStoredQueryProvider struct{ storedProvider }
+
+func (badStoredQueryProvider) Tools() []service.Tool {
+	tool := storedQueryTool()
+	tool.Handler = func(_ context.Context, _ *tara.Op, args json.RawMessage) (any, error) {
+		var q service.CareQuery
+		if err := service.DecodeArgs(args, &q); err != nil {
+			return nil, err
+		}
+		if q.Limit == 0 {
+			q.Limit = 5
+		}
+		return q, nil
+	}
+	return []service.Tool{recordTool(), tool}
+}
+
 // --- the tests ---
 
 // onlyRow runs the suite on p and requires that the only subtest it fails is
@@ -1145,4 +1339,34 @@ func TestDetectsSwitch(t *testing.T) {
 
 func TestDetectsListActors(t *testing.T) {
 	onlyRow(t, badListActors{}, "service/list-actors")
+}
+
+func TestStoredToolConformance(t *testing.T) {
+	t.Run("valid stored read", func(t *testing.T) {
+		failures := check(storedProvider{}, storedCases(), goodIdentity())
+		for _, f := range failures {
+			t.Errorf("check() failed %q: %s", f.Subtest, f.Msg)
+		}
+		if len(failures) != 0 {
+			t.Fatalf("check() reported %d failures for a valid stored read, want 0", len(failures))
+		}
+	})
+	t.Run("second stored bypass", func(t *testing.T) {
+		onlyRowWithCases(t, badSecondStoredProvider{}, secondStoredCases(), "tools/stored")
+	})
+	t.Run("stored read outside the care source", func(t *testing.T) {
+		onlyRowWithCases(t, badBypassProvider{}, storedCases(), "tools/stored")
+	})
+	t.Run("malformed stored query accepted", func(t *testing.T) {
+		onlyRowWithCases(t, badStoredQueryProvider{}, storedCases(), "stored/care/malformed")
+	})
+	t.Run("explicit zero query accepted", func(t *testing.T) {
+		onlyRowWithCases(t, badExplicitZeroProvider{}, storedCases(), "stored/care/malformed")
+	})
+	t.Run("client use on empty arguments", func(t *testing.T) {
+		onlyRowWithCases(t, badEmptyClientProvider{}, storedCases(), "stored/care/query")
+	})
+	t.Run("client use on malformed arguments", func(t *testing.T) {
+		onlyRowWithCases(t, badMalformedClientProvider{}, storedCases(), "stored/care/malformed")
+	})
 }

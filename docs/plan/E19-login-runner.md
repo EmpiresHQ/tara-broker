@@ -786,3 +786,8 @@ E18-T4 put the ported accept boundary in `providers/govsso/accept.go` (`acceptHo
 ## Additions (senior, 2026-12-17): E19-T8e may update the daemon dashboard test
 
 - Add `daemon/daemon_test.go` to E19-T8e's files, only to move `TestDaemonPassesProvidersToDashboard` to the selector-form values (`<service>|self`, `<service>|self|<tool>`) while keeping its purpose: the daemon hands the dashboard the same providers it compiles.
+
+
+## Additions (senior, 2026-12-18): E19-T10i may update two daemon fixtures
+
+- Add `daemon/e2e_test.go` and `daemon/identity_test.go` to E19-T10i's files, only to shadow the promoted `ReadCare` method on the injected second-portal fixtures (`secondPortal` and `identitySecondPortal`) so they do not accidentally satisfy `tara.CareSource` as competing wrappers around `health.Service`.

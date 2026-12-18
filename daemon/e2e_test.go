@@ -767,6 +767,9 @@ func TestRestartKeepsSession(t *testing.T) {
 // daemon must take it in through the one provider list alone.
 type secondPortal struct {
 	*health.Service
+	// ReadCare shadows the promoted method so this injected wrapper is not a
+	// second tara.CareSource.
+	ReadCare struct{}
 }
 
 func (s secondPortal) Name() string  { return "second" }
@@ -841,7 +844,7 @@ func TestFourthPortalNoWiring(t *testing.T) {
 	d := testDeps(p)
 	d.services = func() []service.Provider {
 		return append(catalog.Providers(),
-			secondPortal{health.New(health.Options{Origin: p.URL})})
+			secondPortal{Service: health.New(health.Options{Origin: p.URL})})
 	}
 	var compiled int
 	d.policies = func(providers []service.Provider) (map[string]tara.Policy, error) {
@@ -1069,7 +1072,7 @@ func TestGrantBeforeConnect(t *testing.T) {
 	d.services = func() []service.Provider {
 		return []service.Provider{
 			health.New(health.Options{Origin: p.URL}),
-			secondPortal{health.New(health.Options{Origin: p.URL})},
+			secondPortal{Service: health.New(health.Options{Origin: p.URL})},
 		}
 	}
 

@@ -253,6 +253,9 @@ func (r *identityInputRuntime) Inputs(ctx context.Context) (authn.Input, error) 
 // provider and with distinguishable names for the same personal codes.
 type identitySecondPortal struct {
 	*health.Service
+	// ReadCare shadows the promoted method so this injected wrapper is not a
+	// second tara.CareSource.
+	ReadCare struct{}
 	provider *identityTestProvider
 	binding  authn.Binding
 }
