@@ -58,6 +58,7 @@ func (s *Service) Tools() []service.Tool {
 		servicesTool(),
 		providersTool(),
 		slotsTool(),
+		careTeamTool(),
 	}
 }
 

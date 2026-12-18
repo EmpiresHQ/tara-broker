@@ -1,9 +1,14 @@
 package router
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"reflect"
 	"sort"
 	"strings"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/store"
@@ -35,6 +40,7 @@ type careTarget struct {
 	PluginID     string     `json:"plugin_id,omitempty"`
 	Enabled      *bool      `json:"enabled,omitempty"`
 	Connected    *bool      `json:"connected,omitempty"`
+	Message      string     `json:"message,omitempty"`
 	GrantedTools []careTool `json:"granted_tools"`
 }
 
@@ -92,6 +98,7 @@ func (r *Router) careTarget(a agent, personID int64, route careRoute) (careTarge
 	target := careTarget{
 		Match:        "unknown",
 		MatchedBy:    "none",
+		Message:      careUnknownPlatformMessage,
 		GrantedTools: make([]careTool, 0),
 	}
 	if r.platforms == nil {
@@ -113,6 +120,7 @@ func (r *Router) careTarget(a agent, personID int64, route careRoute) (careTarge
 	target.Match = "matched"
 	target.MatchedBy = matchedBy
 	target.PluginID = pluginID
+	target.Message = ""
 	target.setAvailability(st)
 
 	principalID := st.PrincipalID()
@@ -291,4 +299,465 @@ func (r *Router) careGrantedTools(a agent, p service.Provider, serviceName, prin
 // platform can omit both flags while a matched one always carries them.
 func careFlag(v bool) *bool {
 	return &v
+}
+
+// The stored care_team read of contracts section 11: one independently
+// grantable read descriptor, served from stored evidence without any portal
+// operation.
+const (
+	careTeamToolName           = "care_team"
+	careUnknownPlatformMessage = "platform unknown to the broker"
+	// careResultBudget keeps the 2 KiB headroom of contracts section 7 under
+	// the agent result limit for the stored care page.
+	careResultBudget = tara.ResultLimit - 2048
+)
+
+// careTeamEntry is one stored care route projected into the answer of
+// contracts section 11.
+type careTeamEntry struct {
+	Source       string           `json:"source"`
+	GP           careTeamGP       `json:"gp"`
+	Practice     careTeamPractice `json:"practice"`
+	Platform     careTeamPlatform `json:"platform"`
+	ValidFrom    int64            `json:"valid_from"`
+	ValidTo      *int64           `json:"valid_to"`
+	FirstSeen    int64            `json:"first_seen"`
+	LastSeen     int64            `json:"last_seen"`
+	Match        string           `json:"match"`
+	MatchedBy    string           `json:"matched_by"`
+	PluginID     string           `json:"plugin_id,omitempty"`
+	Enabled      *bool            `json:"enabled,omitempty"`
+	Connected    *bool            `json:"connected,omitempty"`
+	Message      string           `json:"message,omitempty"`
+	GrantedTools []careTool       `json:"granted_tools"`
+}
+
+type careTeamGP struct {
+	Code string `json:"code"`
+	Name string `json:"name"`
+	List string `json:"list"`
+}
+
+type careTeamPractice struct {
+	RegCode string `json:"reg_code"`
+	Name    string `json:"name"`
+}
+
+type careTeamPlatform struct {
+	Code string `json:"code"`
+	Name string `json:"name"`
+	Host string `json:"host"`
+}
+
+// careTeamAnswer is the data object of the stored care_team read.
+type careTeamAnswer struct {
+	Current       *careTeamEntry  `json:"current"`
+	LastCheckedAt *int64          `json:"last_checked_at"`
+	ChangedAt     *int64          `json:"changed_at"`
+	StaleHint     bool            `json:"stale_hint"`
+	Previous      []careTeamEntry `json:"previous"`
+	Complete      bool            `json:"complete"`
+	NextBefore    *int64          `json:"next_before,omitempty"`
+}
+
+// careSourceSnapshot is the verified source scope of one stored read: the
+// enrolled source principal, the current cached subject and their registry
+// person reference.
+type careSourceSnapshot struct {
+	principal tara.Actor
+	subject   tara.Actor
+	personID  int64
+}
+
+func careNoAccessError() error {
+	return tara.Errf(tara.CodeDenied, "no access to this service")
+}
+
+func careNotAllowedActorError() error {
+	return tara.Errf(tara.CodeDenied, "not allowed to act as this identity")
+}
+
+func careDisabledError() error {
+	return tara.Errf(tara.CodeNotConnected, "service disabled")
+}
+
+func careStateError() error {
+	return tara.Errf(tara.CodeStorage, "could not read state")
+}
+
+// isStoredCareTool reports whether tool is the one compiled stored care_team
+// descriptor of the registered care source.
+func isStoredCareTool(p service.Provider, tool service.Tool) bool {
+	if p == nil || tool.Handler == nil {
+		return false
+	}
+	if _, ok := p.(tara.CareSource); !ok {
+		return false
+	}
+	return tool.Name == careTeamToolName && tool.StoredRead == careTeamToolName &&
+		!tool.Write && tool.Effect == ""
+}
+
+// snapshotCareSource reads the enabled source state and the current cached
+// actor evidence in a consistent status/actor/status snapshot. It allows any
+// enabled state, including disconnected, and resolves the registry person of
+// the principal itself or one cached represented person.
+func (r *Router) snapshotCareSource(serviceName, as string) (careSourceSnapshot, error) {
+	before, err := r.opt.Broker.Status(serviceName)
+	if err != nil {
+		return careSourceSnapshot{}, careStateError()
+	}
+	if before.State == tara.StateDisabled {
+		return careSourceSnapshot{}, careDisabledError()
+	}
+	principalID := before.PrincipalID()
+	if before.Principal == nil || principalID == "" {
+		return careSourceSnapshot{}, careNotAllowedActorError()
+	}
+	principal := *before.Principal
+	actors, err := r.opt.Broker.Actors(serviceName)
+	if err != nil {
+		return careSourceSnapshot{}, careStateError()
+	}
+	after, err := r.opt.Broker.Status(serviceName)
+	if err != nil {
+		return careSourceSnapshot{}, careStateError()
+	}
+	if after.State == tara.StateDisabled {
+		return careSourceSnapshot{}, careDisabledError()
+	}
+	if after.Principal == nil || after.Principal.ID != principalID {
+		return careSourceSnapshot{}, careNotAllowedActorError()
+	}
+
+	if as == "" || as == principalID {
+		personID, err := r.opt.Store.LoginPerson(serviceName, principalID)
+		if errors.Is(err, store.ErrNotFound) {
+			return careSourceSnapshot{}, careNotAllowedActorError()
+		}
+		if err != nil {
+			return careSourceSnapshot{}, careStateError()
+		}
+		if personID <= 0 {
+			return careSourceSnapshot{}, careNotAllowedActorError()
+		}
+		return careSourceSnapshot{principal: principal, subject: principal, personID: personID}, nil
+	}
+
+	if !careRosterHasPrincipal(actors, principalID) {
+		return careSourceSnapshot{}, careNotAllowedActorError()
+	}
+	var actor tara.KnownActor
+	found := false
+	for _, candidate := range actors {
+		if candidate.ID == as {
+			actor = candidate
+			found = true
+			break
+		}
+	}
+	if !found || actor.ID == "" || actor.Kind != "person" || actor.Switchable == tara.SwitchNo {
+		return careSourceSnapshot{}, careNotAllowedActorError()
+	}
+	code, ok := careActorCode(serviceName, actor.ID)
+	if !ok {
+		return careSourceSnapshot{}, careNotAllowedActorError()
+	}
+	if _, err := r.opt.Store.LoginPerson(serviceName, principalID); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return careSourceSnapshot{}, careNotAllowedActorError()
+		}
+		return careSourceSnapshot{}, careStateError()
+	}
+	identity, err := r.opt.Store.KnownIdentity(code)
+	if errors.Is(err, store.ErrNotFound) {
+		return careSourceSnapshot{}, careNotAllowedActorError()
+	}
+	if err != nil {
+		return careSourceSnapshot{}, careStateError()
+	}
+	if identity.PersonID <= 0 || !careHasSource(identity, serviceName, "represented") {
+		return careSourceSnapshot{}, careNotAllowedActorError()
+	}
+	subject := tara.Actor{ID: actor.ID, Name: actor.Name, Kind: actor.Kind, Relation: actor.Relation}
+	return careSourceSnapshot{principal: principal, subject: subject, personID: identity.PersonID}, nil
+}
+
+// handleStoredCare serves the one stored care_team descriptor without
+// Broker.Run, network, switch, login, refresh or any care write. It opens the
+// audit row before reading, finishes it before delivery and rechecks the stored
+// principal, actor and fresh token grants before returning the projection.
+func (r *Router) handleStoredCare(ctx context.Context, a agent, in callArgs,
+	args json.RawMessage, p service.Provider, tool service.Tool,
+	initialPrincipal string) (*mcp.CallToolResult, error) {
+
+	denied := func(err error) (*mcp.CallToolResult, error) {
+		return r.failAudited(a, "denied", in.Service, in.Tool, in.As, err)
+	}
+	snap, err := r.snapshotCareSource(in.Service, in.As)
+	if err != nil {
+		return denied(err)
+	}
+	if snap.principal.ID != initialPrincipal {
+		return denied(careNotAllowedActorError())
+	}
+	if !a.mayUse(in.Service, snap.principal.ID) {
+		return denied(careNoAccessError())
+	}
+	if !a.mayActAs(in.Service, snap.principal.ID, in.As) {
+		return denied(careNotAllowedActorError())
+	}
+	if !a.mayCall(in.Service, snap.principal.ID, in.As, tool) {
+		return denied(tara.Errf(tara.CodeDenied, "%s", toolDenial(a, in.Service, snap.principal.ID, in.As, tool)))
+	}
+
+	auditID, err := r.opt.Store.AuditBegin(store.AuditRow{
+		At:             r.opt.Clock.Now().Unix(),
+		Agent:          a.label,
+		Service:        in.Service,
+		Tool:           in.Tool,
+		RequestedActor: in.As,
+	})
+	if err != nil {
+		r.logError("router: cannot open the audit row of a call", err)
+		return auditRefusal()
+	}
+	refuse := func(err error) (*mcp.CallToolResult, error) {
+		if ferr := r.finishStoredAudit(auditID, snap.subject.ID, err); ferr != nil {
+			return auditRefusal()
+		}
+		return errResult(err)
+	}
+
+	query, qerr := runStoredCareQuery(ctx, tool, args)
+	if qerr != nil {
+		return refuse(qerr)
+	}
+	if query.Before < 0 || query.Limit < 1 || query.Limit > 20 {
+		return refuse(tara.Errf(tara.CodeBadRequest, "invalid arguments"))
+	}
+
+	page, err := r.opt.Store.CareHistory(snap.personID, in.Service, query.Before, query.Limit)
+	if err != nil {
+		return refuse(tara.Errf(tara.CodeStorage, "could not read care history"))
+	}
+
+	// Reload the token and re-check the source scope before projecting target
+	// capabilities, so a revoked token or changed grant cannot leak data.
+	fresh, ok, err := r.reload(a)
+	if err != nil {
+		return refuse(tara.Errf(tara.CodeStorage, "could not check the token"))
+	}
+	if !ok {
+		return refuse(tara.Errf(tara.CodeDenied, "not allowed to use this token"))
+	}
+	if !fresh.mayUse(in.Service, snap.principal.ID) {
+		return refuse(careNoAccessError())
+	}
+	if !fresh.mayActAs(in.Service, snap.principal.ID, in.As) {
+		return refuse(careNotAllowedActorError())
+	}
+	if !fresh.mayCall(in.Service, snap.principal.ID, in.As, tool) {
+		return refuse(tara.Errf(tara.CodeDenied, "%s", toolDenial(fresh, in.Service, snap.principal.ID, in.As, tool)))
+	}
+	mid, err := r.snapshotCareSource(in.Service, in.As)
+	if err != nil {
+		return refuse(err)
+	}
+	if mid.principal.ID != snap.principal.ID || mid.subject.ID != snap.subject.ID || mid.personID != snap.personID {
+		return refuse(careNotAllowedActorError())
+	}
+
+	routes := make([]careRoute, 0, 1+len(page.Previous))
+	if page.Current != nil {
+		routes = append(routes, careRoute{Host: page.Current.PlatformHost, PracticeReg: page.Current.PracticeReg})
+	}
+	for _, record := range page.Previous {
+		routes = append(routes, careRoute{Host: record.PlatformHost, PracticeReg: record.PracticeReg})
+	}
+	targets, err := r.careTargets(fresh, snap.personID, routes)
+	if err != nil {
+		return refuse(careStateError())
+	}
+
+	answer := careTeamAnswer{
+		Previous: make([]careTeamEntry, 0, len(page.Previous)),
+	}
+	routeIndex := 0
+	if page.Current != nil {
+		entry := careTeamEntryFromRecord(*page.Current, targets[routeIndex])
+		answer.Current = &entry
+		routeIndex++
+		lastChecked := page.Current.LastCheckedAt
+		answer.LastCheckedAt = &lastChecked
+		if page.Current.ChangedAt != nil {
+			changed := *page.Current.ChangedAt
+			answer.ChangedAt = &changed
+		}
+		answer.StaleHint = page.Current.StaleHint
+	}
+	previous := make([]careTeamEntry, len(page.Previous))
+	previousIDs := make([]int64, len(page.Previous))
+	for i := range page.Previous {
+		previous[i] = careTeamEntryFromRecord(page.Previous[i], targets[routeIndex+i])
+		previousIDs[i] = page.Previous[i].RouteID
+	}
+
+	body, err := r.encodeCarePage(snap.subject, answer, previous, previousIDs, page.NextBefore)
+	if err != nil {
+		return refuse(err)
+	}
+
+	// Final source snapshot first, then the target capability recheck, and the
+	// token/grant reload last immediately before audit completion. A change to
+	// any of them withholds the response rather than delivering stale data.
+	finalSnap, err := r.snapshotCareSource(in.Service, in.As)
+	if err != nil {
+		return refuse(err)
+	}
+	if finalSnap.principal.ID != snap.principal.ID ||
+		finalSnap.subject.ID != snap.subject.ID ||
+		finalSnap.personID != snap.personID {
+		return refuse(careNotAllowedActorError())
+	}
+	rechecked, err := r.careTargets(fresh, snap.personID, routes)
+	if err != nil {
+		return refuse(careStateError())
+	}
+	if !reflect.DeepEqual(targets, rechecked) {
+		return refuse(careNotAllowedActorError())
+	}
+	latest, ok, err := r.reload(fresh)
+	if err != nil {
+		return refuse(tara.Errf(tara.CodeStorage, "could not check the token"))
+	}
+	if !ok {
+		return refuse(tara.Errf(tara.CodeDenied, "not allowed to use this token"))
+	}
+	if latest.tokenID != fresh.tokenID || !reflect.DeepEqual(latest.grants, fresh.grants) {
+		return refuse(tara.Errf(tara.CodeDenied, "not allowed to use this tool"))
+	}
+	if !latest.mayUse(in.Service, snap.principal.ID) ||
+		!latest.mayActAs(in.Service, snap.principal.ID, in.As) ||
+		!latest.mayCall(in.Service, snap.principal.ID, in.As, tool) {
+		return refuse(tara.Errf(tara.CodeDenied, "%s", toolDenial(latest, in.Service, snap.principal.ID, in.As, tool)))
+	}
+	if ferr := r.finishStoredAudit(auditID, snap.subject.ID, nil); ferr != nil {
+		return auditRefusal()
+	}
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: string(body)}},
+	}, nil
+}
+
+// runStoredCareQuery calls the pure stored query decoder with no operation and
+// contains a plugin panic as one fixed upstream error.
+func runStoredCareQuery(ctx context.Context, tool service.Tool, args json.RawMessage) (query service.CareQuery, err error) {
+	defer func() {
+		if recover() != nil {
+			query, err = service.CareQuery{}, tara.Errf(tara.CodeUpstream, "internal error")
+		}
+	}()
+	result, err := tool.Handler(ctx, nil, args)
+	if err != nil {
+		return service.CareQuery{}, err
+	}
+	q, ok := result.(service.CareQuery)
+	if !ok {
+		return service.CareQuery{}, tara.Errf(tara.CodeUpstream, "invalid stored query")
+	}
+	return q, nil
+}
+
+// careTeamEntryFromRecord projects one stored care record and its resolved
+// target capability projection into the answer shape.
+func careTeamEntryFromRecord(record store.CareRecord, target careTarget) careTeamEntry {
+	tools := target.GrantedTools
+	if tools == nil {
+		tools = make([]careTool, 0)
+	}
+	return careTeamEntry{
+		Source: record.Source,
+		GP: careTeamGP{
+			Code: record.GPCode,
+			Name: record.GPName,
+			List: record.GPList,
+		},
+		Practice: careTeamPractice{
+			RegCode: record.PracticeReg,
+			Name:    record.PracticeName,
+		},
+		Platform: careTeamPlatform{
+			Code: record.PlatformCode,
+			Name: record.PlatformName,
+			Host: record.PlatformHost,
+		},
+		ValidFrom:    record.ValidFrom,
+		ValidTo:      record.ValidTo,
+		FirstSeen:    record.FirstSeen,
+		LastSeen:     record.LastSeen,
+		Match:        target.Match,
+		MatchedBy:    target.MatchedBy,
+		PluginID:     target.PluginID,
+		Enabled:      target.Enabled,
+		Connected:    target.Connected,
+		Message:      target.Message,
+		GrantedTools: tools,
+	}
+}
+
+// encodeCarePage encodes the stored answer under ResultLimit, dropping whole
+// older previous routes from the end when needed and setting a cursor to the
+// last delivered route so the next page continues with whole records. The
+// current route stays on every page.
+func (r *Router) encodeCarePage(subject tara.Actor, base careTeamAnswer,
+	previous []careTeamEntry, previousIDs []int64, moreBefore int64) (json.RawMessage, error) {
+
+	included := len(previous)
+	for {
+		shrunk := included < len(previous)
+		answer := base
+		answer.Previous = previous[:included]
+		answer.Complete = moreBefore == 0 && !shrunk
+		switch {
+		case shrunk && included > 0:
+			cursor := previousIDs[included-1]
+			answer.NextBefore = &cursor
+		case !shrunk && moreBefore > 0:
+			cursor := moreBefore
+			answer.NextBefore = &cursor
+		default:
+			answer.NextBefore = nil
+		}
+		encoded, err := json.Marshal(callAnswer{
+			Subject: callSubject{ID: subject.ID, Name: subject.Name},
+			Data:    answer,
+		})
+		if err != nil {
+			return nil, tara.Errf(tara.CodeUpstream, "result could not be encoded")
+		}
+		if len(encoded) <= careResultBudget {
+			return json.RawMessage(encoded), nil
+		}
+		if included <= 1 {
+			return nil, tara.Errf(tara.CodeUpstream, "result too large")
+		}
+		included--
+	}
+}
+
+// finishStoredAudit closes the open call row before the data is delivered.
+func (r *Router) finishStoredAudit(auditID int64, verified string, callErr error) error {
+	outcome := "ok"
+	if callErr != nil {
+		outcome = string(tara.CodeOf(callErr))
+		if outcome == "" || outcome == "pending" {
+			outcome = string(tara.CodeUpstream)
+		}
+	}
+	if err := r.opt.Store.AuditFinish(auditID, outcome, verified, r.opt.Clock.Now().Unix()); err != nil {
+		r.logError("router: cannot finish the audit row of a call", err)
+		return tara.Errf(tara.CodeStorage, "audit unavailable")
+	}
+	return nil
 }

@@ -136,6 +136,7 @@ func TestToolsInFixedOrder(t *testing.T) {
 		"whoami", "appointments", "referrals", "prescriptions",
 		"history", "record", "immunizations", "benefits", "dental", "work",
 		"profile", "certificates", "overview", "services", "providers", "slots",
+		"care_team",
 	}
 	tools := newTestService().Tools()
 	if len(tools) < len(want) {
@@ -151,6 +152,17 @@ func TestToolsInFixedOrder(t *testing.T) {
 		}
 		if tools[i].Description == "" {
 			t.Errorf("tool %q has no description", name)
+		}
+		if name == "care_team" {
+			if tools[i].StoredRead != "care_team" {
+				t.Errorf("tool %q StoredRead = %q, want %q", name, tools[i].StoredRead, "care_team")
+			}
+			if tools[i].Write {
+				t.Errorf("tool %q declares Write = true, want false", name)
+			}
+			if tools[i].Effect != "" {
+				t.Errorf("tool %q Effect = %q, want empty", name, tools[i].Effect)
+			}
 		}
 	}
 }

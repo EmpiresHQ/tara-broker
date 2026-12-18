@@ -74,6 +74,13 @@ func (r *Router) handleCall(ctx context.Context, req *mcp.CallToolRequest) (*mcp
 		return r.failAudited(a, "denied", in.Service, in.Tool, in.As,
 			tara.Errf(tara.CodeDenied, "%s", toolDenial(a, in.Service, principalID, in.As, tool)))
 	}
+	if tool.StoredRead != "" {
+		if !isStoredCareTool(p, tool) {
+			return r.failAudited(a, "denied", in.Service, in.Tool, in.As,
+				tara.Errf(tara.CodeBadRequest, "unknown tool"))
+		}
+		return r.handleStoredCare(ctx, a, in, args, p, tool, principalID)
+	}
 
 	// auditID is written by Authorize and read by Finish. Both run on the
 	// broker's worker, one after the other, and this is the only pair of places

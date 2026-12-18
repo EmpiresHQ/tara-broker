@@ -3,10 +3,14 @@ package router
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"sync"
 	"testing"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/EmpiresHQ/tara-broker/service"
+	"github.com/EmpiresHQ/tara-broker/services/health"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
@@ -713,4 +717,849 @@ func TestCareTargetPrincipalRace(t *testing.T) {
 			afterABA[0].Match, afterABA[0].PluginID)
 	}
 	expectCareTools(t, "foreign roster during A-B-A transition", afterABA[0].GrantedTools)
+}
+
+// --- Stored care_team read tests (E19-T10j) ---
+
+// careEntryJSON is the stored care route shape of contracts section 11 as the
+// tests decode it from the call answer. It is local to the tests so the tests
+// assert the wire shape rather than a private implementation struct.
+type careEntryJSON struct {
+	Source string `json:"source"`
+	GP     struct {
+		Code string `json:"code"`
+		Name string `json:"name"`
+		List string `json:"list"`
+	} `json:"gp"`
+	Practice struct {
+		RegCode string `json:"reg_code"`
+		Name    string `json:"name"`
+	} `json:"practice"`
+	Platform struct {
+		Code string `json:"code"`
+		Name string `json:"name"`
+		Host string `json:"host"`
+	} `json:"platform"`
+	ValidFrom    int64      `json:"valid_from"`
+	ValidTo      *int64     `json:"valid_to"`
+	FirstSeen    int64      `json:"first_seen"`
+	LastSeen     int64      `json:"last_seen"`
+	Match        string     `json:"match"`
+	MatchedBy    string     `json:"matched_by"`
+	PluginID     string     `json:"plugin_id"`
+	Enabled      *bool      `json:"enabled"`
+	Connected    *bool      `json:"connected"`
+	Message      string     `json:"message"`
+	GrantedTools []careTool `json:"granted_tools"`
+}
+
+// careTeamJSON is the stored care_team result shape of contracts section 11.
+type careTeamJSON struct {
+	Current       *careEntryJSON  `json:"current"`
+	LastCheckedAt *int64          `json:"last_checked_at"`
+	ChangedAt     *int64          `json:"changed_at"`
+	StaleHint     bool            `json:"stale_hint"`
+	Previous      []careEntryJSON `json:"previous"`
+	Complete      bool            `json:"complete"`
+	NextBefore    *int64          `json:"next_before"`
+}
+
+// careTeamActors is the cached source roster of the stored care tests: the
+// principal and one represented child.
+func careTeamActors() []tara.KnownActor {
+	return []tara.KnownActor{
+		{Actor: tara.Actor{ID: careParentCode, Name: "Care Person", Kind: "person", Relation: "SELF"}, Switchable: tara.SwitchYes},
+		{Actor: tara.Actor{ID: careChildCode, Name: "Child", Kind: "person", Relation: "CHILD1"}, Switchable: tara.SwitchYes},
+	}
+}
+
+// newCareTeamBroker builds the fake broker of the stored care tests for the
+// health service in the given state.
+func newCareTeamBroker(state tara.State) *taratest.FakeBroker {
+	return taratest.NewFakeBroker(taratest.FakeService{
+		Name:      "health",
+		Title:     "Terviseportaal",
+		State:     state,
+		Principal: &tara.Actor{ID: careParentCode, Name: "Care Person", Kind: "person", Relation: "SELF"},
+		Actors:    careTeamActors(),
+	})
+}
+
+// recordCareForTest records one verified care observation and fails on error
+// without printing identity values.
+func recordCareForTest(t *testing.T, s *store.Store, actorID, gp, gpName, gpList, reg, practiceName, pCode, pName, pHost string, at int64) {
+	t.Helper()
+	err := s.RecordCare("health", careParentCode, actorID, store.CareRecord{
+		GPCode:       gp,
+		GPName:       gpName,
+		GPList:       gpList,
+		PracticeReg:  reg,
+		PracticeName: practiceName,
+		PlatformCode: pCode,
+		PlatformName: pName,
+		PlatformHost: pHost,
+	}, at)
+	if err != nil {
+		t.Fatalf("RecordCare failed: %v", err)
+	}
+}
+
+// decodeCareAnswer decodes the standard subject/data envelope of a successful
+// stored care_team call. It never reports an identity value.
+func decodeCareAnswer(t *testing.T, res *mcp.CallToolResult) (subjectID, subjectName string, data careTeamJSON) {
+	t.Helper()
+	if res.IsError {
+		t.Fatalf("the stored care_team call answered an error: %s", resultText(t, res))
+	}
+	var env struct {
+		Subject struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"subject"`
+		Data careTeamJSON `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(resultText(t, res)), &env); err != nil {
+		t.Fatalf("the call answer is not the subject/data envelope: %v", err)
+	}
+	return env.Subject.ID, env.Subject.Name, env.Data
+}
+
+// requireCareCallError checks a refused stored care_team call by code and a
+// fixed message suffix without printing any identity value.
+func requireCareCallError(t *testing.T, res *mcp.CallToolResult, code tara.Code, message string) {
+	t.Helper()
+	if !res.IsError {
+		t.Fatalf("the call answered data, want code %q", code)
+	}
+	text := resultText(t, res)
+	if want := string(code) + ": " + message; text != want {
+		t.Errorf("the refusal is %q, want %q", text, want)
+	}
+}
+
+// requireNoBrokerRuns fails when the broker was asked to run any operation or
+// start any login.
+func requireNoBrokerRuns(t *testing.T, b *taratest.FakeBroker) {
+	t.Helper()
+	for _, c := range b.Calls() {
+		switch c.Method {
+		case "Run", "BeginLogin", "Rediscover", "CancelLogin", "CancelAttempt", "ClaimBrowser", "SubmitBrowser":
+			t.Errorf("the stored read called broker method %q, want none", c.Method)
+		}
+	}
+}
+
+func sameInt64PtrValue(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func sameBoolPtrValue(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+// expectCareEntry compares every field of one projected care entry. Failure
+// messages name fields and values only, never a whole struct or an identity.
+func expectCareEntry(t *testing.T, what string, got, want careEntryJSON) {
+	t.Helper()
+	if got.Source != want.Source {
+		t.Errorf("%s: source = %q, want %q", what, got.Source, want.Source)
+	}
+	if got.GP.Code != want.GP.Code {
+		t.Errorf("%s: gp.code = %q, want %q", what, got.GP.Code, want.GP.Code)
+	}
+	if got.GP.Name != want.GP.Name {
+		t.Errorf("%s: gp.name = %q, want %q", what, got.GP.Name, want.GP.Name)
+	}
+	if got.GP.List != want.GP.List {
+		t.Errorf("%s: gp.list = %q, want %q", what, got.GP.List, want.GP.List)
+	}
+	if got.Practice.RegCode != want.Practice.RegCode {
+		t.Errorf("%s: practice.reg_code = %q, want %q", what, got.Practice.RegCode, want.Practice.RegCode)
+	}
+	if got.Practice.Name != want.Practice.Name {
+		t.Errorf("%s: practice.name = %q, want %q", what, got.Practice.Name, want.Practice.Name)
+	}
+	if got.Platform.Code != want.Platform.Code {
+		t.Errorf("%s: platform.code = %q, want %q", what, got.Platform.Code, want.Platform.Code)
+	}
+	if got.Platform.Name != want.Platform.Name {
+		t.Errorf("%s: platform.name = %q, want %q", what, got.Platform.Name, want.Platform.Name)
+	}
+	if got.Platform.Host != want.Platform.Host {
+		t.Errorf("%s: platform.host = %q, want %q", what, got.Platform.Host, want.Platform.Host)
+	}
+	if got.ValidFrom != want.ValidFrom {
+		t.Errorf("%s: valid_from = %d, want %d", what, got.ValidFrom, want.ValidFrom)
+	}
+	if !sameInt64PtrValue(got.ValidTo, want.ValidTo) {
+		t.Errorf("%s: valid_to differs from the expected value", what)
+	}
+	if got.FirstSeen != want.FirstSeen {
+		t.Errorf("%s: first_seen = %d, want %d", what, got.FirstSeen, want.FirstSeen)
+	}
+	if got.LastSeen != want.LastSeen {
+		t.Errorf("%s: last_seen = %d, want %d", what, got.LastSeen, want.LastSeen)
+	}
+	if got.Match != want.Match {
+		t.Errorf("%s: match = %q, want %q", what, got.Match, want.Match)
+	}
+	if got.MatchedBy != want.MatchedBy {
+		t.Errorf("%s: matched_by = %q, want %q", what, got.MatchedBy, want.MatchedBy)
+	}
+	if got.PluginID != want.PluginID {
+		t.Errorf("%s: plugin_id = %q, want %q", what, got.PluginID, want.PluginID)
+	}
+	if !sameBoolPtrValue(got.Enabled, want.Enabled) {
+		t.Errorf("%s: enabled differs from the expected value", what)
+	}
+	if !sameBoolPtrValue(got.Connected, want.Connected) {
+		t.Errorf("%s: connected differs from the expected value", what)
+	}
+	if got.Message != want.Message {
+		t.Errorf("%s: message = %q, want %q", what, got.Message, want.Message)
+	}
+	expectCareTools(t, what, got.GrantedTools, want.GrantedTools...)
+}
+
+func careBoolPtr(v bool) *bool { return &v }
+
+func careInt64Ptr(v int64) *int64 { return &v }
+
+// TestCareTeamHistory: stored history pages old routes with the exact
+// assignment and route timestamps, the current route on every page, and the
+// target platform projection for each route.
+func TestCareTeamHistory(t *testing.T) {
+	base := tokenTestNow.Unix() - 60*24*3600
+	t1 := base
+	t2 := base + 3600
+	t3 := base + 7200
+	t4 := base + 10800
+
+	clinic := carePlugin{
+		name:   "clinic",
+		title:  "Clinic",
+		claims: tara.PlatformClaims{Hosts: []string{"clinic.example"}},
+		tools:  careToolDefs(careTool{Name: "conversations"}),
+	}
+	broker := taratest.NewFakeBroker(
+		taratest.FakeService{
+			Name:      "health",
+			Title:     "Terviseportaal",
+			State:     tara.StateConnected,
+			Principal: &tara.Actor{ID: careParentCode, Name: "Care Person", Kind: "person", Relation: "SELF"},
+			Actors:    careTeamActors(),
+		},
+		taratest.FakeService{
+			Name:      "clinic",
+			Title:     "Clinic",
+			State:     tara.StateConnected,
+			Principal: &tara.Actor{ID: careParentCode, Name: "Care Person", Kind: "person", Relation: "SELF"},
+			Actors: []tara.KnownActor{{
+				Actor:      tara.Actor{ID: careParentCode, Name: "Care Person", Kind: "person", Relation: "SELF"},
+				Switchable: tara.SwitchYes,
+			}},
+		},
+	)
+	providers := []service.Provider{health.New(health.Options{}), clinic}
+	f := newMetaFixtureWithSetup(t, broker, providers, func(s *store.Store) []store.Grant {
+		seedCareService(t, s, "health", careParentCode, careChildCode)
+		seedCareService(t, s, "clinic", careParentCode)
+		recordCareForTest(t, s, careParentCode,
+			"GP-H1", "Doctor One", "List One", "00000001", "Clinic One",
+			"PC1", "Platform One", "clinic.example", t1)
+		recordCareForTest(t, s, careParentCode,
+			"GP-H1", "Doctor One", "List One", "00000002", "Clinic Two",
+			"PC2", "Platform Two", "other.example", t2)
+		recordCareForTest(t, s, careParentCode,
+			"GP-H2", "Doctor Two", "List Two", "00000003", "Clinic Three",
+			"PC3", "Platform Three", "clinic.example", t3)
+		recordCareForTest(t, s, careParentCode,
+			"GP-H2", "Doctor Two", "List Two", "00000004", "Clinic Four",
+			"PC4", "Platform Four", "clinic.example", t4)
+		return []store.Grant{
+			{Service: "health", PrincipalID: careParentCode, ActorID: careParentCode},
+			{Service: "clinic", PrincipalID: careParentCode, ActorID: careParentCode,
+				Tools: []store.ToolAccess{{Name: "conversations"}}},
+		}
+	})
+
+	// Current route projection and the first page of previous routes.
+	res := f.call(toolCall, callPayload("health", "care_team", map[string]any{"limit": 2}, ""))
+	subjID, subjName, page := decodeCareAnswer(t, res)
+	if subjID != careParentCode {
+		t.Errorf("the subject is not the logged-in principal")
+	}
+	if subjName != "Care Person" {
+		t.Errorf("subject name = %q, want %q", subjName, "Care Person")
+	}
+	if page.Current == nil {
+		t.Fatal("current is null, want the latest care route")
+	}
+	wantCurrent := careEntryJSON{
+		Source: "health",
+		Match:  "matched", MatchedBy: "host", PluginID: "clinic",
+		Enabled: careBoolPtr(true), Connected: careBoolPtr(true),
+		ValidFrom: t3, ValidTo: nil, FirstSeen: t4, LastSeen: t4,
+		GrantedTools: []careTool{{Name: "conversations"}},
+	}
+	wantCurrent.GP.Code, wantCurrent.GP.Name, wantCurrent.GP.List = "GP-H2", "Doctor Two", "List Two"
+	wantCurrent.Practice.RegCode, wantCurrent.Practice.Name = "00000004", "Clinic Four"
+	wantCurrent.Platform.Code, wantCurrent.Platform.Name, wantCurrent.Platform.Host = "PC4", "Platform Four", "clinic.example"
+	expectCareEntry(t, "current route", *page.Current, wantCurrent)
+	if !sameInt64PtrValue(page.LastCheckedAt, careInt64Ptr(t4)) {
+		t.Errorf("last_checked_at is not the latest check time")
+	}
+	if !sameInt64PtrValue(page.ChangedAt, careInt64Ptr(t3)) {
+		t.Errorf("changed_at is not the GP change detection time")
+	}
+	if page.StaleHint {
+		t.Error("stale_hint = true, want false")
+	}
+	if len(page.Previous) != 2 {
+		t.Fatalf("the first page has %d previous routes, want 2", len(page.Previous))
+	}
+	wantPrev0 := careEntryJSON{
+		Source: "health",
+		Match:  "matched", MatchedBy: "host", PluginID: "clinic",
+		Enabled: careBoolPtr(true), Connected: careBoolPtr(true),
+		ValidFrom: t3, ValidTo: nil, FirstSeen: t3, LastSeen: t3,
+		GrantedTools: []careTool{{Name: "conversations"}},
+	}
+	wantPrev0.GP.Code, wantPrev0.GP.Name, wantPrev0.GP.List = "GP-H2", "Doctor Two", "List Two"
+	wantPrev0.Practice.RegCode, wantPrev0.Practice.Name = "00000003", "Clinic Three"
+	wantPrev0.Platform.Code, wantPrev0.Platform.Name, wantPrev0.Platform.Host = "PC3", "Platform Three", "clinic.example"
+	expectCareEntry(t, "previous route 0", page.Previous[0], wantPrev0)
+
+	wantPrev1 := careEntryJSON{
+		Source: "health",
+		Match:  "unknown", MatchedBy: "none", PluginID: "",
+		Message:   "platform unknown to the broker",
+		ValidFrom: t1, ValidTo: careInt64Ptr(t2), FirstSeen: t2, LastSeen: t2,
+		GrantedTools: nil,
+	}
+	wantPrev1.GP.Code, wantPrev1.GP.Name, wantPrev1.GP.List = "GP-H1", "Doctor One", "List One"
+	wantPrev1.Practice.RegCode, wantPrev1.Practice.Name = "00000002", "Clinic Two"
+	wantPrev1.Platform.Code, wantPrev1.Platform.Name, wantPrev1.Platform.Host = "PC2", "Platform Two", "other.example"
+	expectCareEntry(t, "previous route 1", page.Previous[1], wantPrev1)
+
+	if page.Complete {
+		t.Error("complete = true, want false while older history exists")
+	}
+	if page.NextBefore == nil || *page.NextBefore <= 0 {
+		t.Fatal("next_before is missing, want the cursor of the older history")
+	}
+	cursor := *page.NextBefore
+
+	// The second page repeats the current route and returns the last old route.
+	res = f.call(toolCall, callPayload("health", "care_team",
+		map[string]any{"before": cursor, "limit": 2}, ""))
+	_, _, page2 := decodeCareAnswer(t, res)
+	if page2.Current == nil {
+		t.Fatal("the second page dropped the current route")
+	}
+	expectCareEntry(t, "current route on the second page", *page2.Current, wantCurrent)
+	if !sameInt64PtrValue(page2.LastCheckedAt, careInt64Ptr(t4)) {
+		t.Errorf("the second page lost last_checked_at")
+	}
+	if len(page2.Previous) != 1 {
+		t.Fatalf("the second page has %d previous routes, want 1", len(page2.Previous))
+	}
+	wantOldest := careEntryJSON{
+		Source: "health",
+		Match:  "matched", MatchedBy: "host", PluginID: "clinic",
+		Enabled: careBoolPtr(true), Connected: careBoolPtr(true),
+		ValidFrom: t1, ValidTo: careInt64Ptr(t2), FirstSeen: t1, LastSeen: t1,
+		GrantedTools: []careTool{{Name: "conversations"}},
+	}
+	wantOldest.GP.Code, wantOldest.GP.Name, wantOldest.GP.List = "GP-H1", "Doctor One", "List One"
+	wantOldest.Practice.RegCode, wantOldest.Practice.Name = "00000001", "Clinic One"
+	wantOldest.Platform.Code, wantOldest.Platform.Name, wantOldest.Platform.Host = "PC1", "Platform One", "clinic.example"
+	expectCareEntry(t, "oldest previous route", page2.Previous[0], wantOldest)
+	if !page2.Complete {
+		t.Error("complete on the last page = false, want true")
+	}
+	if page2.NextBefore != nil {
+		t.Error("next_before on the last page is present, want omitted")
+	}
+
+	// A stale hint is advisory only: it is reported without changing the GP,
+	// route or check time and without any portal operation.
+	personID, err := f.s.LoginPerson("health", careParentCode)
+	if err != nil {
+		t.Fatalf("LoginPerson failed: %v", err)
+	}
+	stored, err := f.s.CareHistory(personID, "health", 0, 5)
+	if err != nil || stored.Current == nil {
+		t.Fatalf("CareHistory did not return the current stored route")
+	}
+	if err := f.s.ApplyPracticeEvidence(store.PracticeCheck{
+		PersonID: personID, AssignmentID: stored.Current.AssignmentID,
+		RouteID: stored.Current.RouteID, CheckSeq: stored.Current.CheckSeq,
+		Service: "clinic", LocalPractice: "L-CLINIC", PracticeReg: "99999999",
+	}); err != nil {
+		t.Fatalf("ApplyPracticeEvidence failed: %v", err)
+	}
+	res = f.call(toolCall, callPayload("health", "care_team", map[string]any{"limit": 1}, ""))
+	_, _, hinted := decodeCareAnswer(t, res)
+	if !hinted.StaleHint {
+		t.Error("stale_hint = false, want true for the flagged route")
+	}
+	if hinted.Current == nil || hinted.Current.GP.Code != "GP-H2" {
+		t.Error("the stale hint changed the current GP")
+	}
+	if !sameInt64PtrValue(hinted.LastCheckedAt, careInt64Ptr(t4)) {
+		t.Error("the stale hint changed last_checked_at")
+	}
+	requireNoBrokerRuns(t, broker)
+}
+
+// revokeOnStatusBroker wraps the fake broker and revokes one token on the
+// N-th Status call. The stored read must reload the token before delivery, so
+// a revocation after admission cannot leak data.
+type revokeOnStatusBroker struct {
+	*taratest.FakeBroker
+	mu       sync.Mutex
+	s        *store.Store
+	tokenID  int64
+	at       int64
+	revokeAt int
+	statuses int
+	armed    bool
+	revoked  bool
+}
+
+func (b *revokeOnStatusBroker) Status(service string) (tara.Status, error) {
+	st, err := b.FakeBroker.Status(service)
+	b.mu.Lock()
+	var revoke bool
+	if b.armed {
+		b.statuses++
+		if !b.revoked && b.statuses == b.revokeAt {
+			revoke = true
+			b.revoked = true
+		}
+	}
+	s, id, at := b.s, b.tokenID, b.at
+	b.mu.Unlock()
+	if revoke {
+		_ = s.RevokeToken(id, at, nil)
+	}
+	return st, err
+}
+
+func (b *revokeOnStatusBroker) arm(s *store.Store, tokenID, at int64, revokeAt int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.s, b.tokenID, b.at = s, tokenID, at
+	b.revokeAt = revokeAt
+	b.statuses = 0
+	b.revoked = false
+	b.armed = true
+}
+
+// TestCareTeamGrantIsolation: only an independently granted read of care_team
+// under the current verified source principal and actor reaches the stored
+// history. Profile-only, stale principal, self under a child-only grant, a
+// revoked token and a write-only sibling tool are all refused, and a child-only
+// grant reads only the child.
+func TestCareTeamGrantIsolation(t *testing.T) {
+	providers := []service.Provider{health.New(health.Options{})}
+	atParent := tokenTestNow.Unix() - 7200
+	atChild := tokenTestNow.Unix() - 3600
+
+	t.Run("profile only", func(t *testing.T) {
+		broker := newCareTeamBroker(tara.StateConnected)
+		f := newMetaFixtureWithSetup(t, broker, providers, func(s *store.Store) []store.Grant {
+			seedCareService(t, s, "health", careParentCode, careChildCode)
+			recordCareForTest(t, s, careParentCode, "GP-P", "GP Parent", "List", "00000001", "Clinic", "PC", "Platform", "clinic.example", atParent)
+			return []store.Grant{{
+				Service: "health", PrincipalID: careParentCode, ActorID: careParentCode,
+				Tools: []store.ToolAccess{{Name: "profile"}},
+			}}
+		})
+		res := f.call(toolCall, callPayload("health", "care_team", nil, ""))
+		requireCareCallError(t, res, tara.CodeDenied, "this token may not use this tool")
+		requireNoBrokerRuns(t, broker)
+	})
+
+	t.Run("stale principal", func(t *testing.T) {
+		broker := taratest.NewFakeBroker(taratest.FakeService{
+			Name:      "health",
+			Title:     "Terviseportaal",
+			State:     tara.StateConnected,
+			Principal: &tara.Actor{ID: careOtherCode, Name: "Other", Kind: "person", Relation: "SELF"},
+			Actors: []tara.KnownActor{{
+				Actor:      tara.Actor{ID: careOtherCode, Name: "Other", Kind: "person", Relation: "SELF"},
+				Switchable: tara.SwitchYes,
+			}},
+		})
+		f := newMetaFixtureWithSetup(t, broker, providers, func(s *store.Store) []store.Grant {
+			seedCareService(t, s, "health", careParentCode, careChildCode)
+			recordCareForTest(t, s, careParentCode, "GP-P", "GP Parent", "List", "00000001", "Clinic", "PC", "Platform", "clinic.example", atParent)
+			return []store.Grant{{
+				Service: "health", PrincipalID: careOtherCode, ActorID: careOtherCode,
+			}}
+		})
+		res := f.call(toolCall, callPayload("health", "care_team", nil, ""))
+		requireCareCallError(t, res, tara.CodeDenied, "not allowed to act as this identity")
+		requireNoBrokerRuns(t, broker)
+	})
+
+	t.Run("child only", func(t *testing.T) {
+		broker := newCareTeamBroker(tara.StateConnected)
+		f := newMetaFixtureWithSetup(t, broker, providers, func(s *store.Store) []store.Grant {
+			seedCareService(t, s, "health", careParentCode, careChildCode)
+			recordCareForTest(t, s, careParentCode, "GP-PARENT", "GP Parent", "List", "00000001", "Clinic", "PC", "Platform", "clinic.example", atParent)
+			recordCareForTest(t, s, careChildCode, "GP-CHILD", "GP Child", "Child List", "00000002", "Child Clinic", "PCC", "Child Platform", "child.example", atChild)
+			return []store.Grant{{
+				Service: "health", PrincipalID: careParentCode, ActorID: careChildCode,
+			}}
+		})
+		// The child-only token cannot read the principal's own history.
+		res := f.call(toolCall, callPayload("health", "care_team", nil, ""))
+		requireCareCallError(t, res, tara.CodeDenied, "not allowed to act as this identity")
+
+		// It can read the child's own history, and no one else's.
+		res = f.call(toolCall, callPayload("health", "care_team", nil, careChildCode))
+		subjID, subjName, page := decodeCareAnswer(t, res)
+		if subjID != careChildCode {
+			t.Errorf("the subject is not the granted child")
+		}
+		if subjName != "Child" {
+			t.Errorf("subject name = %q, want %q", subjName, "Child")
+		}
+		if page.Current == nil {
+			t.Fatal("current is null, want the child's stored route")
+		}
+		if page.Current.GP.Code != "GP-CHILD" {
+			t.Errorf("current gp.code = %q, want %q", page.Current.GP.Code, "GP-CHILD")
+		}
+		if !sameInt64PtrValue(page.LastCheckedAt, careInt64Ptr(atChild)) {
+			t.Errorf("last_checked_at is not the child's check time")
+		}
+		requireNoBrokerRuns(t, broker)
+	})
+
+	t.Run("revocation", func(t *testing.T) {
+		base := newCareTeamBroker(tara.StateConnected)
+		broker := &revokeOnStatusBroker{FakeBroker: base}
+		f := newMetaFixtureWithSetup(t, broker, providers, func(s *store.Store) []store.Grant {
+			seedCareService(t, s, "health", careParentCode, careChildCode)
+			recordCareForTest(t, s, careParentCode, "GP-P", "GP Parent", "List", "00000001", "Clinic", "PC", "Platform", "clinic.example", atParent)
+			return []store.Grant{{
+				Service: "health", PrincipalID: careParentCode, ActorID: careParentCode,
+			}}
+		})
+		tok, err := f.s.FindToken(tara.HashAgentToken(f.token))
+		if err != nil {
+			t.Fatalf("FindToken of the fixture token failed")
+		}
+		// The second Status read is inside the stored read's source snapshot,
+		// after authentication and the normal source checks.
+		broker.arm(f.s, tok.ID, tokenTestNow.Unix(), 2)
+		res := f.call(toolCall, callPayload("health", "care_team", nil, ""))
+		requireCareCallError(t, res, tara.CodeDenied, "not allowed to use this token")
+		broker.mu.Lock()
+		revoked := broker.revoked
+		broker.mu.Unlock()
+		if !revoked {
+			t.Fatal("the test never revoked the token during the call")
+		}
+		requireNoBrokerRuns(t, base)
+	})
+
+	t.Run("revocation during final snapshot", func(t *testing.T) {
+		base := newCareTeamBroker(tara.StateConnected)
+		broker := &revokeOnStatusBroker{FakeBroker: base}
+		f := newMetaFixtureWithSetup(t, broker, providers, func(s *store.Store) []store.Grant {
+			seedCareService(t, s, "health", careParentCode, careChildCode)
+			recordCareForTest(t, s, careParentCode, "GP-P", "GP Parent", "List", "00000001", "Clinic", "PC", "Platform", "clinic.example", atParent)
+			return []store.Grant{{
+				Service: "health", PrincipalID: careParentCode, ActorID: careParentCode,
+			}}
+		})
+		tok, err := f.s.FindToken(tara.HashAgentToken(f.token))
+		if err != nil {
+			t.Fatalf("FindToken of the fixture token failed")
+		}
+		// The sixth Status read is the final source snapshot before delivery.
+		broker.arm(f.s, tok.ID, tokenTestNow.Unix(), 6)
+		res := f.call(toolCall, callPayload("health", "care_team", nil, ""))
+		requireCareCallError(t, res, tara.CodeDenied, "not allowed to use this token")
+		broker.mu.Lock()
+		revoked := broker.revoked
+		broker.mu.Unlock()
+		if !revoked {
+			t.Fatal("the test never revoked the token on the sixth status read")
+		}
+		requireNoBrokerRuns(t, base)
+	})
+
+	t.Run("write-only sibling", func(t *testing.T) {
+		broker := newCareTeamBroker(tara.StateConnected)
+		f := newMetaFixtureWithSetup(t, broker, providers, func(s *store.Store) []store.Grant {
+			seedCareService(t, s, "health", careParentCode, careChildCode)
+			recordCareForTest(t, s, careParentCode, "GP-P", "GP Parent", "List", "00000001", "Clinic", "PC", "Platform", "clinic.example", atParent)
+			return []store.Grant{{
+				Service: "health", PrincipalID: careParentCode, ActorID: careParentCode,
+				Tools: []store.ToolAccess{{Name: "send", Write: true}},
+			}}
+		})
+		res := f.call(toolCall, callPayload("health", "care_team", nil, ""))
+		requireCareCallError(t, res, tara.CodeDenied, "this token may not use this tool")
+		requireNoBrokerRuns(t, broker)
+	})
+}
+
+// TestCareTeamAudit: a stored care_team call writes one complete call row with
+// opaque person references and no care body, GP, practice, platform or raw
+// personal code in any audit column.
+func TestCareTeamAudit(t *testing.T) {
+	marker := "AUDIT-CARE-MARKER-7f3a"
+	atParent := tokenTestNow.Unix() - 1800
+	atChild := tokenTestNow.Unix() - 900
+	broker := newCareTeamBroker(tara.StateConnected)
+	f := newMetaFixtureWithSetup(t, broker, []service.Provider{health.New(health.Options{})}, func(s *store.Store) []store.Grant {
+		seedCareService(t, s, "health", careParentCode, careChildCode)
+		recordCareForTest(t, s, careParentCode,
+			"GP-"+marker, "GP "+marker, "List "+marker, "00000007", "Practice "+marker,
+			"PC-"+marker, "Platform "+marker, "audit.example", atParent)
+		recordCareForTest(t, s, careChildCode,
+			"GC-"+marker, "GP Child "+marker, "List "+marker, "00000008", "Child Practice "+marker,
+			"PC2-"+marker, "Child Platform "+marker, "child-audit.example", atChild)
+		return []store.Grant{
+			{Service: "health", PrincipalID: careParentCode, ActorID: careParentCode},
+			{Service: "health", PrincipalID: careParentCode, ActorID: careChildCode},
+		}
+	})
+
+	// The principal's implicit self call delivers the stored body.
+	res := f.call(toolCall, callPayload("health", "care_team", map[string]any{"limit": 1}, ""))
+	_, _, data := decodeCareAnswer(t, res)
+	if data.Current == nil {
+		t.Fatal("current is null, want the stored care body delivered")
+	}
+	if data.Current.GP.Name != "GP "+marker {
+		t.Errorf("delivered gp.name does not carry the stored body marker")
+	}
+
+	// A call as the child carries an explicit requested actor that must be
+	// audited as an opaque reference too.
+	res = f.call(toolCall, callPayload("health", "care_team", map[string]any{"limit": 1}, careChildCode))
+	_, _, childData := decodeCareAnswer(t, res)
+	if childData.Current == nil {
+		t.Fatal("the child call delivered no current care body")
+	}
+	if childData.Current.GP.Name != "GP Child "+marker {
+		t.Errorf("the child call delivered gp.name %q, want the child's stored name", childData.Current.GP.Name)
+	}
+
+	rows := f.auditRows()
+	if len(rows) != 2 {
+		t.Fatalf("the audit has %d rows after two calls, want exactly 2", len(rows))
+	}
+	for i, row := range rows {
+		if row.Kind != "call" {
+			t.Errorf("row %d kind = %q, want %q", i, row.Kind, "call")
+		}
+		if row.Agent != "laptop" {
+			t.Errorf("row %d agent = %q, want %q", i, row.Agent, "laptop")
+		}
+		if row.Service != "health" {
+			t.Errorf("row %d service = %q, want %q", i, row.Service, "health")
+		}
+		if row.Tool != "care_team" {
+			t.Errorf("row %d tool = %q, want %q", i, row.Tool, "care_team")
+		}
+		if row.Outcome != "ok" {
+			t.Errorf("row %d outcome = %q, want %q", i, row.Outcome, "ok")
+		}
+		if row.At != tokenTestNow.Unix() || row.FinishedAt != tokenTestNow.Unix() {
+			t.Errorf("row %d is not finished at the injected clock time", i)
+		}
+		if !strings.HasPrefix(row.VerifiedActor, "person:") {
+			t.Errorf("row %d verified actor is not an opaque person reference", i)
+		}
+		// The newest row is the explicit child call; the older one was the
+		// implicit self call whose requested actor stays empty.
+		if i == 0 {
+			if !strings.HasPrefix(row.RequestedActor, "person:") {
+				t.Errorf("row 0 requested actor is not an opaque person reference")
+			}
+		} else if row.RequestedActor != "" {
+			t.Errorf("row 1 requested actor = %q, want empty for an implicit self call", row.RequestedActor)
+		}
+		joined := strings.Join([]string{
+			row.Kind, row.Agent, row.Service, row.Tool,
+			row.RequestedActor, row.VerifiedActor, row.Outcome,
+		}, "|")
+		for _, forbidden := range []string{marker, careParentCode, careChildCode} {
+			if strings.Contains(joined, forbidden) {
+				t.Errorf("row %d carries a body or raw identity value in an audit column", i)
+			}
+		}
+	}
+	requireNoBrokerRuns(t, broker)
+}
+
+// targetSwitchBroker changes a target service's principal right after its
+// second Status read, which is the end of the initial target projection.
+type targetSwitchBroker struct {
+	*taratest.FakeBroker
+	mu       sync.Mutex
+	service  string
+	switchAt int
+	calls    int
+	next     tara.Status
+	switched bool
+}
+
+func (b *targetSwitchBroker) Status(service string) (tara.Status, error) {
+	st, err := b.FakeBroker.Status(service)
+	b.mu.Lock()
+	doSwitch := false
+	if err == nil && service == b.service {
+		b.calls++
+		if !b.switched && b.calls == b.switchAt {
+			b.switched = true
+			doSwitch = true
+		}
+	}
+	next := b.next
+	b.mu.Unlock()
+	if doSwitch {
+		b.FakeBroker.SetStatus(next)
+	}
+	return st, err
+}
+
+// TestCareTeamTargetChangeAfterProjection: a target principal change after the
+// initial capability projection must not deliver stale granted tools.
+func TestCareTeamTargetChangeAfterProjection(t *testing.T) {
+	atOld := tokenTestNow.Unix() - 8*24*3600
+	clinic := carePlugin{
+		name:   "clinic",
+		title:  "Clinic",
+		claims: tara.PlatformClaims{Hosts: []string{"clinic.example"}},
+		tools:  careToolDefs(careTool{Name: "conversations"}),
+	}
+	base := taratest.NewFakeBroker(
+		taratest.FakeService{
+			Name:      "health",
+			Title:     "Terviseportaal",
+			State:     tara.StateConnected,
+			Principal: &tara.Actor{ID: careParentCode, Name: "Care Person", Kind: "person", Relation: "SELF"},
+			Actors:    careTeamActors(),
+		},
+		taratest.FakeService{
+			Name:      "clinic",
+			Title:     "Clinic",
+			State:     tara.StateConnected,
+			Principal: &tara.Actor{ID: careParentCode, Name: "Care Person", Kind: "person", Relation: "SELF"},
+			Actors: []tara.KnownActor{{
+				Actor:      tara.Actor{ID: careParentCode, Name: "Care Person", Kind: "person", Relation: "SELF"},
+				Switchable: tara.SwitchYes,
+			}},
+		},
+	)
+	broker := &targetSwitchBroker{
+		FakeBroker: base,
+		service:    "clinic",
+		switchAt:   2,
+		next: tara.Status{
+			Service:   "clinic",
+			Title:     "Clinic",
+			State:     tara.StateConnected,
+			Principal: &tara.Actor{ID: careOtherCode, Name: "Other", Kind: "person", Relation: "SELF"},
+		},
+	}
+	providers := []service.Provider{health.New(health.Options{}), clinic}
+	f := newMetaFixtureWithSetup(t, broker, providers, func(s *store.Store) []store.Grant {
+		seedCareService(t, s, "health", careParentCode, careChildCode)
+		seedCareService(t, s, "clinic", careParentCode)
+		recordCareForTest(t, s, careParentCode, "GP-T", "GP Target", "Target List", "00000001", "Target Clinic", "PCT", "Target Platform", "clinic.example", atOld)
+		return []store.Grant{
+			{Service: "health", PrincipalID: careParentCode, ActorID: careParentCode},
+			{Service: "clinic", PrincipalID: careParentCode, ActorID: careParentCode,
+				Tools: []store.ToolAccess{{Name: "conversations"}}},
+		}
+	})
+	res := f.call(toolCall, callPayload("health", "care_team", nil, ""))
+	if !res.IsError {
+		_, _, data := decodeCareAnswer(t, res)
+		if data.Current == nil {
+			t.Fatal("current is null, want the route or a refusal")
+		}
+		for _, tool := range data.Current.GrantedTools {
+			if tool.Name == "conversations" {
+				t.Error("the response delivered stale granted tools for the old target principal")
+			}
+		}
+	}
+	requireNoBrokerRuns(t, base)
+}
+
+// TestCareTeamBudget: the stored page respects the 2 KiB headroom under
+// ResultLimit by dropping whole older routes and offering a usable next_before.
+func TestCareTeamBudget(t *testing.T) {
+	at := tokenTestNow.Unix() - 20*24*3600
+	bigName := strings.Repeat("N", 4000)
+	bigPractice := strings.Repeat("P", 2200)
+	bigPlatform := strings.Repeat("Q", 2200)
+	broker := newCareTeamBroker(tara.StateConnected)
+	f := newMetaFixtureWithSetup(t, broker, []service.Provider{health.New(health.Options{})}, func(s *store.Store) []store.Grant {
+		seedCareService(t, s, "health", careParentCode, careChildCode)
+		for i := 0; i < 5; i++ {
+			recordCareForTest(t, s, careParentCode,
+				"GP-BIG", bigName, bigName,
+				"0000001"+string(rune('0'+i)), bigPractice,
+				"PC", bigPlatform, "clinic.example", at+int64(i))
+		}
+		return []store.Grant{{
+			Service: "health", PrincipalID: careParentCode, ActorID: careParentCode,
+		}}
+	})
+	res := f.call(toolCall, callPayload("health", "care_team", nil, ""))
+	text := resultText(t, res)
+	if res.IsError {
+		t.Fatalf("care_team refused the large page: %s", text)
+	}
+	if budget := tara.ResultLimit - 2048; len(text) > budget {
+		t.Errorf("the stored page is %d bytes, want at most %d", len(text), budget)
+	}
+	_, _, page := decodeCareAnswer(t, res)
+	if page.Current == nil {
+		t.Fatal("the large page dropped the current route")
+	}
+	if len(page.Previous) != 3 {
+		t.Fatalf("the large page has %d previous routes, want 3 whole older records", len(page.Previous))
+	}
+	if page.Complete {
+		t.Error("complete = true, want false when older records were dropped")
+	}
+	if page.NextBefore == nil || *page.NextBefore <= 0 {
+		t.Fatal("next_before is missing after dropping older records")
+	}
+	cursor := *page.NextBefore
+	res = f.call(toolCall, callPayload("health", "care_team", map[string]any{"before": cursor}, ""))
+	_, _, nextPage := decodeCareAnswer(t, res)
+	if nextPage.Current == nil {
+		t.Fatal("the next page lost the current route")
+	}
+	if len(nextPage.Previous) != 1 {
+		t.Fatalf("the next page has %d previous routes, want the one dropped route", len(nextPage.Previous))
+	}
+	if nextPage.Previous[0].Practice.RegCode != "00000010" {
+		t.Errorf("the next page starts at the wrong old route")
+	}
+	if !nextPage.Complete {
+		t.Error("complete on the next page = false, want true")
+	}
+	requireNoBrokerRuns(t, broker)
 }
