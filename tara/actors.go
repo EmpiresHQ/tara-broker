@@ -148,9 +148,12 @@ func (c *Core) readActors(ctx context.Context, s *svc, sess *session, gen uint64
 		if _, cerr := c.ensureSubject(ctx, s, sess, gen, principal, principal.ID); cerr != nil {
 			return cerr
 		}
-		cl := &client{sess: sess, def: s.def}
+		cl, closeClient := newCallbackClient(ctx, sess, s.def)
 		var lerr error
-		list, lerr = s.ident.ListActors(ctx, cl)
+		list, lerr = func() ([]Actor, error) {
+			defer closeClient()
+			return s.ident.ListActors(ctx, cl)
+		}()
 		return lerr
 	})
 	if err != nil {

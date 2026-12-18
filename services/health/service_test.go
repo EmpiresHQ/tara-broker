@@ -142,7 +142,7 @@ func TestEndpointsValid(t *testing.T) {
 		{Name: "token-info", Method: "GET", Path: "/sso/token-info"},
 		{Name: "refresh", Method: "GET", Path: "/sso/refresh", StateChanging: true},
 		{Name: "current-user", Method: "GET", Path: "/api/auth/current-user", AgentReadable: true},
-		{Name: "switch", Method: "PUT", Path: "/api/auth/current-user", StateChanging: true},
+		{Name: "switch", Method: "PUT", Path: "/api/auth/current-user", StateChanging: true, SendOrigin: true},
 		{Name: "representatives", Method: "GET", Path: "/api/auth/representatives", Query: []string{"type"}},
 		{Name: "appointments", Method: "GET", Path: "/api/appointments", AgentReadable: true},
 		{Name: "referrals", Method: "GET", Path: "/api/referrals", AgentReadable: true},
@@ -197,7 +197,7 @@ func TestEndpointsValid(t *testing.T) {
 		},
 		{
 			Name: "digital-registry-slots", Method: "POST",
-			Path: "/api/digital-registry/slots/search", AgentReadable: true,
+			Path: "/api/digital-registry/slots/search", AgentReadable: true, SendOrigin: true,
 		},
 		{
 			Name: "digital-registry-appointments", Method: "GET",
@@ -473,6 +473,9 @@ func TestSwitchRequest(t *testing.T) {
 	wantBody := `{"id":{"root":"1.3.6.1.4.1.28284.6.2.2.1","extension":"` + testChild + `"}}`
 	if got := string(req.Body); got != wantBody {
 		t.Errorf("Switch() body = %s, want %s", got, wantBody)
+	}
+	if got := req.Header.Get("Origin"); got != newTestService().Origin() {
+		t.Errorf("Switch() Origin = %q, want the declared portal origin", got)
 	}
 	requireNoPersonalCode(t, "Switch", req)
 }

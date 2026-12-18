@@ -1,6 +1,7 @@
 package tara
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -590,6 +591,232 @@ func TestPathEscaping(t *testing.T) {
 			}
 			if path != c.want {
 				t.Errorf("CheckRequest() path = %q, want %q", path, c.want)
+			}
+		})
+	}
+}
+
+// TestHeaderSmugglingRejected checks the common request checker against header,
+// body and traversal smuggling. Every case asserts the exact fixed error and
+// that the endpoint and path are empty on refusal.
+func TestHeaderSmugglingRejected(t *testing.T) {
+	endpoints := append(requestEndpoints(),
+		Endpoint{Name: "upload", Method: "POST", Path: "/api/upload", AgentReadable: true, MaxBody: 8},
+		Endpoint{Name: "data_systems", Method: "GET", Path: "/andmejalgija/api/v1/data-systems", AgentReadable: true},
+		Endpoint{Name: "usages", Method: "GET", Path: "/andmejalgija/api/v1/usages", AgentReadable: true},
+	)
+	big := strings.Repeat("a", 32<<10)
+	cases := []struct {
+		name    string
+		req     Request
+		wantMsg string // "" means accepted
+	}{
+		{
+			name: "accepted headers",
+			req: Request{
+				Endpoint: "document",
+				PathArgs: map[string]string{"id": "42"},
+				Header: http.Header{
+					"Accept":              {"application/json"},
+					"Content-Type":        {"application/json"},
+					"x-upp-personal-code": {"SYNTHETIC-CODE"},
+				},
+			},
+		},
+		{
+			name:    "cookie header",
+			req:     Request{Endpoint: "session", Header: http.Header{"Cookie": {"a=b"}}},
+			wantMsg: "header not allowed",
+		},
+		{
+			name:    "credential header",
+			req:     Request{Endpoint: "session", Header: http.Header{"Authorization": {"Bearer synthetic"}}},
+			wantMsg: "header not allowed",
+		},
+		{
+			name:    "hop by hop header",
+			req:     Request{Endpoint: "session", Header: http.Header{"Connection": {"close"}}},
+			wantMsg: "header not allowed",
+		},
+		{
+			name:    "user selected origin",
+			req:     Request{Endpoint: "session", Header: http.Header{"Origin": {"https://evil.test"}}},
+			wantMsg: "header not allowed",
+		},
+		{
+			name: "mixed case duplicate",
+			req: Request{Endpoint: "session", Header: http.Header{
+				"Accept": {"application/json"},
+				"accept": {"text/html"},
+			}},
+			wantMsg: "duplicate header",
+		},
+		{
+			name:    "repeated values",
+			req:     Request{Endpoint: "session", Header: http.Header{"Accept": {"application/json", "text/html"}}},
+			wantMsg: "duplicate header",
+		},
+		{
+			name:    "case alias",
+			req:     Request{Endpoint: "session", Header: http.Header{"accept": {"application/json"}}},
+			wantMsg: "header not allowed",
+		},
+		{
+			name:    "control in value",
+			req:     Request{Endpoint: "session", Header: http.Header{"Accept": {"a\r\nCookie: x=y"}}},
+			wantMsg: "unsafe header value",
+		},
+		{
+			name:    "request headers too large",
+			req:     Request{Endpoint: "session", Header: http.Header{"Accept": {big}}},
+			wantMsg: "request headers too large",
+		},
+		{
+			name:    "undeclared header",
+			req:     Request{Endpoint: "session", Header: http.Header{"Idempotency-Key": {"synthetic"}}},
+			wantMsg: "header not allowed",
+		},
+		{
+			name:    "arbitrary canonical header",
+			req:     Request{Endpoint: "session", Header: http.Header{"X-Custom": {"v"}}},
+			wantMsg: "header not allowed",
+		},
+		{
+			name: "correlation header allowed on E12 endpoint",
+			req:  Request{Endpoint: "data_systems", Header: http.Header{"X-Correlation-Id": {"00000000-0000-4000-8000-000000000000"}}},
+		},
+		{
+			name: "correlation header allowed on second E12 endpoint",
+			req:  Request{Endpoint: "usages", Header: http.Header{"X-Correlation-Id": {"00000000-0000-4000-8000-000000000000"}}},
+		},
+		{
+			name:    "correlation header rejected elsewhere",
+			req:     Request{Endpoint: "session", Header: http.Header{"X-Correlation-Id": {"00000000-0000-4000-8000-000000000000"}}},
+			wantMsg: "header not allowed",
+		},
+		{
+			name:    "raw parent traversal",
+			req:     Request{Endpoint: "document", PathArgs: map[string]string{"id": "../child"}},
+			wantMsg: "path arguments do not match",
+		},
+		{
+			name:    "raw backslash traversal",
+			req:     Request{Endpoint: "document", PathArgs: map[string]string{"id": `..\child`}},
+			wantMsg: "path arguments do not match",
+		},
+		{
+			name:    "encoded double dot traversal",
+			req:     Request{Endpoint: "document", PathArgs: map[string]string{"id": "%2e%2e"}},
+			wantMsg: "path arguments do not match",
+		},
+		{
+			name:    "encoded slash traversal",
+			req:     Request{Endpoint: "document", PathArgs: map[string]string{"id": "%2f"}},
+			wantMsg: "path arguments do not match",
+		},
+		{
+			name:    "default body limit exceeded",
+			req:     Request{Endpoint: "document", PathArgs: map[string]string{"id": "42"}, Body: bytes.Repeat([]byte("x"), (64<<10)+1)},
+			wantMsg: "request body too large",
+		},
+		{
+			name:    "declared body limit exceeded",
+			req:     Request{Endpoint: "upload", Body: bytes.Repeat([]byte("x"), 9)},
+			wantMsg: "request body too large",
+		},
+		{
+			name: "declared body limit accepted",
+			req:  Request{Endpoint: "upload", Body: bytes.Repeat([]byte("x"), 8)},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ep, path, err := CheckRequest(endpoints, false, tc.req)
+			if tc.wantMsg == "" {
+				if err != nil {
+					t.Fatalf("CheckRequest() error = %v, want none", err)
+				}
+				if ep.Name != tc.req.Endpoint {
+					t.Errorf("CheckRequest() endpoint = %q, want %q", ep.Name, tc.req.Endpoint)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("CheckRequest() = path %q and no error, want %q", path, tc.wantMsg)
+			}
+			if got := CodeOf(err); got != CodeBadRequest {
+				t.Fatalf("CodeOf(CheckRequest() error) = %q, want %q", got, CodeBadRequest)
+			}
+			if got, want := err.Error(), "bad_request: "+tc.wantMsg; got != want {
+				t.Errorf("CheckRequest() error = %q, want %q", got, want)
+			}
+			if ep.Name != "" || ep.Path != "" || path != "" {
+				t.Errorf("CheckRequest() returned endpoint %q and path %q for a refused request, want zero values", ep.Name, path)
+			}
+		})
+	}
+}
+
+// TestCheckRequestOriginDeclared checks that Origin is never taken from the
+// caller; the client synthesizes it only for an endpoint that declares it.
+func TestCheckRequestOriginDeclared(t *testing.T) {
+	endpoints := []Endpoint{{Name: "switch", Method: "PUT", Path: "/api/switch", StateChanging: true, SendOrigin: true}}
+	if _, _, err := CheckRequest(endpoints, false, Request{
+		Endpoint: "switch",
+		Header:   http.Header{"Origin": {"https://evil.test"}},
+	}); err == nil || err.Error() != "bad_request: header not allowed" {
+		t.Fatalf("CheckRequest() with caller Origin gave %v, want header not allowed", err)
+	}
+	if _, _, err := CheckRequest(endpoints, false, Request{Endpoint: "switch"}); err != nil {
+		t.Fatalf("CheckRequest() for a declared-origin endpoint returned %v, want none", err)
+	}
+}
+
+// TestCorrelationHeaderOnlyE12Endpoints checks that the E12 X-Correlation-Id
+// exception requires the real Andmejalgija endpoint name, method and path,
+// not only a service-local endpoint name.
+func TestCorrelationHeaderOnlyE12Endpoints(t *testing.T) {
+	header := http.Header{"X-Correlation-Id": {"00000000-0000-4000-8000-000000000000"}}
+	cases := []struct {
+		name    string
+		ep      Endpoint
+		wantMsg string
+	}{
+		{
+			name: "data_systems",
+			ep:   Endpoint{Name: "data_systems", Method: "GET", Path: "/andmejalgija/api/v1/data-systems", AgentReadable: true},
+		},
+		{
+			name: "usages",
+			ep:   Endpoint{Name: "usages", Method: "GET", Path: "/andmejalgija/api/v1/usages", Query: []string{"dataSystemCodes"}, AgentReadable: true},
+		},
+		{
+			name:    "same name on another path",
+			ep:      Endpoint{Name: "usages", Method: "GET", Path: "/api/data", AgentReadable: true},
+			wantMsg: "header not allowed",
+		},
+		{
+			name:    "same path with another method",
+			ep:      Endpoint{Name: "usages", Method: "POST", Path: "/andmejalgija/api/v1/usages", AgentReadable: true},
+			wantMsg: "header not allowed",
+		},
+		{
+			name:    "another E12 name on an unrelated path",
+			ep:      Endpoint{Name: "data_systems", Method: "GET", Path: "/api/data", AgentReadable: true},
+			wantMsg: "header not allowed",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := CheckRequest([]Endpoint{tc.ep}, false, Request{Endpoint: tc.ep.Name, Header: header})
+			if tc.wantMsg == "" {
+				if err != nil {
+					t.Fatalf("CheckRequest() error = %v, want none", err)
+				}
+				return
+			}
+			if err == nil || err.Error() != "bad_request: "+tc.wantMsg {
+				t.Fatalf("CheckRequest() error = %v, want %q", err, "bad_request: "+tc.wantMsg)
 			}
 		})
 	}

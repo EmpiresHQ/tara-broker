@@ -48,8 +48,11 @@ func (c *Core) endUnsettledCall(ctx context.Context, s *svc, sess *session, gen 
 		}
 	}()
 
-	cl := &client{sess: sess, def: s.def}
-	end, err := s.ident.Current(ctx, cl)
+	cl, closeClient := newCallbackClient(ctx, sess, s.def)
+	end, err := func() (Actor, error) {
+		defer closeClient()
+		return s.ident.Current(ctx, cl)
+	}()
 	if err != nil {
 		// An expiry sentinel, a timeout and a storage failure are recognised by
 		// the core itself a task later; the result goes either way.

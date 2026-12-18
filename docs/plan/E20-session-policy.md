@@ -103,7 +103,7 @@
 
 **Goal** — Make real and fake HTTP enforce the same limits and header rules.
 
-**Files:** `tara/types.go`, `tara/types_test.go`, `tara/check.go`, `tara/check_test.go`, `tara/client.go`, `tara/client_test.go`, `tara/taratest/client.go`, `tara/taratest/client_test.go`, `services/health/endpoints.go`, `services/health/endpoints_test.go`, `services/health/service.go`, `services/health/service_test.go`.
+**Files:** `tara/types.go`, `tara/types_test.go`, `tara/check.go`, `tara/check_test.go`, `tara/client.go`, `tara/client_test.go`, `tara/taratest/client.go`, `tara/taratest/client_test.go`, `tara/taratest/broker.go`, `tara/taratest/conformance_test.go` (fixture headers only), `tara/actors.go`, `tara/identity.go`, `tara/unsettled.go`, `services/health/endpoints.go`, `services/health/endpoints_test.go`, `services/health/service.go`, `services/health/service_test.go`, `docs/plan/contracts.md`, `docs/plan/E20-session-policy.md`.
 
 **Do**
 

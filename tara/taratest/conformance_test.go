@@ -605,7 +605,7 @@ func (badSubject) Tools() []service.Tool {
 		if err := service.DecodeArgs(args, &in); err != nil {
 			return nil, err
 		}
-		header := http.Header{"X-Principal": []string{op.Principal.ID}}
+		header := http.Header{"x-upp-personal-code": []string{op.Principal.ID}}
 		doc, err := requestDoc(ctx, op.Client, header)
 		if err != nil {
 			return nil, err
@@ -633,7 +633,7 @@ func (b *badStateless) Tools() []service.Tool {
 		if b.first == "" {
 			b.first = op.Subject.ID
 		}
-		header := http.Header{"X-Subject": []string{b.first}}
+		header := http.Header{"x-upp-personal-code": []string{b.first}}
 		doc, err := requestDoc(ctx, op.Client, header)
 		if err != nil {
 			return nil, err
@@ -686,7 +686,7 @@ func (badStatelessInTools) Tools() []service.Tool {
 		if first == "" {
 			first = op.Subject.ID
 		}
-		header := http.Header{"X-Subject": []string{first}}
+		header := http.Header{"x-upp-personal-code": []string{first}}
 		doc, err := requestDoc(ctx, op.Client, header)
 		if err != nil {
 			return nil, err

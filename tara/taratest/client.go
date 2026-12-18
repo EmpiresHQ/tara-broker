@@ -1,9 +1,13 @@
 package taratest
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"fmt"
+	"io"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode"
@@ -15,6 +19,10 @@ const (
 	// maxResponseBody is the response limit of docs/plan/contracts.md section 5:
 	// a larger body is an upstream failure.
 	maxResponseBody = 8 << 20
+	// maxHeaderBytes is the request and response header limit of section 5.
+	maxHeaderBytes = 32 << 10
+	// maxOperationRequests is how many requests one operation may send.
+	maxOperationRequests = 64
 	// noAnswerStatus is what an endpoint answers when neither it nor the
 	// default has an answer. It is a status no portal uses, so that a test that
 	// forgot to set an answer sees an unexpected number instead of a plausible
@@ -31,14 +39,16 @@ type answerFunc func(req tara.Request) (*tara.Response, error)
 // safe for concurrent use.
 type FakeClient struct {
 	endpoints []tara.Endpoint // fixed at construction
+	origin    string          // the declared portal origin, for SendOrigin
 	agent     bool            // agent mode: only agent-readable endpoints
 
-	mu       sync.Mutex
-	answers  map[string]answerFunc // by endpoint name
-	broken   map[string]bool       // FailTransport, by endpoint name
-	def      answerFunc            // nil: noAnswerStatus
-	requests []tara.Request        // every request that passed the rules, in order
-	refused  []tara.Request        // every request the rules rejected, in order
+	mu           sync.Mutex
+	answers      map[string]answerFunc // by endpoint name
+	broken       map[string]bool       // FailTransport, by endpoint name
+	def          answerFunc            // nil: noAnswerStatus
+	requests     []tara.Request        // every request that passed the rules, in order
+	refused      []tara.Request        // every request the rules rejected, in order
+	requestCount int                   // requests sent by the current operation
 
 	selfActor    tara.Actor // staged verified self observation
 	selfPhone    string     // staged optional phone suggestion
@@ -56,6 +66,7 @@ type FakeClient struct {
 	practiceBound    bool                    // NewOp bound an operation for that same verified subject
 	practiceEvidence []tara.PracticeEvidence // practice evidence reported in this operation
 	closed           bool                    // Close was called: the operation is over
+	parent           *FakeClient             // original client when this is an operation clone
 }
 
 // NewFakeClient builds a client for def's endpoints. agentMode is true for a
@@ -67,6 +78,7 @@ func NewFakeClient(def tara.Service, agentMode bool) *FakeClient {
 	_, careSource := def.(tara.CareSource)
 	return &FakeClient{
 		endpoints:   append([]tara.Endpoint(nil), def.Endpoints()...),
+		origin:      def.Origin(),
 		agent:       agentMode,
 		answers:     make(map[string]answerFunc),
 		careAllowed: careSource,
@@ -160,24 +172,49 @@ func (c *FakeClient) Do(ctx context.Context, req tara.Request) (*tara.Response, 
 	if closed {
 		return nil, tara.Errf(tara.CodeBadRequest, "operation is over")
 	}
+	if ctx == nil {
+		return nil, tara.Errf(tara.CodeBadRequest, "context is nil")
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, tara.Errf(tara.CodeTimeout, "deadline reached")
 	}
-	if _, _, err := tara.CheckRequest(c.endpoints, c.agent, req); err != nil {
-		c.mu.Lock()
-		c.refused = append(c.refused, copyRequest(req))
-		c.mu.Unlock()
+	ep, path, err := tara.CheckRequest(c.endpoints, c.agent, req)
+	if err != nil {
+		c.reject(req)
 		return nil, err
+	}
+	sent := copyRequest(req)
+	if ep.SendOrigin {
+		if sent.Header == nil {
+			sent.Header = make(map[string][]string)
+		}
+		sent.Header.Set("Origin", c.origin)
+	}
+	if fakeRequestHeaderBlockSize(ep, path, req, sent, c.origin) > maxHeaderBytes {
+		c.reject(req)
+		return nil, tara.Errf(tara.CodeBadRequest, "request headers too large")
 	}
 
 	c.mu.Lock()
-	c.requests = append(c.requests, copyRequest(req))
+	if c.requestCount >= maxOperationRequests {
+		c.mu.Unlock()
+		c.reject(req)
+		return nil, tara.Errf(tara.CodeBadRequest, "too many requests for this operation")
+	}
+	c.requestCount++
+	c.requests = append(c.requests, copyRequest(sent))
 	broken := c.broken[req.Endpoint]
 	answer := c.answers[req.Endpoint]
 	if answer == nil {
 		answer = c.def
 	}
+	parent := c.parent
 	c.mu.Unlock()
+	if parent != nil {
+		parent.mu.Lock()
+		parent.requests = append(parent.requests, copyRequest(sent))
+		parent.mu.Unlock()
+	}
 
 	if broken {
 		return nil, transportFailure()
@@ -185,7 +222,7 @@ func (c *FakeClient) Do(ctx context.Context, req tara.Request) (*tara.Response, 
 	if answer == nil {
 		return &tara.Response{Status: noAnswerStatus}, nil
 	}
-	resp, err := answer(copyRequest(req))
+	resp, err := c.answer(answer, sent)
 	if err != nil {
 		return nil, answerError(err)
 	}
@@ -193,6 +230,97 @@ func (c *FakeClient) Do(ctx context.Context, req tara.Request) (*tara.Response, 
 		return nil, tara.Errf(tara.CodeUpstream, "no response")
 	}
 	return applyResponseRules(resp)
+}
+
+// reject records one refused request on this client and its parent log.
+func (c *FakeClient) reject(req tara.Request) {
+	c.mu.Lock()
+	c.refused = append(c.refused, copyRequest(req))
+	parent := c.parent
+	c.mu.Unlock()
+	if parent != nil {
+		parent.mu.Lock()
+		parent.refused = append(parent.refused, copyRequest(req))
+		parent.mu.Unlock()
+	}
+}
+
+// fork returns a fresh operation-scoped client with an independent close flag
+// and request counter, sharing the configured answers and parent request log.
+func (c *FakeClient) fork() *FakeClient {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	answers := make(map[string]answerFunc, len(c.answers))
+	for k, v := range c.answers {
+		answers[k] = v
+	}
+	broken := make(map[string]bool, len(c.broken))
+	for k, v := range c.broken {
+		broken[k] = v
+	}
+	return &FakeClient{
+		endpoints:        append([]tara.Endpoint(nil), c.endpoints...),
+		origin:           c.origin,
+		agent:            c.agent,
+		answers:          answers,
+		broken:           broken,
+		def:              c.def,
+		parent:           c,
+		selfActor:        c.selfActor,
+		selfPhone:        c.selfPhone,
+		hasSelf:          c.hasSelf,
+		selfConflict:     c.selfConflict,
+		careAllowed:      c.careAllowed,
+		careBound:        c.careBound,
+		careData:         c.careData,
+		hasCare:          c.hasCare,
+		careConflict:     c.careConflict,
+		refusals:         c.refusals,
+		practiceAllowed:  c.practiceAllowed,
+		practiceSubject:  c.practiceSubject,
+		practiceBound:    c.practiceBound,
+		practiceEvidence: append([]tara.PracticeEvidence(nil), c.practiceEvidence...),
+		closed:           c.closed,
+	}
+}
+
+// fakeRequestHeaderBlockSize mirrors the real client's request header budget,
+// including the request line, Host, generated headers and Content-Length.
+func fakeRequestHeaderBlockSize(ep tara.Endpoint, path string, req, sent tara.Request, origin string) int {
+	uri := path
+	if len(req.Query) > 0 {
+		if encoded := req.Query.Encode(); encoded != "" {
+			uri += "?" + encoded
+		}
+	}
+	host := ""
+	if u, err := url.Parse(origin); err == nil {
+		host = u.Host
+	}
+	total := len(ep.Method) + 1 + len(uri) + 1 + len("HTTP/1.1") + 2
+	total += len("Host") + len(host) + 4
+	total += headerSize(sent.Header)
+	total += len("User-Agent") + len(tara.DefaultUserAgent) + 4
+	total += len("Accept-Language") + len("et,en;q=0.8") + 4
+	if len(sent.Body) > 0 {
+		total += len("Content-Length") + len(strconv.Itoa(len(sent.Body))) + 4
+	}
+	total += len("Accept-Encoding") + len("gzip") + 4
+	return total
+}
+
+// answer runs one answer callback and closes the fake when it panics, so that
+// a broken callback cannot leave a scoped client usable.
+func (c *FakeClient) answer(answer answerFunc, req tara.Request) (resp *tara.Response, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			c.mu.Lock()
+			c.closed = true
+			c.mu.Unlock()
+			panic(r)
+		}
+	}()
+	return answer(req)
 }
 
 // answerError normalizes an error an answer produced. Only a *tara.Error
@@ -205,16 +333,99 @@ func answerError(err error) error {
 	return tara.Errf(tara.CodeUpstream, "request failed")
 }
 
-// applyResponseRules is what the real client does with a response: a redirect
-// and an oversized body are failures, every other status is an answer.
+// applyResponseRules is what the real client does with a response: an
+// oversized header block, a redirect and an oversized decoded body are
+// failures, sensitive response headers are stripped after jar handling, and
+// every other status is an answer.
 func applyResponseRules(resp *tara.Response) (*tara.Response, error) {
+	if headerSize(resp.Header) > maxHeaderBytes {
+		return nil, tara.Errf(tara.CodeUpstream, "response headers too large")
+	}
 	if resp.Status >= 300 && resp.Status < 400 {
 		return nil, tara.Errf(tara.CodeUpstream, "unexpected redirect")
 	}
-	if len(resp.Body) > maxResponseBody {
+	body, decodedGzip, err := decodeReplyBody(resp.Header, resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxResponseBody {
 		return nil, tara.Errf(tara.CodeUpstream, "response too large")
 	}
-	return copyResponse(resp), nil
+	header := cleanResponseHeader(resp.Header)
+	if decodedGzip {
+		deleteHeader(header, "Content-Encoding")
+		deleteHeader(header, "Content-Length")
+	}
+	return &tara.Response{Status: resp.Status, Header: header, Body: body}, nil
+}
+
+// decodeReplyBody decodes identity or gzip reply bodies and refuses unknown
+// encodings; the size limit is applied by the caller after decoding.
+func decodeReplyBody(header map[string][]string, body []byte) ([]byte, bool, error) {
+	encoding := ""
+	for name, values := range header {
+		if strings.EqualFold(name, "Content-Encoding") && len(values) > 0 {
+			encoding = strings.ToLower(strings.TrimSpace(values[0]))
+		}
+	}
+	switch encoding {
+	case "", "identity":
+		return append([]byte(nil), body...), false, nil
+	case "gzip":
+		zr, err := gzip.NewReader(bytes.NewReader(body))
+		if err != nil {
+			return nil, false, tara.Errf(tara.CodeUpstream, "unreadable response")
+		}
+		defer zr.Close()
+		data, err := io.ReadAll(io.LimitReader(zr, maxResponseBody+1))
+		if err != nil {
+			return nil, false, tara.Errf(tara.CodeUpstream, "unreadable response")
+		}
+		return data, true, nil
+	default:
+		return nil, false, tara.Errf(tara.CodeUpstream, "unsupported content encoding")
+	}
+}
+
+// headerSize approximates the serialized size of a response header block.
+func headerSize(header map[string][]string) int {
+	total := 0
+	for name, values := range header {
+		for _, value := range values {
+			total += len(name) + len(value) + 4
+		}
+	}
+	return total
+}
+
+// sensitiveResponseHeader reports whether name carries cookies, credentials
+// or a token and must be stripped before a plugin sees the answer.
+func sensitiveResponseHeader(name string) bool {
+	lower := strings.ToLower(name)
+	if strings.Contains(lower, "token") {
+		return true
+	}
+	switch lower {
+	case "set-cookie", "set-cookie2", "cookie", "authorization",
+		"proxy-authorization", "www-authenticate", "proxy-authenticate", "x-api-key":
+		return true
+	}
+	return false
+}
+
+// cleanResponseHeader copies header without sensitive fields.
+func cleanResponseHeader(header map[string][]string) map[string][]string {
+	if header == nil {
+		return nil
+	}
+	out := make(map[string][]string, len(header))
+	for name, values := range header {
+		if sensitiveResponseHeader(name) {
+			continue
+		}
+		out[name] = append([]string(nil), values...)
+	}
+	return out
 }
 
 // validSelfPhone reports whether phone is an E.164 number, as the real client
@@ -533,6 +744,7 @@ func NewOp(c *FakeClient, subject, principal tara.Actor) *tara.Op {
 	c.practiceBound = c.practiceAllowed && subject.ID != "" && subject.Kind == "person" &&
 		subject.ID == c.practiceSubject && principal.ID != ""
 	c.practiceEvidence = nil
+	c.requestCount = 0
 	c.mu.Unlock()
 	return &tara.Op{Client: c, Subject: subject, Principal: principal, Now: fakeNow}
 }
@@ -573,15 +785,11 @@ func copyRequests(reqs []tara.Request) []tara.Request {
 	return out
 }
 
-// copyResponse returns a copy of r that shares nothing with it, so that a
-// plugin cannot change a canned answer.
-func copyResponse(r *tara.Response) *tara.Response {
-	out := &tara.Response{Status: r.Status}
-	if r.Header != nil {
-		out.Header = r.Header.Clone()
+// deleteHeader removes every case variant of name from header.
+func deleteHeader(header map[string][]string, name string) {
+	for key := range header {
+		if strings.EqualFold(key, name) {
+			delete(header, key)
+		}
 	}
-	if r.Body != nil {
-		out.Body = append([]byte(nil), r.Body...)
-	}
-	return out
 }

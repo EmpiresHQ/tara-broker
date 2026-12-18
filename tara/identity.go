@@ -57,9 +57,13 @@ func (c *Core) ensureSubject(ctx context.Context, s *svc, sess *session, gen uin
 	}
 
 	// The subject is never remembered between operations: the portal may have
-	// changed it, so it is read again before every one of them.
-	cl := &client{sess: sess, def: s.def}
-	cur, err := s.ident.Current(ctx, cl)
+	// changed it, so it is read again before every one of them. The client is
+	// scoped to this callback and closes on return or panic.
+	cl, closeClient := newCallbackClient(ctx, sess, s.def)
+	cur, err := func() (Actor, error) {
+		defer closeClient()
+		return s.ident.Current(ctx, cl)
+	}()
 	if err != nil {
 		return Actor{}, identityErr(err)
 	}
@@ -75,7 +79,7 @@ func (c *Core) ensureSubject(ctx context.Context, s *svc, sess *session, gen uin
 		return cur, nil
 	}
 
-	return c.actOnSwitch(ctx, s, sess, gen, principal, cur, want, cl)
+	return c.actOnSwitch(ctx, s, sess, gen, principal, cur, want)
 }
 
 // verifyActualActor is the final gate before data is requested on behalf of a
@@ -180,7 +184,7 @@ func switchOutcomeRestorable(res SwitchResult, err error) bool {
 // portal knows what the session resolves to now. The unsettled snapshot is
 // stored before the first switch leaves and the prior flag is restored only
 // after a confirmed outcome.
-func (c *Core) actOnSwitch(ctx context.Context, s *svc, sess *session, gen uint64, principal Actor, cur Actor, want string, cl *client) (Actor, error) {
+func (c *Core) actOnSwitch(ctx context.Context, s *svc, sess *session, gen uint64, principal Actor, cur Actor, want string) (Actor, error) {
 	p := principal.ID
 	prior, err := c.armSwitchUnsettled(s, sess, gen)
 	if err != nil {
@@ -197,7 +201,7 @@ func (c *Core) actOnSwitch(ctx context.Context, s *svc, sess *session, gen uint6
 	}
 	switch res {
 	case SwitchApplied:
-		actor, err := c.verifySwitch(ctx, s, sess, gen, p, want, cl)
+		actor, err := c.verifySwitch(ctx, s, sess, gen, p, want)
 		if err != nil {
 			return Actor{}, err
 		}
@@ -206,7 +210,7 @@ func (c *Core) actOnSwitch(ctx context.Context, s *svc, sess *session, gen uint6
 		}
 		return actor, nil
 	case SwitchDenied:
-		after, err := c.readBack(ctx, s, sess, gen, cl)
+		after, err := c.readBack(ctx, s, sess, gen)
 		if err != nil {
 			return Actor{}, err
 		}
@@ -224,7 +228,7 @@ func (c *Core) actOnSwitch(ctx context.Context, s *svc, sess *session, gen uint6
 		}
 		return c.switchViaPrincipal(ctx, s, sess, gen, principal, want, restore)
 	case SwitchProtocol:
-		after, err := c.readBack(ctx, s, sess, gen, cl)
+		after, err := c.readBack(ctx, s, sess, gen)
 		if err != nil {
 			return Actor{}, err
 		}
@@ -247,7 +251,6 @@ func (c *Core) actOnSwitch(ctx context.Context, s *svc, sess *session, gen uint6
 // home; a second refusal is the portal's final answer.
 func (c *Core) switchViaPrincipal(ctx context.Context, s *svc, sess *session, gen uint64, principal Actor, want string, restore func() error) (Actor, error) {
 	p := principal.ID
-	cl := &client{sess: sess, def: s.def}
 
 	res, err := c.attemptSwitch(ctx, s, sess, gen, p)
 	if err != nil {
@@ -259,7 +262,7 @@ func (c *Core) switchViaPrincipal(ctx context.Context, s *svc, sess *session, ge
 	if res != SwitchApplied {
 		return Actor{}, c.unsettledSwitchError(s, sess, gen)
 	}
-	home, err := c.readBack(ctx, s, sess, gen, cl)
+	home, err := c.readBack(ctx, s, sess, gen)
 	if err != nil {
 		return Actor{}, err
 	}
@@ -280,7 +283,7 @@ func (c *Core) switchViaPrincipal(ctx context.Context, s *svc, sess *session, ge
 	}
 	switch res {
 	case SwitchApplied:
-		actor, err := c.verifySwitch(ctx, s, sess, gen, p, want, cl)
+		actor, err := c.verifySwitch(ctx, s, sess, gen, p, want)
 		if err != nil {
 			return Actor{}, err
 		}
@@ -289,7 +292,7 @@ func (c *Core) switchViaPrincipal(ctx context.Context, s *svc, sess *session, ge
 		}
 		return actor, nil
 	case SwitchDenied:
-		after, err := c.readBack(ctx, s, sess, gen, cl)
+		after, err := c.readBack(ctx, s, sess, gen)
 		if err != nil {
 			return Actor{}, err
 		}
@@ -308,8 +311,8 @@ func (c *Core) switchViaPrincipal(ctx context.Context, s *svc, sess *session, ge
 // verifySwitch reads back a switch the portal answered as applied and proves
 // that the session really resolves to want. A mismatch is as unknown as an
 // unreadable answer: the portal and we disagree about the session.
-func (c *Core) verifySwitch(ctx context.Context, s *svc, sess *session, gen uint64, p, want string, cl *client) (Actor, error) {
-	after, err := c.readBack(ctx, s, sess, gen, cl)
+func (c *Core) verifySwitch(ctx context.Context, s *svc, sess *session, gen uint64, p, want string) (Actor, error) {
+	after, err := c.readBack(ctx, s, sess, gen)
 	if err != nil {
 		return Actor{}, err
 	}
@@ -378,8 +381,12 @@ func (c *Core) learnSubject(ctx context.Context, s *svc, gen uint64, principalID
 // is being decided. An error is either handed back unchanged, by the
 // pass-through rule, or it leaves the outcome unknown: the session is flagged
 // and the caller gets our own error.
-func (c *Core) readBack(ctx context.Context, s *svc, sess *session, gen uint64, cl *client) (Actor, error) {
-	cur, err := s.ident.Current(ctx, cl)
+func (c *Core) readBack(ctx context.Context, s *svc, sess *session, gen uint64) (Actor, error) {
+	cl, closeClient := newCallbackClient(ctx, sess, s.def)
+	cur, err := func() (Actor, error) {
+		defer closeClient()
+		return s.ident.Current(ctx, cl)
+	}()
 	if err != nil {
 		if passed := identityErr(err); passThroughRead(passed) {
 			return Actor{}, passed
@@ -439,7 +446,8 @@ func (c *Core) switchTo(ctx context.Context, s *svc, sess *session, id string) (
 	// is read instead of the session being left unsure.
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.switchTimeout)
 	defer cancel()
-	cl := &client{sess: sess, def: s.def}
+	cl, closeClient := newCallbackClient(sctx, sess, s.def)
+	defer closeClient()
 	return s.ident.Switch(sctx, cl, id)
 }
 
