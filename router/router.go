@@ -3,7 +3,10 @@
 package router
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -48,9 +51,9 @@ type Router struct {
 
 	// server and loginServer are the two immutable stateless MCP server
 	// variants selected per authenticated request; mcpHTTP is the transport
-	// that serves them. T3f stages the login handler internally and leaves
-	// discovery of the login tools off until T3g, so both variants currently
-	// carry only the three base tools.
+	// that serves them. The login variant carries the login pair only when a
+	// Live viewer issuer is configured; the base variant always carries only
+	// the three base tools.
 	server      *mcp.Server
 	loginServer *mcp.Server
 	mcpHTTP     http.Handler
@@ -86,20 +89,100 @@ func New(opt Options) (*Router, error) {
 	}
 
 	r := &Router{opt: opt, platforms: platforms, loginAdmitted: make(map[string][]time.Time)}
-	r.server = r.newMCPServer()
-	r.loginServer = r.newMCPServer()
-	r.mcpHTTP = mcp.NewStreamableHTTPHandler(
+	r.server = r.newMCPServer(false)
+	if r.opt.Live != nil {
+		r.loginServer = r.newMCPServer(true)
+	} else {
+		r.loginServer = r.server
+	}
+	mcpHandler := mcp.NewStreamableHTTPHandler(
 		r.serverForRequest,
 		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true},
 	)
+	r.mcpHTTP = r.auditHiddenLoginTools(mcpHandler)
 	return r, nil
 }
 
+// auditHiddenLoginTools records one denied audit row for an authenticated
+// tools/call naming a login tool that the selected server variant does not
+// register. The call still reaches the MCP handler and is refused there, so
+// the tools stay absent from discovery while their refusal is audited.
+func (r *Router) auditHiddenLoginTools(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodPost || req.Body == nil || r.serverForRequest(req) != r.server {
+			next.ServeHTTP(w, req)
+			return
+		}
+		body, readErr := io.ReadAll(req.Body)
+		req.Body = io.NopCloser(bytes.NewReader(body))
+		if readErr != nil {
+			next.ServeHTTP(w, req)
+			return
+		}
+		hidden := hiddenLoginToolsIn(body)
+		if len(hidden) == 0 {
+			next.ServeHTTP(w, req)
+			return
+		}
+		a, ok := req.Context().Value(agentKey{}).(agent)
+		if !ok {
+			next.ServeHTTP(w, req)
+			return
+		}
+		for _, name := range hidden {
+			if err := r.auditEvent(a, "denied", "", name, "", string(tara.CodeDenied)); err != nil {
+				r.logError("router: cannot write the audit row of a hidden login tool call", err)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		next.ServeHTTP(w, req)
+	})
+}
+
+// hiddenLoginToolsIn returns the hidden login tool names a JSON-RPC request
+// body calls, in order. Malformed or other requests yield nothing.
+func hiddenLoginToolsIn(body []byte) []string {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	messages := []json.RawMessage{trimmed}
+	if trimmed[0] == '[' {
+		if err := json.Unmarshal(trimmed, &messages); err != nil {
+			return nil
+		}
+	}
+	var names []string
+	for _, raw := range messages {
+		var rpc struct {
+			Method string `json:"method"`
+			Params struct {
+				Name string `json:"name"`
+			} `json:"params"`
+		}
+		if err := json.Unmarshal(raw, &rpc); err != nil {
+			continue
+		}
+		if rpc.Method != "tools/call" {
+			continue
+		}
+		if rpc.Params.Name == toolLogin || rpc.Params.Name == toolLoginStatus {
+			names = append(names, rpc.Params.Name)
+		}
+	}
+	return names
+}
+
 // newMCPServer builds one immutable stateless MCP server with the tools this
-// package registers on it.
-func (r *Router) newMCPServer() *mcp.Server {
+// package registers on it: the three base tools, and withLogin adds the login
+// pair only on the server selected for MayLogin tokens while Live is set.
+func (r *Router) newMCPServer(withLogin bool) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "tara-broker", Version: "1"}, nil)
 	r.registerToolsOn(s)
+	if withLogin {
+		r.registerLoginToolsOn(s)
+	}
 	return s
 }
 

@@ -6,6 +6,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/tara"
 )
@@ -24,7 +25,16 @@ const listServicesOutputSchema = `{"type":"object","properties":{"services":{"ty
 	`"name":{"type":"string"},` +
 	`"relation":{"type":"string"},` +
 	`"write":{"type":"boolean","description":"whether this token may write as this identity"}},` +
-	`"required":["id","name","relation","write"],"additionalProperties":false}}},` +
+	`"required":["id","name","relation","write"],"additionalProperties":false}},` +
+	`"offers":{"type":"array","items":{"type":"object","properties":{` +
+	`"binding":{"type":"string"},` +
+	`"provider":{"type":"string"},` +
+	`"method":{"type":"string"},` +
+	`"input":{"type":"string"},` +
+	`"surface":{"type":"string"},` +
+	`"stored_push":{"type":"boolean"}},` +
+	`"required":["binding","provider","method","input","surface","stored_push"],` +
+	`"additionalProperties":false}}},` +
 	`"required":["name","title","state","actors"],"additionalProperties":false}}},` +
 	`"required":["services"],"additionalProperties":false}`
 
@@ -84,6 +94,18 @@ type listService struct {
 	Title  string      `json:"title"`
 	State  tara.State  `json:"state"`
 	Actors []listActor `json:"actors"`
+	Offers []listOffer `json:"offers,omitempty"`
+}
+
+// listOffer is one login offer an eligible agent token may select. It carries
+// only the public selection and display capability, never a contact or code.
+type listOffer struct {
+	Binding    string           `json:"binding"`
+	Provider   string           `json:"provider"`
+	Method     tara.LoginMethod `json:"method"`
+	Input      authn.InputKind  `json:"input"`
+	Surface    authn.Surface    `json:"surface"`
+	StoredPush bool             `json:"stored_push"`
 }
 
 // listActor is one identity of a service: the fields of contracts section 11
@@ -111,6 +133,21 @@ func (r *Router) handleListServices(ctx context.Context, req *mcp.CallToolReques
 	if err := service.DecodeArgs(argsOf(req), &args); err != nil {
 		return r.failAudited(a, "denied", "", toolListServices, "", err)
 	}
+	// A cached request can carry a token whose MayLogin flag or grants were
+	// changed after authentication. Recheck the token before advertising
+	// login offers or the identities of the token's current grants.
+	fresh, ok, rerr := r.reload(a)
+	if rerr != nil {
+		r.logError("router: cannot check the token", rerr)
+		return r.failAudited(a, "call", "", toolListServices, "",
+			tara.Errf(tara.CodeStorage, "could not check the token"))
+	}
+	if !ok {
+		return r.failAudited(a, "denied", "", toolListServices, "",
+			tara.Errf(tara.CodeDenied, "unauthenticated"))
+	}
+	a = fresh
+	offersEligible := a.mayLogin && r.opt.Live != nil
 
 	services := make([]listService, 0, len(r.opt.Services))
 	for _, p := range r.opt.Services {
@@ -153,11 +190,24 @@ func (r *Router) handleListServices(ctx context.Context, req *mcp.CallToolReques
 				Write:    a.mayWriteAs(name, principal, actor.ID),
 			})
 		}
+		var offers []listOffer
+		if offersEligible && st.State != tara.StateDisabled {
+			allowed, cerr := r.opt.Store.CanLogin(a.tokenID, name, principal)
+			if cerr != nil {
+				r.logError("router: cannot check the login authorization", cerr)
+				return r.failAudited(a, "call", name, toolListServices, "",
+					tara.Errf(tara.CodeStorage, "could not check the login authorization"))
+			}
+			if allowed {
+				offers = eligibleToolOffers(st.Offers)
+			}
+		}
 		services = append(services, listService{
 			Name:   name,
 			Title:  p.Title(),
 			State:  st.State,
 			Actors: actors,
+			Offers: offers,
 		})
 	}
 
@@ -172,6 +222,27 @@ func (r *Router) handleListServices(ctx context.Context, req *mcp.CallToolReques
 		return auditRefusal()
 	}
 	return res, nil
+}
+
+// eligibleToolOffers lists the offers an agent may actually select, in the
+// portal's order: no local card, widget or redirect, and no method that needs
+// caller-supplied contact inputs unless it is a supported stored push.
+func eligibleToolOffers(offers []authn.Offer) []listOffer {
+	var out []listOffer
+	for _, o := range offers {
+		if !agentToolLoginOffer(o) {
+			continue
+		}
+		out = append(out, listOffer{
+			Binding:    o.Binding,
+			Provider:   o.Provider,
+			Method:     o.Method,
+			Input:      o.Input,
+			Surface:    o.Surface,
+			StoredPush: o.StoredPush,
+		})
+	}
+	return out
 }
 
 // describeAnswer is the result of describe_service.

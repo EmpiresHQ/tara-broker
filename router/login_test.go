@@ -1186,3 +1186,743 @@ func TestLoginRateLimitClockInsideMutex(t *testing.T) {
 		t.Error("the rate clock was sampled outside the rate mutex")
 	}
 }
+
+// loginProbeBroker records every Login read after arm is called, so that a
+// status test can arm the probe after login setup, synchronize each injected
+// clock advance with an actual poll, and freeze the clock once the wake
+// condition has been observed.
+type loginProbeBroker struct {
+	*taratest.FakeBroker
+	mu      sync.Mutex
+	armed   bool
+	reads   int
+	changed chan struct{}
+	onRead  func(n int, v *tara.LoginView)
+}
+
+func newLoginProbeBroker(b *taratest.FakeBroker) *loginProbeBroker {
+	return &loginProbeBroker{FakeBroker: b}
+}
+
+// arm starts recording Login reads after the login setup is finished.
+func (b *loginProbeBroker) arm() {
+	b.mu.Lock()
+	b.armed = true
+	b.reads = 0
+	b.changed = make(chan struct{})
+	b.mu.Unlock()
+}
+
+func (b *loginProbeBroker) setOnRead(fn func(n int, v *tara.LoginView)) {
+	b.mu.Lock()
+	b.onRead = fn
+	b.mu.Unlock()
+}
+
+func (b *loginProbeBroker) Login(service string) tara.LoginView {
+	v := b.FakeBroker.Login(service)
+	b.mu.Lock()
+	if !b.armed {
+		b.mu.Unlock()
+		return v
+	}
+	b.reads++
+	n := b.reads
+	if b.changed != nil {
+		close(b.changed)
+		b.changed = make(chan struct{})
+	}
+	hook := b.onRead
+	b.mu.Unlock()
+	if hook != nil {
+		hook(n, &v)
+	}
+	return v
+}
+
+// awaitRead waits, without moving the clock, for the n-th status Login read.
+func (b *loginProbeBroker) awaitRead(t *testing.T, c *loginStatusCall, n int) {
+	t.Helper()
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for {
+		b.mu.Lock()
+		armed := b.armed
+		reads := b.reads
+		changed := b.changed
+		b.mu.Unlock()
+		if !armed {
+			t.Fatal("the login probe was not armed")
+		}
+		if reads >= n {
+			return
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			t.Fatalf("the login_status handler made %d poll(s), want at least %d", reads, n)
+		}
+		timer := time.NewTimer(remaining)
+		select {
+		case <-changed:
+			timer.Stop()
+		case <-c.done:
+			timer.Stop()
+			c.result(t)
+			t.Fatalf("the login_status handler returned after %d poll(s), want %d", reads, n)
+		case <-timer.C:
+			t.Fatalf("the login_status handler made %d poll(s), want at least %d", reads, n)
+		}
+	}
+}
+
+type loginStatusOutcome struct {
+	res *mcp.CallToolResult
+	err error
+}
+
+// loginStatusCall is one in-flight login_status handler call.
+type loginStatusCall struct {
+	out  loginStatusOutcome
+	done chan struct{}
+}
+
+func launchLoginStatus(r *Router, ctx context.Context, a agent, args string) *loginStatusCall {
+	c := &loginStatusCall{done: make(chan struct{})}
+	go func() {
+		res, err := r.handleLoginStatus(ctx, callRequest(toolLoginStatus, args))
+		c.out = loginStatusOutcome{res: res, err: err}
+		close(c.done)
+	}()
+	return c
+}
+
+func (c *loginStatusCall) result(t *testing.T) *mcp.CallToolResult {
+	t.Helper()
+	if c.out.err != nil {
+		t.Fatal("the login_status handler returned a protocol error")
+	}
+	if c.out.res == nil {
+		t.Fatal("the login_status handler returned no result")
+	}
+	return c.out.res
+}
+
+func callLoginStatus(t *testing.T, r *Router, a agent, args string) *mcp.CallToolResult {
+	t.Helper()
+	ctx := context.WithValue(context.Background(), agentKey{}, a)
+	res, err := r.handleLoginStatus(ctx, callRequest(toolLoginStatus, args))
+	if err != nil {
+		t.Fatal("the login_status handler returned a protocol error")
+	}
+	if res == nil {
+		t.Fatal("the login_status handler returned no result")
+	}
+	return res
+}
+
+// waitStatusDone waits without moving the clock for the handler to finish.
+func waitStatusDone(t *testing.T, c *loginStatusCall, limit time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	for {
+		select {
+		case <-c.done:
+			return
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the login_status handler did not return in time")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// advanceOneStatusPoll waits until the handler is blocked on its clock timer,
+// advances exactly one poll interval, and waits for the resulting status poll.
+// The clock is never advanced again until the caller asks for the next poll.
+func advanceOneStatusPoll(t *testing.T, clock *fakeportal.FakeClock,
+	probe *loginProbeBroker, c *loginStatusCall, wantRead int) {
+	t.Helper()
+	select {
+	case <-c.done:
+		c.result(t)
+		t.Fatal("the login_status handler returned before the next poll")
+	default:
+	}
+	clock.WaitWaiters(t, 1)
+	clock.Advance(tara.LoginPoll)
+	probe.awaitRead(t, c, wantRead)
+}
+
+// startAgentLogin starts one authorized agent attempt through the login tool
+// and returns its attempt id.
+func startAgentLogin(t *testing.T, env *loginEnv, a agent, args string) string {
+	t.Helper()
+	res := callLogin(t, env.r, a, args)
+	if res.IsError {
+		t.Fatal("the fixture login call was refused")
+	}
+	view := env.broker.Login(testProviderName)
+	if view.AttemptID == "" {
+		t.Fatal("the fixture login call started no attempt")
+	}
+	return view.AttemptID
+}
+
+// TestLoginStatusWaitsThenDone covers the injected-clock wait of the status
+// tool: the full timeout, cancellation, an early comparison code, an already
+// available code, a terminal state and no charge against the login limit.
+func TestLoginStatusWaitsThenDone(t *testing.T) {
+	t.Run("timeout returns the pending state after fifty seconds", func(t *testing.T) {
+		var probe *loginProbeBroker
+		env := newLoginEnvWith(t, tara.StateNotConnected, []authn.Offer{qrToolOffer},
+			func(b *taratest.FakeBroker) tara.Broker {
+				probe = newLoginProbeBroker(b)
+				return probe
+			})
+		a := loginAgent(t, env.r, env.token)
+		_ = startAgentLogin(t, env, a, `{"service":"health"}`)
+		view := env.broker.Login(testProviderName)
+		view.DeviceLink = "https://smart-id.example/device?token=SYNTHETIC-QR-MARKER"
+		view.Revision++
+		env.broker.SetLogin(testProviderName, view)
+		start := env.clock.Now()
+		probe.arm()
+		c := launchLoginStatus(env.r, context.WithValue(context.Background(), agentKey{}, a), a, `{"service":"health"}`)
+		probe.awaitRead(t, c, 1)
+		env.clock.WaitWaiters(t, 1)
+		env.clock.Advance(49 * time.Second)
+		probe.awaitRead(t, c, 2)
+		if got := env.clock.Now().Sub(start); got != 49*time.Second {
+			t.Errorf("the status wait is at %v of injected time, want 49s", got)
+		}
+		select {
+		case <-c.done:
+			t.Fatal("the status wait finished before fifty injected seconds")
+		default:
+		}
+		env.clock.WaitWaiters(t, 1)
+		select {
+		case <-c.done:
+			t.Fatal("the status wait finished immediately before fifty injected seconds")
+		default:
+		}
+		env.clock.Advance(time.Second)
+		waitStatusDone(t, c, 1500*time.Millisecond)
+		status := c.result(t)
+		if elapsed := env.clock.Now().Sub(start); elapsed != 50*time.Second {
+			t.Errorf("the status wait advanced %v of injected time, want exactly 50s", elapsed)
+		}
+		if status.IsError {
+			t.Fatal("the timed-out status returned a tool error")
+		}
+		ans := decodeLoginStatusAnswer(t, status)
+		if ans.State != "pending" {
+			t.Errorf("status state = %q, want pending", ans.State)
+		}
+		if ans.QRText == "" {
+			t.Error("the timed-out pending status returned no fresh qr_text")
+		}
+		if ans.ControlCode != "" || ans.Error != "" {
+			t.Error("the timed-out status returned a comparison code or error")
+		}
+		if strings.Contains(resultText(t, status), "SYNTHETIC-QR-MARKER") {
+			t.Error("the raw device link appeared in the status answer")
+		}
+	})
+
+	t.Run("early comparison code stops the wait", func(t *testing.T) {
+		var probe *loginProbeBroker
+		env := newLoginEnvWith(t, tara.StateNotConnected, []authn.Offer{pushToolOffer},
+			func(b *taratest.FakeBroker) tara.Broker {
+				probe = newLoginProbeBroker(b)
+				return probe
+			})
+		a := loginAgent(t, env.r, env.token)
+		attemptID := startAgentLogin(t, env, a, `{"service":"health","method":"smartid-code"}`)
+		probe.arm()
+		start := env.clock.Now()
+		c := launchLoginStatus(env.r, context.WithValue(context.Background(), agentKey{}, a), a, `{"service":"health"}`)
+		probe.awaitRead(t, c, 1)
+		advanceOneStatusPoll(t, env.clock, probe, c, 2)
+		view := env.broker.Login(testProviderName)
+		if view.AttemptID != attemptID {
+			t.Fatal("the fixture attempt changed before the comparison code")
+		}
+		view.ControlCode = "0042"
+		view.Revision++
+		env.broker.SetLogin(testProviderName, view)
+		advanceOneStatusPoll(t, env.clock, probe, c, 3)
+		elapsed := env.clock.Now().Sub(start)
+		waitStatusDone(t, c, 1500*time.Millisecond)
+		status := c.result(t)
+		if elapsed != 2*tara.LoginPoll {
+			t.Errorf("the status wait advanced %v of injected time, want two poll steps", elapsed)
+		}
+		if status.IsError {
+			t.Fatal("the early-code status returned a tool error")
+		}
+		if got, want := resultText(t, status), `{"state":"pending","control_code":"0042"}`; got != want {
+			t.Errorf("status answer = %s, want %s", got, want)
+		}
+		if strings.Contains(resultText(t, status), attemptID) {
+			t.Error("the raw attempt id appeared in the status answer")
+		}
+	})
+
+	t.Run("already available comparison code returns without waiting", func(t *testing.T) {
+		env := newLoginEnvWith(t, tara.StateNotConnected, []authn.Offer{pushToolOffer}, nil)
+		a := loginAgent(t, env.r, env.token)
+		attemptID := startAgentLogin(t, env, a, `{"service":"health","method":"smartid-code"}`)
+		view := env.broker.Login(testProviderName)
+		view.ControlCode = "0042"
+		view.Revision++
+		env.broker.SetLogin(testProviderName, view)
+		start := env.clock.Now()
+		status := callLoginStatus(t, env.r, a, `{"service":"health"}`)
+		if !env.clock.Now().Equal(start) {
+			t.Error("a status call with an available comparison code advanced the clock")
+		}
+		if got, want := resultText(t, status), `{"state":"pending","control_code":"0042"}`; got != want {
+			t.Errorf("status answer = %s, want %s", got, want)
+		}
+		if strings.Contains(resultText(t, status), attemptID) {
+			t.Error("the raw attempt id appeared in the status answer")
+		}
+	})
+
+	t.Run("cancellation stops the wait", func(t *testing.T) {
+		var probe *loginProbeBroker
+		env := newLoginEnvWith(t, tara.StateNotConnected, []authn.Offer{qrToolOffer},
+			func(b *taratest.FakeBroker) tara.Broker {
+				probe = newLoginProbeBroker(b)
+				return probe
+			})
+		a := loginAgent(t, env.r, env.token)
+		_ = startAgentLogin(t, env, a, `{"service":"health"}`)
+		probe.arm()
+		ctx, cancel := context.WithCancel(context.WithValue(context.Background(), agentKey{}, a))
+		c := launchLoginStatus(env.r, ctx, a, `{"service":"health"}`)
+		probe.awaitRead(t, c, 1)
+		advanceOneStatusPoll(t, env.clock, probe, c, 2)
+		cancel()
+		waitStatusDone(t, c, time.Second)
+		status := c.result(t)
+		requireLoginErrorText(t, status, "upstream_failure: login request was cancelled")
+		if strings.Contains(resultText(t, status), "SYNTHETIC-QR-MARKER") {
+			t.Error("a prompt value appeared in the cancelled status answer")
+		}
+	})
+
+	t.Run("terminal state stops the wait with only state", func(t *testing.T) {
+		var probe *loginProbeBroker
+		env := newLoginEnvWith(t, tara.StateNotConnected, []authn.Offer{pushToolOffer},
+			func(b *taratest.FakeBroker) tara.Broker {
+				probe = newLoginProbeBroker(b)
+				return probe
+			})
+		a := loginAgent(t, env.r, env.token)
+		_ = startAgentLogin(t, env, a, `{"service":"health","method":"smartid-code"}`)
+		probe.arm()
+		start := env.clock.Now()
+		c := launchLoginStatus(env.r, context.WithValue(context.Background(), agentKey{}, a), a, `{"service":"health"}`)
+		probe.awaitRead(t, c, 1)
+		advanceOneStatusPoll(t, env.clock, probe, c, 2)
+		view := env.broker.Login(testProviderName)
+		view.State = "done"
+		view.Revision++
+		env.broker.SetLogin(testProviderName, view)
+		advanceOneStatusPoll(t, env.clock, probe, c, 3)
+		elapsed := env.clock.Now().Sub(start)
+		waitStatusDone(t, c, 1500*time.Millisecond)
+		status := c.result(t)
+		if elapsed != 2*tara.LoginPoll {
+			t.Errorf("the status wait advanced %v of injected time, want two poll steps", elapsed)
+		}
+		if got, want := resultText(t, status), `{"state":"done"}`; got != want {
+			t.Errorf("status answer = %s, want %s", got, want)
+		}
+	})
+
+	t.Run("verifying state stops the wait", func(t *testing.T) {
+		var probe *loginProbeBroker
+		env := newLoginEnvWith(t, tara.StateNotConnected, []authn.Offer{pushToolOffer},
+			func(b *taratest.FakeBroker) tara.Broker {
+				probe = newLoginProbeBroker(b)
+				return probe
+			})
+		a := loginAgent(t, env.r, env.token)
+		_ = startAgentLogin(t, env, a, `{"service":"health","method":"smartid-code"}`)
+		probe.arm()
+		c := launchLoginStatus(env.r, context.WithValue(context.Background(), agentKey{}, a), a, `{"service":"health"}`)
+		probe.awaitRead(t, c, 1)
+		advanceOneStatusPoll(t, env.clock, probe, c, 2)
+		view := env.broker.Login(testProviderName)
+		view.State = "verifying"
+		view.Revision++
+		env.broker.SetLogin(testProviderName, view)
+		advanceOneStatusPoll(t, env.clock, probe, c, 3)
+		waitStatusDone(t, c, 1500*time.Millisecond)
+		status := c.result(t)
+		if got, want := resultText(t, status), `{"state":"verifying"}`; got != want {
+			t.Errorf("status answer = %s, want %s", got, want)
+		}
+	})
+
+	t.Run("replacement stops the wait without disclosing another attempt", func(t *testing.T) {
+		var probe *loginProbeBroker
+		env := newLoginEnvWith(t, tara.StateNotConnected, []authn.Offer{pushToolOffer},
+			func(b *taratest.FakeBroker) tara.Broker {
+				probe = newLoginProbeBroker(b)
+				return probe
+			})
+		a := loginAgent(t, env.r, env.token)
+		_ = startAgentLogin(t, env, a, `{"service":"health","method":"smartid-code"}`)
+		probe.arm()
+		c := launchLoginStatus(env.r, context.WithValue(context.Background(), agentKey{}, a), a, `{"service":"health"}`)
+		probe.awaitRead(t, c, 1)
+		advanceOneStatusPoll(t, env.clock, probe, c, 2)
+		env.broker.SetLogin(testProviderName, tara.LoginView{
+			AttemptID: "owner-replacement", State: "pending", Source: tara.Owner,
+			ControlCode: "0042", DeviceLink: "https://smart-id.example/device?token=SYNTHETIC-OTHER",
+			Revision: 1,
+		})
+		advanceOneStatusPoll(t, env.clock, probe, c, 3)
+		waitStatusDone(t, c, 1500*time.Millisecond)
+		status := c.result(t)
+		if got, want := resultText(t, status), `{"state":""}`; got != want {
+			t.Errorf("status answer = %s, want %s", got, want)
+		}
+		body := resultText(t, status)
+		if strings.Contains(body, "0042") || strings.Contains(body, "SYNTHETIC-OTHER") {
+			t.Error("a replacement attempt's prompt appeared in the status answer")
+		}
+	})
+
+	t.Run("status does not charge the login limit", func(t *testing.T) {
+		env := newLoginEnvWith(t, tara.StateNotConnected, []authn.Offer{pushToolOffer}, nil)
+		a := loginAgent(t, env.r, env.token)
+		_ = startAgentLogin(t, env, a, `{"service":"health","method":"smartid-code"}`)
+		view := env.broker.Login(testProviderName)
+		view.ControlCode = "0042"
+		view.Revision++
+		env.broker.SetLogin(testProviderName, view)
+		for i := 0; i < 5; i++ {
+			status := callLoginStatus(t, env.r, a, `{"service":"health"}`)
+			if status.IsError {
+				t.Fatal("a status call was refused")
+			}
+		}
+		for i := 0; i < 2; i++ {
+			res := callLogin(t, env.r, a, `{"service":"health","method":"smartid-code"}`)
+			if res.IsError {
+				t.Fatal("a later login call was refused after status calls")
+			}
+		}
+		requireLoginErrorText(t, callLogin(t, env.r, a, `{"service":"health","method":"smartid-code"}`),
+			"denied: too many login attempts, wait")
+	})
+}
+
+// TestLoginStatusFailureIsFixed: a failed attempt reports only an allowlisted
+// fixed message, never arbitrary text that could carry a personal code.
+func TestLoginStatusFailureIsFixed(t *testing.T) {
+	env := newLoginEnvWith(t, tara.StateNotConnected, []authn.Offer{pushToolOffer}, nil)
+	a := loginAgent(t, env.r, env.token)
+	_ = startAgentLogin(t, env, a, `{"service":"health","method":"smartid-code"}`)
+	const unknownFailure = "SENSITIVE-48151623"
+
+	setFailure := func(msg string) {
+		view := env.broker.Login(testProviderName)
+		view.State = "failed"
+		view.Error = msg
+		view.Revision++
+		env.broker.SetLogin(testProviderName, view)
+	}
+	setFailure(unknownFailure)
+	status := callLoginStatus(t, env.r, a, `{"service":"health"}`)
+	if got, want := resultText(t, status), `{"state":"failed","error":"the login could not be completed"}`; got != want {
+		t.Error("an unknown failure text was not replaced by the fixed failure message")
+		if strings.Contains(got, unknownFailure) {
+			t.Error("the unknown failure text appeared in the status answer")
+		}
+	}
+
+	setFailure("the login was rejected")
+	status = callLoginStatus(t, env.r, a, `{"service":"health"}`)
+	if got, want := resultText(t, status), `{"state":"failed","error":"the login was rejected"}`; got != want {
+		t.Errorf("status answer = %s, want the allowlisted fixed message", got)
+	}
+}
+
+type loginStatusAnswerJSON struct {
+	State       string `json:"state"`
+	QRText      string `json:"qr_text"`
+	ControlCode string `json:"control_code"`
+	Error       string `json:"error"`
+}
+
+func decodeLoginStatusAnswer(t *testing.T, res *mcp.CallToolResult) loginStatusAnswerJSON {
+	t.Helper()
+	if res.IsError {
+		t.Fatal("the login_status call answered a tool error")
+	}
+	var out loginStatusAnswerJSON
+	if err := json.Unmarshal([]byte(resultText(t, res)), &out); err != nil {
+		t.Fatal("the login_status answer is not JSON of the contract shape")
+	}
+	return out
+}
+
+// TestRevokedDuringWait denies a late prompt when the caller or the attempt's
+// starter lost authorization while login_status was waiting.
+func TestRevokedDuringWait(t *testing.T) {
+	const lateCode = "0042"
+	startWaiting := func(t *testing.T, env *loginEnv, probe *loginProbeBroker,
+		a agent, args string) *loginStatusCall {
+		t.Helper()
+		probe.arm()
+		c := launchLoginStatus(env.r, context.WithValue(context.Background(), agentKey{}, a), a, args)
+		probe.awaitRead(t, c, 1)
+		// Wait for an actual status poll before the caller changes anything.
+		advanceOneStatusPoll(t, env.clock, probe, c, 2)
+		return c
+	}
+	setLateCode := func(env *loginEnv) {
+		view := env.broker.Login(testProviderName)
+		view.ControlCode = lateCode
+		view.Revision++
+		env.broker.SetLogin(testProviderName, view)
+	}
+	requireDeniedAfterPoll := func(t *testing.T, env *loginEnv, probe *loginProbeBroker,
+		c *loginStatusCall, start time.Time) {
+		t.Helper()
+		advanceOneStatusPoll(t, env.clock, probe, c, 3)
+		waitStatusDone(t, c, 1500*time.Millisecond)
+		status := c.result(t)
+		if elapsed := env.clock.Now().Sub(start); elapsed >= 50*time.Second {
+			t.Errorf("the status wait did not stop on the late comparison code (advanced %v)", elapsed)
+		}
+		requireLoginErrorText(t, status, "denied: login is not allowed for this token")
+		if strings.Contains(resultText(t, status), lateCode) {
+			t.Error("the late comparison code appeared in the denied status answer")
+		}
+		rows := loginAuditRows(t, env.s)
+		found := false
+		for _, row := range rows {
+			if row.Tool == toolLoginStatus {
+				found = true
+				if row.Outcome != "denied" {
+					t.Errorf("status audit outcome = %q, want denied", row.Outcome)
+				}
+			}
+			for _, value := range []string{row.Kind, row.Agent, row.Service, row.Tool,
+				row.RequestedActor, row.VerifiedActor, row.Outcome} {
+				if strings.Contains(value, lateCode) {
+					t.Error("a login prompt value appeared in the audit table")
+				}
+			}
+		}
+		if !found {
+			t.Error("the denied status call left no audit row")
+		}
+	}
+
+	t.Run("caller token revoked", func(t *testing.T) {
+		var probe *loginProbeBroker
+		env := newLoginEnvWith(t, tara.StateNotConnected, []authn.Offer{pushToolOffer},
+			func(b *taratest.FakeBroker) tara.Broker {
+				probe = newLoginProbeBroker(b)
+				return probe
+			})
+		a := loginAgent(t, env.r, env.token)
+		_ = startAgentLogin(t, env, a, `{"service":"health","method":"smartid-code"}`)
+		c := startWaiting(t, env, probe, a, `{"service":"health"}`)
+		start := env.clock.Now()
+		if err := env.s.RevokeToken(env.tok.ID, env.clock.Now().Unix(), nil); err != nil {
+			t.Fatalf("RevokeToken: %v", err)
+		}
+		setLateCode(env)
+		requireDeniedAfterPoll(t, env, probe, c, start)
+	})
+
+	t.Run("caller may-login flag removed", func(t *testing.T) {
+		var probe *loginProbeBroker
+		env := newLoginEnvWith(t, tara.StateNotConnected, []authn.Offer{pushToolOffer},
+			func(b *taratest.FakeBroker) tara.Broker {
+				probe = newLoginProbeBroker(b)
+				return probe
+			})
+		a := loginAgent(t, env.r, env.token)
+		_ = startAgentLogin(t, env, a, `{"service":"health","method":"smartid-code"}`)
+		c := startWaiting(t, env, probe, a, `{"service":"health"}`)
+		start := env.clock.Now()
+		if err := env.s.ReplaceAccess(env.tok.ID, store.Access{
+			Grants: []store.Grant{ownerGrant(testProviderName)}, MayLogin: false,
+		}, env.clock.Now().Unix(), nil); err != nil {
+			t.Fatalf("ReplaceAccess: %v", err)
+		}
+		setLateCode(env)
+		requireDeniedAfterPoll(t, env, probe, c, start)
+	})
+
+	t.Run("caller grant removed", func(t *testing.T) {
+		var probe *loginProbeBroker
+		env := newLoginEnvWith(t, tara.StateNotConnected, []authn.Offer{pushToolOffer},
+			func(b *taratest.FakeBroker) tara.Broker {
+				probe = newLoginProbeBroker(b)
+				return probe
+			})
+		a := loginAgent(t, env.r, env.token)
+		_ = startAgentLogin(t, env, a, `{"service":"health","method":"smartid-code"}`)
+		c := startWaiting(t, env, probe, a, `{"service":"health"}`)
+		start := env.clock.Now()
+		if err := deleteGrant(env.s, testProviderName, ruleOwnerCode, ruleOwnerCode); err != nil {
+			t.Fatalf("deleteGrant: %v", err)
+		}
+		setLateCode(env)
+		requireDeniedAfterPoll(t, env, probe, c, start)
+	})
+
+	t.Run("starter token revoked for a joiner", func(t *testing.T) {
+		var probe *loginProbeBroker
+		env := newLoginEnvWith(t, tara.StateNotConnected, []authn.Offer{pushToolOffer},
+			func(b *taratest.FakeBroker) tara.Broker {
+				probe = newLoginProbeBroker(b)
+				return probe
+			})
+		starter := loginAgent(t, env.r, env.token)
+		joinerToken, _ := loginTokenWithGrants(t, env.s, "phone", true,
+			[]store.Grant{ownerGrant(testProviderName)})
+		joiner := loginAgent(t, env.r, joinerToken)
+		_ = startAgentLogin(t, env, starter, `{"service":"health","method":"smartid-code"}`)
+		c := startWaiting(t, env, probe, joiner, `{"service":"health"}`)
+		start := env.clock.Now()
+		if err := env.s.RevokeToken(env.tok.ID, env.clock.Now().Unix(), nil); err != nil {
+			t.Fatalf("RevokeToken: %v", err)
+		}
+		setLateCode(env)
+		requireDeniedAfterPoll(t, env, probe, c, start)
+	})
+
+	t.Run("caller revoked during final snapshot read", func(t *testing.T) {
+		var probe *loginProbeBroker
+		env := newLoginEnvWith(t, tara.StateNotConnected, []authn.Offer{pushToolOffer},
+			func(b *taratest.FakeBroker) tara.Broker {
+				probe = newLoginProbeBroker(b)
+				return probe
+			})
+		a := loginAgent(t, env.r, env.token)
+		_ = startAgentLogin(t, env, a, `{"service":"health","method":"smartid-code"}`)
+		c := startWaiting(t, env, probe, a, `{"service":"health"}`)
+		setLateCode(env)
+		hookErr := make(chan error, 1)
+		probe.setOnRead(func(n int, v *tara.LoginView) {
+			if n != 4 {
+				return
+			}
+			err := env.s.RevokeToken(env.tok.ID, env.clock.Now().Unix(), nil)
+			view := env.broker.Login(testProviderName)
+			view.ControlCode = "9999"
+			view.Revision++
+			env.broker.SetLogin(testProviderName, view)
+			v.ControlCode = "9999"
+			v.Revision = view.Revision
+			hookErr <- err
+		})
+		advanceOneStatusPoll(t, env.clock, probe, c, 3)
+		waitStatusDone(t, c, 1500*time.Millisecond)
+		if err := <-hookErr; err != nil {
+			t.Fatalf("RevokeToken in the final snapshot read: %v", err)
+		}
+		status := c.result(t)
+		requireLoginErrorText(t, status, "denied: login is not allowed for this token")
+		body := resultText(t, status)
+		if strings.Contains(body, "9999") || strings.Contains(body, lateCode) {
+			t.Error("a comparison code published during the final read appeared in the status answer")
+		}
+	})
+}
+
+// TestChildGrantNoOwnerDisclosure: a token granted only a child identity gets
+// only a state field from login_status and never the owner's prompt, identity
+// or any other attempt's data.
+func TestChildGrantNoOwnerDisclosure(t *testing.T) {
+	t.Run("owner-started attempt is hidden behind state only", func(t *testing.T) {
+		env := newLoginEnvWith(t, tara.StateNotConnected, nil, nil)
+		const ownerLink = "https://smart-id.example/device?token=SYNTHETIC-OWNER-LINK"
+		env.broker.SetLogin(testProviderName, tara.LoginView{
+			AttemptID:   "owner-attempt",
+			State:       "pending",
+			ControlCode: "0042",
+			DeviceLink:  ownerLink,
+			Source:      tara.Owner,
+			Surface:     authn.SurfaceCompare,
+			Revision:    1,
+		})
+		childToken, _ := loginTokenWithGrants(t, env.s, "child-laptop", true,
+			[]store.Grant{{Service: testProviderName, PrincipalID: ruleOwnerCode, ActorID: ruleChildCode}})
+		a := loginAgent(t, env.r, childToken)
+		status := callLoginStatus(t, env.r, a, `{"service":"health"}`)
+		if status.IsError {
+			t.Fatal("login_status was refused for a child-grant token")
+		}
+		if got, want := resultText(t, status), `{"state":""}`; got != want {
+			t.Errorf("status answer = %s, want %s", got, want)
+		}
+		body := resultText(t, status)
+		if strings.Contains(body, "0042") || strings.Contains(body, "SYNTHETIC-OWNER-LINK") {
+			t.Error("the owner-started prompt appeared in the child-grant status answer")
+		}
+		if strings.Contains(body, "owner-attempt") {
+			t.Error("the owner attempt id appeared in the status answer")
+		}
+	})
+
+	t.Run("done returns only state", func(t *testing.T) {
+		env := newLoginEnvWith(t, tara.StateNotConnected, nil, nil)
+		childToken, _ := loginTokenWithGrants(t, env.s, "child-laptop", true,
+			[]store.Grant{{Service: testProviderName, PrincipalID: ruleOwnerCode, ActorID: ruleChildCode}})
+		a := loginAgent(t, env.r, childToken)
+		_ = startAgentLogin(t, env, a, `{"service":"health"}`)
+		env.broker.FinishLogin(testProviderName, tara.Actor{
+			ID: ruleOwnerCode, Name: "Mari", Kind: "person", Relation: "SELF",
+		})
+		status := callLoginStatus(t, env.r, a, `{"service":"health"}`)
+		if status.IsError {
+			t.Fatal("login_status was refused after the attempt succeeded")
+		}
+		if got, want := resultText(t, status), `{"state":"done"}`; got != want {
+			t.Errorf("status answer = %s, want %s", got, want)
+		}
+		body := resultText(t, status)
+		if strings.Contains(body, "Mari") || strings.Contains(body, ruleOwnerCode) {
+			t.Error("the owner identity appeared in the successful status answer")
+		}
+	})
+}
+
+// TestStatusArgumentValidation rejects every argument outside the closed
+// service-only object before the broker is touched.
+func TestStatusArgumentValidation(t *testing.T) {
+	env := newLoginEnvWith(t, tara.StateNotConnected, nil, nil)
+	a := loginAgent(t, env.r, env.token)
+	cases := []struct{ name, args, want string }{
+		{"missing service", `{}`, "bad_request: service is required"},
+		{"null service", `{"service":null}`, "bad_request: invalid arguments"},
+		{"unknown member", `{"service":"health","attempt_id":"x"}`, "bad_request: invalid arguments"},
+		{"duplicate service", `{"service":"health","service":"health"}`, "bad_request: invalid arguments"},
+		{"method member", `{"service":"health","method":"smartid-qr"}`, "bad_request: invalid arguments"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := callLoginStatus(t, env.r, a, tc.args)
+			requireLoginErrorText(t, res, tc.want)
+		})
+	}
+	if got := len(env.broker.Calls()); got != 0 {
+		t.Errorf("broker calls after invalid status arguments = %d, want 0", got)
+	}
+	if got := len(env.live.calls()); got != 0 {
+		t.Errorf("issued viewer URLs after invalid status arguments = %d, want 0", got)
+	}
+}

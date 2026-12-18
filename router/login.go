@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -17,7 +18,8 @@ import (
 
 // The login tool's fixed bounds and messages (contracts sections 3 and 11).
 const (
-	toolLogin = "login"
+	toolLogin       = "login"
+	toolLoginStatus = "login_status"
 
 	loginAttemptLimit  = 3
 	loginAttemptWindow = 10 * time.Minute
@@ -35,6 +37,11 @@ const (
 
 	loginPendingState   = "pending"
 	loginVerifyingState = "verifying"
+	loginDoneState      = "done"
+	loginFailedState    = "failed"
+
+	loginStatusWait       = 50 * time.Second
+	loginStatusFailedText = "the login could not be completed"
 
 	loginConnectedState = string(tara.StateConnected)
 	loginNoteConnected  = "already connected"
@@ -44,6 +51,52 @@ const (
 	loginNoteStale      = "The picture may be stale; open url in a browser for a fresh picture."
 	loginNextStatus     = "call login_status with the same service for the next step"
 )
+
+// registerLoginToolsOn adds the login pair to the server variant selected only
+// for MayLogin tokens while a Live viewer issuer is configured. Both handlers
+// recheck the token and attempt authorization on every call.
+func (r *Router) registerLoginToolsOn(server *mcp.Server) {
+	server.AddTool(&mcp.Tool{
+		Name: toolLogin,
+		Description: "Starts or joins an agent login on a service and returns a one-time " +
+			"viewer URL with a fresh bounded QR text or comparison code. Select a supported " +
+			"binding and method from list_services; no personal inputs are accepted.",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{` +
+			`"service":{"type":"string","description":"the service name from list_services"},` +
+			`"binding":{"type":"string","description":"an offer binding from list_services"},` +
+			`"method":{"type":"string","description":"a login method from list_services"}},` +
+			`"required":["service"],"additionalProperties":false}`),
+		OutputSchema: json.RawMessage(loginOutputSchema),
+	}, r.handleLogin)
+
+	server.AddTool(&mcp.Tool{
+		Name: toolLoginStatus,
+		Description: "Reports the state of the captured authorized agent login attempt on a " +
+			"service, waiting up to fifty seconds for a new comparison code or phase. It " +
+			"returns only state and fresh prompt data, never a ticket or attempt id.",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{` +
+			`"service":{"type":"string","description":"the service name from list_services"}},` +
+			`"required":["service"],"additionalProperties":false}`),
+		OutputSchema: json.RawMessage(loginStatusOutputSchema),
+	}, r.handleLoginStatus)
+}
+
+const loginOutputSchema = `{"type":"object","properties":{` +
+	`"state":{"type":"string"},` +
+	`"surface":{"type":"string"},` +
+	`"url":{"type":"string"},` +
+	`"qr_text":{"type":"string"},` +
+	`"control_code":{"type":"string"},` +
+	`"note":{"type":"string"},` +
+	`"next":{"type":"string"}},` +
+	`"required":["state","surface","note","next"],"additionalProperties":false}`
+
+const loginStatusOutputSchema = `{"type":"object","properties":{` +
+	`"state":{"type":"string"},` +
+	`"qr_text":{"type":"string"},` +
+	`"control_code":{"type":"string"},` +
+	`"error":{"type":"string"}},` +
+	`"required":["state"],"additionalProperties":false}`
 
 // loginArgs is the closed argument object of the login tool. Any other member,
 // including personal identifiers and actor selectors, is refused before the
@@ -65,6 +118,315 @@ type loginAnswer struct {
 	ControlCode string `json:"control_code,omitempty"`
 	Note        string `json:"note"`
 	Next        string `json:"next"`
+}
+
+// loginStatusArgs is the closed argument object of the login_status tool.
+type loginStatusArgs struct {
+	Service string `json:"service"`
+}
+
+// loginStatusAnswer is the result of login_status: a state and, while an
+// authorized agent attempt is live, fresh bounded prompt data or a fixed error.
+// It never carries a ticket, attempt id, raw link or contact field.
+type loginStatusAnswer struct {
+	State       string `json:"state"`
+	QRText      string `json:"qr_text,omitempty"`
+	ControlCode string `json:"control_code,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
+// handleLoginStatus reports the state of the captured authorized agent
+// attempt, waiting on the injected clock for a new comparison code, verifying
+// phase, terminal state or replacement, for up to fifty injected seconds.
+func (r *Router) handleLoginStatus(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	if !r.opt.Store.Healthy() {
+		return storageRefusal()
+	}
+	a, err := r.agentFrom(ctx, req)
+	if err != nil {
+		return errResult(err)
+	}
+	deny := func(serviceName string, err error) (*mcp.CallToolResult, error) {
+		return r.failAudited(a, "denied", serviceName, toolLoginStatus, "", err)
+	}
+
+	in, derr := decodeLoginStatusArgs(argsOf(req))
+	if derr != nil {
+		return deny("", derr)
+	}
+	if in.Service == "" {
+		return deny("", tara.Errf(tara.CodeBadRequest, "service is required"))
+	}
+	serviceKnown := r.knowsLoginService(in.Service)
+	auditService := ""
+	if serviceKnown {
+		auditService = in.Service
+	}
+
+	fresh, ok, rerr := r.reload(a)
+	if rerr != nil {
+		r.logError("router: cannot check the token", rerr)
+		return r.failAudited(a, "call", auditService, toolLoginStatus, "",
+			tara.Errf(tara.CodeStorage, "could not check the token"))
+	}
+	if !ok || !fresh.mayLogin {
+		return deny(auditService, tara.Errf(tara.CodeDenied, loginDeniedText))
+	}
+	if !serviceKnown {
+		return deny("", tara.Errf(tara.CodeDenied, "no access to this service"))
+	}
+	st, serr := r.opt.Broker.Status(in.Service)
+	if serr != nil {
+		r.logError("router: cannot read the status of a service", serr)
+		return r.failAudited(a, "call", auditService, toolLoginStatus, "", serr)
+	}
+	if st.State == tara.StateDisabled {
+		return deny(auditService, tara.Errf(tara.CodeDenied, loginDisabledText))
+	}
+	principal := st.PrincipalID()
+	if principal == "" || !fresh.mayUse(in.Service, principal) {
+		return deny(auditService, tara.Errf(tara.CodeDenied, loginDeniedText))
+	}
+	allowed, cerr := r.opt.Store.CanLogin(fresh.tokenID, in.Service, principal)
+	if cerr != nil {
+		r.logError("router: cannot check the login authorization", cerr)
+		return r.failAudited(a, "call", auditService, toolLoginStatus, "",
+			tara.Errf(tara.CodeStorage, "could not check the login authorization"))
+	}
+	if !allowed {
+		return deny(auditService, tara.Errf(tara.CodeDenied, loginDeniedText))
+	}
+	if r.opt.Live == nil {
+		return deny(auditService, tara.Errf(tara.CodeDenied, loginUnavailableText))
+	}
+
+	auditID, aerr := r.opt.Store.AuditBegin(store.AuditRow{
+		At:      r.opt.Clock.Now().Unix(),
+		Agent:   fresh.label,
+		Service: auditService,
+		Tool:    toolLoginStatus,
+	})
+	if aerr != nil {
+		r.logError("router: cannot open the audit row of a login status call", aerr)
+		return auditRefusal()
+	}
+	finish := func(outcome, verified string) error {
+		return r.opt.Store.AuditFinish(auditID, outcome, verified, r.opt.Clock.Now().Unix())
+	}
+	fail := func(err error) (*mcp.CallToolResult, error) {
+		return r.failStartedLogin(finish, principal, err)
+	}
+
+	deadline := r.opt.Clock.Now().Add(loginStatusWait)
+	view := r.opt.Broker.Login(in.Service)
+	capturedID := ""
+	if agentLoginAttempt(view) {
+		if verr := r.confirmAgentStatusAttempt(view, view.AttemptID, fresh.tokenID, in.Service, principal); verr != nil {
+			return fail(verr)
+		}
+		capturedID = view.AttemptID
+	}
+
+	final := view
+	if capturedID != "" && loginStatusShouldWait(view) {
+		var cancelled bool
+		final, cancelled = r.waitLoginStatus(ctx, in.Service, capturedID, view, deadline)
+		if cancelled {
+			return fail(tara.Errf(tara.CodeUpstream, loginCancelledText))
+		}
+		// Read the final snapshot before rechecking either authorization, so a
+		// revocation during this read withholds any newly published prompt.
+		final = r.opt.Broker.Login(in.Service)
+	}
+
+	// Recheck both authorizations after the wait: the caller's live token,
+	// flag, grant and CanLogin, and the captured agent attempt and starter.
+	fresh2, ok2, rerr2 := r.reload(a)
+	if rerr2 != nil {
+		r.logError("router: cannot check the token", rerr2)
+		return fail(tara.Errf(tara.CodeStorage, "could not check the token"))
+	}
+	if !ok2 || !fresh2.mayLogin {
+		return fail(tara.Errf(tara.CodeDenied, loginDeniedText))
+	}
+	st2, serr2 := r.opt.Broker.Status(in.Service)
+	if serr2 != nil {
+		r.logError("router: cannot read the status of a service", serr2)
+		return fail(serr2)
+	}
+	if st2.State == tara.StateDisabled {
+		return fail(tara.Errf(tara.CodeDenied, loginDisabledText))
+	}
+	principal2 := st2.PrincipalID()
+	if principal2 == "" || !fresh2.mayUse(in.Service, principal2) {
+		return fail(tara.Errf(tara.CodeDenied, loginDeniedText))
+	}
+	allowed2, cerr2 := r.opt.Store.CanLogin(fresh2.tokenID, in.Service, principal2)
+	if cerr2 != nil {
+		r.logError("router: cannot check the login authorization", cerr2)
+		return fail(tara.Errf(tara.CodeStorage, "could not check the login authorization"))
+	}
+	if !allowed2 {
+		return fail(tara.Errf(tara.CodeDenied, loginDeniedText))
+	}
+
+	if capturedID != "" && agentLoginAttempt(final) && final.AttemptID == capturedID {
+		if verr := r.confirmAgentStatusAttempt(final, capturedID, fresh2.tokenID, in.Service, principal2); verr != nil {
+			return fail(verr)
+		}
+	}
+	ans := buildLoginStatusAnswer(final, capturedID)
+	body, merr := json.Marshal(ans)
+	if merr != nil {
+		return fail(tara.Errf(tara.CodeUpstream, "result could not be encoded"))
+	}
+	if len(body) > tara.ResultLimit {
+		return fail(tara.Errf(tara.CodeUpstream, "result too large"))
+	}
+	if ferr := finish("ok", principal2); ferr != nil {
+		r.logError("router: cannot finish the audit row of a login status call", ferr)
+		return auditRefusal()
+	}
+	return &mcp.CallToolResult{
+		Content: []mcp.Content{&mcp.TextContent{Text: string(body)}},
+	}, nil
+}
+
+// confirmAgentStatusAttempt checks that the login view still belongs to the
+// captured authorized agent attempt and that its starter (when it differs
+// from the caller, as on a join) is still allowed to log in. Unlike the login
+// tool it accepts terminal states, which login_status reports.
+func (r *Router) confirmAgentStatusAttempt(view tara.LoginView, attemptID string,
+	starterID int64, serviceName, principal string) error {
+	if view.AttemptID != attemptID || view.Source != tara.Agent || view.StarterID <= 0 {
+		return tara.Errf(tara.CodeUpstream, loginAttemptText)
+	}
+	if view.StarterID != starterID {
+		starterOK, err := r.opt.Store.CanLogin(view.StarterID, serviceName, principal)
+		if err != nil {
+			r.logError("router: cannot check the login starter", err)
+			return tara.Errf(tara.CodeStorage, "could not check the login authorization")
+		}
+		if !starterOK {
+			return tara.Errf(tara.CodeDenied, loginDeniedText)
+		}
+	}
+	return nil
+}
+
+// agentLoginAttempt reports whether view is an active agent-started attempt
+// that may be exposed to an authorized agent caller. Owner and automatic
+// attempts are never agent attempts.
+func agentLoginAttempt(view tara.LoginView) bool {
+	return view.AttemptID != "" && view.Source == tara.Agent && view.StarterID > 0
+}
+
+// loginStatusShouldWait reports whether the captured attempt has no immediate
+// wake condition: only a pending attempt without a comparison code waits. An
+// already available code is returned without waiting.
+func loginStatusShouldWait(view tara.LoginView) bool {
+	if view.State != loginPendingState {
+		return false
+	}
+	return loginControlCode(view.ControlCode) == ""
+}
+
+// loginStatusWake reports whether the wait must end: a new comparison code, a
+// verifying phase, a terminal state or a replacement or hidden attempt.
+func loginStatusWake(view tara.LoginView, capturedID string) bool {
+	if view.AttemptID != capturedID || !agentLoginAttempt(view) {
+		return true
+	}
+	switch view.State {
+	case loginVerifyingState, loginDoneState, loginFailedState:
+		return true
+	}
+	return loginControlCode(view.ControlCode) != ""
+}
+
+// waitLoginStatus polls the captured attempt on the injected clock until it
+// wakes, the deadline passes, or ctx is cancelled. It never uses real time.
+func (r *Router) waitLoginStatus(ctx context.Context, serviceName, capturedID string,
+	current tara.LoginView, deadline time.Time) (tara.LoginView, bool) {
+	for {
+		if ctx.Err() != nil {
+			return current, true
+		}
+		remaining := deadline.Sub(r.opt.Clock.Now())
+		if remaining <= 0 {
+			return current, false
+		}
+		step := tara.LoginPoll
+		if remaining < step {
+			step = remaining
+		}
+		select {
+		case <-ctx.Done():
+			return current, true
+		case <-r.opt.Clock.After(step):
+		}
+		current = r.opt.Broker.Login(serviceName)
+		if loginStatusWake(current, capturedID) {
+			return current, false
+		}
+	}
+}
+
+// buildLoginStatusAnswer projects one captured agent attempt. Attempts that
+// are absent, owner-started, replaced or no longer agent attempts produce only
+// an empty state; a done attempt produces only its state.
+func buildLoginStatusAnswer(view tara.LoginView, capturedID string) loginStatusAnswer {
+	if capturedID == "" || view.AttemptID != capturedID || !agentLoginAttempt(view) {
+		return loginStatusAnswer{State: ""}
+	}
+	ans := loginStatusAnswer{State: view.State}
+	switch view.State {
+	case loginPendingState, loginVerifyingState:
+		if code := loginControlCode(view.ControlCode); code != "" {
+			ans.ControlCode = code
+		}
+		if qr := loginQRText(view); qr != "" {
+			ans.QRText = qr
+		}
+	case loginFailedState:
+		ans.Error = loginStatusErrorText(view)
+	}
+	return ans
+}
+
+// loginStatusErrorText returns only an allowlisted fixed failure message
+// written by us; arbitrary text, including a personal code, becomes the
+// generic fixed failure.
+func loginStatusErrorText(view tara.LoginView) string {
+	msg := strings.TrimSpace(view.Error)
+	switch msg {
+	case "could not reach the login page",
+		"the login chain left the allowed hosts",
+		"the login page was not understood",
+		"the login was rejected",
+		"the TARA session expired",
+		"the login timed out",
+		"the login could not be completed",
+		"could not save the session",
+		"the owner login details changed",
+		"the login was confirmed by a different person",
+		"the portal's firewall refused the login; try again in a minute":
+		return msg
+	}
+	return loginStatusFailedText
+}
+
+// decodeLoginStatusArgs decodes the closed service-only argument object and
+// rejects duplicate members in addition to service.DecodeArgs's checks.
+func decodeLoginStatusArgs(raw json.RawMessage) (loginStatusArgs, error) {
+	if loginArgsHaveDuplicate(raw) {
+		return loginStatusArgs{}, tara.Errf(tara.CodeBadRequest, "invalid arguments")
+	}
+	var in loginStatusArgs
+	if err := service.DecodeArgs(raw, &in); err != nil {
+		return loginStatusArgs{}, err
+	}
+	return in, nil
 }
 
 // handleLogin starts or joins one authorized agent login attempt. Every
@@ -137,6 +499,9 @@ func (r *Router) handleLogin(ctx context.Context, req *mcp.CallToolRequest) (*mc
 	if !allowed {
 		return deny(auditService, tara.Errf(tara.CodeDenied, loginDeniedText))
 	}
+	if r.opt.Live == nil {
+		return deny(auditService, tara.Errf(tara.CodeDenied, loginUnavailableText))
+	}
 
 	if st.State == tara.StateConnected {
 		if in.Binding != "" || method != "" {
@@ -156,9 +521,6 @@ func (r *Router) handleLogin(ctx context.Context, req *mcp.CallToolRequest) (*mc
 	offer, oerr := selectToolLoginOffer(st.Offers, in.Binding, method)
 	if oerr != nil {
 		return deny(auditService, oerr)
-	}
-	if r.opt.Live == nil {
-		return deny(auditService, tara.Errf(tara.CodeDenied, loginUnavailableText))
 	}
 	if !r.reserveLoginAttempt(in.Service) {
 		return deny(auditService, tara.Errf(tara.CodeDenied, loginTooManyText))
@@ -473,6 +835,24 @@ func selectToolLoginOffer(offers []authn.Offer, binding string, method tara.Logi
 		return authn.Offer{}, tara.Errf(tara.CodeBadRequest, loginStoredPushText)
 	}
 	return chosen, nil
+}
+
+// agentToolLoginOffer reports whether an offer is one the agent login tool can
+// select: no local card, widget or redirect, and only a QR offer or a
+// supported stored push.
+func agentToolLoginOffer(o authn.Offer) bool {
+	if o.LocalCard || o.Method == tara.LoginIDCard ||
+		o.Surface == authn.SurfaceWidget || o.Surface == authn.SurfaceRedirect {
+		return false
+	}
+	switch o.Method {
+	case authn.MethodSmartIDQR:
+		return true
+	case authn.MethodSmartIDCode, authn.MethodMobileID:
+		return o.StoredPush
+	default:
+		return false
+	}
 }
 
 // loginResultAnswer builds the pending attempt's answer from the fresh view

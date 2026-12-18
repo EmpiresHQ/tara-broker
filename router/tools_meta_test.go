@@ -196,6 +196,8 @@ func toolHandler(t *testing.T, r *Router, name string) mcp.ToolHandler {
 		return r.handleDescribe
 	case toolCall:
 		return r.handleCall
+	case toolLoginStatus:
+		return r.handleLoginStatus
 	}
 	t.Fatalf("no handler for tool %q", name)
 	return nil
