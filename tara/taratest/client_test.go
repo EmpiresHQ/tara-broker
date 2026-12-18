@@ -1249,3 +1249,87 @@ func TestFakePracticeParity(t *testing.T) {
 		}
 	})
 }
+
+// TestFakeRefusalParity checks that the fake client captures and refuses
+// practitioner refusal reports like the real scoped care client: only on the
+// registered source after NewOp binds an authenticated operation with a
+// verified person subject, once per operation, and never after Close.
+func TestFakeRefusalParity(t *testing.T) {
+	t.Run("captures once per operation", func(t *testing.T) {
+		c := boundCareFake()
+		if err := c.ReportPractitionerRefusal(); err != nil {
+			t.Fatalf("ReportPractitionerRefusal on a bound fake returned %v, want acceptance", err)
+		}
+		if c.refusals != 1 {
+			t.Fatalf("the fake captured %d refusal(s), want 1", c.refusals)
+		}
+		if err := c.ReportPractitionerRefusal(); err != nil {
+			t.Fatalf("a duplicate refusal returned %v, want acceptance", err)
+		}
+		if c.refusals != 1 {
+			t.Fatalf("a duplicate refusal made %d captured refusal(s), want 1", c.refusals)
+		}
+	})
+
+	t.Run("new operation resets refusal state", func(t *testing.T) {
+		c := boundCareFake()
+		if err := c.ReportPractitionerRefusal(); err != nil {
+			t.Fatalf("ReportPractitionerRefusal on a bound fake returned %v, want acceptance", err)
+		}
+		subject := tara.Actor{ID: "SYNTHETIC-SUBJ-2", Name: "Kadi", Kind: "person", Relation: "CHILD2"}
+		principal := tara.Actor{ID: "SYNTHETIC-PRIN-1", Name: "Mari", Kind: "person", Relation: "SELF"}
+		NewOp(c, subject, principal)
+		if c.refusals != 0 {
+			t.Fatalf("the new operation started with %d refusal(s), want 0", c.refusals)
+		}
+		if err := c.ReportPractitionerRefusal(); err != nil {
+			t.Fatalf("ReportPractitionerRefusal in the new operation returned %v, want acceptance", err)
+		}
+		if c.refusals != 1 {
+			t.Fatalf("the new operation captured %d refusal(s), want 1", c.refusals)
+		}
+	})
+
+	t.Run("closed client", func(t *testing.T) {
+		c := boundCareFake()
+		c.Close()
+		if err := c.ReportPractitionerRefusal(); err == nil || err.Error() != "bad_request: operation is over" {
+			t.Fatalf("ReportPractitionerRefusal after Close gave %v, want the operation-over error", err)
+		}
+		if c.refusals != 0 {
+			t.Fatalf("a closed fake captured %d refusal(s), want 0", c.refusals)
+		}
+	})
+
+	t.Run("unbound and non-source clients", func(t *testing.T) {
+		cases := []struct {
+			name string
+			c    *FakeClient
+		}{
+			{"non-source", NewFakeClient(stubDef(), true)},
+			{"service mode", NewFakeClient(careStubService{stubDef()}, false)},
+			{"unbound agent", NewFakeClient(careStubService{stubDef()}, true)},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.name == "non-source" {
+					NewOp(tc.c,
+						tara.Actor{ID: "SYNTHETIC-SUBJ-1", Name: "Jaan", Kind: "person", Relation: "CHILD1"},
+						tara.Actor{ID: "SYNTHETIC-PRIN-1", Name: "Mari", Kind: "person", Relation: "SELF"})
+				}
+				if err := tc.c.ReportPractitionerRefusal(); err == nil || err.Error() != "bad_request: care reporting is not enabled" {
+					t.Fatalf("ReportPractitionerRefusal gave %v, want the not-enabled error", err)
+				}
+				if tc.c.refusals != 0 {
+					t.Fatalf("the fake captured %d refusal(s), want 0", tc.c.refusals)
+				}
+			})
+		}
+	})
+
+	t.Run("legacy client", func(t *testing.T) {
+		if err := tara.ReportPractitionerRefusal(legacyClient{}); err != nil {
+			t.Fatalf("ReportPractitionerRefusal without the optional interface returned %v, want nil", err)
+		}
+	})
+}

@@ -111,6 +111,7 @@ type client struct {
 	hasCare      bool
 	careData     CareData
 	careConflict bool // a report contradicted the staged one
+	hasRefusal   bool // a confirmed refusal was already recorded in this operation
 
 	careErrMu sync.Mutex // guards the latched care storage failure
 	careErr   error

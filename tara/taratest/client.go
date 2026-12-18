@@ -49,6 +49,7 @@ type FakeClient struct {
 	careData     tara.CareData
 	hasCare      bool // a care observation was staged
 	careConflict bool // a care report contradicted the staged one
+	refusals     int  // accepted practitioner refusal reports in this operation
 
 	practiceAllowed  bool                    // BindPracticeTarget named this fake the matched target
 	practiceSubject  string                  // verified person id the matched target is bound to
@@ -381,6 +382,30 @@ func (c *FakeClient) ReportCare(data tara.CareData) error {
 	return nil
 }
 
+// ReportPractitionerRefusal records one confirmed practitioner refusal on the
+// fake care source for the core to consume after the callback succeeds. Like
+// the real scoped client it accepts the report only on a bound care-source
+// operation, once per operation, and refuses a closed fake.
+func (c *FakeClient) ReportPractitionerRefusal() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return tara.Errf(tara.CodeBadRequest, "operation is over")
+	}
+	if !c.careAllowed || !c.careBound {
+		return tara.Errf(tara.CodeBadRequest, "care reporting is not enabled")
+	}
+	if c.refusals == 0 {
+		c.refusals = 1
+	}
+	return nil
+}
+
+// ReportPractitionerRefusal records a client attempt for the stored-read probe.
+func (p *storedClientProbe) ReportPractitionerRefusal() error {
+	return p.note()
+}
+
 // validPracticeText reports whether one reported identifier contains no
 // control characters.
 func validPracticeText(v string) bool {
@@ -504,6 +529,7 @@ func NewOp(c *FakeClient, subject, principal tara.Actor) *tara.Op {
 	c.mu.Lock()
 	c.careBound = c.careAllowed && principal.ID != "" && subject.ID != "" && subject.Kind == "person"
 	c.hasCare, c.careData, c.careConflict = false, tara.CareData{}, false
+	c.refusals = 0
 	c.practiceBound = c.practiceAllowed && subject.ID != "" && subject.Kind == "person" &&
 		subject.ID == c.practiceSubject && principal.ID != ""
 	c.practiceEvidence = nil

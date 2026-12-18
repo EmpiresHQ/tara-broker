@@ -766,3 +766,24 @@ func TestCloudflareBlockOversizedChallenge(t *testing.T) {
 		assertBlocked(t, resp, err)
 	})
 }
+
+// TestRefusalClientChecks checks the argument-free refusal report on the real
+// scoped client refuses unusable, closed and unbound clients with fixed errors.
+func TestRefusalClientChecks(t *testing.T) {
+	var nilClient *client
+	if err := nilClient.ReportPractitionerRefusal(); err == nil ||
+		err.Error() != "bad_request: client is not usable" {
+		t.Fatalf("ReportPractitionerRefusal on a nil client gave %v, want the not-usable error", err)
+	}
+	p := fakeportal.New(t)
+	cl := newTestClient(t, p, true)
+	if err := cl.ReportPractitionerRefusal(); err == nil ||
+		err.Error() != "bad_request: care reporting is not enabled" {
+		t.Fatalf("ReportPractitionerRefusal without a care binding gave %v, want the not-enabled error", err)
+	}
+	cl.closed.Store(true)
+	if err := cl.ReportPractitionerRefusal(); err == nil ||
+		err.Error() != "bad_request: operation is over" {
+		t.Fatalf("ReportPractitionerRefusal on a closed client gave %v, want the operation-over error", err)
+	}
+}

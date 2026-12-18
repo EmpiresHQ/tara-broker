@@ -251,6 +251,20 @@ func ReportCare(c Client, data CareData) error {
 	return r.ReportCare(data)
 }
 
+// ReportPractitionerRefusal hands a confirmed practitioner refusal to a scoped
+// client that supports it. Clients without the optional CareReporter
+// interface ignore the report.
+func ReportPractitionerRefusal(c Client) error {
+	if c == nil {
+		return nil
+	}
+	r, ok := c.(CareReporter)
+	if !ok {
+		return nil
+	}
+	return r.ReportPractitionerRefusal()
+}
+
 // careTarget is the core's trusted binding of one scoped client to the care
 // source: the registered service, the generation, the live session, the
 // current principal and the verified subject. A nil target means care
@@ -439,6 +453,78 @@ func (c *client) commitCare(t *careTarget, data CareData) error {
 	return nil
 }
 
+// ReportPractitionerRefusal records one confirmed practitioner refusal under
+// the same verified care scope and generation guard as a successful care
+// observation. Within one operation it writes at most once; a closed client,
+// an unsettled subject or a missing care binding is refused with a fixed error.
+func (c *client) ReportPractitionerRefusal() error {
+	if c == nil || c.sess == nil || c.def == nil {
+		return Errf(CodeBadRequest, "client is not usable")
+	}
+	if c.closed != nil && c.closed.Load() {
+		return Errf(CodeBadRequest, "operation is over")
+	}
+	t := c.care
+	if t == nil {
+		return Errf(CodeBadRequest, "care reporting is not enabled")
+	}
+	if err := t.checkLive(c.opCtx); err != nil {
+		return err
+	}
+	c.careMu.Lock()
+	defer c.careMu.Unlock()
+	if c.hasRefusal {
+		return nil
+	}
+	if err := c.commitPractitionerRefusal(t); err != nil {
+		return err
+	}
+	c.hasRefusal = true
+	return nil
+}
+
+// commitPractitionerRefusal writes one confirmed refusal at the injected clock
+// time inside the generation guard. A stale generation or a session that is no
+// longer connected stores nothing.
+func (c *client) commitPractitionerRefusal(t *careTarget) error {
+	at := t.c.clock.Now().Unix()
+	var writeErr error
+	stored := false
+	ran, _ := t.s.publish(t.gen, func() error {
+		if t.s.sess != t.sess || t.s.state != StateConnected || t.s.closing {
+			return nil
+		}
+		if t.sess != nil && !t.sess.unsettledSince.IsZero() {
+			return nil
+		}
+		stored = true
+		writeErr = t.c.recordPractitionerRefusal(t.principal, t.subject, at)
+		return nil
+	})
+	if !ran || !stored {
+		return Errf(CodeNotConnected, "session changed")
+	}
+	if writeErr != nil {
+		c.latchCareErr(writeErr)
+		return writeErr
+	}
+	return nil
+}
+
+// recordPractitionerRefusal writes one confirmed refusal through the store's
+// verified scope at the injected clock time. Ineligible scope is skipped; an
+// actual storage failure is reported.
+func (c *Core) recordPractitionerRefusal(principal, subject Actor, at int64) error {
+	if c == nil || c.opts.Store == nil {
+		return Errf(CodeStorage, "could not save state")
+	}
+	err := c.opts.Store.RecordPractitionerRefusal(principal.ID, subject.ID, at)
+	if err == nil || errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	return Errf(CodeStorage, "could not save state")
+}
+
 // latchCareErr remembers the first care storage failure of the operation so
 // the core can surface it after the handler returns.
 func (c *client) latchCareErr(err error) {
@@ -607,12 +693,30 @@ func (c *Core) careWorkerCheck(s *svc, gen uint64, actorID string) (retErr error
 	}
 
 	cl := &client{sess: sess, def: s.def, closed: new(atomic.Bool), opCtx: opCtx}
+	cl.care = &careTarget{
+		c: c, s: s, service: name, gen: gen, sess: sess,
+		principal: principal, subject: subject,
+	}
 	st.cl = cl
 	data, err := careRead(opCtx, cs, &Op{Client: cl, Subject: subject, Principal: principal, Now: now, refusal: st})
-	cl.closed.Store(true)
 	if err != nil {
+		wasExpiry := errors.Is(err, ErrMaybeExpired) || errors.Is(err, ErrExpired)
 		retErr = c.careWorkerError(opCtx, st, err)
 		confirmedExpiry = careRefusalExpired(st)
+		if wasExpiry && CodeOf(retErr) == CodeResourceDenied {
+			if rerr := cl.ReportPractitionerRefusal(); rerr != nil && CodeOf(rerr) == CodeNotConnected {
+				retErr = rerr
+			}
+		}
+		if lerr := cl.takeCareErr(); lerr != nil {
+			retErr = lerr
+		}
+		cl.closed.Store(true)
+		return retErr
+	}
+	cl.closed.Store(true)
+	if lerr := cl.takeCareErr(); lerr != nil {
+		retErr = lerr
 		return retErr
 	}
 	if opCtx.Err() != nil {
