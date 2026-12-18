@@ -3,7 +3,6 @@ package tara
 import (
 	"context"
 	"errors"
-	"time"
 
 	"github.com/EmpiresHQ/tara-broker/store"
 )
@@ -113,7 +112,9 @@ func (c *Core) discover(s *svc, sess *session, gen uint64, principal Actor, rese
 		return Errf(CodeNotConnected, "session is missing")
 	}
 
-	remaining, err := c.discoveryBudget(s, sess, gen)
+	// Discovery uses the same budget guard as an operation, but it never
+	// implicitly renews the session: a short budget is rejected as it stands.
+	remaining, _, err := c.operationBudget(s, sess, gen, false)
 	if err != nil {
 		c.persist(s, sess, gen)
 		return err
@@ -285,14 +286,4 @@ func actorRows(list []Actor, principalID string, at int64) []store.ActorRow {
 		})
 	}
 	return rows
-}
-
-// discoveryBudget applies the budget rule of an operation (execute step 3) to a
-// discovery: the work has to end RefreshReserve before the session does, a
-// session that is nearly out of time gets one refresh attempt first, and nothing
-// starts on a session that was replaced or whose state is not stored yet. It
-// returns how long the discovery may take.
-func (c *Core) discoveryBudget(s *svc, sess *session, gen uint64) (time.Duration, error) {
-	remaining, _, err := c.operationBudget(s, sess, gen, true)
-	return remaining, err
 }

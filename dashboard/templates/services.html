@@ -28,10 +28,10 @@
 </div></div>
 {{if .Connected}}<dl class="details">
 <dt>Identity</dt><dd>{{.PrincipalName}}</dd>
-<dt>Valid until</dt><dd>{{.ExpiresAt}}</dd>
+<dt>Valid until</dt><dd>{{.ExpiresAt}}{{if .ExpiryBasisText}} <span class="{{if .ExpiryBasisWarning}}stale{{else}}meta{{end}}">{{.ExpiryBasisText}}</span>{{end}}</dd>
 <dt>Last refresh</dt><dd>{{.RefreshedAt}}</dd>
 </dl>
-{{if .Degraded}}<p class="refresh-note">The last refresh that worked was at {{.RefreshedAt}}. The session ends at {{.ExpiresAt}} unless a refresh works before then.</p>
+{{if .Degraded}}<p class="refresh-note">The last refresh that worked was at {{.RefreshedAt}}. The session ends at {{.ExpiresAt}}{{if .ExpiryBasisText}} ({{.ExpiryBasisText}}){{end}} unless a refresh works before then.</p>
 {{end}}{{if .Unsettled}}<p class="unsettled">Identity check pending</p>
 {{end}}{{if .LastError}}<p class="last-error">Last error: {{.LastError}}</p>
 {{end}}{{end}}

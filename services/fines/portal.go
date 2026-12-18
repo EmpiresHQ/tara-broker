@@ -18,10 +18,10 @@ const (
 	manifestIcon     = "car"
 	manifestOrder    = 20
 
-	// probeEvery is how often the core checks the session with Liveness;
-	// sessionLifetime (14 min, the page's own timer) is the estimate used
-	// when the portal reports no expiry. Probe never refreshes, and the
-	// SMIT route adds no lifetime cap of its own.
+	// probeEvery is how often the core checks the session with Liveness. A
+	// live check returns no expiry, so the core estimates sessionLifetime
+	// (14 min, the page's own timer) from its injected clock. Probe never
+	// refreshes, and the SMIT route adds no lifetime cap of its own.
 	probeEvery = 9 * time.Minute
 
 	// sessionCookie is the portal's one session cookie, measured on the

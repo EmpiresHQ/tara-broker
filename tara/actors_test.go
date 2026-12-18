@@ -710,3 +710,51 @@ func TestCacheReadNoNewEvidence(t *testing.T) {
 		t.Errorf("reading the cache advanced the source last_seen to %d, want %d", src.LastSeen, seedAt)
 	}
 }
+
+// TestDiscoveryNoImplicitRenewal checks that a discovery with too little
+// session budget is rejected without refreshing, in every maintenance mode:
+// discovery never implicitly renews the session.
+func TestDiscoveryNoImplicitRenewal(t *testing.T) {
+	modes := []struct {
+		name   string
+		policy func(*testing.T, Service) Policy
+	}{
+		{name: "renew", policy: func(t *testing.T, def Service) Policy {
+			return renewPolicyWithMaxAge(t, def, 0)
+		}},
+		{name: "probe", policy: func(t *testing.T, def Service) Policy {
+			return probePolicyWithEstimate(t, def, 14*time.Minute)
+		}},
+		{name: "passive", policy: func(t *testing.T, def Service) Policy {
+			return passivePolicy(t, def)
+		}},
+	}
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			p := fakeportal.New(t)
+			st := testStore(t)
+			def := newTestService(p)
+			c := newCoreWithPolicy(t, st, p, def, tc.policy(t, def))
+			if err := c.Enable(runService, "admin"); err != nil {
+				t.Fatalf("enabling the service: %v", err)
+			}
+			start := connectForRefresh(t, c, p)
+			s := testSvc(t, c)
+			s.mu.Lock()
+			s.sess.setExpiry(start.Add(RefreshReserve+MinOpBudget-time.Second), start)
+			s.mu.Unlock()
+			p.ResetRequests()
+
+			err := c.Rediscover(context.Background(), runService)
+			if code := CodeOf(err); code != CodeTimeout {
+				t.Fatalf("a discovery with too little budget gave code %q, want %q", code, CodeTimeout)
+			}
+			if got := refreshCount(p); got != 0 {
+				t.Fatalf("a discovery sent %d refresh request(s), want none", got)
+			}
+			if got := len(p.Requests()); got != 0 {
+				t.Fatalf("a discovery with too little budget sent %d portal request(s) in total, want none", got)
+			}
+		})
+	}
+}

@@ -2029,3 +2029,42 @@ func TestTransientFailureNoExpiry(t *testing.T) {
 // startFrom returns the fake portal's current clock time, the time every
 // refresh test starts from.
 func startFrom(p *fakeportal.Portal) time.Time { return p.Clock.Now() }
+
+// TestPassiveShortBudget checks that an operation on a Passive session with
+// too little time left is rejected with the ordinary budget timeout without
+// asking the portal to refresh: Passive never refreshes.
+func TestPassiveShortBudget(t *testing.T) {
+	p := fakeportal.New(t)
+	st := testStore(t)
+	def := newTestService(p)
+	policy := passivePolicy(t, def)
+	c := newCoreWithPolicy(t, st, p, def, policy)
+	if err := c.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service: %v", err)
+	}
+	start := connectForRefresh(t, c, p)
+	f := &execTest{c: c, p: p, st: st, s: testSvc(t, c), now: start}
+	shortenSession(t, f)
+	p.ResetRequests()
+
+	rec := &rejectRecorder{}
+	var ran atomic.Bool
+	result, subject, err := c.Run(context.Background(), runService, "", RunHooks{Reject: rec.hook},
+		func(context.Context, *Op) (any, error) {
+			ran.Store(true)
+			return "ok", nil
+		})
+	rec.expect(t, err, "timeout: session about to expire")
+	if result != nil || subject != (Actor{}) {
+		t.Fatalf("an operation without budget returned a result or a subject")
+	}
+	if ran.Load() {
+		t.Fatalf("the handler ran although the Passive session had too little budget")
+	}
+	if got := refreshCount(p); got != 0 {
+		t.Fatalf("a Passive session with too little budget sent %d refresh request(s), want none", got)
+	}
+	if got := len(p.Requests()); got != 0 {
+		t.Fatalf("a Passive session with too little budget sent %d portal request(s) in total, want none", got)
+	}
+}
