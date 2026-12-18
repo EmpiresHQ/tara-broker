@@ -310,8 +310,8 @@ input:not([type=checkbox]):not([type=radio]) {
 @media (max-width: 720px) {
 	body { padding-inline: 14px; }
 	.bar { flex-wrap: wrap; padding: 14px 0; }
-	.nav { order: 3; width: 100%; }
-	.nav a { flex: 1; padding-inline: 8px; }
+	.nav { order: 3; width: 100%; flex-wrap: wrap; }
+	.nav a { flex: 1 0 auto; padding-inline: 4px; font-size: 13px; }
 	button, .connect, .nav a { min-height: 44px; }
 	h1 { font-size: 27px; margin: 22px 0 16px; }
 	section { padding: 16px; }
@@ -331,6 +331,9 @@ input:not([type=checkbox]):not([type=radio]) {
 	.tokens td { border: none; padding: 3px; grid-column: 1 / -1; }
 	.tokens td:first-child { font-weight: 650; font-size: 16px; }
 	.tokens td.row-actions { text-align: left; }
+}
+@media (max-width: 460px) {
+	.nav a { flex-basis: 26%; }
 }
 .catalog { margin-top: 28px; }
 .catalog h2 { margin-bottom: 6px; }
@@ -371,3 +374,49 @@ input:not([type=checkbox]):not([type=radio]) {
 	font-size: 12px;
 	vertical-align: middle;
 }
+
+.actions .qr-button, .qr-retry .qr-button {
+	width: 42px;
+	height: 42px;
+	padding: 0;
+	color: #d3cbff;
+	border-color: #a795ff48;
+	background: #9784ff19;
+}
+.qr-dialog {
+	width: min(328px, 100% - 28px);
+	padding: 22px 24px;
+	border: 1px solid #ffffff26;
+	border-radius: 20px;
+	background: linear-gradient(145deg, #212842, #151b30);
+	box-shadow: 0 24px 80px #02051499;
+	color: inherit;
+	text-align: center;
+}
+.qr-dialog::backdrop { background: #040817b3; backdrop-filter: blur(4px); }
+.qr-close {
+	position: absolute;
+	top: 10px;
+	right: 10px;
+	width: 40px;
+	height: 40px;
+	padding: 0;
+	border: 0;
+	background: transparent;
+	color: var(--muted);
+}
+.qr-close:hover { background: #ffffff10; }
+.qr-dialog h2 { padding-inline: 28px; font-size: 22px; }
+#qr-service { margin: 3px 0 18px; font-size: 14px; color: var(--muted); }
+.qr-frame {
+	display: grid;
+	place-items: center;
+	background: #0c1123;
+	border-radius: 12px;
+	color: var(--muted);
+}
+.qr-frame > * { grid-area: 1 / 1; }
+.qr-frame:has([src]) span { visibility: hidden; }
+.qr-frame .qr { background: white; image-rendering: pixelated; }
+.qr-prompt p { margin: 16px 0 0; }
+.qr-retry:not([hidden]) { display: flex; align-items: center; justify-content: center; gap: 16px; color: var(--danger); }
