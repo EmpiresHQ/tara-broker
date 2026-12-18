@@ -65,6 +65,7 @@ not that something failed.
 | `resource_denied` | The portal does not give this data for this person | Report it as unavailable. |
 | `bad_request` | Unknown service, tool or argument | Read `describe_service` again and fix the call. |
 | `queue_full`, `timeout` | The broker is busy | Wait a little and retry once. |
+| `blocked` | The portal's firewall refused the request | Wait a little and retry once. |
 | `upstream_failure` | The portal failed or answered something unexpected | Retry once, then report. |
 | `storage_failed` | The broker's own storage failed | Stop and tell the owner. |
 

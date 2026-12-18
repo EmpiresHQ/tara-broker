@@ -54,12 +54,13 @@ func newAPIFixture(t *testing.T, mcpURL string, services ...taratest.FakeService
 	clock := fakeportal.NewFakeClock(testStart)
 	var logs bytes.Buffer
 	d, err := New(Options{
-		Broker: broker,
-		Store:  s,
-		Clock:  clock,
-		Hosts:  []string{testHost},
-		MCPURL: mcpURL,
-		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+		Broker:             broker,
+		Store:              s,
+		Clock:              clock,
+		Hosts:              []string{testHost},
+		MCPURL:             mcpURL,
+		Logger:             slog.New(slog.NewTextHandler(&logs, nil)),
+		PasswordIterations: testPasswordIterations,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)

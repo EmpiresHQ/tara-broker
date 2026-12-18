@@ -612,22 +612,23 @@ func TestLateReplyCannotPublish(t *testing.T) {
 	svc.armed.Store(true)
 	result := make(chan bool, 1)
 	go func() {
-		result <- c.completePortal(ctx, s, attempt, portalJar(t, p, lateSession), deadline)
+		published, _ := c.completePortalAttempt(ctx, s, attempt, portalJar(t, p, lateSession), deadline)
+		result <- published
 	}()
 	select {
 	case <-svc.reached:
 	case <-time.After(2 * time.Second):
-		t.Fatal("completePortal did not reach the save step after the proof")
+		t.Fatal("completePortalAttempt did not reach the save step after the proof")
 	}
 	cancel()
 	close(svc.gate)
 	select {
 	case published := <-result:
 		if published {
-			t.Fatal("completePortal published a session cancelled between proof and save")
+			t.Fatal("completePortalAttempt published a session cancelled between proof and save")
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("completePortal did not return after the attempt was cancelled")
+		t.Fatal("completePortalAttempt did not return after the attempt was cancelled")
 	}
 	if s.state != StateNotConnected {
 		t.Fatalf("a cancelled completion left the service in state %q, want %q", s.state, StateNotConnected)
@@ -650,8 +651,8 @@ func TestLateReplyCannotPublish(t *testing.T) {
 	// A stale attempt of another generation changes nothing at all.
 	stale := startAttempt(t, s, "stale-attempt", deadline)
 	stale.gen = s.gen + 7
-	if c.completePortal(context.Background(), s, stale, portalJar(t, p, lateSession), deadline) {
-		t.Fatal("completePortal published a session for an attempt of another generation")
+	if published, _ := c.completePortalAttempt(context.Background(), s, stale, portalJar(t, p, lateSession), deadline); published {
+		t.Fatal("completePortalAttempt published a session for an attempt of another generation")
 	}
 	if s.state != StateLoggingIn {
 		t.Fatalf("a stale attempt changed the service state to %q, want it left in %q", s.state, StateLoggingIn)
@@ -667,8 +668,8 @@ func TestLateReplyCannotPublish(t *testing.T) {
 	// A live attempt publishes once, keeps only the portal's cookie, replaces
 	// the prior row and arms post-commit discovery.
 	live := startAttempt(t, s, "live-attempt", deadline)
-	if !c.completePortal(context.Background(), s, live, portalJar(t, p, lateSession), deadline) {
-		t.Fatal("completePortal did not publish a live attempt")
+	if published, _ := c.completePortalAttempt(context.Background(), s, live, portalJar(t, p, lateSession), deadline); !published {
+		t.Fatal("completePortalAttempt did not publish a live attempt")
 	}
 	if s.state != StateConnected {
 		t.Fatalf("a completed login left the service in state %q, want %q", s.state, StateConnected)
@@ -777,8 +778,8 @@ func TestCompleteLoginClientScoped(t *testing.T) {
 	s := testSvc(t, c)
 	deadline := p.Clock.Now().Add(LoginTimeout)
 	attempt := startAttempt(t, s, "scoped-attempt", deadline)
-	if !c.completePortal(context.Background(), s, attempt, portalJar(t, p, session), deadline) {
-		t.Fatal("completePortal did not publish a live attempt")
+	if published, _ := c.completePortalAttempt(context.Background(), s, attempt, portalJar(t, p, session), deadline); !published {
+		t.Fatal("completePortalAttempt did not publish a live attempt")
 	}
 	if svc.captured == nil {
 		t.Fatal("CompleteLogin received no client")
@@ -814,8 +815,8 @@ func TestCompleteLoginClientScoped(t *testing.T) {
 	attempt2 := startAttempt(t, s2, "late-proof", deadline2)
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	if c2.completePortal(ctx, s2, attempt2, portalJar(t, p, session), deadline2) {
-		t.Fatal("completePortal published a proof that arrived after its scope expired")
+	if published, _ := c2.completePortalAttempt(ctx, s2, attempt2, portalJar(t, p, session), deadline2); published {
+		t.Fatal("completePortalAttempt published a proof that arrived after its scope expired")
 	}
 	if s2.state != StateNotConnected {
 		t.Fatalf("a late proof left the service in state %q, want %q", s2.state, StateNotConnected)
@@ -846,10 +847,10 @@ func TestCompleteLoginClientScoped(t *testing.T) {
 	func() {
 		defer func() {
 			if recover() == nil {
-				t.Fatal("completePortal swallowed the plugin panic")
+				t.Fatal("completePortalAttempt swallowed the plugin panic")
 			}
 		}()
-		c3.completePortal(context.Background(), s3, attempt3, portalJar(t, p, session), deadline3)
+		c3.completePortalAttempt(context.Background(), s3, attempt3, portalJar(t, p, session), deadline3)
 	}()
 	if panicking.proofCtx == nil {
 		t.Fatal("CompleteLogin received no context")
@@ -970,7 +971,7 @@ func TestPinSameCodeDifferentName(t *testing.T) {
 			attempt.pin = pin
 			attempt.view.Source = tc.source
 			attempt.view.PinnedPersonID = pin.personID
-			if !c.completePortal(context.Background(), s, attempt, portalJar(t, p, portalSession), deadline) {
+			if published, _ := c.completePortalAttempt(context.Background(), s, attempt, portalJar(t, p, portalSession), deadline); !published {
 				t.Fatal("a pinned login with the same code and another name was not published")
 			}
 			if attempt.view.State != loginStateDone || attempt.view.Error != "" {
@@ -1043,7 +1044,7 @@ func TestPinNamesakesDiffer(t *testing.T) {
 			attempt.pin = pin
 			attempt.view.Source = tc.source
 			attempt.view.PinnedPersonID = pin.personID
-			if c.completePortal(context.Background(), s, attempt, portalJar(t, p, portalSession), deadline) {
+			if published, _ := c.completePortalAttempt(context.Background(), s, attempt, portalJar(t, p, portalSession), deadline); published {
 				t.Fatal("a pinned login published a namesake with a different code")
 			}
 			if attempt.view.State != loginStateFailed ||
@@ -1148,7 +1149,7 @@ func TestFirstOwnerEnrollment(t *testing.T) {
 			attempt.pin = &loginPin{personID: 1, principalID: registryOwnerCode}
 			attempt.view.Source = tc.source
 			attempt.view.PinnedPersonID = 1
-			if c2.completePortal(context.Background(), s, attempt, portalJar(t, p2, portalSession), deadline) {
+			if published, _ := c2.completePortalAttempt(context.Background(), s, attempt, portalJar(t, p2, portalSession), deadline); published {
 				t.Fatal("a guarded attempt enrolled the first identity")
 			}
 			if attempt.view.State != loginStateFailed ||
@@ -1191,7 +1192,7 @@ func TestFirstOwnerEnrollment(t *testing.T) {
 			deadline := p2.Clock.Now().Add(LoginTimeout)
 			attempt := startAttempt(t, s, "guarded-no-pin", deadline)
 			attempt.view.Source = tc.source
-			if c2.completePortal(context.Background(), s, attempt, portalJar(t, p2, portalSession), deadline) {
+			if published, _ := c2.completePortalAttempt(context.Background(), s, attempt, portalJar(t, p2, portalSession), deadline); published {
 				t.Fatal("a guarded attempt without a pin enrolled the first identity")
 			}
 			if attempt.view.State != loginStateFailed ||

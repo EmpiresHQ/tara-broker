@@ -353,7 +353,11 @@ func ctlOpenEvents(t *testing.T, client *http.Client, path string) (<-chan strin
 	if ct := resp.Header.Get("Content-Type"); ct != "application/x-ndjson" {
 		t.Errorf("Content-Type = %q, want %q", ct, "application/x-ndjson")
 	}
-	lines := make(chan string, 16)
+	// The line channel is unbuffered so the reader cannot publish its final
+	// error before the caller has received every line written before it. A
+	// buffered channel lets ctlNextLine race the queued final line against the
+	// stream's EOF and fail intermittently.
+	lines := make(chan string)
 	errc := make(chan error, 1)
 	go func() {
 		reader := bufio.NewReader(resp.Body)

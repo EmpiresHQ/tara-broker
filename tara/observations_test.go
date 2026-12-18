@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -239,7 +240,14 @@ func runPortalLogin(t *testing.T, c *Core, p *fakeportal.Portal, person string) 
 	beginTestLogin(t, c)
 	p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
 	p.Confirm()
-	p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+	// Wait for the deadline watcher and the poll wait, then fire exactly one
+	// poll. The proof and publication that follow need no further tick, so the
+	// clock stays frozen there and all stored timestamps are deterministic.
+	p.Clock.WaitWaiters(t, 2)
+	p.Clock.Advance(LoginPoll)
+	eventually(t, "the portal login did not finish", func() bool {
+		return loginIsOver(loginOf(c).State)
+	})
 	return loginOf(c)
 }
 
@@ -330,6 +338,34 @@ func TestReportedSelfMatchesPrincipal(t *testing.T) {
 		}
 		now := p.Clock.Now().Unix()
 		checkSelfSource(t, id, registryOwnerName, now, now)
+	})
+
+	t.Run("login proof clock", func(t *testing.T) {
+		// The driver must stop moving the fake clock once the proof starts:
+		// the login writes the identity at the clock value it reads after
+		// CompleteLogin, so an advancing driver makes that value depend on
+		// how long the proof and the save happen to take.
+		var proofAt atomic.Int64
+		var p *fakeportal.Portal
+		hooks := selfHooks{complete: func(c Client) error {
+			if err := ReportSelf(c, reportedSelf(registryOwnerName), ""); err != nil {
+				return err
+			}
+			proofAt.Store(p.Clock.Now().Unix())
+			time.Sleep(20 * time.Millisecond)
+			return nil
+		}}
+		c, portal, st := newSelfLoginTest(t, hooks)
+		p = portal
+		if view := runPortalLogin(t, c, p, registryOwnerCode); view.State != loginStateDone {
+			t.Fatalf("a matching self report left the login in state %q, want %q", view.State, loginStateDone)
+		}
+		id, ok := selfIdentity(t, st)
+		if !ok {
+			t.Fatal("a matching self report recorded no identity")
+		}
+		at := proofAt.Load()
+		checkSelfSource(t, id, registryOwnerName, at, at)
 	})
 
 	t.Run("login conflict", func(t *testing.T) {

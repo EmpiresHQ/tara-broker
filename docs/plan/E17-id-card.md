@@ -183,3 +183,9 @@ Include `EstEIDThales.hpp` for the Estonian profile. Confirm the authentication 
 **Accept:** SENIOR signs off the redacted rehearsal record and the Linux matrix.
 
 **Do not** test wrong PINs, include secrets or send a medical message.
+
+
+## Additions (senior, 2026-12-17): offline profile references for T2b–T2c
+
+- The reviewed offline copy of `web-eid/libelectronic-id` at commit `97cb1344101ddb3d2f40752f200bde3e48e2486c` (MIT) is at `/root/.cache/tara-broker-plan/refs/libelectronic-id-97cb134/`, outside the repository. It holds the full `src/electronic-id.cpp` (ATR table), `src/electronic-ids/pcsc/` (`EIDThales.*`, `EstEIDThales.hpp`, `EIDIDEMIA.*`, `EstEIDIDEMIA.hpp`, `PcscElectronicID.hpp`, `pcsc-common.hpp` with `selectFile`, `readFile`, `verifyPin`, `selectSecurityEnv`), `src/electronic-ids/TLV.hpp`, `common.*`, and `lib/libpcsc-cpp` (`CommandApdu`, `SmartCard.cpp`, `transmit` and GET RESPONSE handling). Read it; do not copy it into the repository. Cite `file:line` from that copy next to each ported constant and APDU. Anything the copy does not settle is still a question, not a guess.
+- Senior scope amendment 2026-12-17 (E17-T2c): add `cmd/tara-cardsign/main.go` to E17-T2c's files, only to report the PC/SC active protocol (T0/T1) of the connected card to the profile code.

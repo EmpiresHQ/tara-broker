@@ -105,9 +105,9 @@ func (c *Core) refresh(s *svc, sess *session, gen uint64) {
 		} else if ran && recovered {
 			c.opts.Logger.Info("refresh succeeded", "service", name)
 		}
-	case rejected:
+	case rejected, CodeOf(err) == CodeBlocked:
 		if delay, sran := c.scheduleRefreshRetry(s, gen, c.clock.Now()); sran {
-			c.logRefreshFailure(name, err, delay)
+			c.logRefreshFailure(name, refreshLogError(err), delay)
 		}
 	default:
 		// Every other answer is a failure. The portal's own session check is the

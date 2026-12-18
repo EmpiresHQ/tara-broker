@@ -1,8 +1,11 @@
 package tara
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -1579,5 +1582,669 @@ func TestLoginOffersAreImmutableAfterConstruction(t *testing.T) {
 	}
 	if got := prov.offers.Load(); got != 0 {
 		t.Errorf("Status or BeginLogin called provider Offers %d time(s), want none after New", got)
+	}
+}
+
+// The synthetic markers below stand for a query value, a response body, a
+// cookie, a path segment, a personal code and a phone number that a failed
+// login must never log. None of them is a real value.
+const (
+	loginSecretQuery  = "QUERYSECRET-7f3a"
+	loginSecretBody   = "BODYSECRET-9c1e"
+	loginSecretCookie = "COOKIESECRET-4b8d"
+	loginSecretPath   = "PATHSECRET-5a2c"
+	loginSecretCode   = "CODESECRET-1122"
+	loginSecretPhone  = "PHONESECRET-3344"
+)
+
+// markedStartService is the test service whose login start carries secret
+// query markers.
+type markedStartService struct {
+	*testService
+	start string
+}
+
+func (s markedStartService) LoginStart() string { return s.start }
+
+// countingTransport counts every request that reaches the wrapped transport.
+type countingTransport struct {
+	base http.RoundTripper
+	n    atomic.Int32
+}
+
+func (t *countingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	t.n.Add(1)
+	return t.base.RoundTrip(r)
+}
+
+func (t *countingTransport) requests() int { return int(t.n.Load()) }
+
+// denyLoginStartTransport answers every login start request with a 403 HTML
+// page that carries a secret cookie and body, or with a transport error when
+// err is set; everything else reaches the wrapped transport.
+type denyLoginStartTransport struct {
+	base http.RoundTripper
+	err  error
+	path string // "" means the test login start "/sso/login"
+}
+
+func (t *denyLoginStartTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	path := t.path
+	if path == "" {
+		path = "/sso/login"
+	}
+	if r.URL.Hostname() == "portal.test" && r.URL.Path == path {
+		if t.err != nil {
+			return nil, t.err
+		}
+		return secretHTMLReply(http.StatusForbidden), nil
+	}
+	return t.base.RoundTrip(r)
+}
+
+// secretHTMLReply builds a 403 HTML answer carrying a secret cookie and body.
+func secretHTMLReply(status int) *http.Response {
+	h := http.Header{}
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("Set-Cookie", "LOGINCOOKIE="+loginSecretCookie+"; Path=/")
+	body := []byte("<html>" + loginSecretBody + "</html>")
+	return &http.Response{
+		StatusCode:    status,
+		Header:        h,
+		Body:          io.NopCloser(bytes.NewReader(body)),
+		ContentLength: int64(len(body)),
+	}
+}
+
+// secretPathTransport redirects the login start to a path that carries a
+// dynamic secret segment and denies that path with a 403 HTML page.
+type secretPathTransport struct {
+	base http.RoundTripper
+	path string
+}
+
+func (t *secretPathTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Hostname() == "portal.test" && r.URL.Path == "/sso/login" {
+		h := http.Header{}
+		h.Set("Location", "https://portal.test"+t.path)
+		return &http.Response{
+			StatusCode:    http.StatusFound,
+			Header:        h,
+			Body:          io.NopCloser(bytes.NewReader(nil)),
+			ContentLength: 0,
+		}, nil
+	}
+	if r.URL.Hostname() == "portal.test" && r.URL.Path == t.path {
+		return secretHTMLReply(http.StatusForbidden), nil
+	}
+	return t.base.RoundTrip(r)
+}
+
+// newLoggedLogin builds a started core on one service whose transport is
+// wrap(p.Transport()), with a logger that records every line.
+func newLoggedLogin(t *testing.T, p *fakeportal.Portal, def Service, wrap func(http.RoundTripper) http.RoundTripper) (*Core, *countingTransport, *logSink) {
+	t.Helper()
+	binding, ok := testGovssoBinding(def, true)
+	if !ok {
+		t.Fatal("the test service has no login start")
+	}
+	sink := &logSink{}
+	tr := &countingTransport{base: wrap(p.Transport())}
+	opts := testCoreOptions(testStore(t), p, def)
+	opts.Policies = map[string]Policy{def.Name(): testLoginPolicy(binding)}
+	opts.Transport = tr
+	opts.Logger = slog.New(sink)
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	if err := c.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service: %v", err)
+	}
+	return c, tr, sink
+}
+
+// oneFailureLine waits until the attempt's single warning line has been
+// written (the runner logs it just after it publishes the failed state) and
+// checks its level.
+func oneFailureLine(t *testing.T, sink *logSink) logRecord {
+	t.Helper()
+	fakeportal.Eventually(t, func() bool { return len(sink.withMessage("login failed")) >= 1 })
+	fakeportal.Never(t, func() bool { return len(sink.withMessage("login failed")) > 1 })
+	records := sink.withMessage("login failed")
+	if len(records) != 1 {
+		t.Fatalf("the failed attempt logged %d %q line(s), want exactly 1", len(records), "login failed")
+	}
+	rec := records[0]
+	if rec.Level != slog.LevelWarn {
+		t.Fatalf("the login failure line was logged at %v, want %v", rec.Level, slog.LevelWarn)
+	}
+	return rec
+}
+
+// commonFailureAttrs checks the fields every login failure line carries.
+func commonFailureAttrs(t *testing.T, rec logRecord, wantStep string) {
+	t.Helper()
+	if got := stringAttr(t, rec, "service"); got != runService {
+		t.Fatalf("the login failure service = %q, want %q", got, runService)
+	}
+	if got := stringAttr(t, rec, "method"); got != string(LoginSmartIDQR) {
+		t.Fatalf("the login failure method = %q, want %q", got, string(LoginSmartIDQR))
+	}
+	if got := stringAttr(t, rec, "step"); got != wantStep {
+		t.Fatalf("the login failure step = %q, want %q", got, wantStep)
+	}
+}
+
+// intAttr returns the integer attribute key of rec and fails when it is not
+// there or has another kind.
+func intAttr(t *testing.T, rec logRecord, key string) int64 {
+	t.Helper()
+	value, ok := rec.Attrs[key]
+	if !ok {
+		t.Fatalf("log line %q has no attribute %q", rec.Message, key)
+	}
+	if value.Kind() != slog.KindInt64 {
+		t.Fatalf("log attribute %q has kind %v, want an integer", key, value.Kind())
+	}
+	return value.Int64()
+}
+
+// TestLoginFailureLogLine checks that a failed login attempt logs exactly one
+// WARN line naming the service, method, host and path of the failing step,
+// its status and the owner-facing reason, that a proof request reports its
+// own step and status, that a failure without an HTTP answer (a transport
+// error or a timeout) logs status 0 and its error class, that dynamic path
+// segments are redacted, and that no query value, body, cookie, personal code
+// or phone number reaches the log.
+func TestLoginFailureLogLine(t *testing.T) {
+	t.Run("403 html twice", func(t *testing.T) {
+		p := fakeportal.New(t)
+		start := p.URL + "/sso/login?redirect_uri=" + url.QueryEscape(p.URL+"/toolaud/et/") +
+			"&idcode=" + loginSecretCode + "&phone=" + loginSecretPhone + "&token=" + loginSecretQuery
+		def := markedStartService{testService: newTestService(p), start: start}
+		c, tr, sink := newLoggedLogin(t, p, def, func(base http.RoundTripper) http.RoundTripper {
+			return &denyLoginStartTransport{base: base}
+		})
+		beginTestLogin(t, c)
+		p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+
+		rec := oneFailureLine(t, sink)
+		commonFailureAttrs(t, rec, "portal.test/sso/login")
+		if got := intAttr(t, rec, "status"); got != http.StatusForbidden {
+			t.Fatalf("the login failure status = %d, want %d", got, http.StatusForbidden)
+		}
+		if got := stringAttr(t, rec, "reason"); got != loginMsgNotCompleted {
+			t.Fatalf("the login failure reason = %q, want %q", got, loginMsgNotCompleted)
+		}
+		text := sink.allText()
+		for name, marker := range map[string]string{
+			"query":         loginSecretQuery,
+			"body":          loginSecretBody,
+			"cookie":        loginSecretCookie,
+			"path":          loginSecretPath,
+			"personal code": loginSecretCode,
+			"phone":         loginSecretPhone,
+		} {
+			if strings.Contains(text, marker) {
+				t.Fatalf("the login failure log output carried the %s marker", name)
+			}
+		}
+		if got := tr.requests(); got != 2 {
+			t.Fatalf("the failing first hop was sent %d time(s), want the retry and the failed repeat", got)
+		}
+	})
+
+	t.Run("no HTTP answer", func(t *testing.T) {
+		p := fakeportal.New(t)
+		def := markedStartService{testService: newTestService(p), start: p.URL + "/sso/login"}
+		c, tr, sink := newLoggedLogin(t, p, def, func(base http.RoundTripper) http.RoundTripper {
+			return &denyLoginStartTransport{base: base, err: errors.New("scripted transport failure")}
+		})
+		beginTestLogin(t, c)
+		p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+
+		rec := oneFailureLine(t, sink)
+		commonFailureAttrs(t, rec, "portal.test/sso/login")
+		if got := intAttr(t, rec, "status"); got != 0 {
+			t.Fatalf("a failure without an HTTP answer logged status %d, want 0", got)
+		}
+		if got := stringAttr(t, rec, "class"); got != "transport" {
+			t.Fatalf("a transport failure logged error class %q, want %q", got, "transport")
+		}
+		if got := stringAttr(t, rec, "reason"); got != loginMsgUnreachable {
+			t.Fatalf("a transport failure logged reason %q, want %q", got, loginMsgUnreachable)
+		}
+		if got := tr.requests(); got != 1 {
+			t.Fatalf("a transport failure sent %d request(s), want 1 and no retry", got)
+		}
+	})
+
+	t.Run("production eesti start path", func(t *testing.T) {
+		p := fakeportal.New(t)
+		const startPath = "/timur/oauth2/authorization/govsso"
+		def := markedStartService{testService: newTestService(p), start: p.URL + startPath}
+		c, tr, sink := newLoggedLogin(t, p, def, func(base http.RoundTripper) http.RoundTripper {
+			return &denyLoginStartTransport{base: base, path: startPath}
+		})
+		beginTestLogin(t, c)
+		p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+
+		rec := oneFailureLine(t, sink)
+		commonFailureAttrs(t, rec, "portal.test"+startPath)
+		if strings.Contains(sink.allText(), "redacted") {
+			t.Fatal("the production eesti start path was redacted in the login failure log line")
+		}
+		if got := intAttr(t, rec, "status"); got != http.StatusForbidden {
+			t.Fatalf("the login failure status = %d, want %d", got, http.StatusForbidden)
+		}
+		if got := tr.requests(); got != 2 {
+			t.Fatalf("the failing first hop was sent %d time(s), want the retry and the failed repeat", got)
+		}
+	})
+
+	t.Run("dynamic start path segment redacted", func(t *testing.T) {
+		p := fakeportal.New(t)
+		def := markedStartService{testService: newTestService(p), start: p.URL + "/sso/login/" + loginSecretPath}
+		c, tr, sink := newLoggedLogin(t, p, def, func(base http.RoundTripper) http.RoundTripper {
+			return base
+		})
+		beginTestLogin(t, c)
+		p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+
+		rec := oneFailureLine(t, sink)
+		commonFailureAttrs(t, rec, "portal.test/sso/login/redacted")
+		if strings.Contains(sink.allText(), loginSecretPath) {
+			t.Fatal("the login failure log output carried the dynamic start path marker")
+		}
+		if got := tr.requests(); got != 1 {
+			t.Fatalf("the start request was sent %d time(s), want 1", got)
+		}
+	})
+
+	t.Run("dynamic path segment redacted", func(t *testing.T) {
+		p := fakeportal.New(t)
+		def := markedStartService{testService: newTestService(p), start: p.URL + "/sso/login"}
+		c, tr, sink := newLoggedLogin(t, p, def, func(base http.RoundTripper) http.RoundTripper {
+			return &secretPathTransport{base: base, path: "/callback/" + loginSecretPath}
+		})
+		beginTestLogin(t, c)
+		p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+
+		rec := oneFailureLine(t, sink)
+		commonFailureAttrs(t, rec, "portal.test/callback/redacted")
+		if got := intAttr(t, rec, "status"); got != http.StatusForbidden {
+			t.Fatalf("the login failure status = %d, want %d", got, http.StatusForbidden)
+		}
+		if got := stringAttr(t, rec, "reason"); got != loginMsgNotCompleted {
+			t.Fatalf("the login failure reason = %q, want %q", got, loginMsgNotCompleted)
+		}
+		if strings.Contains(sink.allText(), loginSecretPath) {
+			t.Fatal("the login failure log output carried the dynamic path marker")
+		}
+		if got := tr.requests(); got != 2 {
+			t.Fatalf("the chain sent %d request(s), want the start and the denied callback", got)
+		}
+	})
+
+	t.Run("proof request", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.AddPerson(testPrincipalID, runPrincipalName)
+		p.LoginAs(testPrincipalID)
+		c, _, sink := newLoggedLogin(t, p, newTestService(p), func(base http.RoundTripper) http.RoundTripper {
+			return base
+		})
+		p.FailAlways(http.MethodGet, "/api/auth/current-user", http.StatusInternalServerError, "")
+		beginTestLogin(t, c)
+		p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
+		p.Confirm()
+		p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+
+		rec := oneFailureLine(t, sink)
+		commonFailureAttrs(t, rec, "portal.test/api/auth/current-user")
+		if got := intAttr(t, rec, "status"); got != http.StatusInternalServerError {
+			t.Fatalf("the proof failure status = %d, want %d", got, http.StatusInternalServerError)
+		}
+		if got := stringAttr(t, rec, "reason"); got != loginMsgNotCompleted {
+			t.Fatalf("the proof failure reason = %q, want %q", got, loginMsgNotCompleted)
+		}
+	})
+
+	t.Run("proof transport failure", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.AddPerson(testPrincipalID, runPrincipalName)
+		p.LoginAs(testPrincipalID)
+		c, _, sink := newLoggedLogin(t, p, newTestService(p), func(base http.RoundTripper) http.RoundTripper {
+			return base
+		})
+		p.TransportErrorNext(http.MethodGet, "/api/auth/current-user")
+		beginTestLogin(t, c)
+		p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
+		p.Confirm()
+		p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+
+		rec := oneFailureLine(t, sink)
+		commonFailureAttrs(t, rec, "portal.test/api/auth/current-user")
+		if got := intAttr(t, rec, "status"); got != 0 {
+			t.Fatalf("a proof transport failure logged status %d, want 0", got)
+		}
+		if got := stringAttr(t, rec, "class"); got != "transport" {
+			t.Fatalf("a proof transport failure logged error class %q, want %q", got, "transport")
+		}
+		if got := stringAttr(t, rec, "reason"); got != loginMsgNotCompleted {
+			t.Fatalf("the proof failure reason = %q, want %q", got, loginMsgNotCompleted)
+		}
+	})
+
+	t.Run("timeout before answer", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.AddPerson(testPrincipalID, runPrincipalName)
+		c, _, sink := newLoggedLogin(t, p, newTestService(p), func(base http.RoundTripper) http.RoundTripper {
+			return base
+		})
+		beginTestLogin(t, c)
+		p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
+		p.Clock.WaitWaiters(t, 2) // the attempt deadline and the first poll wait
+		p.Clock.Advance(LoginTimeout + time.Second)
+
+		rec := oneFailureLine(t, sink)
+		commonFailureAttrs(t, rec, "tara.ria.ee/auth/sid/qr-code/init")
+		if got := intAttr(t, rec, "status"); got != 0 {
+			t.Fatalf("a timeout logged status %d, want 0", got)
+		}
+		if got := stringAttr(t, rec, "class"); got != "timeout" {
+			t.Fatalf("a timeout logged error class %q, want %q", got, "timeout")
+		}
+		if got := stringAttr(t, rec, "reason"); got != loginMsgTimedOut {
+			t.Fatalf("a timeout logged reason %q, want %q", got, loginMsgTimedOut)
+		}
+	})
+}
+
+// holdProofService reads the current user and then waits for the proof scope
+// to end before returning, so the proof is late.
+type holdProofService struct{ *testService }
+
+func (s *holdProofService) CompleteLogin(ctx context.Context, c Client) (Actor, time.Time, error) {
+	if _, err := s.Current(ctx, c); err != nil {
+		return Actor{}, time.Time{}, err
+	}
+	<-ctx.Done()
+	return Actor{}, time.Time{}, ctx.Err()
+}
+
+// TestProofTimeoutKeepsProofStep checks that a proof that timed out reports
+// the proof client's own last request as its step, with no HTTP answer and the
+// timeout class, instead of the preceding landing.
+func TestProofTimeoutKeepsProofStep(t *testing.T) {
+	p := fakeportal.New(t)
+	p.AddPerson(testPrincipalID, runPrincipalName)
+	first := newTestCore(t, testStore(t), p, newTestService(p))
+	if err := first.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service: %v", err)
+	}
+	completeLogin(t, first, p, testPrincipalID)
+	session := p.LastSession()
+	if session == "" {
+		t.Fatal("the login created no portal session")
+	}
+
+	def := &holdProofService{testService: newTestService(p)}
+	c, err := New(testCoreOptions(testStore(t), p, def))
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	if err := c.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service: %v", err)
+	}
+	s := testSvc(t, c)
+	deadline := p.Clock.Now().Add(LoginTimeout)
+	attempt := startAttempt(t, s, "proof-timeout", deadline)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	published, detail := c.completePortalAttempt(ctx, s, attempt, portalJar(t, p, session), deadline)
+	if published {
+		t.Fatal("a proof that timed out published a session")
+	}
+	const wantStep = "portal.test/api/auth/current-user"
+	if detail.step != wantStep {
+		t.Fatalf("a proof timeout reported step %q, want %q", detail.step, wantStep)
+	}
+	if detail.status != 0 {
+		t.Fatalf("a proof timeout reported status %d, want 0", detail.status)
+	}
+	if detail.class != "timeout" {
+		t.Fatalf("a proof timeout reported class %q, want %q", detail.class, "timeout")
+	}
+}
+
+// TestLoginBlockedMessage checks that a Cloudflare block on any login hop
+// fails the attempt with the fixed owner-facing firewall message: a block on
+// the first hop is still retried once by HF9-T2's retry before it fails, and a
+// block on a later hop is not retried.
+func TestLoginBlockedMessage(t *testing.T) {
+	t.Run("first hop block retried once", func(t *testing.T) {
+		p := fakeportal.New(t)
+		h := http.Header{}
+		h.Set("Content-Type", "text/html; charset=utf-8")
+		h.Set("Cf-Ray", "ray-login-retry")
+		tr := &cloudflareReplyTransport{
+			base:   p.Transport(),
+			match:  func(r *http.Request) bool { return r.URL.Hostname() == "portal.test" && r.URL.Path == "/sso/login" },
+			status: http.StatusForbidden,
+			header: h,
+			body:   []byte(blockChallengePage),
+		}
+		def := markedStartService{testService: newTestService(p), start: p.URL + "/sso/login"}
+		c, counting, _ := newLoggedLogin(t, p, def, func(http.RoundTripper) http.RoundTripper { return tr })
+		beginTestLogin(t, c)
+		p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+
+		if got := counting.requests(); got != 2 {
+			t.Fatalf("a first-hop blocked login sent %d request(s), want the retry and the failed repeat", got)
+		}
+		view := loginOf(c)
+		if view.State != "failed" {
+			t.Fatalf("a blocked login ended in state %q, want %q", view.State, "failed")
+		}
+		if view.Error != wantLoginBlockedMsg {
+			t.Fatalf("blocked login message = %q, want %q", view.Error, wantLoginBlockedMsg)
+		}
+	})
+
+	t.Run("later hop block not retried", func(t *testing.T) {
+		p := fakeportal.New(t)
+		base := p.Transport()
+		tr := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Hostname() == "portal.test" && r.URL.Path == "/sso/login" {
+				h := http.Header{}
+				h.Set("Location", "/sso/login/second")
+				return runtimeReply(http.StatusFound, "text/html", nil, h), nil
+			}
+			if r.URL.Hostname() == "portal.test" && r.URL.Path == "/sso/login/second" {
+				h := http.Header{}
+				h.Set("Cf-Ray", "ray-login-late")
+				return runtimeReply(http.StatusForbidden, "text/html; charset=utf-8",
+					[]byte(blockChallengePage), h), nil
+			}
+			return base.RoundTrip(r)
+		})
+		def := markedStartService{testService: newTestService(p), start: p.URL + "/sso/login"}
+		c, counting, _ := newLoggedLogin(t, p, def, func(http.RoundTripper) http.RoundTripper { return tr })
+		beginTestLogin(t, c)
+		p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+
+		if got := counting.requests(); got != 2 {
+			t.Fatalf("a later-hop blocked login sent %d request(s), want the start and the blocked hop", got)
+		}
+		view := loginOf(c)
+		if view.State != "failed" {
+			t.Fatalf("a blocked login ended in state %q, want %q", view.State, "failed")
+		}
+		if view.Error != wantLoginBlockedMsg {
+			t.Fatalf("blocked login message = %q, want %q", view.Error, wantLoginBlockedMsg)
+		}
+	})
+}
+
+// assertBlockLogRecord checks one block WARN line: level, message attributes
+// exactly the five loggable fields, and nothing else.
+func assertBlockLogRecord(t *testing.T, rec logRecord, wantService, wantHost, wantPath string, wantStatus int, wantRay string) {
+	t.Helper()
+	if rec.Level != slog.LevelWarn {
+		t.Fatalf("the block log line was logged at %v, want %v", rec.Level, slog.LevelWarn)
+	}
+	if got := stringAttr(t, rec, "service"); got != wantService {
+		t.Fatalf("the block log service = %q, want %q", got, wantService)
+	}
+	if got := stringAttr(t, rec, "host"); got != wantHost {
+		t.Fatalf("the block log host = %q, want %q", got, wantHost)
+	}
+	if got := stringAttr(t, rec, "path"); got != wantPath {
+		t.Fatalf("the block log path = %q, want %q", got, wantPath)
+	}
+	if got := intAttr(t, rec, "status"); got != int64(wantStatus) {
+		t.Fatalf("the block log status = %d, want %d", got, wantStatus)
+	}
+	if got := stringAttr(t, rec, "cf_ray"); got != wantRay {
+		t.Fatalf("the block log cf_ray = %q, want %q", got, wantRay)
+	}
+	if len(rec.Attrs) != 5 {
+		t.Fatalf("the block log line has %d attribute(s), want 5", len(rec.Attrs))
+	}
+}
+
+// TestBlockLogLine checks that every blocked request logs one WARN line with
+// the service, host, redacted path, status and cf_ray, and that no body,
+// cookie, query, token or personal code reaches the log.
+func TestBlockLogLine(t *testing.T) {
+	t.Run("core client", func(t *testing.T) {
+		p := fakeportal.New(t)
+		h := http.Header{}
+		h.Set("Cf-Mitigated", "challenge")
+		h.Set("Cf-Ray", "ray-core-test")
+		h.Set("Set-Cookie", "blocked="+loginSecretCookie+"; Path=/")
+		tr := &cloudflareReplyTransport{
+			base:   p.Transport(),
+			match:  func(r *http.Request) bool { return r.URL.Hostname() == "portal.test" && r.URL.Path == "/api/data" },
+			status: http.StatusTooManyRequests,
+			header: h,
+			body:   []byte("<html>" + loginSecretBody + "</html>"),
+		}
+		c, sink := newBlockLogCore(t, p, tr)
+		result, _, err := c.Run(context.Background(), runService, "", RunHooks{},
+			func(ctx context.Context, op *Op) (any, error) { return readDataOrDenied(ctx, op) })
+		if result != nil {
+			t.Fatalf("a blocked operation returned a result")
+		}
+		if CodeOf(err) != CodeBlocked {
+			t.Fatalf("a blocked operation gave code %q, want %q", CodeOf(err), CodeBlocked)
+		}
+
+		recs := sink.withMessage(wantBlockLogMessage)
+		if len(recs) != 1 {
+			t.Fatalf("the blocked operation logged %d block WARN line(s), want 1", len(recs))
+		}
+		assertBlockLogRecord(t, recs[0], runService, "portal.test", "/api/data", http.StatusTooManyRequests, "ray-core-test")
+
+		text := sink.allText()
+		for name, marker := range map[string]string{
+			"body":          loginSecretBody,
+			"cookie":        loginSecretCookie,
+			"personal code": testPrincipalID,
+		} {
+			if strings.Contains(text, marker) {
+				t.Fatalf("the block log output carried the %s marker", name)
+			}
+		}
+	})
+
+	t.Run("login runtime", func(t *testing.T) {
+		p := fakeportal.New(t)
+		h := http.Header{}
+		h.Set("Cf-Mitigated", "challenge")
+		h.Set("Cf-Ray", "ray-login-test")
+		h.Set("Content-Type", "text/html; charset=utf-8")
+		h.Set("Set-Cookie", "LOGINCOOKIE="+loginSecretCookie+"; Path=/")
+		tr := &cloudflareReplyTransport{
+			base: p.Transport(),
+			match: func(r *http.Request) bool {
+				return r.URL.Hostname() == "portal.test" && r.URL.Path == "/sso/login/"+loginSecretPath
+			},
+			status: http.StatusTooManyRequests,
+			header: h,
+			body:   []byte("<html>" + loginSecretBody + "</html>"),
+		}
+		start := p.URL + "/sso/login/" + loginSecretPath + "?token=" + loginSecretQuery
+		def := markedStartService{testService: newTestService(p), start: start}
+		c, counting, sink := newLoggedLogin(t, p, def, func(http.RoundTripper) http.RoundTripper { return tr })
+		beginTestLogin(t, c)
+		p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+
+		if got := counting.requests(); got != 1 {
+			t.Fatalf("the blocked login sent %d request(s), want 1 and no retry", got)
+		}
+		recs := sink.withMessage(wantBlockLogMessage)
+		if len(recs) != 1 {
+			t.Fatalf("the blocked login logged %d block WARN line(s), want 1", len(recs))
+		}
+		assertBlockLogRecord(t, recs[0], runService, "portal.test", "/sso/login/redacted", http.StatusTooManyRequests, "ray-login-test")
+
+		text := sink.allText()
+		for name, marker := range map[string]string{
+			"body":          loginSecretBody,
+			"cookie":        loginSecretCookie,
+			"query":         loginSecretQuery,
+			"path":          loginSecretPath,
+			"personal code": testPrincipalID,
+		} {
+			if strings.Contains(text, marker) {
+				t.Fatalf("the block log output carried the %s marker", name)
+			}
+		}
+	})
+}
+
+// TestBlockedLoginProofMessage checks that a Cloudflare block on the portal's
+// CompleteLogin proof fails the attempt with the fixed firewall message, not
+// the generic completion message.
+func TestBlockedLoginProofMessage(t *testing.T) {
+	p := fakeportal.New(t)
+	p.AddPerson(testPrincipalID, runPrincipalName)
+	p.LoginAs(testPrincipalID)
+	c, _, sink := newLoggedLogin(t, p, newTestService(p), func(base http.RoundTripper) http.RoundTripper {
+		return roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Hostname() == "portal.test" && r.URL.Path == "/api/auth/current-user" {
+				h := http.Header{}
+				h.Set("Cf-Ray", "ray-proof-block")
+				return runtimeReply(http.StatusForbidden, "text/html; charset=utf-8",
+					[]byte(blockChallengePage), h), nil
+			}
+			return base.RoundTrip(r)
+		})
+	})
+	beginTestLogin(t, c)
+	p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
+	p.Confirm()
+	p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+
+	view := loginOf(c)
+	if view.State != "failed" {
+		t.Fatalf("a blocked proof ended in state %q, want %q", view.State, "failed")
+	}
+	if view.Error != wantLoginBlockedMsg {
+		t.Fatalf("a blocked proof message = %q, want %q", view.Error, wantLoginBlockedMsg)
+	}
+	recs := sink.withMessage(wantBlockLogMessage)
+	if len(recs) != 1 {
+		t.Fatalf("a blocked proof logged %d block WARN line(s), want 1", len(recs))
 	}
 }
