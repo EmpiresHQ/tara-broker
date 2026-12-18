@@ -1563,3 +1563,480 @@ func TestCareTeamBudget(t *testing.T) {
 	}
 	requireNoBrokerRuns(t, broker)
 }
+
+// --- Owner care fallback tests (E19-T10m) ---
+
+// careEntryWire is the stored care route shape with nullable dates and the
+// optional owner recorded_at field, so tests can assert exact null versus
+// present values without printing identities.
+type careEntryWire struct {
+	Source string `json:"source"`
+	GP     struct {
+		Code string `json:"code"`
+		Name string `json:"name"`
+		List string `json:"list"`
+	} `json:"gp"`
+	Practice struct {
+		RegCode string `json:"reg_code"`
+		Name    string `json:"name"`
+	} `json:"practice"`
+	Platform struct {
+		Code string `json:"code"`
+		Name string `json:"name"`
+		Host string `json:"host"`
+	} `json:"platform"`
+	ValidFrom    *int64     `json:"valid_from"`
+	ValidTo      *int64     `json:"valid_to"`
+	FirstSeen    *int64     `json:"first_seen"`
+	LastSeen     *int64     `json:"last_seen"`
+	RecordedAt   *int64     `json:"recorded_at"`
+	Match        string     `json:"match"`
+	MatchedBy    string     `json:"matched_by"`
+	PluginID     string     `json:"plugin_id"`
+	Enabled      *bool      `json:"enabled"`
+	Connected    *bool      `json:"connected"`
+	Message      string     `json:"message"`
+	GrantedTools []careTool `json:"granted_tools"`
+}
+
+type careTeamWire struct {
+	Current       *careEntryWire  `json:"current"`
+	LastCheckedAt *int64          `json:"last_checked_at"`
+	ChangedAt     *int64          `json:"changed_at"`
+	StaleHint     bool            `json:"stale_hint"`
+	Previous      []careEntryWire `json:"previous"`
+	Complete      bool            `json:"complete"`
+	NextBefore    *int64          `json:"next_before"`
+}
+
+// decodeCareWire decodes the standard subject/data envelope with nullable
+// dates and never prints identity values in a failure message.
+func decodeCareWire(t *testing.T, res *mcp.CallToolResult) (subjectID, subjectName string, data careTeamWire) {
+	t.Helper()
+	if res.IsError {
+		t.Fatalf("the stored care_team call answered an error: %s", resultText(t, res))
+	}
+	var env struct {
+		Subject struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"subject"`
+		Data careTeamWire `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(resultText(t, res)), &env); err != nil {
+		t.Fatalf("the call answer is not the subject/data envelope: %v", err)
+	}
+	return env.Subject.ID, env.Subject.Name, env.Data
+}
+
+// requireUnknownCare checks the exact unknown-care projection of section 11.
+func requireUnknownCare(t *testing.T, what string, data careTeamWire) {
+	t.Helper()
+	if data.Current != nil {
+		t.Errorf("%s: current is present, want null", what)
+	}
+	if data.LastCheckedAt != nil {
+		t.Errorf("%s: last_checked_at is present, want null", what)
+	}
+	if data.ChangedAt != nil {
+		t.Errorf("%s: changed_at is present, want null", what)
+	}
+	if data.StaleHint {
+		t.Errorf("%s: stale_hint = true, want false", what)
+	}
+	if len(data.Previous) != 0 {
+		t.Errorf("%s: previous has %d entries, want empty", what, len(data.Previous))
+	}
+	if !data.Complete {
+		t.Errorf("%s: complete = false, want true", what)
+	}
+	if data.NextBefore != nil {
+		t.Errorf("%s: next_before is present, want omitted", what)
+	}
+}
+
+// TestCareUnknownBeforeStatement: with no stored evidence the stored read is
+// unknown and performs zero portal operations; the same holds with a confirmed
+// refusal but no statement, and after a cleared tombstone. A saved statement
+// makes the owner entry appear, proving the transition is real.
+func TestCareUnknownBeforeStatement(t *testing.T) {
+	broker := newCareTeamBroker(tara.StateConnected)
+	f := newMetaFixtureWithSetup(t, broker, []service.Provider{health.New(health.Options{})},
+		func(s *store.Store) []store.Grant {
+			seedCareService(t, s, "health", careParentCode, careChildCode)
+			return []store.Grant{{
+				Service: "health", PrincipalID: careParentCode, ActorID: careParentCode,
+			}}
+		})
+
+	res := f.call(toolCall, callPayload("health", "care_team", nil, ""))
+	subjID, subjName, data := decodeCareWire(t, res)
+	if subjID != careParentCode {
+		t.Error("the subject is not the logged-in principal")
+	}
+	if subjName != "Care Person" {
+		t.Errorf("subject name = %q, want %q", subjName, "Care Person")
+	}
+	requireUnknownCare(t, "no evidence", data)
+	requireNoBrokerRuns(t, broker)
+
+	ownerID, err := f.s.LoginPerson("health", careParentCode)
+	if err != nil {
+		t.Fatalf("LoginPerson: %v", err)
+	}
+	if err := f.s.RecordPractitionerRefusal(careParentCode, careParentCode, tokenTestNow.Unix()-120); err != nil {
+		t.Fatalf("RecordPractitionerRefusal: %v", err)
+	}
+	res = f.call(toolCall, callPayload("health", "care_team", nil, ""))
+	_, _, data = decodeCareWire(t, res)
+	requireUnknownCare(t, "refusal before any statement", data)
+	requireNoBrokerRuns(t, broker)
+
+	if err := f.s.SaveOwnerCare(ownerID, ownerID, 0, store.CareStatement{
+		GPName: "Manual GP", PracticeName: "Manual Practice",
+		PlatformHost: "manual.example", RecordedAt: tokenTestNow.Unix() - 60,
+	}); err != nil {
+		t.Fatalf("SaveOwnerCare: %v", err)
+	}
+	res = f.call(toolCall, callPayload("health", "care_team", nil, ""))
+	_, _, data = decodeCareWire(t, res)
+	if data.Current == nil {
+		t.Fatal("current is null after an owner statement, want the owner entry")
+	}
+	if data.Current.Source != "owner" {
+		t.Errorf("source = %q, want %q", data.Current.Source, "owner")
+	}
+	if data.Current.GP.Name != "Manual GP" {
+		t.Errorf("gp.name = %q, want %q", data.Current.GP.Name, "Manual GP")
+	}
+	requireNoBrokerRuns(t, broker)
+
+	if err := f.s.SaveOwnerCare(ownerID, ownerID, 1, store.CareStatement{
+		RecordedAt: tokenTestNow.Unix() - 30, Cleared: true,
+	}); err != nil {
+		t.Fatalf("SaveOwnerCare clear: %v", err)
+	}
+	res = f.call(toolCall, callPayload("health", "care_team", nil, ""))
+	_, _, data = decodeCareWire(t, res)
+	requireUnknownCare(t, "after a clear tombstone", data)
+	requireNoBrokerRuns(t, broker)
+}
+
+// recordCareOnStatusBroker inserts one Health care observation when the
+// configured service Status call occurs, simulating a concurrent Health result
+// during a stored care_team read.
+type recordCareOnStatusBroker struct {
+	*taratest.FakeBroker
+	mu             sync.Mutex
+	s              *store.Store
+	at             int64
+	triggerService string
+	triggerAt      int
+	calls          int
+	fired          bool
+	err            error
+}
+
+func (b *recordCareOnStatusBroker) arm(s *store.Store, at int64, triggerService string, triggerAt int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.s, b.at, b.triggerService, b.triggerAt = s, at, triggerService, triggerAt
+	b.calls, b.fired, b.err = 0, false, nil
+}
+
+func (b *recordCareOnStatusBroker) Status(service string) (tara.Status, error) {
+	st, err := b.FakeBroker.Status(service)
+	b.mu.Lock()
+	fire := false
+	if service == b.triggerService {
+		b.calls++
+		if !b.fired && b.calls == b.triggerAt {
+			b.fired = true
+			fire = true
+		}
+	}
+	s, at := b.s, b.at
+	b.mu.Unlock()
+	if fire && s != nil {
+		rerr := s.RecordCare("health", careParentCode, careParentCode, store.CareRecord{
+			GPCode: "GP-RACE", GPName: "Race GP", GPList: "Race List",
+			PracticeReg: "00000009", PracticeName: "Race Clinic",
+			PlatformCode: "PCR", PlatformName: "Race Platform", PlatformHost: "clinic.example",
+		}, at)
+		b.mu.Lock()
+		b.err = rerr
+		b.mu.Unlock()
+	}
+	return st, err
+}
+
+// TestHealthBeatsManual: an eligible owner statement supplies only the
+// explicitly stated names and host with a recorded_at; a later verified Health
+// observation always wins with its own source and dates, creates no fabricated
+// GP change and expands no privilege. A concurrent Health result wins too.
+func TestHealthBeatsManual(t *testing.T) {
+	clinic := carePlugin{
+		name:   "clinic",
+		title:  "Clinic",
+		claims: tara.PlatformClaims{Hosts: []string{"clinic.example"}},
+		tools:  careToolDefs(careTool{Name: "conversations"}),
+	}
+	providers := []service.Provider{health.New(health.Options{}), clinic}
+	manualAt := tokenTestNow.Unix() - 3600
+	healthAt := tokenTestNow.Unix() - 600
+
+	setup := func(s *store.Store) []store.Grant {
+		seedCareService(t, s, "health", careParentCode, careChildCode)
+		seedCareService(t, s, "clinic", careParentCode, careChildCode)
+		ownerID, err := s.LoginPerson("health", careParentCode)
+		if err != nil {
+			t.Fatalf("LoginPerson: %v", err)
+		}
+		if err := s.RecordPractitionerRefusal(careParentCode, careParentCode, manualAt-10); err != nil {
+			t.Fatalf("RecordPractitionerRefusal: %v", err)
+		}
+		if err := s.SaveOwnerCare(ownerID, ownerID, 0, store.CareStatement{
+			GPName: "Manual GP", PracticeName: "Manual Clinic",
+			PlatformHost: "clinic.example", RecordedAt: manualAt,
+		}); err != nil {
+			t.Fatalf("SaveOwnerCare: %v", err)
+		}
+		return []store.Grant{
+			{Service: "health", PrincipalID: careParentCode, ActorID: careParentCode},
+			{Service: "clinic", PrincipalID: careParentCode, ActorID: careChildCode,
+				Tools: []store.ToolAccess{{Name: "conversations"}}},
+		}
+	}
+
+	broker := taratest.NewFakeBroker(
+		taratest.FakeService{
+			Name:      "health",
+			Title:     "Terviseportaal",
+			State:     tara.StateConnected,
+			Principal: &tara.Actor{ID: careParentCode, Name: "Care Person", Kind: "person", Relation: "SELF"},
+			Actors:    careTeamActors(),
+		},
+		taratest.FakeService{
+			Name:      "clinic",
+			Title:     "Clinic",
+			State:     tara.StateConnected,
+			Principal: &tara.Actor{ID: careParentCode, Name: "Care Person", Kind: "person", Relation: "SELF"},
+			Actors:    careTeamActors(),
+		},
+	)
+	f := newMetaFixtureWithSetup(t, broker, providers, setup)
+
+	res := f.call(toolCall, callPayload("health", "care_team", nil, ""))
+	_, _, data := decodeCareWire(t, res)
+	if data.Current == nil {
+		t.Fatal("manual fallback returned no current entry")
+	}
+	entry := data.Current
+	if entry.Source != "owner" {
+		t.Errorf("manual source = %q, want %q", entry.Source, "owner")
+	}
+	if entry.GP.Code != "" || entry.GP.Name != "Manual GP" || entry.GP.List != "" {
+		t.Error("manual GP carries an inferred code or list or the wrong supplied name")
+	}
+	if entry.Practice.RegCode != "" || entry.Practice.Name != "Manual Clinic" {
+		t.Error("manual practice carries an inferred code or the wrong supplied name")
+	}
+	if entry.Platform.Code != "" || entry.Platform.Name != "" || entry.Platform.Host != "clinic.example" {
+		t.Error("manual platform carries inferred metadata or the wrong supplied host")
+	}
+	if entry.ValidFrom != nil || entry.ValidTo != nil || entry.FirstSeen != nil || entry.LastSeen != nil {
+		t.Error("manual entry carries validity dates, want null")
+	}
+	if !sameInt64PtrValue(entry.RecordedAt, careInt64Ptr(manualAt)) {
+		t.Error("manual entry does not carry recorded_at from the injected time")
+	}
+	if data.LastCheckedAt != nil || data.ChangedAt != nil || data.StaleHint {
+		t.Error("manual fallback carries a Health check, change or hint date")
+	}
+	if entry.Match != "matched" || entry.MatchedBy != "host" || entry.PluginID != "clinic" {
+		t.Error("manual host was not matched to the declared clinic host")
+	}
+	if !sameBoolPtrValue(entry.Enabled, careBoolPtr(true)) ||
+		!sameBoolPtrValue(entry.Connected, careBoolPtr(true)) {
+		t.Error("manual target availability is not the connected enabled clinic")
+	}
+	if len(entry.GrantedTools) != 0 {
+		t.Error("manual fallback expanded a child grant to the parent")
+	}
+	if len(data.Previous) != 0 || !data.Complete || data.NextBefore != nil {
+		t.Error("manual fallback has previous routes or is incomplete, want empty and complete")
+	}
+	ownerID, err := f.s.LoginPerson("health", careParentCode)
+	if err != nil {
+		t.Fatalf("LoginPerson: %v", err)
+	}
+	if page, err := f.s.CareHistory(ownerID, "health", 0, 5); err != nil {
+		t.Fatalf("CareHistory after manual statement: %v", err)
+	} else if page.Current != nil {
+		t.Error("an owner statement created a verified care assignment")
+	}
+	requireNoBrokerRuns(t, broker)
+
+	recordCareForTest(t, f.s, careParentCode,
+		"GP-H", "Health GP", "List H", "00000001", "Health Clinic",
+		"PC1", "Health Platform", "clinic.example", healthAt)
+	res = f.call(toolCall, callPayload("health", "care_team", nil, ""))
+	_, _, data = decodeCareWire(t, res)
+	if data.Current == nil {
+		t.Fatal("Health observation did not produce a current entry")
+	}
+	entry = data.Current
+	if entry.Source != "health" {
+		t.Errorf("source = %q, want %q when Health evidence exists", entry.Source, "health")
+	}
+	if entry.GP.Code != "GP-H" || entry.GP.Name != "Health GP" || entry.GP.List != "List H" {
+		t.Error("Health GP fields do not match the verified observation")
+	}
+	if entry.Practice.RegCode != "00000001" || entry.Practice.Name != "Health Clinic" {
+		t.Error("Health practice fields do not match the verified observation")
+	}
+	if entry.Platform.Code != "PC1" || entry.Platform.Name != "Health Platform" || entry.Platform.Host != "clinic.example" {
+		t.Error("Health platform fields do not match the verified observation")
+	}
+	if !sameInt64PtrValue(entry.ValidFrom, careInt64Ptr(healthAt)) || entry.ValidTo != nil ||
+		!sameInt64PtrValue(entry.FirstSeen, careInt64Ptr(healthAt)) ||
+		!sameInt64PtrValue(entry.LastSeen, careInt64Ptr(healthAt)) {
+		t.Error("Health validity and route dates are not the verified observation time")
+	}
+	if entry.RecordedAt != nil {
+		t.Error("a Health entry carries recorded_at, want it absent")
+	}
+	if !sameInt64PtrValue(data.LastCheckedAt, careInt64Ptr(healthAt)) || data.ChangedAt != nil {
+		t.Error("first Health observation has wrong last_checked_at or a fabricated GP change")
+	}
+	if data.StaleHint || len(data.Previous) != 0 || !data.Complete || data.NextBefore != nil {
+		t.Error("Health answer has a hint, previous history or incomplete flag, want clean")
+	}
+	if entry.Match != "matched" || entry.MatchedBy != "host" || entry.PluginID != "clinic" ||
+		len(entry.GrantedTools) != 0 {
+		t.Error("Health entry changed target matching or expanded a privilege")
+	}
+	latest, eligible, err := f.s.OwnerCare(ownerID, ownerID)
+	if err != nil {
+		t.Fatalf("OwnerCare after Health observation: %v", err)
+	}
+	if eligible || latest.Revision != 1 || latest.Cleared {
+		t.Error("the manual statement changed or stayed eligible after Health evidence")
+	}
+	callRows, adminRows := 0, 0
+	for _, row := range f.auditRows() {
+		switch row.Kind {
+		case "call":
+			if row.Tool == "care_team" && row.Outcome == "ok" {
+				callRows++
+			}
+		case "admin":
+			if row.Tool == "owner-care-save" {
+				adminRows++
+			}
+		}
+	}
+	if callRows != 2 {
+		t.Errorf("the audit has %d completed care_team calls, want 2", callRows)
+	}
+	if adminRows != 1 {
+		t.Errorf("the audit has %d owner care admin rows, want 1", adminRows)
+	}
+	requireNoBrokerRuns(t, broker)
+
+	t.Run("concurrent Health result wins", func(t *testing.T) {
+		base := taratest.NewFakeBroker(
+			taratest.FakeService{
+				Name:      "health",
+				Title:     "Terviseportaal",
+				State:     tara.StateConnected,
+				Principal: &tara.Actor{ID: careParentCode, Name: "Care Person", Kind: "person", Relation: "SELF"},
+				Actors:    careTeamActors(),
+			},
+			taratest.FakeService{
+				Name:      "clinic",
+				Title:     "Clinic",
+				State:     tara.StateConnected,
+				Principal: &tara.Actor{ID: careParentCode, Name: "Care Person", Kind: "person", Relation: "SELF"},
+				Actors:    careTeamActors(),
+			},
+		)
+		race := &recordCareOnStatusBroker{FakeBroker: base}
+		raceAt := tokenTestNow.Unix() - 300
+		rf := newMetaFixtureWithSetup(t, race, providers, func(s *store.Store) []store.Grant {
+			race.arm(s, raceAt, "health", 6)
+			return setup(s)
+		})
+		res := rf.call(toolCall, callPayload("health", "care_team", nil, ""))
+		_, _, raced := decodeCareWire(t, res)
+		if raced.Current == nil {
+			t.Fatal("concurrent Health result returned no current entry")
+		}
+		if raced.Current.Source != "health" || raced.Current.GP.Code != "GP-RACE" ||
+			raced.Current.GP.Name != "Race GP" {
+			t.Error("concurrent Health result did not beat the owner statement")
+		}
+		if !sameInt64PtrValue(raced.Current.ValidFrom, careInt64Ptr(raceAt)) ||
+			!sameInt64PtrValue(raced.LastCheckedAt, careInt64Ptr(raceAt)) {
+			t.Error("concurrent Health entry has the wrong dates")
+		}
+		race.mu.Lock()
+		fired, rerr := race.fired, race.err
+		race.mu.Unlock()
+		if !fired {
+			t.Fatal("the test never inserted the concurrent Health observation")
+		}
+		if rerr != nil {
+			t.Fatalf("inserting the concurrent Health observation: %v", rerr)
+		}
+		requireNoBrokerRuns(t, base)
+	})
+
+	t.Run("Health during target capability recheck wins", func(t *testing.T) {
+		base := taratest.NewFakeBroker(
+			taratest.FakeService{
+				Name:      "health",
+				Title:     "Terviseportaal",
+				State:     tara.StateConnected,
+				Principal: &tara.Actor{ID: careParentCode, Name: "Care Person", Kind: "person", Relation: "SELF"},
+				Actors:    careTeamActors(),
+			},
+			taratest.FakeService{
+				Name:      "clinic",
+				Title:     "Clinic",
+				State:     tara.StateConnected,
+				Principal: &tara.Actor{ID: careParentCode, Name: "Care Person", Kind: "person", Relation: "SELF"},
+				Actors:    careTeamActors(),
+			},
+		)
+		race := &recordCareOnStatusBroker{FakeBroker: base}
+		raceAt := tokenTestNow.Unix() - 200
+		rf := newMetaFixtureWithSetup(t, race, providers, func(s *store.Store) []store.Grant {
+			race.arm(s, raceAt, "clinic", 3)
+			return setup(s)
+		})
+		res := rf.call(toolCall, callPayload("health", "care_team", nil, ""))
+		_, _, raced := decodeCareWire(t, res)
+		if raced.Current == nil {
+			t.Fatal("Health during the target recheck returned no current entry")
+		}
+		if raced.Current.Source != "health" || raced.Current.GP.Code != "GP-RACE" ||
+			raced.Current.GP.Name != "Race GP" {
+			t.Error("Health committed during the target recheck still returned the owner statement")
+		}
+		if !sameInt64PtrValue(raced.Current.ValidFrom, careInt64Ptr(raceAt)) ||
+			!sameInt64PtrValue(raced.LastCheckedAt, careInt64Ptr(raceAt)) {
+			t.Error("Health entry committed during the target recheck has the wrong dates")
+		}
+		race.mu.Lock()
+		fired, rerr := race.fired, race.err
+		race.mu.Unlock()
+		if !fired {
+			t.Fatal("the test never inserted the Health observation on the third clinic status call")
+		}
+		if rerr != nil {
+			t.Fatalf("inserting the Health observation during the target recheck: %v", rerr)
+		}
+		requireNoBrokerRuns(t, base)
+	})
+}
