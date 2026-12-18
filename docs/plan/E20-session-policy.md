@@ -337,3 +337,8 @@ Source: `/root/.cache/tara-broker-plan/reviews/audit-2026-12-16-568e176.md`.
 
 - **E20-T3:** the common budget guard replaces both copies (`tara/execute.go:39-90` and `tara/actors.go:303-351`, audit finding 10). `execute` calls the same function `discover` uses.
 - **Before E20-T12a (the portal scaffold):** move the test helpers copied into all three portals into `tara/taratest` (finding 2). Move the portal helpers into `service/` (finding 11): `CopyEndpoints`, `CheckOp`, `CheckSize`, `DecodeOne`, `NoArguments`. Add the new names to contracts section 7. The scaffold then generates code that uses them, not copies.
+
+## Additions (senior, 2026-12-18): E20-T1 schema-version test and the escaped-slash fixture
+
+- Add `store/contacts_test.go` to E20-T1's files, only to move the two schema-version assertions in `TestContactMigration` from "5" to "6". From now on any task that applies a new schema version may update those two assertions the same way without asking.
+- `authn/authn_test.go` belongs to E20-T1 through the owner Additions above. The positive `TestValidateBinding` case `/sso/re%2Fsume` contradicts the new rule: change it to `/sso/re%252Fsume`, which decodes once to `re%2Fsume` with no `/`, and add the refused `%2f` row.
