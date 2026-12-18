@@ -791,3 +791,9 @@ E18-T4 put the ported accept boundary in `providers/govsso/accept.go` (`acceptHo
 ## Additions (senior, 2026-12-18): E19-T10i may update two daemon fixtures
 
 - Add `daemon/e2e_test.go` and `daemon/identity_test.go` to E19-T10i's files, only to shadow the promoted `ReadCare` method on the injected second-portal fixtures (`secondPortal` and `identitySecondPortal`) so they do not accidentally satisfy `tara.CareSource` as competing wrappers around `health.Service`.
+
+
+## Additions (senior, 2026-12-18): E19-T10j may update two fixtures
+
+- Add `services/health/tools_care.go` to E19-T10j's files, only to reword `careTeamDescription` so it no longer contains the substring `person:` (the identity tests use that string as a secret marker; for example "care history of this person, the current …").
+- Add `daemon/identity_test.go` to E19-T10j's files, only so the injected wrappers that are not a `tara.CareSource` (`identitySelfOnly`, and `secondPortal`/`identitySecondPortal` if they hit the same Compile rule) leave stored-read tools out of their `Tools()`. Do not weaken the `person:` marker scan.
