@@ -45,6 +45,23 @@ func newTestCore(t *testing.T, st *store.Store, p *fakeportal.Portal, defs ...Se
 	t.Helper()
 	opts := testCoreOptions(st, p, defs...)
 	if policies := testLoginPoliciesFor(defs...); policies != nil {
+		// The self-observation fixtures adopt synthetic 48 h sessions, so their
+		// binding is declared without a lifetime cap; cap tests declare their own
+		// explicit policy instead.
+		uncapped := false
+		for _, def := range defs {
+			if _, ok := def.(*selfService); ok {
+				uncapped = true
+			}
+		}
+		if uncapped {
+			for name, policy := range policies {
+				for i := range policy.Login.Bindings {
+					policy.Login.Bindings[i].MaxAge = 0
+				}
+				policies[name] = policy
+			}
+		}
 		opts.Policies = policies
 	}
 	c, err := New(opts)
@@ -1061,4 +1078,266 @@ func TestClaimCollision(t *testing.T) {
 	}
 	wantPlatformMatch(t, c.platforms, "clinic.example", "", "alpha", "host")
 	wantPlatformMatch(t, c.platforms, "", "12345678", "beta", "organization_reg_code")
+}
+
+// noRefreshService is a Service that implements no Refresher: it can run only
+// as a probing or passive portal, never as a renewing one.
+type noRefreshService struct{}
+
+func (noRefreshService) Name() string          { return "noref" }
+func (noRefreshService) Title() string         { return "No Refresh" }
+func (noRefreshService) Origin() string        { return "https://portal.example" }
+func (noRefreshService) Endpoints() []Endpoint { return nil }
+func (noRefreshService) CompleteLogin(context.Context, Client) (Actor, time.Time, error) {
+	return Actor{}, time.Time{}, nil
+}
+func (noRefreshService) Liveness(context.Context, Client) (time.Time, error) {
+	return time.Time{}, nil
+}
+
+// TestMissingRefresher checks that Renew requires the service to implement the
+// optional Refresher, both for an explicit policy and for the legacy bare
+// fixture that defaults to Renew, while Probe without it is accepted.
+func TestMissingRefresher(t *testing.T) {
+	p := fakeportal.New(t)
+	st := testStore(t)
+	def := noRefreshService{}
+
+	want := `bad_request: service "noref" renews without a refresher`
+	t.Run("explicit renew", func(t *testing.T) {
+		opts := testCoreOptions(st, p, def)
+		opts.Policies = map[string]Policy{def.Name(): goodPolicy()}
+		c, err := New(opts)
+		if c != nil {
+			c.Close()
+			t.Fatal("New returned a core for Renew without a Refresher")
+		}
+		if err == nil || err.Error() != want {
+			t.Fatalf("New returned %v, want %q", err, want)
+		}
+		if CodeOf(err) != CodeBadRequest {
+			t.Fatalf("New gave code %q, want %q", CodeOf(err), CodeBadRequest)
+		}
+	})
+	t.Run("legacy bare renew", func(t *testing.T) {
+		c, err := New(testCoreOptions(st, p, def))
+		if c != nil {
+			c.Close()
+			t.Fatal("New returned a core for the legacy Renew default without a Refresher")
+		}
+		if err == nil || err.Error() != want {
+			t.Fatalf("New returned %v, want %q", err, want)
+		}
+	})
+	t.Run("probe accepted", func(t *testing.T) {
+		probe := goodPolicy()
+		probe.Session = SessionPolicy{Mode: Probe, Every: 9 * time.Minute, Estimate: 14 * time.Minute}
+		opts := testCoreOptions(st, p, def)
+		opts.Policies = map[string]Policy{def.Name(): probe}
+		c, err := New(opts)
+		if err != nil {
+			t.Fatalf("New refused a Probe policy without a Refresher: %v", err)
+		}
+		if c == nil {
+			t.Fatal("New returned no core for a Probe policy")
+		}
+		c.Close()
+	})
+}
+
+// adoptionSession builds one stored session row for the adoption tests.
+func adoptionSession(t *testing.T, p *fakeportal.Portal, expiresAt int64, binding string, at time.Time) store.Session {
+	t.Helper()
+	p.AddPerson(testPrincipalID, runPrincipalName)
+	return store.Session{
+		Service:     runService,
+		UserAgent:   DefaultUserAgent,
+		Cookies:     []store.Cookie{{Name: "__Host-SESSION", Value: p.NewSession(testPrincipalID), Domain: "portal.test", HostOnly: true, Path: "/", Secure: true, HTTPOnly: true, Expires: at.Add(72 * time.Hour).Unix()}},
+		ExpiresAt:   expiresAt,
+		RefreshedAt: at.Unix(),
+		CreatedAt:   at.Unix(),
+		Binding:     binding,
+	}
+}
+
+// TestAdoptSessionPolicy checks the policy rules of the adoption hook: a
+// legacy binding is resolved before the caps apply, the configured estimate
+// fills a missing expiry, an elapsed deadline is refused before saving, and a
+// capped expiry keeps its capped basis.
+func TestAdoptSessionPolicy(t *testing.T) {
+	principal := Actor{ID: testPrincipalID, Name: runPrincipalName, Kind: "person", Relation: "SELF"}
+	t.Run("legacy binding resolves and caps", func(t *testing.T) {
+		p := fakeportal.New(t)
+		st := testStore(t)
+		def := newTestService(p)
+		policy := renewPolicyWithMaxAge(t, def, 12*time.Hour)
+		c := newCoreWithPolicy(t, st, p, def, policy)
+		if err := c.Enable(runService, "admin"); err != nil {
+			t.Fatalf("enabling the service: %v", err)
+		}
+		now := p.Clock.Now()
+		sess := adoptionSession(t, p, now.Add(24*time.Hour).Unix(), "", now)
+		if err := c.adoptSession(runService, principal, sess); err != nil {
+			t.Fatalf("adoptSession returned an error: %v", err)
+		}
+		want := now.Add(-LoginTimeout).Add(12 * time.Hour)
+		status := recoveryStatus(t, c)
+		if !status.ExpiresAt.Equal(want) {
+			t.Fatalf("a legacy adopted session expires %v after now, want the 12 h cap from the legacy anchor",
+				status.ExpiresAt.Sub(now))
+		}
+		if status.ExpiryBasis != "capped" {
+			t.Fatalf("a capped legacy adopted session has basis %q, want %q", status.ExpiryBasis, "capped")
+		}
+		row, err := st.LoadSession(runService)
+		if err != nil {
+			t.Fatalf("LoadSession returned an error: %v", err)
+		}
+		if row.Binding != "govsso" || row.ExpiresAt != want.Unix() {
+			t.Fatal("the adopted legacy session did not record its resolved binding and capped expiry")
+		}
+	})
+	t.Run("capped basis is preserved", func(t *testing.T) {
+		p := fakeportal.New(t)
+		st := testStore(t)
+		def := newTestService(p)
+		policy := renewPolicyWithMaxAge(t, def, 12*time.Hour)
+		c := newCoreWithPolicy(t, st, p, def, policy)
+		if err := c.Enable(runService, "admin"); err != nil {
+			t.Fatalf("enabling the service: %v", err)
+		}
+		now := p.Clock.Now()
+		sess := adoptionSession(t, p, now.Add(24*time.Hour).Unix(), "govsso", now)
+		if err := c.adoptSession(runService, principal, sess); err != nil {
+			t.Fatalf("adoptSession returned an error: %v", err)
+		}
+		status := recoveryStatus(t, c)
+		if status.ExpiryBasis != "capped" {
+			t.Fatalf("a capped adopted session has basis %q, want %q", status.ExpiryBasis, "capped")
+		}
+	})
+	t.Run("missing expiry uses estimate", func(t *testing.T) {
+		p := fakeportal.New(t)
+		st := testStore(t)
+		def := newTestService(p)
+		policy := probePolicyWithEstimate(t, def, 14*time.Minute)
+		c := newCoreWithPolicy(t, st, p, def, policy)
+		if err := c.Enable(runService, "admin"); err != nil {
+			t.Fatalf("enabling the service: %v", err)
+		}
+		now := p.Clock.Now()
+		sess := adoptionSession(t, p, 0, "", now)
+		if err := c.adoptSession(runService, principal, sess); err != nil {
+			t.Fatalf("adoptSession returned an error: %v", err)
+		}
+		want := now.Add(14 * time.Minute)
+		status := recoveryStatus(t, c)
+		if !status.ExpiresAt.Equal(want) {
+			t.Fatalf("a missing expiry adopted session expires %v after now, want the 14 m estimate",
+				status.ExpiresAt.Sub(now))
+		}
+		if status.ExpiryBasis != "estimated" {
+			t.Fatalf("an estimated adopted session has basis %q, want %q", status.ExpiryBasis, "estimated")
+		}
+		row, err := st.LoadSession(runService)
+		if err != nil {
+			t.Fatalf("LoadSession returned an error: %v", err)
+		}
+		if row.ExpiresAt != want.Unix() {
+			t.Fatal("the adopted session did not store the estimated expiry")
+		}
+	})
+	t.Run("replaced historic binding is rejected before saving", func(t *testing.T) {
+		p := fakeportal.New(t)
+		st := testStore(t)
+		def := namedService{testService: newTestService(p), name: "health"}
+		binding, ok := testGovssoBinding(def, false)
+		if !ok || binding.Key != "smit" {
+			t.Fatal("the test service has no replacement SMIT binding")
+		}
+		policy := Policy{
+			Login:   LoginPlan{Bindings: []authn.Binding{binding}},
+			Session: SessionPolicy{Mode: Renew, Margin: RefreshMargin},
+		}
+		c := newCoreWithPolicy(t, st, p, def, policy)
+		if err := c.Enable("health", "admin"); err != nil {
+			t.Fatalf("enabling the service: %v", err)
+		}
+		now := p.Clock.Now()
+		sess := adoptionSession(t, p, now.Add(24*time.Hour).Unix(), "", now)
+		err := c.adoptSession("health", principal, sess)
+		if err == nil || err.Error() != "bad_request: session binding is not available" {
+			t.Fatalf("adopting a legacy session on a replaced route returned %v, want %q",
+				err, "bad_request: session binding is not available")
+		}
+		if _, err := st.LoadSession("health"); !errors.Is(err, store.ErrNotFound) {
+			t.Fatal("a session on a replaced historic route was saved")
+		}
+	})
+	t.Run("unknown explicit binding is rejected before saving", func(t *testing.T) {
+		p := fakeportal.New(t)
+		st := testStore(t)
+		def := newTestService(p)
+		policy := renewPolicyWithMaxAge(t, def, 12*time.Hour)
+		c := newCoreWithPolicy(t, st, p, def, policy)
+		if err := c.Enable(runService, "admin"); err != nil {
+			t.Fatalf("enabling the service: %v", err)
+		}
+		now := p.Clock.Now()
+		sess := adoptionSession(t, p, now.Add(24*time.Hour).Unix(), "ghost", now)
+		err := c.adoptSession(runService, principal, sess)
+		if err == nil || err.Error() != "bad_request: session binding is not available" {
+			t.Fatalf("adopting a session with an unknown binding returned %v, want %q",
+				err, "bad_request: session binding is not available")
+		}
+		if _, err := st.LoadSession(runService); !errors.Is(err, store.ErrNotFound) {
+			t.Fatal("a session with an unknown binding was saved")
+		}
+	})
+	t.Run("unlisted service legacy binding is rejected before saving", func(t *testing.T) {
+		p := fakeportal.New(t)
+		st := testStore(t)
+		def := namedService{testService: newTestService(p), name: "unlisted"}
+		policy := renewPolicyWithMaxAge(t, def, 12*time.Hour)
+		policy.Platforms = PlatformClaims{Hosts: []string{"unlisted.example"}}
+		c := newCoreWithPolicy(t, st, p, def, policy)
+		if err := c.Enable("unlisted", "admin"); err != nil {
+			t.Fatalf("enabling the service: %v", err)
+		}
+		now := p.Clock.Now()
+		sess := adoptionSession(t, p, now.Add(24*time.Hour).Unix(), "", now)
+		err := c.adoptSession("unlisted", principal, sess)
+		if err == nil || err.Error() != "bad_request: session binding is not available" {
+			t.Fatalf("adopting a legacy session for an unlisted service returned %v, want %q",
+				err, "bad_request: session binding is not available")
+		}
+		if _, err := st.LoadSession("unlisted"); !errors.Is(err, store.ErrNotFound) {
+			t.Fatal("a legacy session for an unlisted service was saved")
+		}
+	})
+	t.Run("elapsed deadline is rejected before saving", func(t *testing.T) {
+		p := fakeportal.New(t)
+		st := testStore(t)
+		def := newTestService(p)
+		policy := renewPolicyWithMaxAge(t, def, 12*time.Hour)
+		c := newCoreWithPolicy(t, st, p, def, policy)
+		if err := c.Enable(runService, "admin"); err != nil {
+			t.Fatalf("enabling the service: %v", err)
+		}
+		now := p.Clock.Now()
+		sess := adoptionSession(t, p, now.Add(-time.Minute).Unix(), "govsso", now)
+		err := c.adoptSession(runService, principal, sess)
+		if err == nil || err.Error() != "not_connected: session expired" {
+			t.Fatalf("adopting an elapsed session returned %v, want %q", err, "not_connected: session expired")
+		}
+		if code := CodeOf(err); code != CodeNotConnected {
+			t.Fatalf("adopting an elapsed session gave code %q, want %q", code, CodeNotConnected)
+		}
+		if got := stateOf(testSvc(t, c)); got == StateConnected {
+			t.Fatal("an elapsed adopted session connected the service")
+		}
+		if _, err := st.LoadSession(runService); !errors.Is(err, store.ErrNotFound) {
+			t.Fatal("an elapsed adopted session was saved")
+		}
+	})
 }

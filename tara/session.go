@@ -62,6 +62,25 @@ func resolveStoredBinding(service, binding string, policy *Policy) (string, bool
 	return "", false
 }
 
+// unixOrZero turns a stored Unix-seconds field into a time, keeping zero as
+// the zero time so a missing expiry or timestamp can be told from 1970.
+func unixOrZero(seconds int64) time.Time {
+	if seconds == 0 {
+		return time.Time{}
+	}
+	return time.Unix(seconds, 0)
+}
+
+// storedSessionAnchor returns the original authentication time of a stored
+// session: its auth_at when known, otherwise the conservative legacy estimate
+// created_at minus LoginTimeout.
+func storedSessionAnchor(row store.Session) time.Time {
+	if row.AuthAt != 0 {
+		return time.Unix(row.AuthAt, 0)
+	}
+	return time.Unix(row.CreatedAt, 0).Add(-LoginTimeout)
+}
+
 // authenticationAnchor is the conservative authentication time of one login:
 // the attempt's start, which is LoginTimeout before its deadline, truncated to
 // the store's seconds. A missing deadline falls back to now.

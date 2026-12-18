@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
@@ -922,4 +923,172 @@ func TestRecoveryResetsUnsettledCount(t *testing.T) {
 	if got := livenessCount(f.p); got != 4 {
 		t.Fatalf("the core checked the session %d time(s), want 4", got)
 	}
+}
+
+// zeroExpiryService is the test service whose session check reports a live
+// session without any expiry time.
+type zeroExpiryService struct {
+	*testService
+}
+
+func (s *zeroExpiryService) Liveness(context.Context, Client) (time.Time, error) {
+	return time.Time{}, nil
+}
+
+// probePolicyWithEstimate builds a Probe policy for the test service with the
+// given estimate and no binding cap.
+func probePolicyWithEstimate(t *testing.T, def Service, estimate time.Duration) Policy {
+	t.Helper()
+	binding, ok := testGovssoBinding(def, true)
+	if !ok {
+		t.Fatalf("the test service has no GovSSO login binding")
+	}
+	binding.MaxAge = 0
+	return Policy{
+		Login:   LoginPlan{Bindings: []authn.Binding{binding}},
+		Session: SessionPolicy{Mode: Probe, Every: 9 * time.Minute, Estimate: estimate},
+	}
+}
+
+// waitCallClock records every After duration the core asks for, so a test can
+// synchronize on the worker's actual connected wait rather than on any timer.
+type waitCallClock struct {
+	inner *fakeportal.FakeClock
+	mu    sync.Mutex
+	durs  []time.Duration
+}
+
+func (c *waitCallClock) Now() time.Time { return c.inner.Now() }
+
+func (c *waitCallClock) After(d time.Duration) <-chan time.Time {
+	ch := c.inner.After(d)
+	c.mu.Lock()
+	c.durs = append(c.durs, d)
+	c.mu.Unlock()
+	return ch
+}
+
+func (c *waitCallClock) hasLongWait() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, d := range c.durs {
+		if d > time.Hour {
+			return true
+		}
+	}
+	return false
+}
+
+// TestLivenessCannotRevivePastCap checks that a clock jump past the binding
+// cap cannot be repaired by a live session check that reports a later expiry:
+// the session is dropped at the cap.
+func TestLivenessCannotRevivePastCap(t *testing.T) {
+	p := fakeportal.New(t)
+	p.SetTTL(48 * time.Hour)
+	p.AddPerson(testPrincipalID, runPrincipalName)
+	st := testStore(t)
+	def := newTestService(p)
+	policy := renewPolicyWithMaxAge(t, def, 12*time.Hour)
+	clock := &waitCallClock{inner: p.Clock}
+	opts := testCoreOptions(st, p, def)
+	opts.Policies = map[string]Policy{def.Name(): policy}
+	opts.Clock = clock
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error: %v", err)
+	}
+	if err := c.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service: %v", err)
+	}
+	completeLogin(t, c, p, testPrincipalID)
+	p.ResetRequests()
+	fakeportal.Eventually(t, clock.hasLongWait)
+
+	p.Clock.Advance(13 * time.Hour)
+	fakeportal.Eventually(t, func() bool { return stateOf(testSvc(t, c)) == StateNotConnected })
+	status := recoveryStatus(t, c)
+	if status.Reason != "expired" {
+		t.Fatalf("a session past its cap has reason %q, want %q", status.Reason, "expired")
+	}
+	if !status.ExpiresAt.IsZero() {
+		t.Fatal("a session past its cap still reports an expiry")
+	}
+	if _, err := st.LoadSession(runService); !errors.Is(err, store.ErrNotFound) {
+		t.Fatal("a session past its cap left a stored row")
+	}
+	if got := countRequests(p, http.MethodGet, "/sso/token-info"); got < 1 {
+		t.Fatalf("the past-cap recovery made %d liveness checks, want at least 1", got)
+	}
+}
+
+// TestEstimateUsesClock checks that a zero portal expiry is replaced by the
+// configured estimate measured from the injected clock, and that a zero expiry
+// without a configured estimate is refused without moving the old bound.
+func TestEstimateUsesClock(t *testing.T) {
+	t.Run("estimate from the injected clock", func(t *testing.T) {
+		p := fakeportal.New(t)
+		st := testStore(t)
+		def := &zeroExpiryService{testService: newTestService(p)}
+		policy := probePolicyWithEstimate(t, def, 14*time.Minute)
+		c := newCoreWithPolicy(t, st, p, def, policy)
+		if err := c.Enable(runService, "admin"); err != nil {
+			t.Fatalf("enabling the service: %v", err)
+		}
+		start := connectForRefresh(t, c, p)
+		p.Clock.Advance(7 * time.Minute)
+		p.FailAlways(http.MethodGet, "/api/data", http.StatusForbidden, "")
+		if _, _, err := c.Run(context.Background(), runService, "", RunHooks{},
+			func(ctx context.Context, op *Op) (any, error) { return readDataOrDenied(ctx, op) }); CodeOf(err) != CodeResourceDenied {
+			t.Fatalf("a refused resource gave code %q, want %q", CodeOf(err), CodeResourceDenied)
+		}
+		now := p.Clock.Now()
+		want := now.Add(14 * time.Minute)
+		status := recoveryStatus(t, c)
+		if !status.ExpiresAt.Equal(want) {
+			t.Fatalf("estimated expiry is %v after now, want %v", status.ExpiresAt.Sub(now), 14*time.Minute)
+		}
+		if status.ExpiryBasis != "estimated" {
+			t.Fatalf("estimated expiry basis = %q, want %q", status.ExpiryBasis, "estimated")
+		}
+		if got := status.ExpiresAt.Sub(start); got != 21*time.Minute {
+			t.Fatalf("estimated expiry is %v after the login, want %v", got, 21*time.Minute)
+		}
+		row, err := st.LoadSession(runService)
+		if err != nil {
+			t.Fatalf("LoadSession returned an error: %v", err)
+		}
+		if row.ExpiresAt != want.Unix() {
+			t.Fatalf("stored expiry is not the estimated expiry")
+		}
+	})
+
+	t.Run("missing time without estimate is refused", func(t *testing.T) {
+		p := fakeportal.New(t)
+		st := testStore(t)
+		def := &zeroExpiryService{testService: newTestService(p)}
+		policy := probePolicyWithEstimate(t, def, 0)
+		c := newCoreWithPolicy(t, st, p, def, policy)
+		if err := c.Enable(runService, "admin"); err != nil {
+			t.Fatalf("enabling the service: %v", err)
+		}
+		start := connectForRefresh(t, c, p)
+		p.Clock.Advance(7 * time.Minute)
+		p.FailAlways(http.MethodGet, "/api/data", http.StatusForbidden, "")
+		_, _, err := c.Run(context.Background(), runService, "", RunHooks{},
+			func(ctx context.Context, op *Op) (any, error) { return readDataOrDenied(ctx, op) })
+		if err == nil || err.Error() != "upstream_failure: session has no expiry" {
+			t.Fatalf("missing time without estimate gave %v, want the fixed upstream refusal", err)
+		}
+		status := recoveryStatus(t, c)
+		if !status.ExpiresAt.Equal(start.Add(15 * time.Minute)) {
+			t.Fatal("a refused missing expiry moved the old bound")
+		}
+		if status.ExpiryBasis != "reported" {
+			t.Fatalf("refused missing expiry changed the basis to %q, want %q", status.ExpiryBasis, "reported")
+		}
+	})
 }

@@ -253,3 +253,67 @@ func validCookieDomain(s string) bool {
 	}
 	return true
 }
+
+// The three ways the effective expiry of a session can be set, as reported in
+// Status.ExpiryBasis. They are fixed strings: reported by the portal, taken
+// from the configured estimate because the portal reported none, or clamped to
+// a binding or portal maximum.
+const (
+	expiryBasisReported  = "reported"
+	expiryBasisEstimated = "estimated"
+	expiryBasisCapped    = "capped"
+)
+
+// effectiveExpiry computes the deadline of one session from what the portal
+// reported, the configured estimate and every applicable positive maximum of
+// the policy and the session's selected binding. A reported time is used as it
+// is unless a maximum is earlier; a zero reported time needs a positive
+// Estimate, measured from now, and is otherwise refused. Both kinds of maximum
+// are measured from the original authentication anchor. The returned basis is
+// "reported", "estimated" or "capped".
+func effectiveExpiry(p *Policy, binding string, reported, anchor, now time.Time) (time.Time, string, error) {
+	exp := reported
+	basis := expiryBasisReported
+	if exp.IsZero() {
+		var estimate time.Duration
+		if p != nil {
+			estimate = p.Session.Estimate
+		}
+		if estimate <= 0 {
+			return time.Time{}, "", Errf(CodeUpstream, "session has no expiry")
+		}
+		exp = now.Add(estimate)
+		basis = expiryBasisEstimated
+	}
+	if p == nil || anchor.IsZero() {
+		return exp, basis, nil
+	}
+	clamp := func(limit time.Time) {
+		if !limit.After(exp) {
+			exp = limit
+			basis = expiryBasisCapped
+		}
+	}
+	if p.Session.MaxAge > 0 {
+		clamp(anchor.Add(p.Session.MaxAge))
+	}
+	if binding != "" {
+		for _, b := range p.Login.Bindings {
+			if b.Key == binding && b.MaxAge > 0 {
+				clamp(anchor.Add(b.MaxAge))
+				break
+			}
+		}
+	}
+	return exp, basis, nil
+}
+
+// refreshMargin is the lead time before expiry a session refreshes with: the
+// declared Renew margin when the policy has one, otherwise the legacy constant
+// the bare test fixture keeps using.
+func refreshMargin(p *Policy) time.Duration {
+	if p != nil && p.Session.Mode == Renew && p.Session.Margin > 0 {
+		return p.Session.Margin
+	}
+	return RefreshMargin
+}

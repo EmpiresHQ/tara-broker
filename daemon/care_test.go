@@ -13,6 +13,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/services/health"
 	"github.com/EmpiresHQ/tara-broker/store"
@@ -96,6 +97,43 @@ func (p *careTargetPlugin) Manifest() service.Manifest {
 	m.Category = "health/providers"
 	m.Icon = "cross"
 	m.Policy.Platforms = p.claims
+	return m
+}
+
+// uncappedTargetPlugin is a care target plugin whose synthetic policy has no
+// binding lifetime cap; only the fixture crossing 12 h uses it.
+type uncappedTargetPlugin struct{ *careTargetPlugin }
+
+func (p *uncappedTargetPlugin) Manifest() service.Manifest {
+	m := p.careTargetPlugin.Manifest()
+	m.Policy = uncappedCarePolicy(m.Policy)
+	return m
+}
+
+// uncappedCarePolicy returns a copy of p whose login bindings declare no
+// lifetime cap: the synthetic daemon care fixtures keep sessions alive past
+// the production GovSSO 12 h bound to exercise the 24 h care schedule.
+func uncappedCarePolicy(p tara.Policy) tara.Policy {
+	bindings := make([]authn.Binding, len(p.Login.Bindings))
+	copy(bindings, p.Login.Bindings)
+	for i := range bindings {
+		bindings[i].MaxAge = 0
+	}
+	p.Login.Bindings = bindings
+	return p
+}
+
+// uncappedHealth is the health plugin as the synthetic care fixtures use it:
+// the same plugin with the uncapped test policy.
+type uncappedHealth struct{ *health.Service }
+
+func newUncappedHealth(p *fakeportal.Portal) *uncappedHealth {
+	return &uncappedHealth{Service: health.New(health.Options{Origin: p.URL})}
+}
+
+func (p *uncappedHealth) Manifest() service.Manifest {
+	m := p.Service.Manifest()
+	m.Policy = uncappedCarePolicy(m.Policy)
 	return m
 }
 
@@ -194,6 +232,9 @@ func careSeedConnected(t *testing.T, p *fakeportal.Portal, st *store.Store,
 		HostOnly: true, Path: "/", Secure: true, HTTPOnly: true,
 		Expires: now.Add(72 * time.Hour).Unix(),
 	}
+	// The seeded session names the govsso binding of the care fixtures' uncapped
+	// test policy: these synthetic sessions outlive the production 12 h GovSSO
+	// cap on purpose so the 24 h care schedule can be exercised.
 	if err := st.SaveLogin(store.Principal{ID: ownerCode, Name: ownerName}, store.Session{
 		Service: serviceName, UserAgent: tara.DefaultUserAgent,
 		Cookies:     []store.Cookie{cookie},
@@ -482,7 +523,7 @@ func TestCareRouteEndToEnd(t *testing.T) {
 		careTargetTool("conversations", false, &clinic2Calls, nil),
 		careTargetTool("send", true, &clinic2Calls, nil),
 	)
-	providers := []service.Provider{health.New(health.Options{Origin: p.URL}), clinic, clinic2}
+	providers := []service.Provider{newUncappedHealth(p), &uncappedTargetPlugin{careTargetPlugin: clinic}, &uncappedTargetPlugin{careTargetPlugin: clinic2}}
 
 	var driverToken, probeToken string
 	dir := seedDir(t, func(st *store.Store) {

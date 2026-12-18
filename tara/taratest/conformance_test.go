@@ -1312,6 +1312,59 @@ func TestDetectsRefresh(t *testing.T) {
 	onlyRow(t, badRefresh{}, "service/refresh")
 }
 
+// probeProvider is a Plugin whose policy is Probe and whose Refresh exists
+// only to fail if the conformance suite wrongly demands one.
+type probeProvider struct{ tinyProvider }
+
+func (probeProvider) Manifest() service.Manifest {
+	return service.Manifest{Policy: tara.Policy{Session: tara.SessionPolicy{
+		Mode: tara.Probe, Every: 9 * time.Minute, Estimate: 14 * time.Minute,
+	}}}
+}
+
+func (probeProvider) Refresh(context.Context, tara.Client) (time.Time, error) {
+	return time.Time{}, tara.Errf(tara.CodeUpstream, "unexpected refresh in a probe fixture")
+}
+
+// noRefreshProvider is the method set of a Plugin without the optional
+// Refresher: embedding the interface hides tinyProvider's Refresh method.
+type noRefreshProvider interface {
+	Name() string
+	Title() string
+	Origin() string
+	Endpoints() []tara.Endpoint
+	CompleteLogin(context.Context, tara.Client) (tara.Actor, time.Time, error)
+	Liveness(context.Context, tara.Client) (time.Time, error)
+	Tools() []service.Tool
+}
+
+type renewWithoutRefresh struct{ noRefreshProvider }
+
+func (renewWithoutRefresh) Manifest() service.Manifest {
+	return service.Manifest{Policy: tara.Policy{Session: tara.SessionPolicy{
+		Mode: tara.Renew, Margin: 5 * time.Minute,
+	}}}
+}
+
+// TestConformanceRefreshOnlyForRenew checks that a Probe policy needs no
+// Refresher and never gets the refresh row, while a Renew policy does.
+func TestConformanceRefreshOnlyForRenew(t *testing.T) {
+	t.Run("probe skips refresh", func(t *testing.T) {
+		failures, ran := runChecks(probeProvider{tinyProvider{}}, goodCases(), goodIdentity())
+		for _, f := range failures {
+			t.Errorf("check() failed %q: %s", f.Subtest, f.Msg)
+		}
+		for _, name := range ran {
+			if name == "service/refresh" {
+				t.Fatal("a Probe plugin was given a service/refresh row")
+			}
+		}
+	})
+	t.Run("renew requires refresher", func(t *testing.T) {
+		onlyRow(t, renewWithoutRefresh{tinyProvider{}}, "service/refresh")
+	})
+}
+
 func TestDetectsCompleteLogin(t *testing.T) {
 	onlyRow(t, badCompleteLogin{}, "service/complete-login")
 }

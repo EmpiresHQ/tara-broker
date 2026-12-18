@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
@@ -449,6 +450,19 @@ func requireDailyCareEvidence(t *testing.T, what string, got store.CareRecord, w
 	}, want)
 }
 
+// uncappedTestPolicy returns a copy of p whose login bindings declare no
+// lifetime cap: the synthetic daily-care fixtures keep one session alive past
+// the production GovSSO 12 h bound to exercise the 24 h care schedule.
+func uncappedTestPolicy(p tara.Policy) tara.Policy {
+	bindings := make([]authn.Binding, len(p.Login.Bindings))
+	copy(bindings, p.Login.Bindings)
+	for i := range bindings {
+		bindings[i].MaxAge = 0
+	}
+	p.Login.Bindings = bindings
+	return p
+}
+
 // newDailyCareIntegrationCore builds a health core with a long synthetic
 // session, the registry-backed owner and child, and every fixture the
 // overview and profile tools read.
@@ -482,7 +496,7 @@ func newDailyCareIntegrationCore(t *testing.T) (*tara.Core, *fakeportal.Portal, 
 		Transport:  p.Transport(),
 		TARABase:   p.TARAURL,
 		GovSSOHost: "govsso.test",
-		Policies:   map[string]tara.Policy{svc.Name(): svc.Manifest().Policy},
+		Policies:   map[string]tara.Policy{svc.Name(): uncappedTestPolicy(svc.Manifest().Policy)},
 	})
 	if err != nil {
 		t.Fatalf("tara.New returned an error")

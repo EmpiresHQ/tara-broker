@@ -75,11 +75,13 @@ func (c *Core) completePortalAttempt(ctx context.Context, s *svc, a *loginAttemp
 		return false, loginClientDetail(proved, nil)
 	}
 	now := c.clock.Now()
+	anchor := authenticationAnchor(a.view.Deadline, now)
+	effective, expiryBasis, expErr := effectiveExpiry(s.policy, a.view.Binding, exp, anchor, now)
 	// Between the proof and the save the attempt may have been cancelled or the
 	// deadline may have passed: a late reply is not ours to publish.
-	if ctx.Err() != nil || !now.Before(deadline) || !exp.After(now.Add(RefreshReserve)) {
-		// A session that is already inside the reserve, or one that arrived too
-		// late, is not one the core can work with.
+	if ctx.Err() != nil || !now.Before(deadline) || expErr != nil || !effective.After(now.Add(RefreshReserve)) {
+		// A session that is already inside the reserve, has no usable expiry, or
+		// one that arrived too late, is not one the core can work with.
 		c.loginFail(s, a, loginMsgNotCompleted)
 		return false, loginClientTimeoutDetail(proved)
 	}
@@ -104,10 +106,12 @@ func (c *Core) completePortalAttempt(ctx context.Context, s *svc, a *loginAttemp
 		}
 		return false, loginClientDetail(proved, perr)
 	}
-	sess.setExpiry(exp, now)
+	sess.binding = a.view.Binding
+	sess.authAt = anchor
+	sess.applyExpiry(s.policy, effective, now, expiryBasis)
 	sess.refreshedAt = now
 
-	published := c.publishLogin(ctx, s, a, sess, principal, exp, now, deadline, report, hasReport)
+	published := c.publishLogin(ctx, s, a, sess, principal, effective, now, deadline, report, hasReport)
 	if published {
 		s.signal()
 		return true, loginLogDetail{}
@@ -171,7 +175,10 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 		if a.pin != nil {
 			expectedPersonID = a.pin.personID
 		}
-		authAt := authenticationAnchor(a.view.Deadline, fresh)
+		authAt := sess.authAt
+		if authAt.IsZero() {
+			authAt = authenticationAnchor(a.view.Deadline, fresh)
+		}
 		row := store.Session{
 			Service:        name,
 			UserAgent:      sess.userAgent,

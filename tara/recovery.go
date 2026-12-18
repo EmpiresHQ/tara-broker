@@ -53,13 +53,19 @@ func readStoredSession(st *store.Store, name string, havePrincipal bool, policy 
 		return storedSession{reason: "unreadable", drop: true}, nil
 	}
 	row.Binding = binding
+	if exp, _, err := effectiveExpiry(policy, binding, time.Unix(row.ExpiresAt, 0),
+		storedSessionAnchor(row), now); err != nil {
+		return storedSession{reason: "unreadable", drop: true}, nil
+	} else if !exp.After(now) {
+		return storedSession{reason: "expired", drop: true}, nil
+	}
 	return storedSession{row: &row}, nil
 }
 
 // sessionFromStored rebuilds the session object of a stored row: its cookies,
 // the times the store recorded, and the doubt an earlier run left about its
 // identity.
-func (c *Core) sessionFromStored(gen uint64, row store.Session, now time.Time) *session {
+func (c *Core) sessionFromStored(gen uint64, row store.Session, now time.Time, policy *Policy) (*session, error) {
 	userAgent := row.UserAgent
 	if userAgent == "" {
 		userAgent = DefaultUserAgent
@@ -68,16 +74,16 @@ func (c *Core) sessionFromStored(gen uint64, row store.Session, now time.Time) *
 	sess.logger = c.opts.Logger
 	sess.refreshedAt = time.Unix(row.RefreshedAt, 0)
 	sess.binding = row.Binding
-	if row.AuthAt != 0 {
-		sess.authAt = time.Unix(row.AuthAt, 0)
-	} else {
-		sess.authAt = time.Unix(row.CreatedAt, 0).Add(-LoginTimeout)
+	sess.authAt = storedSessionAnchor(row)
+	exp, basis, err := effectiveExpiry(policy, row.Binding, time.Unix(row.ExpiresAt, 0), sess.authAt, now)
+	if err != nil {
+		return nil, err
 	}
-	sess.setExpiry(time.Unix(row.ExpiresAt, 0), now)
+	sess.applyExpiry(policy, exp, now, basis)
 	if row.UnsettledSince != 0 {
 		sess.unsettledSince = time.Unix(row.UnsettledSince, 0)
 	}
-	return sess
+	return sess, nil
 }
 
 // recover is the worker's first look at a session the core did not see the
@@ -155,6 +161,18 @@ func (c *Core) recover(s *svc, sess *session, gen uint64) {
 			hasReport = false
 		}
 	}
+	effective := time.Time{}
+	basis := ""
+	if err == nil {
+		var expErr error
+		effective, basis, expErr = effectiveExpiry(s.policy, sess.binding, exp, sess.authAt, now)
+		if expErr != nil {
+			err = expErr
+		} else if !effective.After(now) {
+			c.expire(s, gen, "expired")
+			return
+		}
+	}
 
 	retry := func() {
 		s.mu.Lock()
@@ -205,7 +223,7 @@ func (c *Core) recover(s *svc, sess *session, gen uint64) {
 					return nil
 				}
 			}
-			sess.setExpiry(exp, now)
+			sess.applyExpiry(s.policy, effective, now, basis)
 			sess.unsettledCheckPrev = time.Time{}
 			sess.unsettledCheckLast = time.Time{}
 			s.expiryDirty = true

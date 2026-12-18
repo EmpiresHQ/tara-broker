@@ -94,6 +94,7 @@ func adoptCareSession(t *testing.T, c *Core, p *fakeportal.Portal, service strin
 		ExpiresAt:   expires.Unix(),
 		RefreshedAt: now.Unix(),
 		CreatedAt:   now.Unix(),
+		Binding:     "govsso",
 		LoginPerson: loginPerson,
 	})
 	if err != nil {

@@ -91,6 +91,7 @@ const (
 // Status is one service as the dashboard and the router see it.
 type Status struct {
 	Offers      []authn.Offer
+	ExpiryBasis string // reported, estimated or capped
 	Service     string
 	Title       string
 	State       State

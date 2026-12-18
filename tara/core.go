@@ -85,6 +85,9 @@ func New(opts Options) (*Core, error) {
 		if ident, ok := def.(IdentityService); ok {
 			s.ident = ident
 		}
+		if refresher, ok := def.(Refresher); ok {
+			s.refresh = refresher
+		}
 		c.svcs[name] = s
 		c.order = append(c.order, name)
 	}
@@ -97,6 +100,16 @@ func New(opts Options) (*Core, error) {
 	if opts.Policies != nil {
 		if err := c.bindPolicies(opts.Policies); err != nil {
 			return nil, err
+		}
+	}
+	for _, name := range c.order {
+		s := c.svcs[name]
+		mode := Renew // the legacy bare fixture keeps the renewing default
+		if s.policy != nil {
+			mode = s.policy.Session.Mode
+		}
+		if mode == Renew && s.refresh == nil {
+			return nil, Errf(CodeBadRequest, "service %q renews without a refresher", name)
 		}
 	}
 	claims := make(map[string]PlatformClaims, len(c.order))
@@ -224,7 +237,12 @@ func (c *Core) Start() error {
 			// A session in the store is not trusted until recovery has checked
 			// it, so the service is not connected yet.
 			s.gen++
-			s.sess = c.sessionFromStored(s.gen, *got.session.row, now)
+			sess, serr := c.sessionFromStored(s.gen, *got.session.row, now, s.policy)
+			if serr != nil {
+				s.mu.Unlock()
+				return serr
+			}
+			s.sess = sess
 			s.state = StateRecovering
 			s.reason = ""
 			s.needRecover = true
@@ -265,6 +283,20 @@ func (c *Core) adoptSession(service string, principal Actor, sess store.Session)
 	}
 	sess.Service = service
 	now := c.clock.Now()
+	binding, ok := resolveStoredBinding(service, sess.Binding, s.policy)
+	if !ok {
+		return Errf(CodeBadRequest, "session binding is not available")
+	}
+	sess.Binding = binding
+	eff, basis, err := effectiveExpiry(s.policy, binding,
+		unixOrZero(sess.ExpiresAt), storedSessionAnchor(sess), now)
+	if err != nil {
+		return err
+	}
+	if !eff.After(now) {
+		return Errf(CodeNotConnected, "session expired")
+	}
+	sess.ExpiresAt = eff.Unix()
 
 	s.mu.Lock()
 	if unusable := s.admitLocked(); unusable != nil {
@@ -277,7 +309,12 @@ func (c *Core) adoptSession(service string, principal Actor, sess store.Session)
 		return Errf(CodeStorage, "could not save the session")
 	}
 	s.gen++
-	session := c.sessionFromStored(s.gen, sess, now)
+	session, serr := c.sessionFromStored(s.gen, sess, now, s.policy)
+	if serr != nil {
+		s.mu.Unlock()
+		return serr
+	}
+	session.applyExpiry(s.policy, eff, now, basis)
 	adopted := principal
 	s.sess = session
 	s.principal = &adopted
@@ -335,6 +372,7 @@ func (c *Core) status(s *svc) Status {
 	if s.sess != nil {
 		status.ExpiresAt = s.sess.expiresAt
 		status.RefreshedAt = s.sess.refreshedAt
+		status.ExpiryBasis = s.sess.expiryBasis
 		status.Unsettled = !s.sess.unsettledSince.IsZero()
 	}
 	return status
