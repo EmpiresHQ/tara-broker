@@ -182,3 +182,8 @@
 **Accept:** `GOPROXY=off go test -race -count=1 ./... && sh scripts/check-imports.sh`
 
 **Do not** enable browser SDK methods or use the running daemon for acceptance.
+
+
+## Additions (senior, 2026-12-18): E16-T3a may update the contact migration test
+
+- Add `store/contacts_test.go` to E16-T3a's files, only to move the two schema-version assertions in `TestContactMigration` from "4" to "5".
