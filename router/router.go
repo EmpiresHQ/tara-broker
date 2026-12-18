@@ -6,7 +6,9 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -26,6 +28,12 @@ type Options struct {
 	Clock    tara.Clock
 	Hosts    []string // Host header values this endpoint answers to
 	Logger   *slog.Logger
+	// Live issues and invalidates the one-time browser viewer URL of an
+	// agent login attempt. Nil means the login tools are not offered.
+	Live interface {
+		IssueAgent(service, attemptID string, tokenID int64) (string, error)
+		Invalidate(issuedURL string)
+	}
 }
 
 // Router serves the MCP endpoint. It never talks to a portal and never touches
@@ -38,9 +46,19 @@ type Router struct {
 	// evidence to a plugin and never grants any authority by itself.
 	platforms *tara.PlatformIndex
 
-	// server holds the MCP tools; mcpHTTP is the transport that serves them.
-	server  *mcp.Server
-	mcpHTTP http.Handler
+	// server and loginServer are the two immutable stateless MCP server
+	// variants selected per authenticated request; mcpHTTP is the transport
+	// that serves them. T3f stages the login handler internally and leaves
+	// discovery of the login tools off until T3g, so both variants currently
+	// carry only the three base tools.
+	server      *mcp.Server
+	loginServer *mcp.Server
+	mcpHTTP     http.Handler
+
+	// loginLimitMu guards the per-service admission times of the login tool.
+	// It is never held across broker, store or issuer calls.
+	loginLimitMu  sync.Mutex
+	loginAdmitted map[string][]time.Time
 
 	// unauthenticated counts the requests refused for their bearer token. It
 	// is a counter and not a log line, so that a stranger cannot fill the log.
@@ -67,20 +85,41 @@ func New(opt Options) (*Router, error) {
 		return nil, err
 	}
 
-	r := &Router{opt: opt, platforms: platforms}
-	r.server = mcp.NewServer(&mcp.Implementation{Name: "tara-broker", Version: "1"}, nil)
-	r.registerTools()
+	r := &Router{opt: opt, platforms: platforms, loginAdmitted: make(map[string][]time.Time)}
+	r.server = r.newMCPServer()
+	r.loginServer = r.newMCPServer()
 	r.mcpHTTP = mcp.NewStreamableHTTPHandler(
-		func(*http.Request) *mcp.Server { return r.server },
+		r.serverForRequest,
 		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true},
 	)
 	return r, nil
 }
 
+// newMCPServer builds one immutable stateless MCP server with the tools this
+// package registers on it.
+func (r *Router) newMCPServer() *mcp.Server {
+	s := mcp.NewServer(&mcp.Implementation{Name: "tara-broker", Version: "1"}, nil)
+	r.registerToolsOn(s)
+	return s
+}
+
+// serverForRequest selects the immutable MCP server variant for one
+// authenticated request: the login variant only for a freshly resolved
+// MayLogin token while Live is configured, the base variant otherwise.
+func (r *Router) serverForRequest(req *http.Request) *mcp.Server {
+	if req != nil {
+		if a, ok := req.Context().Value(agentKey{}).(agent); ok && a.mayLogin && r.opt.Live != nil {
+			return r.loginServer
+		}
+	}
+	return r.server
+}
+
 // agent is who a request comes from, resolved from its token.
 type agent struct {
-	tokenID int64
-	label   string
-	hash    []byte
-	grants  []store.Grant
+	tokenID  int64
+	label    string
+	hash     []byte
+	grants   []store.Grant
+	mayLogin bool
 }

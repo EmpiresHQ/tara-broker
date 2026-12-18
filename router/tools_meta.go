@@ -41,8 +41,8 @@ const describeServiceOutputSchema = `{"type":"object","properties":{` +
 	`"required":["name","description","input_schema","access"],"additionalProperties":false}}},` +
 	`"required":["name","title","tools"],"additionalProperties":false}`
 
-func (r *Router) registerTools() {
-	r.server.AddTool(&mcp.Tool{
+func (r *Router) registerToolsOn(server *mcp.Server) {
+	server.AddTool(&mcp.Tool{
 		Name: toolListServices,
 		Description: "Lists the services this token may use and, for each, the identities " +
 			"it may act as. Each name here is the service argument of the other tools.",
@@ -50,7 +50,7 @@ func (r *Router) registerTools() {
 		OutputSchema: json.RawMessage(listServicesOutputSchema),
 	}, r.handleListServices)
 
-	r.server.AddTool(&mcp.Tool{
+	server.AddTool(&mcp.Tool{
 		Name: toolDescribeService,
 		Description: "Describes one service: its tools, what each is for, and the arguments " +
 			"it takes. Call a tool with the call tool.",
@@ -60,7 +60,7 @@ func (r *Router) registerTools() {
 		OutputSchema: json.RawMessage(describeServiceOutputSchema),
 	}, r.handleDescribe)
 
-	r.server.AddTool(&mcp.Tool{
+	server.AddTool(&mcp.Tool{
 		Name: toolCall,
 		Description: "Calls one tool of one service, as one of the identities this token is " +
 			"granted. The tool and its arguments are those describe_service reports.",

@@ -568,3 +568,66 @@ func TestNewRequiresItsOptions(t *testing.T) {
 		})
 	}
 }
+
+// TestResolveMayLogin: the MayLogin flag is carried through both resolve and
+// reload, so a caller that lost the opt-in is refused even if it was resolved
+// a moment earlier with the flag set.
+func TestResolveMayLogin(t *testing.T) {
+	r, s := newTokenFixture(t)
+
+	token, hash := validToken(t)
+	tok, err := s.CreateTokenWithAccess("with-login", hash,
+		store.Access{Grants: principalGrants(), MayLogin: true}, tokenTestNow.Unix(), nil)
+	if err != nil {
+		t.Fatalf("CreateTokenWithAccess: %v", err)
+	}
+	a, ok, err := r.resolve(token)
+	if err != nil {
+		t.Fatal("resolve of a MayLogin token failed")
+	}
+	if !ok {
+		t.Fatal("resolve of a MayLogin token reported no agent")
+	}
+	if !a.mayLogin {
+		t.Error("resolve did not carry the token's MayLogin flag")
+	}
+
+	if err := s.ReplaceAccess(tok.ID, store.Access{Grants: principalGrants(), MayLogin: false},
+		tokenTestNow.Unix(), nil); err != nil {
+		t.Fatalf("ReplaceAccess: %v", err)
+	}
+	fresh, ok, err := r.reload(a)
+	if err != nil {
+		t.Fatal("reload after removing MayLogin failed")
+	}
+	if !ok {
+		t.Fatal("reload after removing MayLogin reported no agent")
+	}
+	if fresh.mayLogin {
+		t.Error("reload did not clear the removed MayLogin flag")
+	}
+
+	if err := s.ReplaceAccess(tok.ID, store.Access{Grants: principalGrants(), MayLogin: true},
+		tokenTestNow.Unix(), nil); err != nil {
+		t.Fatalf("ReplaceAccess: %v", err)
+	}
+	fresh, ok, err = r.reload(a)
+	if err != nil {
+		t.Fatal("reload after granting MayLogin failed")
+	}
+	if !ok {
+		t.Fatal("reload after granting MayLogin reported no agent")
+	}
+	if !fresh.mayLogin {
+		t.Error("reload did not carry the newly granted MayLogin flag")
+	}
+
+	plain, _ := storeToken(t, s, "plain", principalGrants())
+	defaultAgent, ok, err := r.resolve(plain)
+	if err != nil || !ok {
+		t.Fatal("resolve of a plain token failed")
+	}
+	if defaultAgent.mayLogin {
+		t.Error("resolve reported MayLogin true for a default token")
+	}
+}
