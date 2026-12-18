@@ -9,7 +9,9 @@
 {{end}}<p class="meta">{{.Data.Label}}</p>
 <form method="post" action="/tokens/{{.Data.ID}}/edit">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
-{{template "grant-form" .Data.Form}}<div class="form-actions"><button type="submit">Save</button>
+{{template "grant-form" .Data.Form}}<p><label class="check"><input type="checkbox" name="may_login" value="yes"{{if .Data.MayLogin}} checked{{end}}> May start a login</label></p>
+<p class="meta">This includes sending approved-method pushes for granted services.</p>
+<div class="form-actions"><button type="submit">Save</button>
 <a href="/tokens">Cancel</a></div>
 </form>
 <script src="/static/grant.js" defer></script>

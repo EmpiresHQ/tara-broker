@@ -12,7 +12,7 @@
 <tbody>
 {{range .Data.Tokens}}<tr>
 <td><span class="token-label">{{.Label}}</span><span class="meta">Created {{.CreatedAt}}</span>{{if .RevokedAt}}<span class="meta revoked">Revoked at {{.RevokedAt}}</span>{{end}}</td>
-<td>{{if or .Rules .Grants}}{{if .Rules}}{{template "rule-list" .Rules}}{{end}}{{if .Grants}}{{template "access" .Grants}}{{end}}{{else}}<span class="meta">No access</span>{{end}}</td>
+<td>{{if or .Rules .Grants .MayLogin}}{{if .Rules}}{{template "rule-list" .Rules}}{{end}}{{if .Grants}}{{template "access" .Grants}}{{end}}{{if .MayLogin}}<span class="badge login">login</span>{{end}}{{else}}<span class="meta">No access</span>{{end}}</td>
 <td class="row-actions">{{if not .RevokedAt}}<a class="small-button" href="/tokens/{{.ID}}/edit">Edit</a><form method="post" action="/tokens/{{.ID}}/revoke"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Revoke</button></form>{{end}}</td>
 </tr>
 {{end}}</tbody>
@@ -25,6 +25,8 @@
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <p><label for="token-label">Label</label>
 <input id="token-label" type="text" name="label" maxlength="64" autocomplete="off" value="{{.Data.Label}}"></p>
+<p><label class="check"><input type="checkbox" name="may_login" value="yes"{{if .Data.MayLogin}} checked{{end}}> May start a login</label></p>
+<p class="meta">This includes sending approved-method pushes for granted services.</p>
 {{template "grant-form" .Data.Form}}<button type="submit">Create token</button>
 </form>
 <script src="/static/grant.js" defer></script>
