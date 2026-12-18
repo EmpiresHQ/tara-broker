@@ -342,3 +342,11 @@ Source: `/root/.cache/tara-broker-plan/reviews/audit-2026-12-16-568e176.md`.
 
 - Add `store/contacts_test.go` to E20-T1's files, only to move the two schema-version assertions in `TestContactMigration` from "5" to "6". From now on any task that applies a new schema version may update those two assertions the same way without asking.
 - `authn/authn_test.go` belongs to E20-T1 through the owner Additions above. The positive `TestValidateBinding` case `/sso/re%2Fsume` contradicts the new rule: change it to `/sso/re%252Fsume`, which decodes once to `re%2Fsume` with no `/`, and add the refused `%2f` row.
+
+## Additions (senior, 2026-12-18): E20-T2a adapts fixtures that outlive the GovSSO cap
+
+The 12 h GovSSO cap is an owner decision (E18) and E20-T2a enforces it as written; it is not deferred.
+- Add `services/health/integration_test.go`, `services/health/care_test.go` and `daemon/care_test.go` to E20-T2a's files, only to adapt fixtures that keep a GovSSO-bound session alive past 12 h (`dailyCareSyntheticTTL`, `TestDailyCarePass`, `TestProfileBetweenPasses`, `newRefusalHealthEnv`'s late-refusal case, `TestCareRouteEndToEnd`, `careSeedConnected`).
+- Keep each test's intent (a daily care pass 24 h later, a late refusal after disable). Take the smallest honest change per fixture: log in again before the pass, or seed the session on a binding without a cap. No test may assert that a GovSSO-bound session serves past its 12 h cap.
+- Name every adapted fixture and why in the commit message (rule 1).
+- Also add `tara/care_test.go` to E20-T2a's files, only to give its synthetic care targets explicit bindings, so legacy-binding inference stays limited to the known historic routes (review finding on `tara/session.go`).
