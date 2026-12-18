@@ -184,3 +184,111 @@ func TestFindTool(t *testing.T) {
 		t.Fatalf("FindTool on an empty list = %q, %v, want empty and false", got.Name, ok)
 	}
 }
+
+// TestRepeatedArgument checks that DecodeArgs rejects a repeated member in the
+// arguments object, at the top level and inside a nested object, instead of
+// letting the last value silently win.
+func TestRepeatedArgument(t *testing.T) {
+	topCases := []string{
+		`{"service":"health","service":"health"}`,
+		`{"service":"health","months":1,"months":2}`,
+		`{"service":"health","months":1,"deep":false,"deep":true}`,
+	}
+	for _, args := range topCases {
+		var v decodeTarget
+		err := DecodeArgs(json.RawMessage(args), &v)
+		if err == nil {
+			t.Fatalf("DecodeArgs(%s) = nil, want bad_request", args)
+		}
+		if code := tara.CodeOf(err); code != tara.CodeBadRequest {
+			t.Fatalf("DecodeArgs(%s) code = %q, want %q", args, code, tara.CodeBadRequest)
+		}
+		if want := "bad_request: invalid arguments"; err.Error() != want {
+			t.Fatalf("DecodeArgs(%s) err = %q, want %q", args, err.Error(), want)
+		}
+		if v != (decodeTarget{}) {
+			t.Fatalf("DecodeArgs(%s) left a partly decoded target", args)
+		}
+	}
+
+	type nestedInner struct {
+		Mode string `json:"mode"`
+	}
+	type nestedTarget struct {
+		Inner nestedInner `json:"inner"`
+	}
+	nestedCases := []string{
+		`{"inner":{"mode":"FETCH","mode":"SAVE"}}`,
+		`{"inner":{"mode":"FETCH","mode":"FETCH"}}`,
+	}
+	for _, args := range nestedCases {
+		var v nestedTarget
+		err := DecodeArgs(json.RawMessage(args), &v)
+		if err == nil {
+			t.Fatalf("DecodeArgs(%s) = nil, want bad_request", args)
+		}
+		if code := tara.CodeOf(err); code != tara.CodeBadRequest {
+			t.Fatalf("DecodeArgs(%s) code = %q, want %q", args, code, tara.CodeBadRequest)
+		}
+		if want := "bad_request: invalid arguments"; err.Error() != want {
+			t.Fatalf("DecodeArgs(%s) err = %q, want %q", args, err.Error(), want)
+		}
+		if v != (nestedTarget{}) {
+			t.Fatalf("DecodeArgs(%s) left a partly decoded target", args)
+		}
+	}
+
+	// Control: the same members once each still decode.
+	var ok decodeTarget
+	if err := DecodeArgs(json.RawMessage(`{"service":"health","months":1}`), &ok); err != nil {
+		t.Fatalf("DecodeArgs(valid arguments) = %v, want nil", err)
+	}
+	if want := (decodeTarget{Service: "health", Months: 1}); ok != want {
+		t.Fatalf("DecodeArgs(valid arguments) = %+v, want %+v", ok, want)
+	}
+}
+
+// TestDecodeArgsNestedKeys checks that DecodeArgs applies the same strict
+// member rules inside nested structs and their slices: wrong case, unknown
+// members and null members are refused before any typed decode.
+func TestDecodeArgsNestedKeys(t *testing.T) {
+	type inner struct {
+		Mode string `json:"mode"`
+	}
+	type outer struct {
+		Inner inner   `json:"inner"`
+		Items []inner `json:"items"`
+	}
+	badCases := []string{
+		`{"inner":{"mode":"FETCH","Mode":"SAVE"}}`,
+		`{"inner":{"MODE":"SAVE"}}`,
+		`{"inner":{"mode":"FETCH","extra":true}}`,
+		`{"inner":{"mode":null}}`,
+		`{"items":[{"mode":"FETCH"},{"Mode":"SAVE"}]}`,
+		`{"items":[null]}`,
+	}
+	for _, args := range badCases {
+		var v outer
+		err := DecodeArgs(json.RawMessage(args), &v)
+		if err == nil {
+			t.Fatalf("DecodeArgs(%s) = nil, want bad_request", args)
+		}
+		if code := tara.CodeOf(err); code != tara.CodeBadRequest {
+			t.Fatalf("DecodeArgs(%s) code = %q, want %q", args, code, tara.CodeBadRequest)
+		}
+		if want := "bad_request: invalid arguments"; err.Error() != want {
+			t.Fatalf("DecodeArgs(%s) err = %q, want %q", args, err.Error(), want)
+		}
+		if v.Inner.Mode != "" || len(v.Items) != 0 {
+			t.Fatalf("DecodeArgs(%s) left partly decoded nested arguments", args)
+		}
+	}
+
+	var ok outer
+	if err := DecodeArgs(json.RawMessage(`{"inner":{"mode":"FETCH"},"items":[{"mode":"SAVE"}]}`), &ok); err != nil {
+		t.Fatalf("DecodeArgs(valid nested arguments) = %v, want nil", err)
+	}
+	if ok.Inner.Mode != "FETCH" || len(ok.Items) != 1 || ok.Items[0].Mode != "SAVE" {
+		t.Fatalf("DecodeArgs(valid nested arguments) decoded wrong values")
+	}
+}

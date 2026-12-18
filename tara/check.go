@@ -45,8 +45,9 @@ func ValidateService(def Service, allowInsecureHTTP bool) error {
 	if err := validateOrigin(def.Origin(), allowInsecureHTTP); err != nil {
 		return err
 	}
-	names := make(map[string]bool, len(def.Endpoints()))
-	for _, ep := range def.Endpoints() {
+	endpoints := def.Endpoints()
+	names := make(map[string]bool, len(endpoints))
+	for _, ep := range endpoints {
 		if ep.Name == "" {
 			return Errf(CodeBadRequest, "endpoint has no name")
 		}
@@ -67,7 +68,62 @@ func ValidateService(def Service, allowInsecureHTTP bool) error {
 			return Errf(CodeBadRequest, "endpoint %q: endpoint is both agent-readable and state-changing", ep.Name)
 		}
 	}
+	for i, ep := range endpoints {
+		if ep.Method != "POST" {
+			continue
+		}
+		for j, other := range endpoints {
+			if i == j || other.Method != "POST" || !postPathsOverlap(ep.Path, other.Path) {
+				continue
+			}
+			if ep.ValidateBody == nil {
+				return Errf(CodeBadRequest, "endpoint %q: multiplexed POST requires a body validator", ep.Name)
+			}
+		}
+	}
 	return nil
+}
+
+// postPathsOverlap reports whether two declared paths can name the same URL.
+// A placeholder matches any one segment, so renamed placeholders and a
+// literal beside a template both overlap.
+func postPathsOverlap(a, b string) bool {
+	as := strings.Split(a, "/")
+	bs := strings.Split(b, "/")
+	if len(as) != len(bs) {
+		return false
+	}
+	for i := range as {
+		if _, ok := wholePathArg(as[i]); ok {
+			continue
+		}
+		if _, ok := wholePathArg(bs[i]); ok {
+			continue
+		}
+		if as[i] != bs[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// candidateMatchesResolvedPath reports whether a declared path matches the
+// concrete, escaped path of a request.
+func candidateMatchesResolvedPath(candidatePath, resolvedPath string) bool {
+	cs := strings.Split(candidatePath, "/")
+	rs := strings.Split(resolvedPath, "/")
+	if len(cs) != len(rs) {
+		return false
+	}
+	for i := range cs {
+		if _, ok := wholePathArg(cs[i]); ok {
+			continue
+		}
+		if cs[i] != rs[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // validateOrigin checks the origin of a service: a scheme with a host and
@@ -151,9 +207,10 @@ func pathArgNames(path string) []string {
 // violation is a CodeBadRequest error and means nothing is sent.
 func CheckRequest(endpoints []Endpoint, agentMode bool, req Request) (ep Endpoint, path string, err error) {
 	found := false
-	for _, candidate := range endpoints {
+	epIndex := -1
+	for i, candidate := range endpoints {
 		if candidate.Name == req.Endpoint {
-			ep, found = candidate, true
+			ep, epIndex, found = candidate, i, true
 			break
 		}
 	}
@@ -200,10 +257,42 @@ func CheckRequest(endpoints []Endpoint, agentMode bool, req Request) (ep Endpoin
 	if len(req.Body) > maxBody {
 		return Endpoint{}, "", Errf(CodeBadRequest, "request body too large")
 	}
+	if ep.Method == "POST" {
+		for i, other := range endpoints {
+			if i == epIndex || other.Method != "POST" || !postPathsOverlap(ep.Path, other.Path) {
+				continue
+			}
+			if ep.ValidateBody == nil || other.ValidateBody == nil {
+				return Endpoint{}, "", Errf(CodeBadRequest, "multiplexed POST requires a body validator")
+			}
+		}
+	}
+	if ep.ValidateBody != nil {
+		// Validate a copy: a validator can never change the bytes on the
+		// wire, and its own error text is replaced by a fixed safe message.
+		if err := ep.ValidateBody(append([]byte(nil), req.Body...)); err != nil {
+			return Endpoint{}, "", Errf(CodeBadRequest, "invalid request body")
+		}
+	}
 
 	path = ep.Path
 	for _, name := range names {
 		path = strings.ReplaceAll(path, "{"+name+"}", url.PathEscape(req.PathArgs[name]))
+	}
+	if ep.Method == "POST" && ep.ValidateBody != nil {
+		for i, other := range endpoints {
+			if i == epIndex || other.Method != "POST" || other.ValidateBody == nil {
+				continue
+			}
+			if !postPathsOverlap(ep.Path, other.Path) || !candidateMatchesResolvedPath(other.Path, path) {
+				continue
+			}
+			// A body accepted by two overlapping operations is ambiguous and
+			// must not reach either handler.
+			if other.ValidateBody(append([]byte(nil), req.Body...)) == nil {
+				return Endpoint{}, "", Errf(CodeBadRequest, "ambiguous request body")
+			}
+		}
 	}
 	return ep, path, nil
 }

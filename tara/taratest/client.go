@@ -178,6 +178,8 @@ func (c *FakeClient) Do(ctx context.Context, req tara.Request) (*tara.Response, 
 	if err := ctx.Err(); err != nil {
 		return nil, tara.Errf(tara.CodeTimeout, "deadline reached")
 	}
+	// Freeze the whole request, body included, before validation and sending.
+	req = copyRequest(req)
 	ep, path, err := tara.CheckRequest(c.endpoints, c.agent, req)
 	if err != nil {
 		c.reject(req)
