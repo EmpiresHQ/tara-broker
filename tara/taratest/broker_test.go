@@ -1608,10 +1608,18 @@ func TestFakeOfferParity(t *testing.T) {
 			wantErr:  "bad_request: login selection is ambiguous",
 		},
 		{
-			name:     "agent source is refused",
+			name:     "agent source needs a token and expected principal",
 			bindings: []authn.Binding{parityBinding("govsso", both)},
 			opt:      tara.LoginOptions{Method: tara.LoginSmartIDQR, Source: tara.Agent, TokenID: 7},
-			wantErr:  "bad_request: login source is not available",
+			wantErr:  "bad_request: agent login needs a token and expected principal",
+		},
+		{
+			name:     "agent local card is refused",
+			bindings: []authn.Binding{parityBinding("govsso", both)},
+			opt: tara.LoginOptions{
+				Method: tara.LoginIDCard, Source: tara.Agent, TokenID: 7, ExpectedPrincipal: "60001019906",
+			},
+			wantErr: "bad_request: an agent may not use local signing",
 		},
 		{
 			name:     "automatic card source is refused",
@@ -2057,5 +2065,103 @@ func TestFakeBrowserBehaviour(t *testing.T) {
 		t.Fatal("the fake accepted a browser claim after the attempt deadline")
 	} else if err.Error() != "timeout: the browser login timed out" || tara.CodeOf(err) != tara.CodeTimeout {
 		t.Fatalf("an expired fake claim returned %v, want the fixed timeout", err)
+	}
+}
+
+// TestFakeAgentLogin checks the fake's mirror of the agent admission and join
+// rules: one matching attempt is joined with the starter retained, a different
+// selection or an owner attempt is refused, an owner still replaces the agent
+// attempt and an agent may not use local signing.
+func TestFakeAgentLogin(t *testing.T) {
+	offers := []authn.Offer{
+		{
+			Binding: "govsso", Provider: "govsso",
+			Method: authn.MethodSmartIDQR, Input: authn.InputNone, Surface: authn.SurfaceQRLink,
+		},
+		{
+			Binding: "govsso", Provider: "govsso",
+			Method: authn.MethodMobileID, Input: authn.InputPhoneAndCode, Surface: authn.SurfaceCompare,
+			StoredPush: true,
+		},
+	}
+	opt := tara.LoginOptions{
+		Method: tara.LoginMobileID, Source: tara.Agent, TokenID: 7, ExpectedPrincipal: "60001019906",
+	}
+	fake := NewFakeBroker(FakeService{Name: "parity", State: tara.StateNotConnected, Offers: offers})
+	first, err := fake.BeginLogin("parity", opt)
+	if err != nil || first == "" {
+		t.Fatalf("agent BeginLogin returned an error or empty id: %v", err)
+	}
+	view := fake.Login("parity")
+	if view.Source != tara.Agent || view.StarterID != 7 {
+		t.Fatal("the agent attempt does not carry its source and starter")
+	}
+	joined, err := fake.BeginLogin("parity", opt)
+	if err != nil || joined != first {
+		t.Fatalf("a matching agent BeginLogin did not join the attempt: %v", err)
+	}
+	if got := len(fake.Calls()); got == 0 {
+		t.Fatal("the fake recorded no BeginLogin calls")
+	}
+	conflict := opt
+	conflict.Method = tara.LoginSmartIDQR
+	if id, err := fake.BeginLogin("parity", conflict); err == nil ||
+		err.Error() != "bad_request: another login attempt is in progress" || id != "" {
+		t.Fatalf("a different agent selection returned %q, want the conflict refusal", err)
+	}
+	if fake.Login("parity").AttemptID != first {
+		t.Fatal("a conflicting agent selection replaced the active attempt")
+	}
+	ownerID, err := fake.BeginLogin("parity", tara.LoginOptions{Method: tara.LoginSmartIDQR})
+	if err != nil || ownerID == "" || ownerID == first {
+		t.Fatalf("the owner did not replace the agent attempt: %v", err)
+	}
+	if got := fake.Login("parity"); got.Source != tara.Owner || got.StarterID != 0 {
+		t.Fatal("the owner replacement did not clear the agent starter fields")
+	}
+
+	fresh := NewFakeBroker(FakeService{Name: "parity", State: tara.StateNotConnected, Offers: offers})
+	card := tara.LoginOptions{
+		Method: tara.LoginIDCard, Source: tara.Agent, TokenID: 7, ExpectedPrincipal: "60001019906",
+	}
+	if id, err := fresh.BeginLogin("parity", card); err == nil ||
+		err.Error() != "bad_request: an agent may not use local signing" || id != "" {
+		t.Fatalf("an agent local card returned %q, want the fixed local-signing refusal", err)
+	}
+	if got := fresh.Login("parity"); got != (tara.LoginView{}) {
+		t.Fatal("a refused agent local card left a login view")
+	}
+
+	classicOffers := []authn.Offer{{
+		Binding: "govsso", Provider: "govsso",
+		Method: authn.MethodSmartIDCode, Input: authn.InputPersonalCode,
+		Surface: authn.SurfaceCompare, StoredPush: true,
+	}}
+	classic := tara.LoginOptions{
+		Method: tara.LoginSmartIDCode, Source: tara.Agent, TokenID: 9, ExpectedPrincipal: "60001019906",
+	}
+	classicFake := NewFakeBroker(FakeService{Name: "parity", State: tara.StateNotConnected, Offers: classicOffers})
+	classicID, err := classicFake.BeginLogin("parity", classic)
+	if err != nil || classicID == "" {
+		t.Fatalf("agent stored classic BeginLogin returned an error or empty id: %v", err)
+	}
+	classicView := classicFake.Login("parity")
+	if classicView.Method != tara.LoginSmartIDCode || classicView.Source != tara.Agent || classicView.StarterID != 9 {
+		t.Fatal("the stored classic agent attempt does not carry its method, source and starter")
+	}
+	classicJoined, err := classicFake.BeginLogin("parity", classic)
+	if err != nil || classicJoined != classicID {
+		t.Fatalf("a matching stored classic agent BeginLogin did not join the attempt: %v", err)
+	}
+
+	noPushOffers := []authn.Offer{{
+		Binding: "govsso", Provider: "govsso",
+		Method: authn.MethodSmartIDCode, Input: authn.InputPersonalCode,
+		Surface: authn.SurfaceCompare,
+	}}
+	noPush := NewFakeBroker(FakeService{Name: "parity", State: tara.StateNotConnected, Offers: noPushOffers})
+	if id, err := noPush.BeginLogin("parity", classic); err == nil ||
+		err.Error() != "bad_request: login method does not support stored inputs" || id != "" {
+		t.Fatalf("an agent classic offer without StoredPush returned %q, want the fixed stored-inputs refusal", err)
 	}
 }

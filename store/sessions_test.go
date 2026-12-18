@@ -846,3 +846,237 @@ func TestFirstOwnerEnrollment(t *testing.T) {
 		t.Fatalf("owner setup left %d identities, want 1", len(ids))
 	}
 }
+
+// newAgentSaveTest builds a store with an enrolled verified principal, a
+// MayLogin token, a stored owner contact and a session that a guarded agent
+// save must leave alone when it refuses.
+func newAgentSaveTest(t *testing.T) (*Store, Token, int64, OwnerContact, Session) {
+	t.Helper()
+	s := openTest(t)
+	seedAdminSetup(t, s)
+	if err := s.SetServiceEnabled("health", true, nil); err != nil {
+		t.Fatalf("SetServiceEnabled: %v", err)
+	}
+	seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
+	personID, err := s.LoginPerson("health", identityOwnerCode)
+	if err != nil || personID <= 0 {
+		t.Fatalf("LoginPerson did not resolve the enrolled principal")
+	}
+	initial, err := s.OwnerContact()
+	if err != nil || initial.Revision <= 0 {
+		t.Fatalf("OwnerContact did not resolve the initial revision")
+	}
+	if err := s.SaveOwnerContact(OwnerContact{
+		IDCode: identityOwnerCode, Phone: "+37250000009", Revision: initial.Revision,
+	}, 10); err != nil {
+		t.Fatalf("SaveOwnerContact: %v", err)
+	}
+	contact, err := s.OwnerContact()
+	if err != nil || contact.Revision <= 0 {
+		t.Fatalf("OwnerContact did not resolve the saved contact")
+	}
+	tok, err := s.CreateTokenWithAccess("agent-laptop", testTokenHash(110), Access{
+		Grants: []Grant{{
+			Service: "health", PrincipalID: identityOwnerCode, ActorID: identityOwnerCode,
+		}},
+		MayLogin: true,
+	}, tokenTestAt, nil)
+	if err != nil {
+		t.Fatalf("CreateTokenWithAccess: %v", err)
+	}
+	sess := Session{
+		Service: "health", UserAgent: "agent-login", Cookies: testCookies(),
+		ExpiresAt: 900, RefreshedAt: 800, CreatedAt: 700,
+		LoginPerson: true, ExpectedPersonID: personID,
+	}
+	return s, tok, personID, contact, sess
+}
+
+// TestRevokeBeforeSave checks that the guarded agent login save repeats the
+// starter token's authorization and the pinned owner contact check inside its
+// write transaction: a stale contact, a removed grant, a lost MayLogin flag or
+// a revoked token refuses publication and changes nothing.
+func TestRevokeBeforeSave(t *testing.T) {
+	capture := func(t *testing.T, s *Store, tok Token) (Session, map[string]KnownIdentity, []Grant) {
+		t.Helper()
+		prior, err := s.LoadSession("health")
+		if err != nil {
+			t.Fatalf("LoadSession before the guarded agent save: %v", err)
+		}
+		beforeIDs := identitiesByCode(t, s)
+		beforeGrants, err := s.GrantsOf(tok.ID)
+		if err != nil {
+			t.Fatalf("GrantsOf before the guarded agent save: %v", err)
+		}
+		return prior, beforeIDs, beforeGrants
+	}
+	expectRefused := func(t *testing.T, s *Store, p Principal, sess Session, tok Token, contactRevision int64) {
+		t.Helper()
+		prior, beforeIDs, beforeGrants := capture(t, s, tok)
+		err := s.SaveAgentLogin(p, sess, tok.ID, contactRevision)
+		if !errors.Is(err, ErrNotFound) {
+			t.Fatalf("SaveAgentLogin accepted an unauthorized agent login: %v", err)
+		}
+		after, lerr := s.LoadSession("health")
+		if lerr != nil {
+			t.Fatalf("LoadSession after the refused agent save: %v", lerr)
+		}
+		if diff := sessionDiff(after, prior); len(diff) > 0 {
+			t.Errorf("a refused agent save changed the stored session: %s", strings.Join(diff, ", "))
+		}
+		assertRegistryAndGrantsUnchanged(t, s, tok.ID, beforeIDs, beforeGrants)
+	}
+
+	t.Run("authorized save commits", func(t *testing.T) {
+		s, tok, _, contact, sess := newAgentSaveTest(t)
+		p := Principal{ID: identityOwnerCode, Name: "Mari Maasikas"}
+		if err := s.SaveAgentLogin(p, sess, tok.ID, contact.Revision); err != nil {
+			t.Fatalf("SaveAgentLogin refused the authorized agent login: %v", err)
+		}
+		got, err := s.LoadSession("health")
+		if err != nil {
+			t.Fatalf("LoadSession after the agent save: %v", err)
+		}
+		if diff := sessionDiff(got, sess); len(diff) > 0 {
+			t.Errorf("the saved agent session fields differ: %s", strings.Join(diff, ", "))
+		}
+		principal, err := s.LoadPrincipal("health")
+		if err != nil {
+			t.Fatalf("LoadPrincipal after the agent save: %v", err)
+		}
+		if diff := principalDiff(principal, p); len(diff) > 0 {
+			t.Errorf("the saved agent principal fields differ: %s", strings.Join(diff, ", "))
+		}
+	})
+
+	t.Run("stale contact", func(t *testing.T) {
+		s, tok, _, contact, sess := newAgentSaveTest(t)
+		if err := s.SaveOwnerContact(OwnerContact{
+			IDCode: identityOwnerCode, Phone: "+37250000008", Revision: contact.Revision,
+		}, 20); err != nil {
+			t.Fatalf("editing the owner contact: %v", err)
+		}
+		expectRefused(t, s, Principal{ID: identityOwnerCode, Name: "Mari Maasikas"}, sess, tok, contact.Revision)
+	})
+
+	t.Run("grant removal", func(t *testing.T) {
+		s, tok, _, contact, sess := newAgentSaveTest(t)
+		if err := s.ReplaceAccess(tok.ID, Access{Grants: nil, MayLogin: true}, tokenTestAt+60, nil); err != nil {
+			t.Fatalf("ReplaceAccess to remove the grant: %v", err)
+		}
+		expectRefused(t, s, Principal{ID: identityOwnerCode, Name: "Mari Maasikas"}, sess, tok, contact.Revision)
+	})
+
+	t.Run("flag loss", func(t *testing.T) {
+		s, tok, _, contact, sess := newAgentSaveTest(t)
+		if err := s.ReplaceAccess(tok.ID, Access{
+			Grants: []Grant{{
+				Service: "health", PrincipalID: identityOwnerCode, ActorID: identityOwnerCode,
+			}},
+			MayLogin: false,
+		}, tokenTestAt+60, nil); err != nil {
+			t.Fatalf("ReplaceAccess to clear MayLogin: %v", err)
+		}
+		expectRefused(t, s, Principal{ID: identityOwnerCode, Name: "Mari Maasikas"}, sess, tok, contact.Revision)
+	})
+
+	t.Run("revoked token", func(t *testing.T) {
+		s, tok, _, contact, sess := newAgentSaveTest(t)
+		if err := s.RevokeToken(tok.ID, tokenTestAt+60, nil); err != nil {
+			t.Fatalf("RevokeToken: %v", err)
+		}
+		expectRefused(t, s, Principal{ID: identityOwnerCode, Name: "Mari Maasikas"}, sess, tok, contact.Revision)
+	})
+
+	t.Run("wrong expected person", func(t *testing.T) {
+		s, tok, personID, contact, sess := newAgentSaveTest(t)
+		sess.ExpectedPersonID = personID + 1
+		expectRefused(t, s, Principal{ID: identityOwnerCode, Name: "Mari Maasikas"}, sess, tok, contact.Revision)
+	})
+
+	t.Run("invalid arguments", func(t *testing.T) {
+		s, tok, _, contact, sess := newAgentSaveTest(t)
+		p := Principal{ID: identityOwnerCode, Name: "Mari Maasikas"}
+		prior, beforeIDs, beforeGrants := capture(t, s, tok)
+		cases := []struct {
+			name     string
+			tokenID  int64
+			revision int64
+			mutate   func(*Session)
+		}{
+			{name: "zero token id", tokenID: 0, revision: contact.Revision},
+			{name: "negative contact revision", tokenID: tok.ID, revision: -1},
+			{name: "missing verified person", tokenID: tok.ID, revision: contact.Revision,
+				mutate: func(s *Session) { s.LoginPerson = false }},
+			{name: "missing expected person", tokenID: tok.ID, revision: contact.Revision,
+				mutate: func(s *Session) { s.ExpectedPersonID = 0 }},
+			{name: "negative expected person", tokenID: tok.ID, revision: contact.Revision,
+				mutate: func(s *Session) { s.ExpectedPersonID = -1 }},
+		}
+		for _, tc := range cases {
+			got := sess
+			if tc.mutate != nil {
+				tc.mutate(&got)
+			}
+			if err := s.SaveAgentLogin(p, got, tc.tokenID, tc.revision); err == nil {
+				t.Errorf("SaveAgentLogin accepted invalid arguments: %s", tc.name)
+			}
+		}
+		after, err := s.LoadSession("health")
+		if err != nil {
+			t.Fatalf("LoadSession after rejected arguments: %v", err)
+		}
+		if diff := sessionDiff(after, prior); len(diff) > 0 {
+			t.Errorf("rejected arguments changed the stored session: %s", strings.Join(diff, ", "))
+		}
+		assertRegistryAndGrantsUnchanged(t, s, tok.ID, beforeIDs, beforeGrants)
+	})
+}
+
+// assertRegistryAndGrantsUnchanged checks that a refused agent save left the
+// registry and the token's grants exactly as they were.
+func assertRegistryAndGrantsUnchanged(t *testing.T, s *Store, tokenID int64,
+	beforeIDs map[string]KnownIdentity, beforeGrants []Grant) {
+	t.Helper()
+	afterIDs := identitiesByCode(t, s)
+	if len(afterIDs) != len(beforeIDs) {
+		t.Fatalf("a refused agent save left %d identities, want %d", len(afterIDs), len(beforeIDs))
+	}
+	for code, before := range beforeIDs {
+		after, ok := afterIDs[code]
+		if !ok || after.PersonID != before.PersonID || after.Name != before.Name ||
+			after.FirstSeen != before.FirstSeen || after.LastSeen != before.LastSeen {
+			t.Fatal("a refused agent save changed the registry")
+		}
+	}
+	afterGrants, err := s.GrantsOf(tokenID)
+	if err != nil {
+		t.Fatalf("GrantsOf after the refused agent save: %v", err)
+	}
+	if diff := grantDiff(afterGrants, beforeGrants); len(diff) > 0 {
+		t.Errorf("a refused agent save changed the grants: %s", strings.Join(diff, ", "))
+	}
+}
+
+// TestAgentSaveStorageFailureClearsHealthy checks that an unexpected owner
+// contact read error during SaveAgentLogin is reported as a storage failure,
+// not as a caller error that leaves the healthy flag untouched.
+func TestAgentSaveStorageFailureClearsHealthy(t *testing.T) {
+	s, tok, _, contact, sess := newAgentSaveTest(t)
+	if err := execRaw(s, `PRAGMA foreign_keys = OFF`); err != nil {
+		t.Fatalf("disabling foreign keys for the fixture: %v", err)
+	}
+	if err := execRaw(s, `UPDATE owner_contact SET mode = 'selected', person_id = 999, manual_code = '', phone = '' WHERE id = 1`); err != nil {
+		t.Fatalf("corrupting the owner contact fixture: %v", err)
+	}
+	if !s.Healthy() {
+		t.Fatal("the fixture write left the store unhealthy before the test")
+	}
+	err := s.SaveAgentLogin(Principal{ID: identityOwnerCode, Name: "Mari Maasikas"}, sess, tok.ID, contact.Revision)
+	if err == nil {
+		t.Fatal("SaveAgentLogin accepted an unreadable owner contact")
+	}
+	if s.Healthy() {
+		t.Fatal("an unexpected owner contact read error left the store healthy")
+	}
+}

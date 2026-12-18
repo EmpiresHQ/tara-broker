@@ -162,63 +162,72 @@ func (s *Store) CanLogin(id int64, service, principal string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	err := s.readLocked(func(tx *sql.Tx) error {
-		allowed = false
-		var mayLogin int64
-		err := tx.QueryRow(
-			`SELECT may_login FROM tokens WHERE id = ? AND revoked_at IS NULL`, id).Scan(&mayLogin)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if mayLogin == 0 {
-			return nil
-		}
-		var enabled int64
-		err = tx.QueryRow(`SELECT enabled FROM services WHERE name = ?`, service).Scan(&enabled)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if enabled == 0 {
-			return nil
-		}
-		var stored string
-		err = tx.QueryRow(`SELECT id FROM principals WHERE service = ?`, service).Scan(&stored)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if stored == "" || stored != principal {
-			return nil
-		}
-		if _, err := loginPersonTx(tx, service, principal); err != nil {
-			if errors.Is(err, ErrNotFound) {
-				return nil
-			}
-			return err
-		}
-		grants, err := effectiveGrantsTx(tx, id, s.suppressed)
-		if err != nil {
-			return err
-		}
-		for _, g := range grants {
-			if g.Service == service && g.PrincipalID == principal {
-				allowed = true
-				return nil
-			}
-		}
-		return nil
+		var err error
+		allowed, err = canLoginTx(tx, id, service, principal, s.suppressed)
+		return err
 	})
 	if err != nil {
 		return false, err
 	}
 	return allowed, nil
+}
+
+// canLoginTx is the transaction-local login authorization predicate shared by
+// CanLogin and the guarded agent login save. It requires a live token with
+// MayLogin set, an enabled service, the current nonempty stored principal
+// matching principal with a verified registry principal source, and at least
+// one effective grant bound to that principal (a child-only grant suffices).
+func canLoginTx(tx *sql.Tx, id int64, service, principal string, suppressed map[string]bool) (bool, error) {
+	var mayLogin int64
+	err := tx.QueryRow(
+		`SELECT may_login FROM tokens WHERE id = ? AND revoked_at IS NULL`, id).Scan(&mayLogin)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if mayLogin == 0 {
+		return false, nil
+	}
+	var enabled int64
+	err = tx.QueryRow(`SELECT enabled FROM services WHERE name = ?`, service).Scan(&enabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if enabled == 0 {
+		return false, nil
+	}
+	var stored string
+	err = tx.QueryRow(`SELECT id FROM principals WHERE service = ?`, service).Scan(&stored)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if stored == "" || stored != principal {
+		return false, nil
+	}
+	if _, err := loginPersonTx(tx, service, principal); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	grants, err := effectiveGrantsTx(tx, id, suppressed)
+	if err != nil {
+		return false, err
+	}
+	for _, g := range grants {
+		if g.Service == service && g.PrincipalID == principal {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // validateTokenHash checks the hash before it is inserted. Both violations are

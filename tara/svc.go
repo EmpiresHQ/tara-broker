@@ -132,13 +132,21 @@ type loginPin struct {
 // loginAttempt is one login in flight. Its fields are guarded by the state
 // mutex of the service the attempt belongs to.
 type loginAttempt struct {
-	id      string // 16 random bytes, hex
-	gen     uint64 // svc.gen when the attempt began
-	cancel  context.CancelFunc
-	view    LoginView
-	pin     *loginPin          // expected enrolled person of a guarded attempt
-	push    *loginPushInputs   // pinned owner push inputs, nil when none
-	browser *browserController // one browser controller per attempt
+	id            string // 16 random bytes, hex
+	gen           uint64 // svc.gen when the attempt began
+	cancel        context.CancelFunc
+	view          LoginView
+	offer         authn.Offer                              // the selected offer pinned at admission
+	pin           *loginPin                                // expected enrolled person of a guarded attempt
+	push          *loginPushInputs                         // pinned owner push inputs, nil when none
+	pushRevision  int64                                    // pinned owner contact revision of a stored push, 0 otherwise
+	starterID     int64                                    // starter token id of an agent attempt
+	auditID       int64                                    // open login-completion audit row of a new agent attempt
+	auditClosed   bool                                     // the completion audit row completed successfully
+	auditOutcome  string                                   // original outcome of a closure that has not succeeded yet
+	auditVerified string                                   // original verified actor of that closure
+	auditFinish   func(int64, string, string, int64) error // defaults to the store's AuditFinish
+	browser       *browserController                       // one browser controller per attempt
 }
 
 // publish runs fn under the state mutex, and only while gen is still the
