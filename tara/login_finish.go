@@ -171,6 +171,7 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 		if a.pin != nil {
 			expectedPersonID = a.pin.personID
 		}
+		authAt := authenticationAnchor(a.view.Deadline, fresh)
 		row := store.Session{
 			Service:        name,
 			UserAgent:      sess.userAgent,
@@ -178,6 +179,8 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 			ExpiresAt:      sess.expiresAt.Unix(),
 			RefreshedAt:    now.Unix(),
 			CreatedAt:      now.Unix(),
+			Binding:        a.view.Binding,
+			AuthAt:         authAt.Unix(),
 			UnsettledSince: 0,
 			// CompleteLogin proved this principal: carry the typed person
 			// observation and the optional self phone suggestion into the
@@ -210,6 +213,8 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 
 		s.gen++
 		sess.gen = s.gen
+		sess.binding = a.view.Binding
+		sess.authAt = authAt
 		s.sess = sess
 		sess.jar.ClearDirty()
 		s.principal = &principal

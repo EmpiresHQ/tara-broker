@@ -380,28 +380,33 @@ func validateRoute(r Route) error {
 
 // validateRoutePath checks the declared path as URI syntax: every segment is
 // a plain path segment - no "." or "..", no control characters, no spaces and
-// no non-ASCII byte that a URI would have to carry percent-encoded - and every
-// percent sign opens a complete hex escape. Nothing here is normalized away:
-// a route is the exact path an attempt sends, so a path that would change
-// meaning in transit is rejected as declared.
+// no non-ASCII byte that a URI would have to carry percent-encoded - and each
+// segment unescapes once without error, without becoming a dot segment and
+// without introducing a slash. Nothing here is normalized away: a route is the
+// exact path an attempt sends, so a path that would change meaning in transit
+// is rejected as declared.
 func validateRoutePath(path string) error {
 	for _, segment := range strings.Split(path, "/") {
 		if segment == "." || segment == ".." {
 			return errors.New("authn: route path must not contain traversal")
 		}
-		for i := 0; i < len(segment); {
-			c := segment[i]
-			switch {
-			case c == '%':
-				if i+2 >= len(segment) || !isHexDigit(segment[i+1]) || !isHexDigit(segment[i+2]) {
-					return errors.New("authn: route path carries a malformed escape")
-				}
-				i += 3
-			case !isPathChar(c):
-				return errors.New("authn: route path carries a character a URI path cannot hold")
-			default:
-				i++
+		for i := 0; i < len(segment); i++ {
+			if segment[i] == '%' {
+				continue
 			}
+			if !isPathChar(segment[i]) {
+				return errors.New("authn: route path carries a character a URI path cannot hold")
+			}
+		}
+		decoded, err := url.PathUnescape(segment)
+		if err != nil {
+			return errors.New("authn: route path carries a malformed escape")
+		}
+		if decoded == "." || decoded == ".." {
+			return errors.New("authn: route path must not contain traversal")
+		}
+		if strings.Contains(decoded, "/") {
+			return errors.New("authn: route path must not contain an escaped slash")
 		}
 	}
 	return nil
@@ -417,10 +422,6 @@ func isPathChar(c byte) bool {
 		return true
 	}
 	return strings.IndexByte("-._~!$&'()*+,;=:@", c) >= 0
-}
-
-func isHexDigit(c byte) bool {
-	return ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F')
 }
 
 // canonicalOrigin checks that raw names an origin alone: the https scheme, a

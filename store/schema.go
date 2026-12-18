@@ -221,3 +221,11 @@ CREATE TABLE practitioner_refusals (
 const schemaV5 = `
 ALTER TABLE tokens ADD COLUMN may_login INTEGER NOT NULL DEFAULT 0 CHECK(may_login IN (0,1));
 `
+
+// schemaV6 adds the session's original authentication binding and anchor, as
+// the whole step from version 5 to version 6. Existing rows stay null until the
+// core infers a single historic route and the conservative anchor.
+const schemaV6 = `
+ALTER TABLE sessions ADD COLUMN binding TEXT;
+ALTER TABLE sessions ADD COLUMN auth_at INTEGER;
+`

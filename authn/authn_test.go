@@ -232,6 +232,8 @@ func TestValidateBinding(t *testing.T) {
 		{"route path cuts an escape short", func(b *Binding) { b.Routes[0].Path = "/toolaud/%2" }},
 		{"route path traverses", func(b *Binding) { b.Routes[0].Path = "/sso/../admin" }},
 		{"route path has a dot segment", func(b *Binding) { b.Routes[0].Path = "/sso/./resume" }},
+		{"route path has an encoded dot segment", func(b *Binding) { b.Routes[0].Path = "/sso/%2e%2e/admin" }},
+		{"route path has an encoded slash", func(b *Binding) { b.Routes[0].Path = "/sso/re%2fsume" }},
 		{"route path carries a NUL", func(b *Binding) { b.Routes[0].Path = "/sso/\x00resume" }},
 		{"route path carries a control byte", func(b *Binding) { b.Routes[0].Path = "/sso/\x01resume" }},
 		{"route path carries a space", func(b *Binding) { b.Routes[0].Path = "/sso/re sume" }},
@@ -251,14 +253,15 @@ func TestValidateBinding(t *testing.T) {
 	// the portal does not allow (the broker intersects), an unlisted provider
 	// method may serve another binding, and a path may carry a well-formed
 	// escape, a doubled slash inside a segment and a hash-free exact route.
+	// A double-encoded slash is a legal escape that decodes once to no slash.
 	b := goodBinding()
 	b.Provider = fakeProvider{id: "govsso", offers: []Offer{qrOffer(), mobileOffer()}}
 	if err := ValidateBinding(b, portal); err != nil {
 		t.Errorf("ValidateBinding(provider lists an unallowed method) = %v, want nil", err)
 	}
 	b = goodBinding()
-	b.Routes[0].Path = "/sso/re%2Fsume"
+	b.Routes[0].Path = "/sso/re%252Fsume"
 	if err := ValidateBinding(b, portal); err != nil {
-		t.Errorf("ValidateBinding(route path /sso/re%%2Fsume) = %v, want nil", err)
+		t.Errorf("ValidateBinding(route path /sso/re%%252Fsume) = %v, want nil", err)
 	}
 }

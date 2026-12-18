@@ -34,14 +34,31 @@ func (c *Core) next(s *svc, now time.Time) (a action, j *job, wait time.Duration
 		s.failPending(Errf(CodeNotConnected, "shutting down"))
 		return actExit, nil, 0
 	}
-	if s.state == StateRecovering && s.needRecover && s.sess != nil && !now.Before(s.recoverRetryAt) {
-		return actRecover, nil, 0
-	}
-	if s.sess != nil && s.dirtyLocked() && !now.Before(s.persistRetryAt) {
-		return actPersist, nil, 0
-	}
+	// Expiry keeps priority even while a snapshot is unsaved: a session past its
+	// lifetime is dropped rather than kept alive by a persistence retry.
 	if s.state == StateConnected && s.sess != nil && !now.Before(s.sess.expiresAt) {
 		return actExpire, nil, 0
+	}
+	// While a dirty snapshot awaits its bounded retry, no portal work may run on
+	// unsaved session state: only expiry (above), the due persistence action,
+	// and queued operations are allowed. Queued operations enter execute, which
+	// refuses them with a storage failure before any portal call because their
+	// own persist check sees the unsaved snapshot and the retry gate.
+	if s.sess != nil && s.dirtyLocked() {
+		if !now.Before(s.persistRetryAt) {
+			return actPersist, nil, 0
+		}
+		if s.state == StateConnected && len(s.pending) > 0 {
+			j = s.pending[0]
+			s.pending[0] = nil
+			s.pending = s.pending[1:]
+			s.running = j
+			return actJob, j, 0
+		}
+		return actWait, nil, c.waitUntil(s, now)
+	}
+	if s.state == StateRecovering && s.needRecover && s.sess != nil && !now.Before(s.recoverRetryAt) {
+		return actRecover, nil, 0
 	}
 	if s.state == StateConnected && s.sess != nil &&
 		!now.Before(s.sess.nextRefreshAt) && !now.Before(s.refreshRetryAt) {

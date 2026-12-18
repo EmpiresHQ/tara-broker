@@ -1,15 +1,20 @@
 package tara
 
-import "time"
+import (
+	"time"
+
+	"github.com/EmpiresHQ/tara-broker/store"
+)
 
 // persist writes what is in memory but not yet stored: the cookies when the
-// jar is dirty or cookiesDirty is set, the expiry (expiryDirty) and the
-// unsettled flag (unsettledDirty). It runs through publish, so work started for
-// a session that has since been replaced stores nothing.
+// jar is dirty or cookiesDirty is set, the expiry (expiryDirty), the unsettled
+// flag (unsettledDirty) and the refresh time, as one coherent snapshot through
+// UpdateSessionState. It runs through publish, so work started for a session
+// that has since been replaced stores nothing.
 //
-// A write that succeeds clears its flag, and the jar's; one that fails keeps it
-// and schedules the retry the worker performs. It reports whether everything is
-// saved now.
+// A write that succeeds clears its flags, and the jar's; one that fails keeps
+// them all and schedules the retry the worker performs. It reports whether
+// everything is saved now.
 func (c *Core) persist(s *svc, sess *session, gen uint64) (clean bool) {
 	if sess == nil {
 		return true
@@ -19,36 +24,39 @@ func (c *Core) persist(s *svc, sess *session, gen uint64) (clean bool) {
 	clean = true
 
 	ran, _ := s.publish(gen, func() error {
-		if s.cookiesDirty || sess.jar.Dirty() {
-			if err := c.opts.Store.UpdateCookies(name, sess.jar.Snapshot()); err != nil {
-				s.cookiesDirty = true
-				clean = false
-			} else {
-				s.cookiesDirty = false
-				sess.jar.ClearDirty()
-			}
-		}
-		if s.expiryDirty {
-			if err := c.opts.Store.UpdateExpiry(name, sess.expiresAt.Unix(), sess.refreshedAt.Unix()); err != nil {
-				s.expiryDirty = true
-				clean = false
-			} else {
-				s.expiryDirty = false
-			}
-		}
-		if s.unsettledDirty {
-			if err := c.opts.Store.SetUnsettled(name, unsettledSeconds(sess.unsettledSince)); err != nil {
-				s.unsettledDirty = true
-				clean = false
-			} else {
-				s.unsettledDirty = false
-			}
-		}
-		if clean {
+		if !s.cookiesDirty && !sess.jar.Dirty() && !s.expiryDirty && !s.unsettledDirty {
 			s.persistRetryAt = time.Time{}
-		} else {
-			s.persistRetryAt = now.Add(RetryMin)
+			return nil
 		}
+		if now.Before(s.persistRetryAt) {
+			// The failed snapshot is still waiting for its bounded retry:
+			// do not retry early, do not move its deadline, and report the
+			// state as unsaved so operations remain blocked until it commits.
+			clean = false
+			return nil
+		}
+		row := store.Session{
+			Service:        name,
+			UserAgent:      sess.userAgent,
+			Cookies:        sess.jar.Snapshot(),
+			ExpiresAt:      sess.expiresAt.Unix(),
+			RefreshedAt:    sess.refreshedAt.Unix(),
+			UnsettledSince: unsettledSeconds(sess.unsettledSince),
+		}
+		if err := c.opts.Store.UpdateSessionState(row); err != nil {
+			if sess.jar.Dirty() {
+				s.cookiesDirty = true
+			}
+			clean = false
+			s.persistRetryAt = now.Add(RetryMin)
+			return nil
+		}
+		s.cookiesDirty = false
+		s.expiryDirty = false
+		s.unsettledDirty = false
+		sess.jar.ClearDirty()
+		s.persistRetryAt = time.Time{}
+		clean = true
 		return nil
 	})
 	if !ran {

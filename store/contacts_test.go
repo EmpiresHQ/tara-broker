@@ -106,8 +106,8 @@ func TestContactMigration(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Open of a version-%d database: %v", version, err)
 			}
-			if v := metaValue(t, s, "schema_version"); v != "5" {
-				t.Fatalf("schema_version is %q after the upgrade, want \"5\"", v)
+			if v := metaValue(t, s, "schema_version"); v != "6" {
+				t.Fatalf("schema_version is %q after the upgrade, want \"6\"", v)
 			}
 			for _, name := range []string{
 				"meta", "services", "principals", "sessions", "actors", "tokens",
@@ -210,8 +210,8 @@ func TestContactMigration(t *testing.T) {
 				t.Fatalf("reopen: %v", err)
 			}
 			defer s2.Close()
-			if v := metaValue(t, s2, "schema_version"); v != "5" {
-				t.Errorf("schema_version is %q after a reopen, want \"5\"", v)
+			if v := metaValue(t, s2, "schema_version"); v != "6" {
+				t.Errorf("schema_version is %q after a reopen, want \"6\"", v)
 			}
 			var gotRevision int64
 			if err := queryOne(s2, []any{&gotRevision}, `SELECT revision FROM owner_contact WHERE id = 1`); err != nil {

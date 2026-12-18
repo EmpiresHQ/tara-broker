@@ -22,7 +22,7 @@ type storedSession struct {
 // row that cannot be used is marked for deletion; a store that cannot answer the
 // query is the error Start has to refuse, because nothing of such a database can
 // be believed.
-func readStoredSession(st *store.Store, name string, havePrincipal bool, now time.Time) (storedSession, error) {
+func readStoredSession(st *store.Store, name string, havePrincipal bool, policy *Policy, now time.Time) (storedSession, error) {
 	row, err := st.LoadSession(name)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
@@ -46,6 +46,13 @@ func readStoredSession(st *store.Store, name string, havePrincipal bool, now tim
 		// only be about a session the store has already given up on.
 		return storedSession{reason: "expired", drop: true}, nil
 	}
+	binding, ok := resolveStoredBinding(name, row.Binding, policy)
+	if !ok {
+		// The stored session names an unknown or removed route, or a legacy
+		// row cannot be assigned to one declared historic route.
+		return storedSession{reason: "unreadable", drop: true}, nil
+	}
+	row.Binding = binding
 	return storedSession{row: &row}, nil
 }
 
@@ -60,6 +67,12 @@ func (c *Core) sessionFromStored(gen uint64, row store.Session, now time.Time) *
 	sess := newSession(gen, userAgent, row.Cookies, c.opts.Transport, c.clock.Now, c.opts.AllowInsecureHTTP)
 	sess.logger = c.opts.Logger
 	sess.refreshedAt = time.Unix(row.RefreshedAt, 0)
+	sess.binding = row.Binding
+	if row.AuthAt != 0 {
+		sess.authAt = time.Unix(row.AuthAt, 0)
+	} else {
+		sess.authAt = time.Unix(row.CreatedAt, 0).Add(-LoginTimeout)
+	}
 	sess.setExpiry(time.Unix(row.ExpiresAt, 0), now)
 	if row.UnsettledSince != 0 {
 		sess.unsettledSince = time.Unix(row.UnsettledSince, 0)

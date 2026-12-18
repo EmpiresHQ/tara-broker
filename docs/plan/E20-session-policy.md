@@ -18,7 +18,7 @@
 
 **Goal** — Keep the original authentication time and binding across rotations and restarts.
 
-**Files:** `store/store.go`, `store/store_test.go`, `store/schema.go`, `store/schema_test.go`, `store/sessions.go`, `store/sessions_test.go`, `tara/persist.go`, `tara/persist_test.go`, `tara/svc.go`, `tara/svc_test.go`, `tara/session.go`, `tara/session_test.go`, `tara/login_finish.go`, `tara/login_finish_test.go`, `tara/recovery.go`, `tara/recovery_test.go`, `tara/core.go`, `tara/core_test.go`.
+**Files:** `store/store.go`, `store/store_test.go`, `store/schema.go`, `store/schema_test.go`, `store/sessions.go`, `store/sessions_test.go`, `tara/persist.go`, `tara/persist_test.go`, `tara/svc.go`, `tara/svc_test.go`, `tara/session.go`, `tara/session_test.go`, `tara/login_finish.go`, `tara/login_finish_test.go`, `tara/recovery.go`, `tara/recovery_test.go`, `tara/identity.go`, `tara/worker.go`, `tara/core.go`, `tara/core_test.go`, `daemon/care_test.go`, `daemon/daemon_test.go`.
 
 **Do**
 

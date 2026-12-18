@@ -25,6 +25,8 @@ type Session struct {
 	RefreshedAt    int64
 	UnsettledSince int64 // 0 when not flagged
 	CreatedAt      int64
+	Binding        string
+	AuthAt         int64
 
 	// LoginPerson marks a login write whose CompleteLogin proved a person with
 	// a canonical Estonian code. It is write-only metadata and never persisted
@@ -296,13 +298,15 @@ func saveLoginTx(tx *sql.Tx, p Principal, sess Session) error {
 		return err
 	}
 	_, err = tx.Exec(
-		`INSERT INTO sessions(service, user_agent, cookies, expires_at, refreshed_at, unsettled_since, created_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO sessions(service, user_agent, cookies, expires_at, refreshed_at, unsettled_since, created_at, binding, auth_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(service) DO UPDATE SET user_agent = excluded.user_agent, cookies = excluded.cookies,
 			expires_at = excluded.expires_at, refreshed_at = excluded.refreshed_at,
-			unsettled_since = excluded.unsettled_since, created_at = excluded.created_at`,
+			unsettled_since = excluded.unsettled_since, created_at = excluded.created_at,
+			binding = excluded.binding, auth_at = excluded.auth_at`,
 		sess.Service, sess.UserAgent, cookies, sess.ExpiresAt, sess.RefreshedAt,
-		nullableSeconds(sess.UnsettledSince), sess.CreatedAt)
+		nullableSeconds(sess.UnsettledSince), sess.CreatedAt,
+		nullableText(sess.Binding), nullableSeconds(sess.AuthAt))
 	return err
 }
 
@@ -315,11 +319,11 @@ func (s *Store) LoadSession(service string) (Session, error) {
 		// that a stored value that is not a number reads as ErrCorrupt instead
 		// of as a scan error.
 		var rawCookies string
-		var expiresAt, refreshedAt, unsettledSince, createdAt any
+		var expiresAt, refreshedAt, unsettledSince, createdAt, binding, authAt any
 		if err := tx.QueryRow(
-			`SELECT user_agent, cookies, expires_at, refreshed_at, unsettled_since, created_at
+			`SELECT user_agent, cookies, expires_at, refreshed_at, unsettled_since, created_at, binding, auth_at
 			 FROM sessions WHERE service = ?`, service).
-			Scan(&sess.UserAgent, &rawCookies, &expiresAt, &refreshedAt, &unsettledSince, &createdAt); err != nil {
+			Scan(&sess.UserAgent, &rawCookies, &expiresAt, &refreshedAt, &unsettledSince, &createdAt, &binding, &authAt); err != nil {
 			return err
 		}
 		var ok bool
@@ -334,6 +338,12 @@ func (s *Store) LoadSession(service string) (Session, error) {
 		}
 		if sess.CreatedAt, ok = requiredSeconds(createdAt); !ok {
 			return corruptSession(service, "created_at")
+		}
+		if sess.Binding, ok = optionalText(binding); !ok {
+			return corruptSession(service, "binding")
+		}
+		if sess.AuthAt, ok = optionalSeconds(authAt); !ok {
+			return corruptSession(service, "auth_at")
 		}
 		cookies, err := decodeCookies(rawCookies)
 		if err != nil {
@@ -364,6 +374,34 @@ func (s *Store) LoadPrincipal(service string) (Principal, error) {
 		return Principal{}, err
 	}
 	return p, nil
+}
+
+// UpdateSessionState writes the mutable state of exactly one existing stored
+// session — its cookies, expiry, refresh time and unsettled flag — as one
+// snapshot. It preserves the row's original creation time, user agent, binding
+// and authentication anchor, and refuses a missing row instead of inserting
+// one.
+func (s *Store) UpdateSessionState(row Session) error {
+	if row.Service == "" {
+		return userError(errors.New("session update has no service"))
+	}
+	if row.ExpiresAt < 0 || row.RefreshedAt < 0 || row.UnsettledSince < 0 {
+		return userError(errors.New("session update has a negative time"))
+	}
+	return s.write(func(tx *sql.Tx) error {
+		encoded, err := encodeCookies(row.Cookies)
+		if err != nil {
+			return userError(err)
+		}
+		res, err := tx.Exec(
+			`UPDATE sessions SET cookies = ?, expires_at = ?, refreshed_at = ?, unsettled_since = ?
+			 WHERE service = ?`,
+			encoded, row.ExpiresAt, row.RefreshedAt, nullableSeconds(row.UnsettledSince), row.Service)
+		if err != nil {
+			return err
+		}
+		return requireOneRow(res)
+	})
 }
 
 // UpdateCookies replaces the cookies of a stored session.
@@ -426,6 +464,25 @@ func requireOneRow(res sql.Result) error {
 		return userError(ErrNotFound)
 	}
 	return nil
+}
+
+// nullableText is a TEXT column where the empty string means "no value":
+// SQLite stores it as NULL.
+func nullableText(v string) any {
+	if v == "" {
+		return nil
+	}
+	return v
+}
+
+// optionalText decodes a TEXT column that may be NULL; NULL is the empty
+// string.
+func optionalText(v any) (string, bool) {
+	if v == nil {
+		return "", true
+	}
+	s, ok := v.(string)
+	return s, ok
 }
 
 // nullableSeconds is the column value of a Unix-seconds field where 0 means "no

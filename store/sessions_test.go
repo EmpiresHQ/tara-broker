@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -77,6 +78,8 @@ func TestSaveAndLoadSession(t *testing.T) {
 		RefreshedAt:    1767222000,
 		UnsettledSince: 1767222123,
 		CreatedAt:      1767139200,
+		Binding:        "govsso",
+		AuthAt:         1767138000,
 	}
 	if err := s.SaveLogin(p, sess); err != nil {
 		t.Fatalf("SaveLogin: %v", err)
@@ -174,6 +177,11 @@ func TestUpdateMissingSession(t *testing.T) {
 		name string
 		call func() error
 	}{
+		{"UpdateSessionState", func() error {
+			return s.UpdateSessionState(Session{
+				Service: "health", Cookies: testCookies(), ExpiresAt: 200, RefreshedAt: 100,
+			})
+		}},
 		{"UpdateCookies", func() error { return s.UpdateCookies("health", testCookies()) }},
 		{"UpdateExpiry", func() error { return s.UpdateExpiry("health", 200, 100) }},
 		{"SetUnsettled", func() error { return s.SetUnsettled("health", 123) }},
@@ -269,6 +277,74 @@ func TestLoadSessionCorruptFields(t *testing.T) {
 				t.Errorf("LoadSession returned %q, want a message starting with %q", err, "unreadable session")
 			}
 		})
+	}
+}
+
+// TestRotatedCookieAtomic checks that UpdateSessionState writes the new
+// cookies and the shorter bound as one snapshot: after closing and reopening
+// the store both are there, while creation, user agent, binding and
+// authentication time stay as they were.
+func TestRotatedCookieAtomic(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open returned an error: %v", err)
+	}
+	before := Session{
+		Service:     "health",
+		UserAgent:   "agent",
+		Cookies:     []Cookie{{Name: "SESSION", Value: "old", Domain: "portal.example", HostOnly: true, Path: "/", Expires: 1000}},
+		ExpiresAt:   1000,
+		RefreshedAt: 900,
+		CreatedAt:   800,
+		Binding:     "govsso",
+		AuthAt:      700,
+	}
+	if err := s.SaveLogin(Principal{ID: "1", Name: "One"}, before); err != nil {
+		t.Fatalf("SaveLogin returned an error: %v", err)
+	}
+	rotated := []Cookie{
+		{Name: "SESSION", Value: "new", Domain: "portal.example", HostOnly: true, Path: "/", Expires: 400},
+		{Name: "extra", Value: "new2", Domain: "portal.example", Path: "/app", Expires: 400},
+	}
+	if err := s.UpdateSessionState(Session{
+		Service:        "health",
+		UserAgent:      "tampered",
+		Cookies:        rotated,
+		ExpiresAt:      400,
+		RefreshedAt:    410,
+		UnsettledSince: 411,
+		CreatedAt:      1,
+		Binding:        "smt",
+		AuthAt:         1,
+	}); err != nil {
+		t.Fatalf("UpdateSessionState returned an error: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close returned an error: %v", err)
+	}
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen returned an error: %v", err)
+	}
+	defer reopened.Close()
+
+	got, err := reopened.LoadSession("health")
+	if err != nil {
+		t.Fatalf("LoadSession after reopen returned an error: %v", err)
+	}
+	if got.ExpiresAt >= before.ExpiresAt {
+		t.Fatalf("the stored bound after reopen is %d, want a shorter one than %d", got.ExpiresAt, before.ExpiresAt)
+	}
+	if diff := cookieDiff(got.Cookies, rotated); len(diff) > 0 {
+		t.Fatalf("the stored cookies after reopen differ in %s", strings.Join(diff, ", "))
+	}
+	if got.ExpiresAt != 400 || got.RefreshedAt != 410 || got.UnsettledSince != 411 {
+		t.Fatalf("the stored timing fields after reopen are %d/%d/%d, want 400/410/411",
+			got.ExpiresAt, got.RefreshedAt, got.UnsettledSince)
+	}
+	if got.CreatedAt != 800 || got.UserAgent != "agent" || got.Binding != "govsso" || got.AuthAt != 700 {
+		t.Fatal("UpdateSessionState changed creation, user agent, binding or authentication time")
 	}
 }
 
@@ -389,6 +465,8 @@ func sessionDiff(got, want Session) []string {
 	add("RefreshedAt", got.RefreshedAt != want.RefreshedAt)
 	add("UnsettledSince", got.UnsettledSince != want.UnsettledSince)
 	add("CreatedAt", got.CreatedAt != want.CreatedAt)
+	add("Binding", got.Binding != want.Binding)
+	add("AuthAt", got.AuthAt != want.AuthAt)
 	return append(diff, cookieDiff(got.Cookies, want.Cookies)...)
 }
 

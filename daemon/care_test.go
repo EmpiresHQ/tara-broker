@@ -200,6 +200,7 @@ func careSeedConnected(t *testing.T, p *fakeportal.Portal, st *store.Store,
 		ExpiresAt:   now.Add(72 * time.Hour).Unix(),
 		RefreshedAt: now.Unix(),
 		CreatedAt:   now.Unix(),
+		Binding:     "govsso",
 		LoginPerson: true,
 	}); err != nil {
 		t.Fatalf("storing the login of %q: %v", serviceName, err)

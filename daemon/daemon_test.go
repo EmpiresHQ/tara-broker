@@ -186,6 +186,7 @@ func seedLoginFor(t *testing.T, p *fakeportal.Portal, st *store.Store, service s
 		ExpiresAt:   now.Add(15 * time.Minute).Unix(),
 		RefreshedAt: now.Unix(),
 		CreatedAt:   now.Unix(),
+		Binding:     "govsso",
 	})
 	if err != nil {
 		t.Fatalf("storing the session: %v", err)
