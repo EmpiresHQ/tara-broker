@@ -1,9 +1,14 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"sync"
@@ -17,6 +22,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
+	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
 
 // callFixture is the standard fixture of the call tests: a router over one
@@ -1736,4 +1742,734 @@ func TestGrantRevokedInQueue(t *testing.T) {
 		t.Fatalf("audit row = kind %q outcome %q tool %q, want denied/denied/writer",
 			row.Kind, row.Outcome, row.Tool)
 	}
+}
+
+// The synthetic values of the clinical write tests. They are markers for leak
+// scanning: no failure message prints them.
+const (
+	writeTextMarker     = "SYNTHETIC-MESSAGE-TEXT-7c41"
+	writeMessageID      = "SYN-MSG-ACCEPTED-3f9a"
+	writeConversationID = "SYN-CONV-ACCEPTED-5d12"
+	writeActionID       = "SYN-ACT-CONFIRMED-8b07"
+	writeBodyMarker     = "SYN-PROVIDER-BODY-e6d3"
+)
+
+// writeReceiptBody is the first stage's answer: the accepted receipt plus a
+// response field that must never reach the audit or the agent.
+func writeReceiptBody() string {
+	return `{"message_id":"` + writeMessageID + `","conversation_id":"` + writeConversationID +
+		`","body_marker":"` + writeBodyMarker + `"}`
+}
+
+// writeActionBody is the follow-up stage's answer.
+func writeActionBody() string {
+	return `{"action_id":"` + writeActionID + `","body_marker":"` + writeBodyMarker + `"}`
+}
+
+// deliveryProvider is a clinical write provider with a two-stage named write
+// tool: "send" accepts the message and returns its receipt, "followup" confirms
+// the action. Only the selected write tool may call either endpoint.
+type deliveryProvider struct{ testProvider }
+
+func (deliveryProvider) Endpoints() []tara.Endpoint {
+	return []tara.Endpoint{
+		{Name: "send", Method: "PUT", Path: "/api/message", StateChanging: true, AgentWriteTool: "send_message"},
+		{Name: "followup", Method: "PUT", Path: "/api/message/action", StateChanging: true, AgentWriteTool: "send_message"},
+	}
+}
+
+// Tools is the two-stage named write of contracts section 7: a confirmed write
+// returns a Delivery, a partial one keeps the accepted receipt, and a lost
+// first answer is the fixed delivery_unknown error.
+func (deliveryProvider) Tools() []service.Tool {
+	return []service.Tool{{
+		Name:        "send_message",
+		Description: "Sends one message to the conversation and records its action confirmation.",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"text":{"type":"string","description":"the message text"}},"required":["text"],"additionalProperties":false}`),
+		OutputSchema: json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{` +
+			`"status":{"type":"string"},"message_id":{"type":"string"},"conversation_id":{"type":"string"},` +
+			`"action_id":{"type":"string"},"operation":{"type":"string"},"completion":{"type":"string"}}}`),
+		Write: true,
+		Handler: func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+			var in struct {
+				Text string `json:"text"`
+			}
+			if err := service.DecodeArgs(args, &in); err != nil {
+				return nil, err
+			}
+			if strings.TrimSpace(in.Text) == "" {
+				return nil, tara.Errf(tara.CodeBadRequest, "message text is required")
+			}
+			body, err := json.Marshal(map[string]string{"text": in.Text})
+			if err != nil {
+				return nil, tara.Errf(tara.CodeUpstream, "message could not be encoded")
+			}
+			header := http.Header{"Content-Type": []string{"application/json"}}
+			resp, err := op.Client.Do(ctx, tara.Request{Endpoint: "send", Header: header, Body: body})
+			if err != nil {
+				return nil, err
+			}
+			switch {
+			case resp.Status == http.StatusUnauthorized || resp.Status == http.StatusForbidden:
+				return nil, tara.ErrMaybeExpired
+			case resp.Status == http.StatusNotFound:
+				return nil, tara.Errf(tara.CodeResourceDenied, "the portal refused the message")
+			case resp.Status >= 500:
+				// The portal may have applied the first send before failing.
+				return nil, tara.Errf(tara.CodeDeliveryUnknown, "delivery unknown, check the conversation before sending again")
+			case resp.Status < 200 || resp.Status >= 300:
+				return nil, tara.Errf(tara.CodeUpstream, "the portal could not accept the message")
+			}
+			var receipt struct {
+				MessageID      string `json:"message_id"`
+				ConversationID string `json:"conversation_id"`
+			}
+			if err := json.Unmarshal(resp.Body, &receipt); err != nil ||
+				receipt.MessageID == "" || receipt.ConversationID == "" {
+				// The first send may have been accepted without a usable receipt.
+				return nil, tara.Errf(tara.CodeDeliveryUnknown, "delivery unknown, check the conversation before sending again")
+			}
+			actionBody, err := json.Marshal(map[string]string{"message_id": receipt.MessageID})
+			if err != nil {
+				return nil, tara.Errf(tara.CodeUpstream, "action could not be encoded")
+			}
+			partial := service.Delivery{
+				Status:         "partial",
+				MessageID:      receipt.MessageID,
+				ConversationID: receipt.ConversationID,
+				Operation:      "send",
+				Completion:     "unknown",
+			}
+			action, err := op.Client.Do(ctx, tara.Request{Endpoint: "followup", Header: header, Body: actionBody})
+			if err != nil {
+				return partial, nil
+			}
+			if action.Status < 200 || action.Status >= 300 {
+				if action.Status >= 400 && action.Status < 500 {
+					partial.Completion = "rejected"
+				}
+				return partial, nil
+			}
+			var confirmed struct {
+				ActionID string `json:"action_id"`
+			}
+			if err := json.Unmarshal(action.Body, &confirmed); err != nil || confirmed.ActionID == "" {
+				return partial, nil
+			}
+			return service.Delivery{
+				Status:         "sent",
+				MessageID:      receipt.MessageID,
+				ConversationID: receipt.ConversationID,
+				ActionID:       confirmed.ActionID,
+				Operation:      "send",
+				Completion:     "completed",
+			}, nil
+		},
+	}}
+}
+
+// lockedLogBuffer keeps the router's log output for leak scanning.
+type lockedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// newDeliveryCallFixture builds a call fixture over the delivery provider with
+// a FakeClient and a captured router log.
+func newDeliveryCallFixture(t *testing.T, grants []store.Grant, script func(*taratest.FakeClient)) (*callFixture, *taratest.FakeClient, *lockedLogBuffer) {
+	t.Helper()
+	return newDeliveryCallFixtureWrapped(t, nil, grants, script)
+}
+
+// newDeliveryCallFixtureWrapped is newDeliveryCallFixture with the broker
+// wrapped by wrap, for tests that observe the hooks the router handed over.
+func newDeliveryCallFixtureWrapped(t *testing.T, wrap func(tara.Broker) tara.Broker, grants []store.Grant, script func(*taratest.FakeClient)) (*callFixture, *taratest.FakeClient, *lockedLogBuffer) {
+	t.Helper()
+	def := deliveryProvider{}
+	fc := taratest.NewFakeClient(def, true)
+	if script != nil {
+		script(fc)
+	}
+	principal := tara.Actor{ID: metaPrincipal, Name: "Mari", Kind: "person", Relation: "SELF"}
+	var broker tara.Broker = taratest.NewFakeBroker(taratest.FakeService{
+		Name:      testProviderName,
+		Title:     "Terviseportaal",
+		State:     tara.StateConnected,
+		Principal: &principal,
+		Actors:    metaActors,
+		Client:    fc,
+	})
+	if wrap != nil {
+		broker = wrap(broker)
+	}
+	s := openTestStore(t)
+	logs := &lockedLogBuffer{}
+	srv := httptest.NewUnstartedServer(nil)
+	host := srv.Listener.Addr().String()
+	r, err := New(Options{
+		Broker:   broker,
+		Store:    s,
+		Services: []service.Provider{def},
+		Clock:    fakeportal.NewFakeClock(tokenTestNow),
+		Hosts:    []string{host},
+		Logger:   slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	srv.Config.Handler = r.Handler()
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	token, _ := storeToken(t, s, "laptop", grants)
+	client := mcp.NewClient(&mcp.Implementation{Name: "router-write-test", Version: "1"}, nil)
+	sess, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{
+		Endpoint:   srv.URL + "/mcp",
+		HTTPClient: &http.Client{Transport: bearerTransport{token: token, base: http.DefaultTransport}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { _ = sess.Close() })
+
+	return &callFixture{metaFixture: &metaFixture{t: t, r: r, s: s, sess: sess, token: token}}, fc, logs
+}
+
+// limitedWriteGrant grants the principal write access to one named tool only.
+func limitedWriteGrant(tool string) []store.Grant {
+	return []store.Grant{{
+		Service:     testProviderName,
+		PrincipalID: metaPrincipal,
+		ActorID:     metaPrincipal,
+		Write:       true,
+		Tools:       []store.ToolAccess{{Name: tool, Write: true}},
+	}}
+}
+
+// deliveryData decodes the answer envelope of a write call and returns the
+// delivery object. It checks that the existing wrapper of contracts section 11
+// is the one around the receipt.
+func deliveryData(t *testing.T, text string) map[string]any {
+	t.Helper()
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(text), &top); err != nil {
+		t.Fatalf("the answer is not JSON")
+	}
+	var topKeys []string
+	for key := range top {
+		topKeys = append(topKeys, key)
+	}
+	sortStrings(topKeys)
+	if !reflect.DeepEqual(topKeys, []string{"data", "subject"}) {
+		t.Fatalf("the answer envelope has keys %v, want [data subject]", topKeys)
+	}
+	var envelope struct {
+		Subject struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"subject"`
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(text), &envelope); err != nil {
+		t.Fatalf("the answer is not the call shape")
+	}
+	if envelope.Subject.ID != metaPrincipal {
+		t.Errorf("the answer names a different subject than the principal")
+	}
+	if envelope.Data == nil {
+		t.Fatalf("the answer carries no delivery object")
+	}
+	return envelope.Data
+}
+
+// sortStrings sorts a short string slice.
+func sortStrings(values []string) {
+	for i := 1; i < len(values); i++ {
+		for j := i; j > 0 && values[j] < values[j-1]; j-- {
+			values[j], values[j-1] = values[j-1], values[j]
+		}
+	}
+}
+
+// sortedKeys returns the keys of m in ascending order.
+func sortedKeys(m map[string]any) []string {
+	out := make([]string, 0, len(m))
+	for key := range m {
+		out = append(out, key)
+	}
+	sortStrings(out)
+	return out
+}
+
+// markerList is every synthetic value that must never enter an audit row or a
+// log line. The fixture's token is added by the scanner because it is a secret.
+func markerList() []string {
+	return []string{writeTextMarker, writeMessageID, writeConversationID, writeActionID, writeBodyMarker}
+}
+
+// scanAuditAndLogs checks that no stored audit column and no log line holds any
+// of the synthetic markers or the token. The values themselves are never
+// printed: only the field that leaked.
+func scanAuditAndLogs(t *testing.T, f *callFixture, logs *lockedLogBuffer) {
+	t.Helper()
+	markers := append(markerList(), f.token)
+	for _, row := range f.auditRows() {
+		fields := []struct{ name, value string }{
+			{"agent", row.Agent},
+			{"service", row.Service},
+			{"tool", row.Tool},
+			{"requested_actor", row.RequestedActor},
+			{"verified_actor", row.VerifiedActor},
+			{"outcome", row.Outcome},
+		}
+		for _, field := range fields {
+			for _, marker := range markers {
+				if marker != "" && strings.Contains(field.value, marker) {
+					t.Errorf("an audit row field (%s) contains a forbidden value", field.name)
+					break
+				}
+			}
+		}
+	}
+	text := logs.String()
+	for _, marker := range markers {
+		if marker != "" && strings.Contains(text, marker) {
+			t.Errorf("the router log contains a forbidden value")
+			break
+		}
+	}
+}
+
+// checkAnswerHasNoMarker checks that an answer text holds none of markers.
+func checkAnswerHasNoMarker(t *testing.T, text string, markers ...string) {
+	t.Helper()
+	for _, marker := range markers {
+		if marker != "" && strings.Contains(text, marker) {
+			t.Errorf("the answer contains a forbidden value")
+			return
+		}
+	}
+}
+
+// TestWriteAuditNoBody runs the named two-stage write through the router:
+// successful receipt, read-only token, wrong limited grant, definitive
+// rejection, uncertain follow-up and lost first response. Every case checks the
+// exact audit outcome and that no argument text, provider body or receipt ends
+// up in an audit column or in the logs.
+func TestWriteAuditNoBody(t *testing.T) {
+	writeArgs := func() map[string]any {
+		return callPayload(testProviderName, "send_message", map[string]any{"text": writeTextMarker}, "")
+	}
+
+	t.Run("successful receipt", func(t *testing.T) {
+		f, fc, logs := newDeliveryCallFixture(t, limitedWriteGrant("send_message"), func(fc *taratest.FakeClient) {
+			fc.On("send", 200, writeReceiptBody()).On("followup", 200, writeActionBody())
+		})
+		res := f.call(toolCall, writeArgs())
+		if res.IsError {
+			t.Fatalf("the named write failed: %s", resultText(t, res))
+		}
+		text := resultText(t, res)
+		checkAnswerHasNoMarker(t, text, writeTextMarker, writeBodyMarker, f.token)
+		data := deliveryData(t, text)
+		if data["status"] != "sent" {
+			t.Errorf("delivery status is not sent")
+		}
+		wantKeys := []string{"action_id", "completion", "conversation_id", "message_id", "operation", "status"}
+		if got := sortedKeys(data); !reflect.DeepEqual(got, wantKeys) {
+			t.Errorf("the sent delivery has keys %v, want %v", got, wantKeys)
+		}
+		if got, want := fakeClientRequestEndpoints(fc), []string{"send", "followup"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("dispatched endpoints = %v, want %v", got, want)
+		}
+		row := requireOneAuditRow(t, f.auditRows())
+		if row.Kind != "call" || row.Outcome != "ok" || row.Tool != "send_message" {
+			t.Errorf("audit row = kind %q outcome %q tool %q, want call/ok/send_message",
+				row.Kind, row.Outcome, row.Tool)
+		}
+		if row.Agent != "laptop" || row.Service != testProviderName {
+			t.Errorf("audit row agent or service is not the token and the service")
+		}
+		if row.RequestedActor != "" || row.VerifiedActor != unresolvedAuditActor {
+			t.Errorf("audit row actor columns = %q/%q, want the empty request and unresolved",
+				row.RequestedActor, row.VerifiedActor)
+		}
+		if row.FinishedAt != tokenTestNow.Unix() {
+			t.Errorf("the audit row is open, want finished at the clock")
+		}
+		scanAuditAndLogs(t, f, logs)
+	})
+
+	t.Run("read-only token is denied", func(t *testing.T) {
+		f, fc, logs := newDeliveryCallFixture(t, metaGrants(metaPrincipal), nil)
+		res := f.call(toolCall, writeArgs())
+		if !res.IsError {
+			t.Fatalf("a read-only token performed a named write")
+		}
+		text := resultText(t, res)
+		if want := "denied: this token may only read here"; text != want {
+			t.Errorf("the answer = %q, want %q", text, want)
+		}
+		checkAnswerHasNoMarker(t, text, writeTextMarker, writeBodyMarker, f.token)
+		if n := len(fc.Requests()); n != 0 {
+			t.Errorf("a denied write dispatched %d request(s), want 0", n)
+		}
+		row := requireOneAuditRow(t, f.auditRows())
+		if row.Kind != "denied" || row.Outcome != "denied" || row.Tool != "send_message" {
+			t.Errorf("audit row = kind %q outcome %q tool %q, want denied/denied/send_message",
+				row.Kind, row.Outcome, row.Tool)
+		}
+		if row.Agent != "laptop" || row.Service != testProviderName {
+			t.Errorf("audit row agent or service is not the token and the service")
+		}
+		scanAuditAndLogs(t, f, logs)
+	})
+
+	t.Run("wrong limited grant is denied", func(t *testing.T) {
+		f, fc, logs := newDeliveryCallFixture(t, limitedWriteGrant("other_write"), nil)
+		res := f.call(toolCall, writeArgs())
+		if !res.IsError {
+			t.Fatalf("a wrong limited grant performed the named write")
+		}
+		text := resultText(t, res)
+		if want := "denied: this token may not use this tool"; text != want {
+			t.Errorf("the answer = %q, want %q", text, want)
+		}
+		checkAnswerHasNoMarker(t, text, writeTextMarker, writeBodyMarker, f.token)
+		if n := len(fc.Requests()); n != 0 {
+			t.Errorf("a denied write dispatched %d request(s), want 0", n)
+		}
+		row := requireOneAuditRow(t, f.auditRows())
+		if row.Kind != "denied" || row.Outcome != "denied" || row.Tool != "send_message" {
+			t.Errorf("audit row = kind %q outcome %q tool %q, want denied/denied/send_message",
+				row.Kind, row.Outcome, row.Tool)
+		}
+		scanAuditAndLogs(t, f, logs)
+	})
+
+	t.Run("definitive rejection keeps a fixed error", func(t *testing.T) {
+		f, fc, logs := newDeliveryCallFixture(t, limitedWriteGrant("send_message"), func(fc *taratest.FakeClient) {
+			fc.On("send", 404, `{"error":"`+writeBodyMarker+`"}`)
+		})
+		res := f.call(toolCall, writeArgs())
+		if !res.IsError {
+			t.Fatalf("a refused write answered a result")
+		}
+		text := resultText(t, res)
+		if want := "resource_denied: the portal refused the message"; text != want {
+			t.Errorf("the answer = %q, want %q", text, want)
+		}
+		checkAnswerHasNoMarker(t, text, writeTextMarker, writeBodyMarker, f.token)
+		if got, want := fakeClientRequestEndpoints(fc), []string{"send"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("a refused write dispatched %v, want %v", got, want)
+		}
+		row := requireOneAuditRow(t, f.auditRows())
+		if row.Kind != "call" || row.Outcome != "resource_denied" || row.Tool != "send_message" {
+			t.Errorf("audit row = kind %q outcome %q tool %q, want call/resource_denied/send_message",
+				row.Kind, row.Outcome, row.Tool)
+		}
+		scanAuditAndLogs(t, f, logs)
+	})
+
+	t.Run("uncertain follow-up audits partial", func(t *testing.T) {
+		f, fc, logs := newDeliveryCallFixture(t, limitedWriteGrant("send_message"), func(fc *taratest.FakeClient) {
+			fc.On("send", 200, writeReceiptBody()).On("followup", 503, `{"error":"`+writeBodyMarker+`"}`)
+		})
+		res := f.call(toolCall, writeArgs())
+		if res.IsError {
+			t.Fatalf("an accepted first send with an uncertain follow-up answered an error")
+		}
+		text := resultText(t, res)
+		checkAnswerHasNoMarker(t, text, writeTextMarker, writeBodyMarker, f.token)
+		data := deliveryData(t, text)
+		if data["status"] != "partial" {
+			t.Errorf("delivery status is not partial")
+		}
+		if data["message_id"] != writeMessageID || data["conversation_id"] != writeConversationID {
+			t.Errorf("the partial delivery did not preserve the accepted receipt")
+		}
+		if data["completion"] != "unknown" || data["operation"] != "send" {
+			t.Errorf("the partial delivery does not name an unknown send follow-up")
+		}
+		if got, want := fakeClientRequestEndpoints(fc), []string{"send", "followup"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("the partial write dispatched %v, want %v", got, want)
+		}
+		row := requireOneAuditRow(t, f.auditRows())
+		if row.Kind != "call" || row.Outcome != "partial" || row.Tool != "send_message" {
+			t.Errorf("audit row = kind %q outcome %q tool %q, want call/partial/send_message",
+				row.Kind, row.Outcome, row.Tool)
+		}
+		scanAuditAndLogs(t, f, logs)
+	})
+
+	t.Run("lost first response audits delivery unknown", func(t *testing.T) {
+		f, fc, logs := newDeliveryCallFixture(t, limitedWriteGrant("send_message"), func(fc *taratest.FakeClient) {
+			fc.FailTransport("send").On("followup", 200, writeActionBody())
+		})
+		res := f.call(toolCall, writeArgs())
+		if !res.IsError {
+			t.Fatalf("a write whose first answer was lost answered a result")
+		}
+		text := resultText(t, res)
+		if want := "delivery_unknown: delivery unknown, check the conversation before sending again"; text != want {
+			t.Errorf("the answer = %q, want %q", text, want)
+		}
+		checkAnswerHasNoMarker(t, text, writeTextMarker, writeMessageID, writeConversationID, writeBodyMarker, f.token)
+		if got, want := fakeClientRequestEndpoints(fc), []string{"send"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("a lost first answer dispatched %v, want %v with no replay", got, want)
+		}
+		row := requireOneAuditRow(t, f.auditRows())
+		if row.Kind != "call" || row.Outcome != "delivery_unknown" || row.Tool != "send_message" {
+			t.Errorf("audit row = kind %q outcome %q tool %q, want call/delivery_unknown/send_message",
+				row.Kind, row.Outcome, row.Tool)
+		}
+		if row.FinishedAt != tokenTestNow.Unix() {
+			t.Errorf("the audit row is open, want finished at the clock")
+		}
+		scanAuditAndLogs(t, f, logs)
+	})
+
+	ambiguous := func(t *testing.T, script func(*taratest.FakeClient)) {
+		t.Helper()
+		f, fc, logs := newDeliveryCallFixture(t, limitedWriteGrant("send_message"), script)
+		res := f.call(toolCall, writeArgs())
+		if !res.IsError {
+			t.Fatalf("an ambiguous first send answered a result")
+		}
+		text := resultText(t, res)
+		if want := "delivery_unknown: delivery unknown, check the conversation before sending again"; text != want {
+			t.Errorf("the answer = %q, want %q", text, want)
+		}
+		checkAnswerHasNoMarker(t, text, writeTextMarker, writeMessageID, writeConversationID, writeActionID, writeBodyMarker, f.token)
+		if got, want := fakeClientRequestEndpoints(fc), []string{"send"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("an ambiguous first send dispatched %v, want %v with no replay", got, want)
+		}
+		row := requireOneAuditRow(t, f.auditRows())
+		if row.Kind != "call" || row.Outcome != "delivery_unknown" || row.Tool != "send_message" {
+			t.Errorf("audit row = kind %q outcome %q tool %q, want call/delivery_unknown/send_message",
+				row.Kind, row.Outcome, row.Tool)
+		}
+		if row.FinishedAt != tokenTestNow.Unix() {
+			t.Errorf("the audit row is open, want finished at the clock")
+		}
+		scanAuditAndLogs(t, f, logs)
+	}
+
+	t.Run("first-send 5xx is ambiguous", func(t *testing.T) {
+		ambiguous(t, func(fc *taratest.FakeClient) {
+			fc.On("send", 503, `{"error":"`+writeBodyMarker+`"}`)
+		})
+	})
+
+	t.Run("malformed first receipt is ambiguous", func(t *testing.T) {
+		ambiguous(t, func(fc *taratest.FakeClient) {
+			fc.On("send", 200, "not json "+writeBodyMarker)
+		})
+	})
+
+	t.Run("incomplete first receipt is ambiguous", func(t *testing.T) {
+		ambiguous(t, func(fc *taratest.FakeClient) {
+			fc.On("send", 200, `{"message_id":"`+writeMessageID+`"}`)
+		})
+	})
+}
+
+// TestPartialReceipt: a failed second step keeps the accepted receipt in the
+// answer as a partial Delivery, never leaks the provider's response body, and
+// audits the outcome as partial.
+func TestPartialReceipt(t *testing.T) {
+	f, fc, logs := newDeliveryCallFixture(t, limitedWriteGrant("send_message"), func(fc *taratest.FakeClient) {
+		fc.On("send", 200, writeReceiptBody()).
+			On("followup", 500, `{"error":"`+writeBodyMarker+`"}`)
+	})
+	res := f.call(toolCall, callPayload(testProviderName, "send_message", map[string]any{"text": writeTextMarker}, ""))
+	if res.IsError {
+		t.Fatalf("a partial write answered a tool error: %s", resultText(t, res))
+	}
+	text := resultText(t, res)
+	checkAnswerHasNoMarker(t, text, writeTextMarker, writeBodyMarker, f.token)
+	data := deliveryData(t, text)
+	if data["status"] != "partial" {
+		t.Errorf("delivery status is not partial")
+	}
+	if data["message_id"] != writeMessageID {
+		t.Errorf("the partial delivery did not preserve the accepted message id")
+	}
+	if data["conversation_id"] != writeConversationID {
+		t.Errorf("the partial delivery did not preserve the accepted conversation id")
+	}
+	if data["completion"] != "unknown" || data["operation"] != "send" {
+		t.Errorf("the partial delivery does not name an unknown send follow-up")
+	}
+	wantKeys := []string{"completion", "conversation_id", "message_id", "operation", "status"}
+	if got := sortedKeys(data); !reflect.DeepEqual(got, wantKeys) {
+		t.Errorf("the partial delivery has keys %v, want %v", got, wantKeys)
+	}
+	if got, want := fakeClientRequestEndpoints(fc), []string{"send", "followup"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("the partial write dispatched %v, want %v", got, want)
+	}
+	row := requireOneAuditRow(t, f.auditRows())
+	if row.Kind != "call" || row.Outcome != "partial" || row.Tool != "send_message" {
+		t.Errorf("audit row = kind %q outcome %q tool %q, want call/partial/send_message",
+			row.Kind, row.Outcome, row.Tool)
+	}
+	if row.FinishedAt != tokenTestNow.Unix() {
+		t.Errorf("the audit row is open, want finished at the clock")
+	}
+	scanAuditAndLogs(t, f, logs)
+}
+
+// finishRecorderBroker wraps a broker and records what the router's Finish
+// hook was handed before the router's own hook runs. It does not hold a lock
+// while calling the wrapped hook.
+type finishRecorderBroker struct {
+	tara.Broker
+	mu      sync.Mutex
+	calls   int
+	result  any
+	err     error
+	subject tara.Actor
+}
+
+func (b *finishRecorderBroker) Run(ctx context.Context, service, actorID string, hooks tara.RunHooks,
+	fn func(context.Context, *tara.Op) (any, error),
+) (any, tara.Actor, error) {
+	orig := hooks.Finish
+	hooks.Finish = func(subject tara.Actor, result any, err error) (any, error) {
+		b.mu.Lock()
+		b.calls++
+		b.subject, b.result, b.err = subject, result, err
+		b.mu.Unlock()
+		if orig != nil {
+			return orig(subject, result, err)
+		}
+		return result, err
+	}
+	return b.Broker.Run(ctx, service, actorID, hooks, fn)
+}
+
+func (b *finishRecorderBroker) finished() (int, any, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.calls, b.result, b.err
+}
+
+// TestWriteAuditFailure: a write whose audit row cannot be finished loses its
+// result and receipt, answers the storage failure, and is not retried after
+// dispatch. Cover both a lost first answer and a confirmed delivery with an
+// accepted receipt that the audit failure must withhold.
+func TestWriteAuditFailure(t *testing.T) {
+	start := func(t *testing.T, script func(*taratest.FakeClient, *callFixture)) (*callFixture, *taratest.FakeClient, *lockedLogBuffer, *finishRecorderBroker) {
+		t.Helper()
+		var recorder *finishRecorderBroker
+		f, fc, logs := newDeliveryCallFixtureWrapped(t, func(b tara.Broker) tara.Broker {
+			recorder = &finishRecorderBroker{Broker: b}
+			return recorder
+		}, limitedWriteGrant("send_message"), nil)
+		if script != nil {
+			script(fc, f)
+		}
+		return f, fc, logs, recorder
+	}
+	writeArgs := callPayload(testProviderName, "send_message", map[string]any{"text": writeTextMarker}, "")
+	checkFailureAnswer := func(t *testing.T, res *mcp.CallToolResult, fc *taratest.FakeClient, logs *lockedLogBuffer, f *callFixture) string {
+		t.Helper()
+		if !res.IsError {
+			t.Fatalf("a write whose audit could not finish returned a result")
+		}
+		text := resultText(t, res)
+		if got, want := text, "storage_failed: audit unavailable"; got != want {
+			t.Errorf("the answer = %q, want %q", got, want)
+		}
+		checkAnswerHasNoMarker(t, text, writeTextMarker, writeMessageID, writeConversationID, writeActionID, writeBodyMarker, f.token)
+		logged := logs.String()
+		if logged == "" {
+			t.Errorf("the audit failure wrote no log line")
+		}
+		for _, marker := range append(markerList(), f.token) {
+			if marker != "" && strings.Contains(logged, marker) {
+				t.Errorf("the router log contains a forbidden value")
+				break
+			}
+		}
+		return text
+	}
+
+	t.Run("lost first answer", func(t *testing.T) {
+		f, fc, logs, recorder := start(t, func(fc *taratest.FakeClient, f *callFixture) {
+			fc.OnFunc("send", func(tara.Request) (*tara.Response, error) {
+				if err := f.s.Close(); err != nil {
+					return nil, err
+				}
+				return nil, errors.New("connection lost")
+			})
+		})
+		res := f.call(toolCall, writeArgs)
+		checkFailureAnswer(t, res, fc, logs, f)
+
+		if got, want := fakeClientRequestEndpoints(fc), []string{"send"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("a write with a failed audit dispatched %v, want %v without retry", got, want)
+		}
+		calls, result, err := recorder.finished()
+		if calls != 1 {
+			t.Fatalf("the router called Finish %d time(s), want 1", calls)
+		}
+		if result != nil {
+			t.Errorf("Finish was handed a result for a lost first write answer, want nil")
+		}
+		if err == nil || err.Error() != "delivery_unknown: delivery unknown, check the conversation before sending again" {
+			t.Errorf("Finish was not handed the fixed delivery unknown error")
+		}
+	})
+
+	t.Run("accepted receipt", func(t *testing.T) {
+		f, fc, logs, recorder := start(t, func(fc *taratest.FakeClient, f *callFixture) {
+			fc.On("send", 200, writeReceiptBody())
+			fc.OnFunc("followup", func(tara.Request) (*tara.Response, error) {
+				if err := f.s.Close(); err != nil {
+					return nil, err
+				}
+				return &tara.Response{
+					Status: 200,
+					Header: http.Header{"Content-Type": {"application/json"}},
+					Body:   []byte(writeActionBody()),
+				}, nil
+			})
+		})
+		res := f.call(toolCall, writeArgs)
+		checkFailureAnswer(t, res, fc, logs, f)
+
+		if got, want := fakeClientRequestEndpoints(fc), []string{"send", "followup"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("a confirmed write with a failed audit dispatched %v, want %v without retry", got, want)
+		}
+		calls, result, err := recorder.finished()
+		if calls != 1 {
+			t.Fatalf("the router called Finish %d time(s), want 1", calls)
+		}
+		if err != nil {
+			t.Errorf("Finish was handed an error for a confirmed write whose audit failed")
+		}
+		delivery, ok := result.(service.Delivery)
+		if !ok {
+			t.Fatalf("Finish was handed %T for a confirmed write, want service.Delivery", result)
+		}
+		if delivery.Status != "sent" {
+			t.Errorf("Finish was handed a delivery whose status is not sent")
+		}
+		if delivery.MessageID != writeMessageID || delivery.ConversationID != writeConversationID || delivery.ActionID != writeActionID {
+			t.Errorf("Finish was not handed the accepted receipt of the confirmed write")
+		}
+	})
 }

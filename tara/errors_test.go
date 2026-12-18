@@ -74,3 +74,25 @@ func TestRealClockHasNoMonotonicReading(t *testing.T) {
 		t.Errorf("RealClock.Now() = %v, want a time between %v and %v", got, before, after)
 	}
 }
+
+// TestDeliveryUnknownError: the lost-write error carries the fixed code and the
+// fixed message of contracts section 7, never text from a portal or a plugin.
+func TestDeliveryUnknownError(t *testing.T) {
+	err := deliveryUnknownError()
+	if err == nil {
+		t.Fatalf("deliveryUnknownError returned nil, want an error")
+	}
+	if got := CodeOf(err); got != CodeDeliveryUnknown {
+		t.Errorf("CodeOf(deliveryUnknownError) = %q, want %q", got, CodeDeliveryUnknown)
+	}
+	var own *Error
+	if !errors.As(err, &own) || own.Code != CodeDeliveryUnknown {
+		t.Fatalf("deliveryUnknownError did not return our delivery_unknown error")
+	}
+	if got, want := own.Msg, "delivery unknown, check the conversation before sending again"; got != want {
+		t.Errorf("deliveryUnknownError message = %q, want %q", got, want)
+	}
+	if got, want := err.Error(), "delivery_unknown: delivery unknown, check the conversation before sending again"; got != want {
+		t.Errorf("deliveryUnknownError = %q, want %q", got, want)
+	}
+}

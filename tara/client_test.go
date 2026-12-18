@@ -1347,3 +1347,224 @@ func TestBodyCopy(t *testing.T) {
 		t.Fatalf("sent body was changed: got %q, want %q", string(sentBody), wantBody)
 	}
 }
+
+// dispatchProbeTransport records every request that reached the transport. In
+// mode "wait" it holds the request open until its context ends, like a portal
+// that received the write and never answered; in mode "fail" the connection
+// breaks before an answer.
+type dispatchProbeTransport struct {
+	mode     string
+	requests []string
+}
+
+func (t *dispatchProbeTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	t.requests = append(t.requests, r.Method+" "+r.URL.Path)
+	if t.mode == "fail" {
+		return nil, errors.New("connection reset")
+	}
+	<-r.Context().Done()
+	return nil, r.Context().Err()
+}
+
+// TestTimeoutAfterSendOneRequest: a named clinical write whose answer is lost
+// after dispatch, by a timeout or a broken connection, becomes the fixed
+// delivery_unknown error and the request is dispatched exactly once. A refusal
+// or a lost ordinary read keeps its own error.
+func TestTimeoutAfterSendOneRequest(t *testing.T) {
+	const wantError = "delivery_unknown: delivery unknown, check the conversation before sending again"
+	newClient := func(tr http.RoundTripper) *client {
+		def := declService{
+			name:   "write-client",
+			title:  "Write client portal",
+			origin: "https://write.test",
+			endpoints: []Endpoint{
+				{Name: "read", Method: "GET", Path: "/api/read", AgentReadable: true},
+				{Name: "send", Method: "PUT", Path: "/api/send", StateChanging: true, AgentWriteTool: "send_message"},
+			},
+		}
+		sess := newSession(9, DefaultUserAgent, nil, tr, func() time.Time { return time.Unix(1700000000, 0).UTC() }, false)
+		return &client{sess: sess, def: def, agent: true, toolName: "send_message", toolWrite: true, closed: &atomic.Bool{}}
+	}
+	agentClient := func(mode string) (*client, *dispatchProbeTransport) {
+		tr := &dispatchProbeTransport{mode: mode}
+		return newClient(tr), tr
+	}
+	// replyClient answers one request with a fixed status, headers and body and
+	// counts the dispatches.
+	replyClient := func(status int, header http.Header, body []byte) (*client, *int) {
+		turns := 0
+		tr := roundTripFunc(func(*http.Request) (*http.Response, error) {
+			turns++
+			return &http.Response{
+				StatusCode: status,
+				Header:     header,
+				Body:       io.NopCloser(bytes.NewReader(body)),
+			}, nil
+		})
+		return newClient(tr), &turns
+	}
+
+	t.Run("timeout after dispatch", func(t *testing.T) {
+		cl, tr := agentClient("wait")
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		resp, err := cl.Do(ctx, Request{Endpoint: "send"})
+		if resp != nil {
+			t.Fatalf("Do() returned a response for a timed-out write, want none")
+		}
+		if err == nil {
+			t.Fatalf("Do() returned no error for a timed-out write, want delivery_unknown")
+		}
+		if got := CodeOf(err); got != CodeDeliveryUnknown {
+			t.Errorf("CodeOf(Do) = %q, want %q", got, CodeDeliveryUnknown)
+		}
+		if got := err.Error(); got != wantError {
+			t.Errorf("Do error = %q, want %q", got, wantError)
+		}
+		if len(tr.requests) != 1 {
+			t.Fatalf("the write was dispatched %d time(s), want exactly 1", len(tr.requests))
+		}
+		if got, want := tr.requests[0], "PUT /api/send"; got != want {
+			t.Errorf("dispatched request = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("lost response after dispatch", func(t *testing.T) {
+		cl, tr := agentClient("fail")
+		resp, err := cl.Do(context.Background(), Request{Endpoint: "send"})
+		if resp != nil {
+			t.Fatalf("Do() returned a response for a lost write answer, want none")
+		}
+		if err == nil || err.Error() != wantError {
+			t.Fatalf("a lost write answer did not give the fixed delivery_unknown error")
+		}
+		if got := CodeOf(err); got != CodeDeliveryUnknown {
+			t.Errorf("CodeOf(Do) = %q, want %q", got, CodeDeliveryUnknown)
+		}
+		if len(tr.requests) != 1 {
+			t.Fatalf("the lost write was dispatched %d time(s), want exactly 1", len(tr.requests))
+		}
+	})
+
+	t.Run("pre-dispatch cancellation is not delivery unknown", func(t *testing.T) {
+		cl, tr := agentClient("wait")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		resp, err := cl.Do(ctx, Request{Endpoint: "send"})
+		if resp != nil {
+			t.Fatalf("a canceled write returned a response, want none")
+		}
+		if got := CodeOf(err); got != CodeTimeout {
+			t.Errorf("CodeOf(Do with a canceled context) = %q, want %q", got, CodeTimeout)
+		}
+		if err != nil && err.Error() == wantError {
+			t.Errorf("a request that was never dispatched answered delivery_unknown")
+		}
+		if len(tr.requests) != 0 {
+			t.Fatalf("a canceled write reached the transport %d time(s), want 0", len(tr.requests))
+		}
+	})
+
+	t.Run("a lost ordinary read keeps its transport error", func(t *testing.T) {
+		cl, tr := agentClient("fail")
+		_, err := cl.Do(context.Background(), Request{Endpoint: "read"})
+		if !errors.Is(err, ErrTransport) {
+			t.Errorf("a lost read did not wrap ErrTransport")
+		}
+		if got := CodeOf(err); got != CodeUpstream {
+			t.Errorf("CodeOf(Do) = %q, want %q", got, CodeUpstream)
+		}
+		if err != nil && err.Error() == wantError {
+			t.Errorf("a lost read answered delivery_unknown")
+		}
+		if len(tr.requests) != 1 {
+			t.Fatalf("the read was dispatched %d time(s), want exactly 1", len(tr.requests))
+		}
+	})
+
+	t.Run("malformed gzip write receipt is delivery unknown", func(t *testing.T) {
+		cl, turns := replyClient(http.StatusOK, http.Header{"Content-Encoding": {"gzip"}}, []byte("not gzip"))
+		resp, err := cl.Do(context.Background(), Request{Endpoint: "send"})
+		if resp != nil {
+			t.Fatalf("Do() returned a response for an undecodable write receipt, want none")
+		}
+		if err == nil || err.Error() != wantError {
+			t.Fatalf("a malformed gzip write receipt did not give the fixed delivery_unknown error")
+		}
+		if got := CodeOf(err); got != CodeDeliveryUnknown {
+			t.Errorf("CodeOf(Do) = %q, want %q", got, CodeDeliveryUnknown)
+		}
+		if *turns != 1 {
+			t.Fatalf("the write was dispatched %d time(s), want exactly 1", *turns)
+		}
+	})
+
+	t.Run("oversized write receipt is delivery unknown", func(t *testing.T) {
+		cl, turns := replyClient(http.StatusOK, nil, bytes.Repeat([]byte("e"), wantMaxBody+1))
+		resp, err := cl.Do(context.Background(), Request{Endpoint: "send"})
+		if resp != nil {
+			t.Fatalf("Do() returned a response for an oversized write receipt, want none")
+		}
+		if err == nil || err.Error() != wantError {
+			t.Fatalf("an oversized write receipt did not give the fixed delivery_unknown error")
+		}
+		if got := CodeOf(err); got != CodeDeliveryUnknown {
+			t.Errorf("CodeOf(Do) = %q, want %q", got, CodeDeliveryUnknown)
+		}
+		if *turns != 1 {
+			t.Fatalf("the write was dispatched %d time(s), want exactly 1", *turns)
+		}
+	})
+
+	t.Run("malformed gzip read keeps its upstream error", func(t *testing.T) {
+		cl, turns := replyClient(http.StatusOK, http.Header{"Content-Encoding": {"gzip"}}, []byte("not gzip"))
+		resp, err := cl.Do(context.Background(), Request{Endpoint: "read"})
+		if resp != nil {
+			t.Fatalf("Do() returned a response for an undecodable read, want none")
+		}
+		if err == nil || err.Error() != "upstream_failure: unreadable response" {
+			t.Fatalf("a malformed gzip read did not keep its upstream error")
+		}
+		if got := CodeOf(err); got != CodeUpstream {
+			t.Errorf("CodeOf(Do on a malformed read) = %q, want %q", got, CodeUpstream)
+		}
+		if *turns != 1 {
+			t.Fatalf("the read was dispatched %d time(s), want exactly 1", *turns)
+		}
+	})
+
+	t.Run("oversized write response headers are delivery unknown", func(t *testing.T) {
+		bigHeader := http.Header{"X-Big": {strings.Repeat("a", 32<<10)}}
+		cl, turns := replyClient(http.StatusOK, bigHeader, []byte(`{"message_id":"M1"}`))
+		resp, err := cl.Do(context.Background(), Request{Endpoint: "send"})
+		if resp != nil {
+			t.Fatalf("Do() returned a response for an oversized write header block, want none")
+		}
+		if err == nil || err.Error() != wantError {
+			t.Fatalf("an oversized write response header block did not give the fixed delivery_unknown error")
+		}
+		if got := CodeOf(err); got != CodeDeliveryUnknown {
+			t.Errorf("CodeOf(Do) = %q, want %q", got, CodeDeliveryUnknown)
+		}
+		if *turns != 1 {
+			t.Fatalf("the write was dispatched %d time(s), want exactly 1", *turns)
+		}
+	})
+
+	t.Run("oversized read response headers keep their upstream error", func(t *testing.T) {
+		cl, turns := replyClient(http.StatusOK, http.Header{"X-Big": {strings.Repeat("a", 32<<10)}}, []byte(`{"ok":true}`))
+		resp, err := cl.Do(context.Background(), Request{Endpoint: "read"})
+		if resp != nil {
+			t.Fatalf("Do() returned a response for an oversized read header block, want none")
+		}
+		if err == nil || err.Error() != "upstream_failure: response headers too large" {
+			t.Fatalf("an oversized read response header block did not keep its upstream error")
+		}
+		if got := CodeOf(err); got != CodeUpstream {
+			t.Errorf("CodeOf(Do on an oversized read) = %q, want %q", got, CodeUpstream)
+		}
+		if *turns != 1 {
+			t.Fatalf("the read was dispatched %d time(s), want exactly 1", *turns)
+		}
+	})
+}

@@ -140,6 +140,12 @@ func transportFailure() error {
 	return fmt.Errorf("%w: %w", tara.Errf(tara.CodeUpstream, "transport failed"), tara.ErrTransport)
 }
 
+// deliveryUnknownFailure is what the real client answers for a named clinical
+// write whose result was lost after dispatch (contracts section 7).
+func deliveryUnknownFailure() error {
+	return tara.Errf(tara.CodeDeliveryUnknown, "delivery unknown, check the conversation before sending again")
+}
+
 // OnFunc sets a function that answers requests to an endpoint.
 func (c *FakeClient) OnFunc(endpoint string, fn func(req tara.Request) (*tara.Response, error)) *FakeClient {
 	c.mustDeclare("OnFunc", endpoint)
@@ -244,6 +250,11 @@ func (c *FakeClient) Do(ctx context.Context, req tara.Request) (*tara.Response, 
 	}
 
 	if broken {
+		// The fake recorded the request before failing, as the real client
+		// dispatches before its answer is lost.
+		if ep.AgentWriteTool != "" {
+			return nil, deliveryUnknownFailure()
+		}
 		return nil, transportFailure()
 	}
 	if answer == nil {
@@ -251,12 +262,18 @@ func (c *FakeClient) Do(ctx context.Context, req tara.Request) (*tara.Response, 
 	}
 	resp, err := c.answer(answer, sent)
 	if err != nil {
+		if ep.AgentWriteTool != "" {
+			return nil, deliveryUnknownFailure()
+		}
 		return nil, answerError(err)
 	}
 	if resp == nil {
+		if ep.AgentWriteTool != "" {
+			return nil, deliveryUnknownFailure()
+		}
 		return nil, tara.Errf(tara.CodeUpstream, "no response")
 	}
-	return applyResponseRules(resp)
+	return applyResponseRules(resp, ep.AgentWriteTool != "")
 }
 
 // reject records one refused request on this client and its parent log.
@@ -374,9 +391,14 @@ func answerError(err error) error {
 // applyResponseRules is what the real client does with a response: an
 // oversized header block, a redirect and an oversized decoded body are
 // failures, sensitive response headers are stripped after jar handling, and
-// every other status is an answer.
-func applyResponseRules(resp *tara.Response) (*tara.Response, error) {
+// every other status is an answer. A named clinical write whose receipt cannot
+// be decoded, exceeds the header or body limit has lost its outcome, so it
+// answers the fixed delivery_unknown error like the real client.
+func applyResponseRules(resp *tara.Response, namedWrite bool) (*tara.Response, error) {
 	if headerSize(resp.Header) > maxHeaderBytes {
+		if namedWrite {
+			return nil, deliveryUnknownFailure()
+		}
 		return nil, tara.Errf(tara.CodeUpstream, "response headers too large")
 	}
 	if resp.Status >= 300 && resp.Status < 400 {
@@ -384,9 +406,15 @@ func applyResponseRules(resp *tara.Response) (*tara.Response, error) {
 	}
 	body, decodedGzip, err := decodeReplyBody(resp.Header, resp.Body)
 	if err != nil {
+		if namedWrite {
+			return nil, deliveryUnknownFailure()
+		}
 		return nil, err
 	}
 	if len(body) > maxResponseBody {
+		if namedWrite {
+			return nil, deliveryUnknownFailure()
+		}
 		return nil, tara.Errf(tara.CodeUpstream, "response too large")
 	}
 	header := cleanResponseHeader(resp.Header)

@@ -2182,3 +2182,217 @@ func TestFakeEnforcesSamePolicy(t *testing.T) {
 		}
 	})
 }
+
+// TestFakeDeliveryUnknown: the fake client gives a named clinical write the same
+// delivery_unknown error as the real client when the answer is lost after the
+// request was recorded, while an ordinary read and a service operation keep
+// their transport error.
+func TestFakeDeliveryUnknown(t *testing.T) {
+	const want = "delivery_unknown: delivery unknown, check the conversation before sending again"
+	def := stubService{
+		name:   "writes",
+		title:  "Writes portal",
+		origin: "https://writes.test",
+		endpoints: []tara.Endpoint{
+			{Name: "read", Method: "GET", Path: "/api/read", AgentReadable: true},
+			{Name: "send", Method: "PUT", Path: "/api/send", StateChanging: true, AgentWriteTool: "send_message"},
+			{Name: "refresh", Method: "GET", Path: "/api/refresh", StateChanging: true},
+		},
+	}
+	requested := func(c *FakeClient) []string {
+		var out []string
+		for _, req := range c.Requests() {
+			out = append(out, req.Endpoint)
+		}
+		return out
+	}
+
+	t.Run("broken write trip", func(t *testing.T) {
+		c := NewToolClient(def, "send_message", true)
+		c.On("read", 200, testBody).FailTransport("send")
+		resp, err := c.Do(context.Background(), tara.Request{Endpoint: "send"})
+		if resp != nil {
+			t.Fatalf("Do on a broken named write returned a response, want none")
+		}
+		if err == nil || err.Error() != want {
+			t.Fatalf("Do on a broken named write did not give the fixed delivery unknown error")
+		}
+		if got := tara.CodeOf(err); got != tara.CodeDeliveryUnknown {
+			t.Errorf("CodeOf(Do) = %q, want %q", got, tara.CodeDeliveryUnknown)
+		}
+		if got, wantEndpoints := requested(c), []string{"send"}; !reflect.DeepEqual(got, wantEndpoints) {
+			t.Errorf("dispatched endpoints = %v, want %v", got, wantEndpoints)
+		}
+	})
+
+	t.Run("failed write answer callback", func(t *testing.T) {
+		const marker = "BACKEND-SECRET-51cf"
+		c := NewToolClient(def, "send_message", true)
+		c.OnFunc("send", func(tara.Request) (*tara.Response, error) {
+			return nil, errors.New("the backend said " + marker)
+		})
+		resp, err := c.Do(context.Background(), tara.Request{Endpoint: "send"})
+		if resp != nil {
+			t.Fatalf("Do on a failing named write answer returned a response, want none")
+		}
+		if err == nil || err.Error() != want {
+			t.Fatalf("a failing named write answer did not give the fixed delivery unknown error")
+		}
+		if got := tara.CodeOf(err); got != tara.CodeDeliveryUnknown {
+			t.Errorf("CodeOf(Do) = %q, want %q", got, tara.CodeDeliveryUnknown)
+		}
+		if strings.Contains(err.Error(), marker) {
+			t.Errorf("the delivery unknown error carries the callback's text")
+		}
+		if got, wantEndpoints := requested(c), []string{"send"}; !reflect.DeepEqual(got, wantEndpoints) {
+			t.Errorf("dispatched endpoints = %v, want %v", got, wantEndpoints)
+		}
+	})
+
+	t.Run("ordinary read keeps its transport error", func(t *testing.T) {
+		c := NewToolClient(def, "send_message", true)
+		c.FailTransport("read")
+		resp, err := c.Do(context.Background(), tara.Request{Endpoint: "read"})
+		if resp != nil {
+			t.Fatalf("Do on a broken read returned a response, want none")
+		}
+		if !errors.Is(err, tara.ErrTransport) {
+			t.Errorf("a broken read did not wrap tara.ErrTransport")
+		}
+		if got := tara.CodeOf(err); got != tara.CodeUpstream {
+			t.Errorf("CodeOf(Do on a broken read) = %q, want %q", got, tara.CodeUpstream)
+		}
+		if err != nil && err.Error() == want {
+			t.Errorf("a broken read answered delivery_unknown")
+		}
+	})
+
+	t.Run("service operation keeps its transport error", func(t *testing.T) {
+		c := NewFakeClient(def, false)
+		c.FailTransport("refresh")
+		resp, err := c.Do(context.Background(), tara.Request{Endpoint: "refresh"})
+		if resp != nil {
+			t.Fatalf("Do on a broken service operation returned a response, want none")
+		}
+		if !errors.Is(err, tara.ErrTransport) {
+			t.Errorf("a broken service operation did not wrap tara.ErrTransport")
+		}
+		if got := tara.CodeOf(err); got != tara.CodeUpstream {
+			t.Errorf("CodeOf(Do on a broken service operation) = %q, want %q", got, tara.CodeUpstream)
+		}
+	})
+
+	t.Run("malformed gzip write receipt is delivery unknown", func(t *testing.T) {
+		c := NewToolClient(def, "send_message", true)
+		c.OnFunc("send", func(tara.Request) (*tara.Response, error) {
+			return &tara.Response{
+				Status: 200,
+				Header: http.Header{"Content-Encoding": {"gzip"}},
+				Body:   []byte("not gzip"),
+			}, nil
+		})
+		resp, err := c.Do(context.Background(), tara.Request{Endpoint: "send"})
+		if resp != nil {
+			t.Fatalf("Do on an undecodable named write receipt returned a response, want none")
+		}
+		if err == nil || err.Error() != want {
+			t.Fatalf("a malformed gzip write receipt did not give the fixed delivery unknown error")
+		}
+		if got := tara.CodeOf(err); got != tara.CodeDeliveryUnknown {
+			t.Errorf("CodeOf(Do) = %q, want %q", got, tara.CodeDeliveryUnknown)
+		}
+		if got, wantEndpoints := requested(c), []string{"send"}; !reflect.DeepEqual(got, wantEndpoints) {
+			t.Errorf("dispatched endpoints = %v, want %v", got, wantEndpoints)
+		}
+	})
+
+	t.Run("oversized write receipt is delivery unknown", func(t *testing.T) {
+		c := NewToolClient(def, "send_message", true)
+		c.OnFunc("send", func(tara.Request) (*tara.Response, error) {
+			return &tara.Response{
+				Status: 200,
+				Header: http.Header{"Content-Encoding": {"gzip"}},
+				Body:   gzipTestReply(t, bytes.Repeat([]byte("e"), maxBody+1)),
+			}, nil
+		})
+		resp, err := c.Do(context.Background(), tara.Request{Endpoint: "send"})
+		if resp != nil {
+			t.Fatalf("Do on an oversized named write receipt returned a response, want none")
+		}
+		if err == nil || err.Error() != want {
+			t.Fatalf("an oversized write receipt did not give the fixed delivery unknown error")
+		}
+		if got := tara.CodeOf(err); got != tara.CodeDeliveryUnknown {
+			t.Errorf("CodeOf(Do) = %q, want %q", got, tara.CodeDeliveryUnknown)
+		}
+		if got, wantEndpoints := requested(c), []string{"send"}; !reflect.DeepEqual(got, wantEndpoints) {
+			t.Errorf("dispatched endpoints = %v, want %v", got, wantEndpoints)
+		}
+	})
+
+	t.Run("malformed gzip read keeps its upstream error", func(t *testing.T) {
+		c := NewToolClient(def, "send_message", true)
+		c.OnFunc("read", func(tara.Request) (*tara.Response, error) {
+			return &tara.Response{
+				Status: 200,
+				Header: http.Header{"Content-Encoding": {"gzip"}},
+				Body:   []byte("not gzip"),
+			}, nil
+		})
+		resp, err := c.Do(context.Background(), tara.Request{Endpoint: "read"})
+		if resp != nil {
+			t.Fatalf("Do on an undecodable read returned a response, want none")
+		}
+		if err == nil || err.Error() != "upstream_failure: unreadable response" {
+			t.Fatalf("a malformed gzip read did not keep its upstream error")
+		}
+		if got := tara.CodeOf(err); got != tara.CodeUpstream {
+			t.Errorf("CodeOf(Do on a malformed read) = %q, want %q", got, tara.CodeUpstream)
+		}
+	})
+
+	t.Run("oversized write response headers are delivery unknown", func(t *testing.T) {
+		c := NewToolClient(def, "send_message", true)
+		c.OnFunc("send", func(tara.Request) (*tara.Response, error) {
+			return &tara.Response{
+				Status: 200,
+				Header: http.Header{"X-Big": {strings.Repeat("a", 32<<10)}},
+				Body:   []byte(`{"message_id":"M1"}`),
+			}, nil
+		})
+		resp, err := c.Do(context.Background(), tara.Request{Endpoint: "send"})
+		if resp != nil {
+			t.Fatalf("Do on an oversized write header block returned a response, want none")
+		}
+		if err == nil || err.Error() != want {
+			t.Fatalf("an oversized write response header block did not give the fixed delivery unknown error")
+		}
+		if got := tara.CodeOf(err); got != tara.CodeDeliveryUnknown {
+			t.Errorf("CodeOf(Do) = %q, want %q", got, tara.CodeDeliveryUnknown)
+		}
+		if got, wantEndpoints := requested(c), []string{"send"}; !reflect.DeepEqual(got, wantEndpoints) {
+			t.Errorf("dispatched endpoints = %v, want %v", got, wantEndpoints)
+		}
+	})
+
+	t.Run("oversized read response headers keep their upstream error", func(t *testing.T) {
+		c := NewToolClient(def, "send_message", true)
+		c.OnFunc("read", func(tara.Request) (*tara.Response, error) {
+			return &tara.Response{
+				Status: 200,
+				Header: http.Header{"X-Big": {strings.Repeat("a", 32<<10)}},
+				Body:   []byte(`{"ok":true}`),
+			}, nil
+		})
+		resp, err := c.Do(context.Background(), tara.Request{Endpoint: "read"})
+		if resp != nil {
+			t.Fatalf("Do on an oversized read header block returned a response, want none")
+		}
+		if err == nil || err.Error() != "upstream_failure: response headers too large" {
+			t.Fatalf("an oversized read response header block did not keep its upstream error")
+		}
+		if got := tara.CodeOf(err); got != tara.CodeUpstream {
+			t.Errorf("CodeOf(Do on an oversized read) = %q, want %q", got, tara.CodeUpstream)
+		}
+	})
+}

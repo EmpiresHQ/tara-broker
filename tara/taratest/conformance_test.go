@@ -1516,29 +1516,37 @@ func namedWriteStep(ctx context.Context, c tara.Client, endpoint string, body []
 }
 
 func namedWriterTool() service.Tool {
+	return namedWriterToolWith(func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		var in struct{}
+		if err := service.DecodeArgs(args, &in); err != nil {
+			return nil, err
+		}
+		if _, err := namedWriteStep(ctx, op.Client, "context", nil); err != nil {
+			return nil, err
+		}
+		if _, err := namedWriteStep(ctx, op.Client, "fetch", []byte(`{"mode":"fetch"}`)); err != nil {
+			return nil, err
+		}
+		if _, err := namedWriteStep(ctx, op.Client, "save", []byte(`{"mode":"save"}`)); err != nil {
+			return nil, err
+		}
+		return service.Delivery{
+			Status: "sent", MessageID: "SYN-MSG-1", ConversationID: "SYN-CONV-1",
+			ActionID: "SYN-ACT-1", Operation: "save", Completion: "completed",
+		}, nil
+	})
+}
+
+// namedWriterToolWith is the named writer declaring tool with a chosen handler.
+func namedWriterToolWith(handler func(context.Context, *tara.Op, json.RawMessage) (any, error)) service.Tool {
 	return service.Tool{
 		Name:        "writer",
 		Description: "Reads declared context and saves one record with both shared-path steps.",
 		InputSchema: json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{}}`),
 		OutputSchema: json.RawMessage(`{"type":"object","additionalProperties":false,` +
-			`"properties":{"fetched":{"type":"boolean"},"saved":{"type":"boolean"}}}`),
-		Write: true,
-		Handler: func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
-			var in struct{}
-			if err := service.DecodeArgs(args, &in); err != nil {
-				return nil, err
-			}
-			if _, err := namedWriteStep(ctx, op.Client, "context", nil); err != nil {
-				return nil, err
-			}
-			if _, err := namedWriteStep(ctx, op.Client, "fetch", []byte(`{"mode":"fetch"}`)); err != nil {
-				return nil, err
-			}
-			if _, err := namedWriteStep(ctx, op.Client, "save", []byte(`{"mode":"save"}`)); err != nil {
-				return nil, err
-			}
-			return map[string]any{"fetched": true, "saved": true}, nil
-		},
+			`"properties":{"status":{"type":"string"}}}`),
+		Write:   true,
+		Handler: handler,
 	}
 }
 
@@ -1567,4 +1575,173 @@ func (badNamedWriteProvider) Tools() []service.Tool {
 	tool := namedWriterTool()
 	tool.Write = false
 	return []service.Tool{recordTool(), tool}
+}
+
+// directWriteProvider is a compliant write handler that dispatches its named
+// write as the very first request, with no pre-write read. Its ambiguous
+// post-dispatch responses (5xx, malformed receipt) become delivery_unknown.
+type directWriteProvider struct{ namedWriteProvider }
+
+func (directWriteProvider) Tools() []service.Tool {
+	return []service.Tool{recordTool(), namedWriterToolWith(func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		var in struct{}
+		if err := service.DecodeArgs(args, &in); err != nil {
+			return nil, err
+		}
+		resp, err := op.Client.Do(ctx, tara.Request{Endpoint: "save", Body: []byte(`{"mode":"save"}`)})
+		if err != nil {
+			return nil, err
+		}
+		switch {
+		case resp.Status == 401 || resp.Status == 403:
+			return nil, tara.ErrMaybeExpired
+		case resp.Status >= 500:
+			return nil, tara.Errf(tara.CodeDeliveryUnknown, "delivery unknown, check the conversation before sending again")
+		case resp.Status < 200 || resp.Status >= 300:
+			return nil, tara.Errf(tara.CodeUpstream, "unexpected portal status")
+		}
+		var out map[string]json.RawMessage
+		if err := json.Unmarshal(resp.Body, &out); err != nil || len(out) == 0 || out["save"] == nil {
+			return nil, tara.Errf(tara.CodeDeliveryUnknown, "delivery unknown, check the conversation before sending again")
+		}
+		return service.Delivery{
+			Status: "sent", MessageID: "SYN-MSG-D", ConversationID: "SYN-CONV-D",
+			ActionID: "SYN-ACT-D", Operation: "save", Completion: "completed",
+		}, nil
+	})}
+}
+
+// writeVariantProvider is namedWriteProvider whose writer tool has another
+// handler, for checking that the conformance write rows catch each fault.
+type writeVariantProvider struct {
+	namedWriteProvider
+	handler func(context.Context, *tara.Op, json.RawMessage) (any, error)
+}
+
+func (p writeVariantProvider) Tools() []service.Tool {
+	return []service.Tool{recordTool(), namedWriterToolWith(p.handler)}
+}
+
+// TestWriteConformance checks the write rows of the suite: a named write tool
+// must return a Delivery value, its successful case must dispatch to its exact
+// named write endpoint, a sibling tool's authority must dispatch no write, and
+// a lost first write answer must become the fixed delivery_unknown error with
+// exactly one dispatch and no replay.
+func TestWriteConformance(t *testing.T) {
+	t.Run("compliant direct-write handler passes", func(t *testing.T) {
+		failures, _ := runChecks(directWriteProvider{}, namedWriteCases(), goodIdentity())
+		for _, f := range failures {
+			t.Errorf("conformance failed %q: %s", f.Subtest, f.Msg)
+		}
+		if len(failures) != 0 {
+			t.Fatalf("conformance rejected a compliant direct-write handler with %d failure(s)", len(failures))
+		}
+	})
+
+	t.Run("named write provider passes the write rows", func(t *testing.T) {
+		failures, ran := runChecks(namedWriteProvider{}, namedWriteCases(), goodIdentity())
+		for _, f := range failures {
+			t.Errorf("conformance failed %q: %s", f.Subtest, f.Msg)
+		}
+		if len(failures) != 0 {
+			t.Fatalf("conformance reported %d failure(s) for the named write provider, want 0", len(failures))
+		}
+		for _, want := range []string{"cases/writer/ok", "cases/writer/write-sibling", "cases/writer/write-lost"} {
+			found := false
+			for _, name := range ran {
+				if name == want {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("conformance ran no %s subtest", want)
+			}
+		}
+	})
+
+	failedRow := func(t *testing.T, handler func(context.Context, *tara.Op, json.RawMessage) (any, error), wantSubtest string) {
+		t.Helper()
+		failures, _ := runChecks(writeVariantProvider{handler: handler}, namedWriteCases(), goodIdentity())
+		if len(failures) == 0 {
+			t.Fatalf("conformance passed the broken write provider, want %s to fail", wantSubtest)
+		}
+		for _, f := range failures {
+			if f.Subtest == wantSubtest {
+				return
+			}
+		}
+		t.Fatalf("conformance did not fail %s for the broken write provider", wantSubtest)
+	}
+
+	t.Run("plain result fails the ok row", func(t *testing.T) {
+		failedRow(t, func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+			var in struct{}
+			if err := service.DecodeArgs(args, &in); err != nil {
+				return nil, err
+			}
+			if _, err := namedWriteStep(ctx, op.Client, "context", nil); err != nil {
+				return nil, err
+			}
+			if _, err := namedWriteStep(ctx, op.Client, "fetch", []byte(`{"mode":"fetch"}`)); err != nil {
+				return nil, err
+			}
+			if _, err := namedWriteStep(ctx, op.Client, "save", []byte(`{"mode":"save"}`)); err != nil {
+				return nil, err
+			}
+			return map[string]any{"saved": true}, nil
+		}, "cases/writer/ok")
+	})
+
+	t.Run("no dispatch fails the ok and sibling rows", func(t *testing.T) {
+		handler := func(context.Context, *tara.Op, json.RawMessage) (any, error) {
+			return service.Delivery{Status: "sent", MessageID: "SYN-MSG-1"}, nil
+		}
+		failedRow(t, handler, "cases/writer/ok")
+		failedRow(t, handler, "cases/writer/write-sibling")
+	})
+
+	t.Run("replay after a lost write fails the lost row", func(t *testing.T) {
+		failedRow(t, func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+			var in struct{}
+			if err := service.DecodeArgs(args, &in); err != nil {
+				return nil, err
+			}
+			if _, err := namedWriteStep(ctx, op.Client, "context", nil); err != nil {
+				return nil, err
+			}
+			if _, err := namedWriteStep(ctx, op.Client, "fetch", []byte(`{"mode":"fetch"}`)); err != nil {
+				return nil, err
+			}
+			var lastErr error
+			for i := 0; i < 2; i++ {
+				if _, lastErr = namedWriteStep(ctx, op.Client, "save", []byte(`{"mode":"save"}`)); lastErr == nil {
+					break
+				}
+			}
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return service.Delivery{Status: "sent", MessageID: "SYN-MSG-1"}, nil
+		}, "cases/writer/write-lost")
+	})
+
+	t.Run("leaked text in the lost answer fails the lost row", func(t *testing.T) {
+		failedRow(t, func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+			var in struct{}
+			if err := service.DecodeArgs(args, &in); err != nil {
+				return nil, err
+			}
+			if _, err := namedWriteStep(ctx, op.Client, "context", nil); err != nil {
+				return nil, err
+			}
+			if _, err := namedWriteStep(ctx, op.Client, "fetch", []byte(`{"mode":"fetch"}`)); err != nil {
+				return nil, err
+			}
+			if _, err := namedWriteStep(ctx, op.Client, "save", []byte(`{"mode":"save"}`)); err != nil {
+				return nil, tara.Errf(tara.CodeDeliveryUnknown, "portal said "+conformanceMarkerPrefix)
+			}
+			return service.Delivery{Status: "sent", MessageID: "SYN-MSG-1"}, nil
+		}, "cases/writer/write-lost")
+	})
 }

@@ -167,6 +167,10 @@ func (s *suite) runAll() {
 		s.run("cases/"+c.Name+"/transport", func() []string { return s.checkCaseTransport(c) })
 		s.run("cases/"+c.Name+"/garbage", func() []string { return s.checkCaseGarbage(c) })
 		s.run("cases/"+c.Name+"/subject", func() []string { return s.checkCaseSubject(c) })
+		if tool, ok := s.caseTool(c); ok && tool.Write {
+			s.run("cases/"+c.Name+"/write-sibling", func() []string { return s.checkCaseWriteSibling(c, tool) })
+			s.run("cases/"+c.Name+"/write-lost", func() []string { return s.checkCaseWriteLost(c, tool) })
+		}
 	}
 
 	s.run("stateless", s.checkStateless)
@@ -644,7 +648,162 @@ func (s *suite) runOK(c ToolCase, h service.Handler, subject tara.Actor) ([]stri
 				"the result is the answer of endpoint %q unchanged, want a projection", endpoint)
 		}
 	}
+	if tool, ok := s.caseTool(c); ok && tool.Write {
+		s.checkWriteOK(r, tool, result, client)
+	}
 	return r.msgs, client
+}
+
+// endpointMap indexes a service's declared endpoints by name.
+func endpointMap(endpoints []tara.Endpoint) map[string]tara.Endpoint {
+	out := make(map[string]tara.Endpoint, len(endpoints))
+	for _, ep := range endpoints {
+		out[ep.Name] = ep
+	}
+	return out
+}
+
+// checkWriteOK checks the write rows of one successful case: it must return a
+// service.Delivery with status "sent", and every state-changing request it
+// dispatched must go to an endpoint whose AgentWriteTool is this exact tool.
+func (s *suite) checkWriteOK(r *findings, tool service.Tool, result any, client *FakeClient) {
+	delivery, ok := result.(service.Delivery)
+	r.want(ok, "write tool %q returned %T, want service.Delivery", tool.Name, result)
+	if ok {
+		r.want(delivery.Status == "sent",
+			"write tool %q returned a delivery with a status other than sent, want sent", tool.Name)
+	}
+	endpoints := endpointMap(s.p.Endpoints())
+	dispatchedWrite := false
+	for _, req := range client.Requests() {
+		ep := endpoints[req.Endpoint]
+		if !ep.StateChanging {
+			continue
+		}
+		r.want(ep.AgentWriteTool == tool.Name,
+			"write tool %q dispatched to endpoint %q, which is not its named write endpoint",
+			tool.Name, req.Endpoint)
+		if ep.AgentWriteTool == tool.Name {
+			dispatchedWrite = true
+		}
+	}
+	r.want(dispatchedWrite, "write tool %q returned a delivery without dispatching to its named write endpoint", tool.Name)
+}
+
+// clientWithAnswers adds the case's answers to a client built for another
+// authority, without replacing that authority.
+func (s *suite) clientWithAnswers(c ToolCase, client *FakeClient) *FakeClient {
+	for endpoint, body := range c.Responses {
+		client.On(endpoint, 200, body)
+	}
+	return client
+}
+
+// siblingToolName returns a tool name that no tool of the provider declares,
+// so a sibling authority can never match a real tool's endpoints.
+func (s *suite) siblingToolName(name string) string {
+	sibling := name + "_sibling"
+	for {
+		collision := false
+		for _, tool := range s.tools() {
+			if tool.Name == sibling {
+				collision = true
+				break
+			}
+		}
+		if !collision {
+			return sibling
+		}
+		sibling += "_x"
+	}
+}
+
+// checkCaseWriteSibling runs a write case with the authority of a sibling tool:
+// no state-changing endpoint may be dispatched, no result may be returned and
+// the handler must not repeat portal text in its refusal.
+func (s *suite) checkCaseWriteSibling(c ToolCase, tool service.Tool) []string {
+	r := &findings{}
+	h, ok := s.handlerOf(c, r)
+	if !ok {
+		return r.msgs
+	}
+	client := s.clientWithAnswers(c, NewToolClient(s.p, s.siblingToolName(tool.Name), true))
+	subject, principal := suiteActors()
+	result, err := runToolCase(h, client, subject, principal, c.Args)
+	r.want(err != nil, "a write handler ran with a sibling tool's authority and returned no error")
+	r.want(result == nil, "a write handler ran with a sibling tool's authority and returned a result")
+	if err != nil {
+		r.want(!strings.Contains(err.Error(), conformanceMarkerPrefix),
+			"a sibling-authority refusal repeats a portal body")
+	}
+	endpoints := endpointMap(s.p.Endpoints())
+	for _, req := range client.Requests() {
+		ep := endpoints[req.Endpoint]
+		r.want(!ep.StateChanging && ep.AgentWriteTool == "",
+			"a sibling tool dispatched to state-changing endpoint %q", req.Endpoint)
+	}
+	r.want(len(client.Refused()) > 0, "a write handler made no refused attempt under a sibling tool's authority")
+	return r.msgs
+}
+
+// namedWriteDispatched reports whether the client recorded a request to an
+// endpoint that only a named write tool may call.
+func (s *suite) namedWriteDispatched(client *FakeClient) bool {
+	endpoints := endpointMap(s.p.Endpoints())
+	for _, req := range client.Requests() {
+		ep := endpoints[req.Endpoint]
+		if ep.StateChanging && ep.AgentWriteTool != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// checkAmbiguousWriteOutcome requires the fixed delivery_unknown answer with no
+// result, no portal text, and exactly one dispatched named write request (no
+// replay) for a write whose answer was ambiguous after dispatch.
+func (s *suite) checkAmbiguousWriteOutcome(r *findings, client *FakeClient, result any, err error, what string) {
+	r.want(result == nil, "%s returned a result, want none", what)
+	var te *tara.Error
+	r.want(errors.As(err, &te) && te.Code == tara.CodeDeliveryUnknown,
+		"%s did not become code %q (got %q)", what, tara.CodeDeliveryUnknown, tara.CodeOf(err))
+	r.want(err != nil && err.Error() == "delivery_unknown: delivery unknown, check the conversation before sending again",
+		"%s did not use the fixed delivery unknown message", what)
+	if err != nil {
+		r.want(!strings.Contains(err.Error(), conformanceMarkerPrefix),
+			"%s repeats a portal body", what)
+	}
+	endpoints := endpointMap(s.p.Endpoints())
+	writeRequests := 0
+	for _, req := range client.Requests() {
+		ep := endpoints[req.Endpoint]
+		if ep.StateChanging && ep.AgentWriteTool != "" {
+			writeRequests++
+		}
+	}
+	r.want(writeRequests == 1, "%s dispatched %d named write request(s), want exactly 1", what, writeRequests)
+}
+
+// checkCaseWriteLost loses the answer of every named write endpoint after the
+// handler's pre-write reads succeed: the handler must return the fixed
+// delivery_unknown error with no result, dispatch no state-changing request
+// twice, and repeat no portal body.
+func (s *suite) checkCaseWriteLost(c ToolCase, tool service.Tool) []string {
+	r := &findings{}
+	h, ok := s.handlerOf(c, r)
+	if !ok {
+		return r.msgs
+	}
+	client := s.caseClient(c)
+	for _, ep := range s.p.Endpoints() {
+		if ep.AgentWriteTool == tool.Name {
+			client.FailTransport(ep.Name)
+		}
+	}
+	subject, principal := suiteActors()
+	result, err := runToolCase(h, client, subject, principal, c.Args)
+	s.checkAmbiguousWriteOutcome(r, client, result, err, "a lost named write answer")
+	return r.msgs
 }
 
 func (s *suite) checkCaseUnknown(c ToolCase) []string {
@@ -711,7 +870,11 @@ func (s *suite) checkCaseServerError(c ToolCase) []string {
 
 	client := s.caseClientBase(c).Default(500, conformanceMarker)
 	subject, principal := suiteActors()
-	_, err := runToolCase(h, client, subject, principal, c.Args)
+	result, err := runToolCase(h, client, subject, principal, c.Args)
+	if s.namedWriteDispatched(client) {
+		s.checkAmbiguousWriteOutcome(r, client, result, err, "a 500 answer after a named write")
+		return r.msgs
+	}
 	if err == nil {
 		r.add("a 500 answer did not become an error")
 		return r.msgs
@@ -736,7 +899,11 @@ func (s *suite) checkCaseTransport(c ToolCase) []string {
 		client.FailTransport(ep.Name)
 	}
 	subject, principal := suiteActors()
-	_, err := runToolCase(h, client, subject, principal, c.Args)
+	result, err := runToolCase(h, client, subject, principal, c.Args)
+	if s.namedWriteDispatched(client) {
+		s.checkAmbiguousWriteOutcome(r, client, result, err, "a lost named write answer")
+		return r.msgs
+	}
 	r.want(errors.Is(err, tara.ErrTransport),
 		"a broken connection did not reach the caller unchanged (got code %q)", tara.CodeOf(err))
 	return r.msgs
@@ -751,7 +918,11 @@ func (s *suite) checkCaseGarbage(c ToolCase) []string {
 
 	client := s.caseClientBase(c).Default(200, "not json")
 	subject, principal := suiteActors()
-	_, err := runToolCase(h, client, subject, principal, c.Args)
+	result, err := runToolCase(h, client, subject, principal, c.Args)
+	if s.namedWriteDispatched(client) {
+		s.checkAmbiguousWriteOutcome(r, client, result, err, "a 200 malformed answer after a named write")
+		return r.msgs
+	}
 	var te *tara.Error
 	r.want(errors.As(err, &te) && te.Code == tara.CodeUpstream,
 		"a 200 answer that is not JSON did not become code %q (got %q)", tara.CodeUpstream, tara.CodeOf(err))

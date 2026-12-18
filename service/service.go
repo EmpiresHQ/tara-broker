@@ -26,6 +26,19 @@ type Tool struct {
 	Effect       string // empty except "acknowledges receipt" on fines.fine
 }
 
+// Delivery is the receipt of a confirmed clinical write (contracts section 7).
+// Status is "sent" for a completed write and "partial" when the first send
+// was accepted but the follow-up failed or its outcome is unknown. Completion
+// says "completed", "rejected" or "unknown" when it adds to the follow-up.
+type Delivery struct {
+	Status         string `json:"status"` // "sent" or "partial"
+	MessageID      string `json:"message_id,omitempty"`
+	ConversationID string `json:"conversation_id,omitempty"`
+	ActionID       string `json:"action_id,omitempty"`
+	Operation      string `json:"operation,omitempty"`
+	Completion     string `json:"completion,omitempty"` // "completed", "rejected", "unknown"
+}
+
 // CareQuery is the closed query of the stored care_team read. Before is an
 // exclusive history cursor (zero means no older route) and Limit is the page
 // size, defaulted and bounded by the handler.

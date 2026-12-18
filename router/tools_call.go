@@ -148,6 +148,10 @@ func (r *Router) handleCall(ctx context.Context, req *mcp.CallToolRequest) (*mcp
 			return nil
 		},
 		Finish: func(subject tara.Actor, result any, err error) (any, error) {
+			// A partial delivery is a write whose first send was accepted but
+			// whose follow-up failed or is unknown; it is never audited as a
+			// clean success, and the receipt still reaches the agent.
+			partial := partialDelivery(result)
 			if err == nil {
 				// The encoded answer is assigned only on success: callBody's nil
 				// RawMessage would otherwise arrive here as a result that is not
@@ -162,6 +166,8 @@ func (r *Router) handleCall(ctx context.Context, req *mcp.CallToolRequest) (*mcp
 			outcome := "ok"
 			if err != nil {
 				outcome = string(tara.CodeOf(err))
+			} else if partial {
+				outcome = "partial"
 			}
 			// An operation whose row cannot be closed is answered as a storage
 			// failure: the data would otherwise reach the agent as a call the
@@ -194,6 +200,18 @@ func (r *Router) handleCall(ctx context.Context, req *mcp.CallToolRequest) (*mcp
 	return &mcp.CallToolResult{
 		Content: []mcp.Content{&mcp.TextContent{Text: string(body)}},
 	}, nil
+}
+
+// partialDelivery reports whether a handler result is a partial delivery of
+// contracts section 7: the accepted first send with an uncertain follow-up.
+func partialDelivery(result any) bool {
+	switch d := result.(type) {
+	case service.Delivery:
+		return d.Status == "partial"
+	case *service.Delivery:
+		return d != nil && d.Status == "partial"
+	}
+	return false
 }
 
 // checkedCallArgs checks what call itself requires of its arguments and returns

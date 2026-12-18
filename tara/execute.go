@@ -230,6 +230,11 @@ func (c *Core) handle(s *svc, sess *session, gen uint64, j *job, opCtx context.C
 func shapeError(err error) error {
 	var own *Error
 	if errors.As(err, &own) && own != nil {
+		// An ambiguous write always answers with our fixed message: the
+		// plugin's text must not teach the agent to send again.
+		if own.Code == CodeDeliveryUnknown {
+			return deliveryUnknownError()
+		}
 		if errors.Is(err, ErrTransport) {
 			return transportError(own)
 		}

@@ -22,17 +22,29 @@ var (
 type Code string
 
 const (
-	CodeNotConnected   Code = "not_connected"   // no live session; log in through the dashboard
-	CodeDenied         Code = "denied"          // the token may not do this
-	CodeActorRefused   Code = "actor_refused"   // the portal refuses to act as this identity
-	CodeResourceDenied Code = "resource_denied" // the portal refuses this data for this identity
-	CodeBlocked        Code = "blocked"         // the portal's firewall refused the request; retry later
-	CodeBadRequest     Code = "bad_request"     // unknown service, tool or argument
-	CodeQueueFull      Code = "queue_full"
-	CodeTimeout        Code = "timeout"
-	CodeUpstream       Code = "upstream_failure" // the portal failed or answered something unexpected
-	CodeStorage        Code = "storage_failed"
+	CodeNotConnected    Code = "not_connected"   // no live session; log in through the dashboard
+	CodeDenied          Code = "denied"          // the token may not do this
+	CodeActorRefused    Code = "actor_refused"   // the portal refuses to act as this identity
+	CodeResourceDenied  Code = "resource_denied" // the portal refuses this data for this identity
+	CodeBlocked         Code = "blocked"         // the portal's firewall refused the request; retry later
+	CodeBadRequest      Code = "bad_request"     // unknown service, tool or argument
+	CodeQueueFull       Code = "queue_full"
+	CodeTimeout         Code = "timeout"
+	CodeUpstream        Code = "upstream_failure" // the portal failed or answered something unexpected
+	CodeStorage         Code = "storage_failed"
+	CodeDeliveryUnknown Code = "delivery_unknown" // a write was dispatched but its result was lost
 )
+
+// deliveryUnknownMessage is the fixed answer of a named clinical write whose
+// result was lost after dispatch (contracts section 7). It checks the
+// conversation instead of prescribing another send.
+const deliveryUnknownMessage = "delivery unknown, check the conversation before sending again"
+
+// deliveryUnknownError is the fixed answer of a named clinical write whose
+// result was lost after dispatch: the portal may already have carried it out.
+func deliveryUnknownError() error {
+	return Errf(CodeDeliveryUnknown, "%s", deliveryUnknownMessage)
+}
 
 // Error is the one error type that crosses package boundaries. Msg is written
 // by us: it never holds a response body, a cookie, a token or a personal code.

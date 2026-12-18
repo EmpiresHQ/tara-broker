@@ -1113,3 +1113,89 @@ func TestNamedWriteOnly(t *testing.T) {
 		}
 	})
 }
+
+// TestDeliveryUnknownIsFixed: an ambiguous write error reaches the caller and
+// Finish as the fixed delivery_unknown error with our own message, never with a
+// portal's or plugin's text — also when the caller stopped waiting while the
+// write was running, so the audit outcome is fixed before the result is
+// released.
+func TestDeliveryUnknownIsFixed(t *testing.T) {
+	const fixed = "delivery_unknown: delivery unknown, check the conversation before sending again"
+	wantMessage := "delivery unknown, check the conversation before sending again"
+
+	t.Run("plugin text is replaced", func(t *testing.T) {
+		f := newExecTest(t)
+		const marker = "PORTAL-TEXT-6c2b"
+		_, _, err := f.c.Run(context.Background(), runService, "", RunHooks{ToolName: "send_message", Write: true},
+			func(context.Context, *Op) (any, error) {
+				return nil, fmt.Errorf("wrapped: %w", Errf(CodeDeliveryUnknown, "the portal said %s", marker))
+			})
+		if err == nil {
+			t.Fatalf("Run returned no error for an ambiguous write, want delivery_unknown")
+		}
+		if got := CodeOf(err); got != CodeDeliveryUnknown {
+			t.Errorf("CodeOf(err) = %q, want %q", got, CodeDeliveryUnknown)
+		}
+		if err.Error() != fixed {
+			t.Errorf("the ambiguous write error did not use the fixed message")
+		}
+		if strings.Contains(err.Error(), marker) {
+			t.Errorf("the ambiguous write error carries the plugin's text")
+		}
+		var own *Error
+		if !errors.As(err, &own) || own.Msg != wantMessage {
+			t.Errorf("the ambiguous write error does not carry the fixed message")
+		}
+	})
+
+	t.Run("Finish sees the fixed error after the caller gave up", func(t *testing.T) {
+		f := newExecTest(t)
+		trace := &hookTrace{}
+		started := make(chan struct{})
+		release := make(chan struct{})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		errc := make(chan error, 1)
+		go func() {
+			_, _, err := f.c.Run(ctx, runService, "", trace.hooks(),
+				func(context.Context, *Op) (any, error) {
+					close(started)
+					<-release
+					return nil, Errf(CodeDeliveryUnknown, "the portal said PORTAL-TEXT-0a91")
+				})
+			errc <- err
+		}()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("the write operation did not start within 2 s")
+		}
+
+		cancel()
+		if err := <-errc; CodeOf(err) != CodeTimeout {
+			t.Fatalf("a caller that gave up got code %q, want %q", CodeOf(err), CodeTimeout)
+		}
+		if got := trace.finishes(); got != 0 {
+			t.Fatalf("Finish ran %d times while the write was still running, want 0", got)
+		}
+
+		close(release)
+		if _, _, err := f.c.Run(context.Background(), runService, "", RunHooks{}, nopFn); err != nil {
+			t.Fatalf("the next operation returned an error, want none")
+		}
+		if got := trace.finishes(); got != 1 {
+			t.Fatalf("Finish ran %d times for the abandoned write, want once", got)
+		}
+		_, value, finishErr := trace.answered()
+		if value != nil {
+			t.Fatalf("Finish got a result for a lost write, want none")
+		}
+		if CodeOf(finishErr) != CodeDeliveryUnknown {
+			t.Errorf("Finish got code %q, want %q", CodeOf(finishErr), CodeDeliveryUnknown)
+		}
+		if finishErr == nil || finishErr.Error() != fixed {
+			t.Errorf("Finish did not get the fixed delivery unknown error")
+		}
+	})
+}

@@ -211,6 +211,11 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	hc.Jar = nil
 	resp, err := c.send(&hc, httpReq)
 	if err != nil {
+		// A named clinical write has left the process: its answer is lost, so
+		// the portal may already have carried it out.
+		if ep.AgentWriteTool != "" {
+			return nil, deliveryUnknownError()
+		}
 		return nil, requestError(rctx, err)
 	}
 	c.recordAnswer(resp.StatusCode)
@@ -224,6 +229,11 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 		return nil, ErrExpired
 	}
 	if headerSize(resp.Header) > maxHeaderBytes {
+		// A named write whose answer header block is discarded has lost its
+		// receipt; ordinary reads keep their upstream error.
+		if ep.AgentWriteTool != "" {
+			return nil, deliveryUnknownError()
+		}
 		return nil, Errf(CodeUpstream, "response headers too large")
 	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
@@ -237,6 +247,12 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	}
 	body, err := readReplyBody(resp, maxResponseBody)
 	if err != nil {
+		// The write was answered but its body could not be decoded or read:
+		// the receipt is lost, so the outcome is unknown. Ordinary reads keep
+		// their own upstream error.
+		if ep.AgentWriteTool != "" {
+			return nil, deliveryUnknownError()
+		}
 		if _, own := err.(*Error); own {
 			return nil, err
 		}
@@ -247,6 +263,9 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 		return nil, Errf(CodeBlocked, "the portal's firewall refused the request; retry later")
 	}
 	if len(body) > maxResponseBody {
+		if ep.AgentWriteTool != "" {
+			return nil, deliveryUnknownError()
+		}
 		return nil, Errf(CodeUpstream, "response too large")
 	}
 	c.recordOutcome(ep.Name, resp.StatusCode)
