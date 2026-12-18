@@ -78,6 +78,8 @@ type session struct {
 	// same as expiresAt moving, which liveness also does.
 	refreshedAt   time.Time
 	nextRefreshAt time.Time // when the worker refreshes next; set by setExpiry
+	binding       string
+	authAt        time.Time
 	// unsettledSince is when an identity switch became ambiguous; zero when the
 	// session is not flagged.
 	unsettledSince time.Time

@@ -108,12 +108,18 @@ func TestBadPolicy(t *testing.T) {
 		{"probe with a negative estimate", func(p *Policy) {
 			p.Session = SessionPolicy{Mode: Probe, Every: 9 * time.Minute, Estimate: -time.Minute}
 		}, "negative"},
+		{"probe estimate not longer than interval", func(p *Policy) {
+			p.Session = SessionPolicy{Mode: Probe, Every: 14 * time.Minute, Estimate: 14 * time.Minute}
+		}, "estimate"},
 		{"passive with a schedule", func(p *Policy) {
 			p.Session = SessionPolicy{Mode: Passive, Every: time.Minute}
 		}, "passive"},
 		{"negative max age", func(p *Policy) {
 			p.Session.MaxAge = -time.Second
 		}, "negative"},
+		{"renew margin not shorter than max age", func(p *Policy) {
+			p.Session = SessionPolicy{Mode: Renew, Margin: time.Hour, MaxAge: time.Hour}
+		}, "margin"},
 		{"cookie without a name", func(p *Policy) {
 			p.Cookies = []CookieRule{{Path: "/"}}
 		}, "cookie"},
@@ -123,6 +129,12 @@ func TestBadPolicy(t *testing.T) {
 		{"cookie name with a space", func(p *Policy) {
 			p.Cookies = []CookieRule{{Name: "a b", Path: "/"}}
 		}, "cookie"},
+		{"host cookie with a path", func(p *Policy) {
+			p.Cookies = []CookieRule{{Name: "__Host-SESSION", Path: "/app"}}
+		}, "host"},
+		{"host cookie with a domain", func(p *Policy) {
+			p.Cookies = []CookieRule{{Name: "__Host-SESSION", Path: "/", Domain: "portal.example"}}
+		}, "host"},
 		{"cookie path not a path", func(p *Policy) {
 			p.Cookies = []CookieRule{{Name: "S", Path: "timur"}}
 		}, "path"},

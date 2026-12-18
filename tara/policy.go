@@ -147,9 +147,15 @@ func validateSessionPolicy(s SessionPolicy) error {
 		if s.Margin <= 0 {
 			return Errf(CodeBadRequest, "renew needs a positive margin")
 		}
+		if s.MaxAge > 0 && s.Margin >= s.MaxAge {
+			return Errf(CodeBadRequest, "renew margin must be shorter than its maximum age")
+		}
 	case Probe:
 		if s.Every <= 0 {
 			return Errf(CodeBadRequest, "probe needs a positive interval")
+		}
+		if s.Estimate > 0 && s.Every >= s.Estimate {
+			return Errf(CodeBadRequest, "probe estimate must be longer than its interval")
 		}
 	case Passive:
 		if s.Margin != 0 || s.Every != 0 {
@@ -179,6 +185,9 @@ func validateCookieRule(c CookieRule, portalHost string) error {
 	}
 	if !validCookiePath(c.Path) {
 		return Errf(CodeBadRequest, "cookie rule for %q has no usable path", c.Name)
+	}
+	if strings.HasPrefix(c.Name, "__Host-") && (c.Path != "/" || c.Domain != "") {
+		return Errf(CodeBadRequest, "host cookie rule for %q must cover the root path of the portal host only", c.Name)
 	}
 	if c.Domain == "" {
 		return nil

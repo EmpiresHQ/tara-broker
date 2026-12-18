@@ -16,6 +16,62 @@ const DefaultUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleW
 // session is declared in svc.go: it belongs to the service state, whose
 // fields E3-T7 fixed there.
 
+// knownHistoricBinding reports whether key is the binding that could have
+// authenticated a pre-v6 session of this service. Legacy rows may only be
+// assigned to that still-declared route; a replacement route introduced later
+// cannot claim an unbound row, and a legacy session from one service never
+// borrows another service's historic route. A service with no known historic
+// route cannot have a legacy session inferred at all; the synthetic "test"
+// fixture used by the core tests declares its historic govsso route explicitly.
+func knownHistoricBinding(service, key string) bool {
+	switch service {
+	case "health", "eesti", "test":
+		return key == "govsso"
+	case "fines":
+		return key == "smit"
+	default:
+		return false
+	}
+}
+
+// resolveStoredBinding decides which portal login binding a stored session
+// belongs to. An explicit binding must still be declared by the policy; a
+// legacy null binding is inferred only when the policy declares exactly one
+// route and it is this service's known historic binding. A bare test fixture
+// without a policy keeps an unbound legacy row and refuses an unknown binding.
+func resolveStoredBinding(service, binding string, policy *Policy) (string, bool) {
+	if policy == nil {
+		return binding, binding == ""
+	}
+	declared := make(map[string]bool, len(policy.Login.Bindings))
+	for _, b := range policy.Login.Bindings {
+		declared[b.Key] = true
+	}
+	if binding != "" {
+		if declared[binding] {
+			return binding, true
+		}
+		return "", false
+	}
+	if len(policy.Login.Bindings) == 1 {
+		key := policy.Login.Bindings[0].Key
+		if knownHistoricBinding(service, key) {
+			return key, true
+		}
+	}
+	return "", false
+}
+
+// authenticationAnchor is the conservative authentication time of one login:
+// the attempt's start, which is LoginTimeout before its deadline, truncated to
+// the store's seconds. A missing deadline falls back to now.
+func authenticationAnchor(deadline, now time.Time) time.Time {
+	if deadline.IsZero() {
+		return time.Unix(now.Unix(), 0)
+	}
+	return time.Unix(deadline.Add(-LoginTimeout).Unix(), 0)
+}
+
 // newSession builds a session from stored cookies: a jar holding them, and an
 // HTTP client that carries that jar, follows no redirect, and gives up after
 // one request timeout.

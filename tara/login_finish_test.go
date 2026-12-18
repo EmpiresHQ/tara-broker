@@ -94,6 +94,7 @@ func completeLogin(t *testing.T, c *Core, p *fakeportal.Portal, person string) {
 func TestLoginHappyPath(t *testing.T) {
 	c, p, st := newFinishTest(t)
 	p.LoginAs(testPrincipalID)
+	startedAt := p.Clock.Now()
 	beginTestLogin(t, c)
 	p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
 	p.Confirm()
@@ -133,6 +134,12 @@ func TestLoginHappyPath(t *testing.T) {
 	}
 	if row.UserAgent != DefaultUserAgent {
 		t.Fatalf("the stored session carries a user agent other than the default one")
+	}
+	if row.Binding != "govsso" {
+		t.Fatalf("the stored session binding = %q, want the selected binding %q", row.Binding, "govsso")
+	}
+	if row.AuthAt != startedAt.Unix() {
+		t.Fatalf("the stored authentication anchor = %d, want the conservative attempt start %d", row.AuthAt, startedAt.Unix())
 	}
 	if len(row.Cookies) != 1 {
 		t.Fatalf("the stored session holds %d cookies, want exactly one", len(row.Cookies))

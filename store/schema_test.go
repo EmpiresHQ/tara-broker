@@ -31,7 +31,7 @@ func legacyDir(t *testing.T, version int, setup func(db *sql.DB)) string {
 		version int
 		sql     string
 	}{
-		{1, schemaV1}, {2, schemaV2}, {3, schemaV3}, {4, schemaV4},
+		{1, schemaV1}, {2, schemaV2}, {3, schemaV3}, {4, schemaV4}, {5, schemaV5}, {6, schemaV6},
 	} {
 		if version >= step.version {
 			mustExec(step.sql)
@@ -96,8 +96,8 @@ func TestV5DefaultsOff(t *testing.T) {
 	}
 	defer s.Close()
 
-	if v := metaValue(t, s, "schema_version"); v != "5" {
-		t.Errorf("schema_version is %q after the upgrade, want \"5\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "6" {
+		t.Errorf("schema_version is %q after the upgrade, want \"6\"", v)
 	}
 	if n := rowCount(t, s, `SELECT count(*) FROM pragma_table_info('tokens') WHERE name = 'may_login'`); n != 1 {
 		t.Errorf("tokens has %d may_login columns after the upgrade, want 1", n)
@@ -247,8 +247,8 @@ func TestIdentityMigrationRollback(t *testing.T) {
 		t.Fatalf("Open after removing the conflict: %v", err)
 	}
 	defer s.Close()
-	if v := metaValue(t, s, "schema_version"); v != "5" {
-		t.Errorf("schema_version is %q after the retried upgrade, want \"5\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "6" {
+		t.Errorf("schema_version is %q after the retried upgrade, want \"6\"", v)
 	}
 	byCode := identitiesByCode(t, s)
 	owner, ok := byCode[code]

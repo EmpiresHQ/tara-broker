@@ -187,7 +187,7 @@ func (c *Core) Start() error {
 		}
 		found := stored{enabled: enabled, principal: principal}
 		if enabled {
-			found.session, err = readStoredSession(c.opts.Store, name, principal != nil, now)
+			found.session, err = readStoredSession(c.opts.Store, name, principal != nil, c.svcs[name].policy, now)
 			if err != nil {
 				return err
 			}

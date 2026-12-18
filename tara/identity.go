@@ -3,6 +3,7 @@ package tara
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/EmpiresHQ/tara-broker/store"
 )
@@ -111,20 +112,99 @@ func (c *Core) attemptSwitch(ctx context.Context, s *svc, sess *session, gen uin
 	return res, nil
 }
 
+// armSwitchUnsettled persists the unsettled snapshot before a switch is
+// dispatched, keeping any prior unsettled timestamp as the value to restore.
+// It runs under the generation guard and refuses the switch when the snapshot
+// cannot be stored.
+func (c *Core) armSwitchUnsettled(s *svc, sess *session, gen uint64) (time.Time, error) {
+	now := c.clock.Now()
+	var prior time.Time
+	armed := false
+	ran, _ := s.publish(gen, func() error {
+		if s.sess != sess || s.state != StateConnected {
+			return nil
+		}
+		prior = sess.unsettledSince
+		if sess.unsettledSince.IsZero() {
+			sess.unsettledSince = now
+		}
+		s.unsettledDirty = true
+		armed = true
+		return nil
+	})
+	if !ran || !armed {
+		return time.Time{}, Errf(CodeNotConnected, "session changed")
+	}
+	if !c.persist(s, sess, gen) {
+		return time.Time{}, Errf(CodeStorage, "could not save state")
+	}
+	return prior, nil
+}
+
+// restoreSwitchUnsettled restores the flag that stood before a switch after a
+// confirmed outcome. An unconfirmed or ambiguous outcome leaves the session
+// flagged instead. A restored flag that cannot be stored is a storage failure
+// the caller has to surface before any tool handler runs.
+func (c *Core) restoreSwitchUnsettled(s *svc, sess *session, gen uint64, prior time.Time) error {
+	ran, _ := s.publish(gen, func() error {
+		sess.unsettledSince = prior
+		s.unsettledDirty = true
+		return nil
+	})
+	if !ran {
+		return nil
+	}
+	if !c.persist(s, sess, gen) {
+		return Errf(CodeStorage, "could not save state")
+	}
+	return nil
+}
+
+// switchOutcomeRestorable reports whether an error returned by a switch attempt
+// leaves the session flag free to return to its prior value: a refused or
+// unanswered pre-dispatch switch and the expiry sentinels are confirmed enough,
+// while a blocked ambiguous switch keeps the unsettled flag.
+func switchOutcomeRestorable(res SwitchResult, err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrMaybeExpired) || errors.Is(err, ErrExpired) {
+		return true
+	}
+	return !(res == SwitchAmbiguous && CodeOf(err) == CodeBlocked)
+}
+
 // actOnSwitch sends the switch and turns every outcome the portal can give into
 // an answer: an applied switch is verified, a refusal is read back before it is
 // believed, and anything else leaves the session flagged, because only the
-// portal knows what the session resolves to now.
+// portal knows what the session resolves to now. The unsettled snapshot is
+// stored before the first switch leaves and the prior flag is restored only
+// after a confirmed outcome.
 func (c *Core) actOnSwitch(ctx context.Context, s *svc, sess *session, gen uint64, principal Actor, cur Actor, want string, cl *client) (Actor, error) {
 	p := principal.ID
+	prior, err := c.armSwitchUnsettled(s, sess, gen)
+	if err != nil {
+		return Actor{}, err
+	}
+	restore := func() error { return c.restoreSwitchUnsettled(s, sess, gen, prior) }
 
 	res, err := c.attemptSwitch(ctx, s, sess, gen, want)
 	if err != nil {
+		if switchOutcomeRestorable(res, err) {
+			restore()
+		}
 		return Actor{}, err
 	}
 	switch res {
 	case SwitchApplied:
-		return c.verifySwitch(ctx, s, sess, gen, p, want, cl)
+		actor, err := c.verifySwitch(ctx, s, sess, gen, p, want, cl)
+		if err != nil {
+			return Actor{}, err
+		}
+		if err := restore(); err != nil {
+			return Actor{}, err
+		}
+		return actor, nil
 	case SwitchDenied:
 		after, err := c.readBack(ctx, s, sess, gen, cl)
 		if err != nil {
@@ -139,9 +219,10 @@ func (c *Core) actOnSwitch(ctx context.Context, s *svc, sess *session, gen uint6
 			// A refusal made from the principal is final: this identity will not
 			// be asked for again.
 			c.setSwitchable(s, gen, p, want, SwitchNo)
+			restore()
 			return Actor{}, Errf(CodeActorRefused, "the portal does not allow acting as this identity")
 		}
-		return c.switchViaPrincipal(ctx, s, sess, gen, principal, want)
+		return c.switchViaPrincipal(ctx, s, sess, gen, principal, want, restore)
 	case SwitchProtocol:
 		after, err := c.readBack(ctx, s, sess, gen, cl)
 		if err != nil {
@@ -152,6 +233,7 @@ func (c *Core) actOnSwitch(ctx context.Context, s *svc, sess *session, gen uint6
 		}
 		// Nothing changed and the portal rejected our request: it never left the
 		// identity it was on.
+		restore()
 		return Actor{}, Errf(CodeUpstream, "identity switch rejected")
 	default:
 		// The request may or may not have reached the portal.
@@ -163,12 +245,15 @@ func (c *Core) actOnSwitch(ctx context.Context, s *svc, sess *session, gen uint6
 // acting as another represented person: such a refusal may only mean that the
 // change has to start from the principal. The switch is made once more, from
 // home; a second refusal is the portal's final answer.
-func (c *Core) switchViaPrincipal(ctx context.Context, s *svc, sess *session, gen uint64, principal Actor, want string) (Actor, error) {
+func (c *Core) switchViaPrincipal(ctx context.Context, s *svc, sess *session, gen uint64, principal Actor, want string, restore func() error) (Actor, error) {
 	p := principal.ID
 	cl := &client{sess: sess, def: s.def}
 
 	res, err := c.attemptSwitch(ctx, s, sess, gen, p)
 	if err != nil {
+		if switchOutcomeRestorable(res, err) {
+			restore()
+		}
 		return Actor{}, err
 	}
 	if res != SwitchApplied {
@@ -182,16 +267,27 @@ func (c *Core) switchViaPrincipal(ctx context.Context, s *svc, sess *session, ge
 		return Actor{}, c.unsettledSwitchError(s, sess, gen)
 	}
 	if err := c.learnSubject(ctx, s, gen, p, home); err != nil {
+		restore()
 		return Actor{}, err
 	}
 
 	res, err = c.attemptSwitch(ctx, s, sess, gen, want)
 	if err != nil {
+		if switchOutcomeRestorable(res, err) {
+			restore()
+		}
 		return Actor{}, err
 	}
 	switch res {
 	case SwitchApplied:
-		return c.verifySwitch(ctx, s, sess, gen, p, want, cl)
+		actor, err := c.verifySwitch(ctx, s, sess, gen, p, want, cl)
+		if err != nil {
+			return Actor{}, err
+		}
+		if err := restore(); err != nil {
+			return Actor{}, err
+		}
+		return actor, nil
 	case SwitchDenied:
 		after, err := c.readBack(ctx, s, sess, gen, cl)
 		if err != nil {
@@ -202,6 +298,7 @@ func (c *Core) switchViaPrincipal(ctx context.Context, s *svc, sess *session, ge
 		}
 		// Refused from home as well: the portal means it.
 		c.setSwitchable(s, gen, p, want, SwitchNo)
+		restore()
 		return Actor{}, Errf(CodeActorRefused, "the portal does not allow acting as this identity")
 	default:
 		return Actor{}, c.unsettledSwitchError(s, sess, gen)
