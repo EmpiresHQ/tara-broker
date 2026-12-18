@@ -151,11 +151,25 @@ func (d *Dashboard) postServiceLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	opt := tara.LoginOptions{Binding: offer.Binding, Method: method}
-	_, err := d.broker.BeginLogin(st.Service, opt)
+	attemptID, err := d.broker.BeginLogin(st.Service, opt)
+	d.auditLoginBegin(st.Service, err)
+	// The services dialog stays on the page. Bind it to the attempt this
+	// POST started, even if another tab immediately replaces it.
+	if r.Header.Get("Accept") == "application/json" {
+		if err != nil {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		d.writeJSON(w, http.StatusOK, struct {
+			AttemptID           string `json:"attempt_id"`
+			StatusURL           string `json:"status_url"`
+			DeadlineRemainingMS int64  `json:"deadline_remaining_ms"`
+		}{attemptID, loginStatusPath(st.Service, attemptID), tara.LoginTimeout.Milliseconds()})
+		return
+	}
 	if err != nil {
 		d.flashCode(r, tara.CodeOf(err))
 	}
-	d.auditLoginBegin(st.Service, err)
 	redirect(w, loginPagePath(st.Service))
 }
 
@@ -291,6 +305,11 @@ func (d *Dashboard) loginService(w http.ResponseWriter, r *http.Request) (tara.S
 	return tara.Status{Service: name}, true
 }
 
+func isSmartIDQR(offer authn.Offer) bool {
+	return !offer.LocalCard && offer.Method == tara.LoginSmartIDQR && offer.Input == authn.InputNone &&
+		(offer.Surface == authn.SurfaceQRLink || offer.Surface == authn.SurfaceQRPNG)
+}
+
 // loginOffers maps a service's effective offers to the ones this page can
 // render: QR links and stored pushes through saved details. Card, browser-only
 // and malformed offers stay hidden, and no offer ever renders a contact input.
@@ -308,8 +327,7 @@ func (d *Dashboard) loginOffers(st tara.Status) []loginOfferView {
 		}
 		switch offer.Method {
 		case tara.LoginSmartIDQR:
-			if offer.Input != authn.InputNone ||
-				(offer.Surface != authn.SurfaceQRLink && offer.Surface != authn.SurfaceQRPNG) {
+			if !isSmartIDQR(offer) {
 				continue
 			}
 			out = append(out, loginOfferView{
