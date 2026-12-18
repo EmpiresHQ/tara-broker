@@ -223,6 +223,7 @@ func (d *Dashboard) handler(inner http.Handler) http.Handler {
 	var pages http.Handler = inner
 	pages = d.withCSRF(pages)
 	pages = d.withLoginDetailsFormGuard(pages)
+	pages = d.withCareFormGuard(pages)
 	pages = d.withPageFormLimit(pages)
 	pages = d.withSession(pages)
 
@@ -267,6 +268,7 @@ func (d *Dashboard) routes() {
 	d.mux.HandleFunc("POST /services/{name}/enable", d.postEnable)
 	d.mux.HandleFunc("POST /services/{name}/disable", d.postDisable)
 	d.mux.HandleFunc("POST /services/{name}/rediscover", d.postRediscover)
+	d.mux.HandleFunc("POST /care", d.postCare)
 
 	d.mux.HandleFunc("GET /services/{name}/login", d.getServiceLogin)
 	d.mux.HandleFunc("POST /services/{name}/login", d.postServiceLogin)
