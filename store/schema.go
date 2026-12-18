@@ -229,3 +229,8 @@ const schemaV6 = `
 ALTER TABLE sessions ADD COLUMN binding TEXT;
 ALTER TABLE sessions ADD COLUMN auth_at INTEGER;
 `
+
+// schemaV7 keeps the owner's favorites across disabling and re-enabling.
+const schemaV7 = `
+ALTER TABLE services ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0 CHECK(favorite IN (0,1));
+`

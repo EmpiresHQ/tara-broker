@@ -1,6 +1,6 @@
 {{define "section"}}services{{end}}
 {{define "content"}}
-<h1>Services</h1>
+<div class="service-heading"><h1>Services</h1>{{if .Data.Catalog.Show}}<a href="#add-portal">Browse portals ↓</a>{{end}}</div>
 {{if .Data.Error}}<p class="failure" role="alert">Error: {{.Data.Error}}</p>
 {{end}}<script src="/static/copy.js" defer></script>
 {{if .Data.Update.Show}}<section class="update">
@@ -18,14 +18,42 @@
 <button type="button" id="copy-token" data-copy-source="next-step-command" data-copy-status="copy-status" hidden>Copy command</button>
 <span role="status" id="copy-status"></span>
 </section>
-{{end}}{{$hasQR := false}}{{range .Data.Services}}
-<section class="service" data-state="{{if .Degraded}}degraded{{else if .Expired}}expired{{else if .Connected}}connected{{else if .Disabled}}disabled{{else if .NotConnected}}offline{{else}}pending{{end}}">
-<div class="summary">
+{{end}}{{$hasQR := false}}{{if .Data.Groups}}
+<div class="list-tools">
+<label class="filter"><span class="visually-hidden">Search your services</span><input type="search" data-service-search placeholder="Search your services" autocomplete="off"></label>
+<form class="order" method="post" action="/services/sort" aria-label="Sort services">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<button name="sort" value="recent" aria-pressed="{{not .Data.Alphabetical}}" title="Latest successful login or call">Last used</button>
+<button name="sort" value="name" aria-pressed="{{.Data.Alphabetical}}">A–Z</button>
+</form>
+</div>
+<p class="meta" data-service-empty role="status" hidden>No matching services.</p>
+{{range .Data.Groups}}<div class="service-group" data-service-group>
+<h2>{{.Label}} <span>{{len .Services}}</span></h2>
+<div class="service-list">
+{{range .Services}}
+<section class="service" data-state="{{if .Degraded}}degraded{{else if .Expired}}expired{{else if .Connected}}connected{{else if .Disabled}}disabled{{else if .NotConnected}}offline{{else}}pending{{end}}" data-service-entry data-search="{{.Title}} {{.Name}}">
+<form class="favorite" method="post" action="/services/{{.Name}}/favorite">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+{{template "heart" .}}</form>
+<button type="button" class="summary" aria-expanded="false" aria-controls="details-{{.Name}}">
 {{template "catalog-icon" .}}
-<div>
-<h2>{{.Title}} <code>{{.Name}}</code></h2>
-<p class="state">{{.StateText}}{{if .ReasonText}}: {{.ReasonText}}{{end}}</p>
-</div></div>
+<span class="service-name">{{.Title}} <code>{{.Name}}</code></span>
+<span class="state">{{.StateText}}</span>
+<span class="counts">{{if .ActorsError}}Identities unavailable{{else}}{{len .Actors}} {{if eq (len .Actors) 1}}identity{{else}}identities{{end}}{{if not .GrantsUnavailable}} · {{.Granted}} granted{{end}}{{end}}</span>
+</button>
+<div class="actions">
+<form method="post" action="/services/{{.Name}}/disable"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Disable</button></form>
+{{if or .NotConnected .Expired}}<a class="connect" href="/services/{{.Name}}/login">Connect</a>
+{{if .QuickQR}}{{$hasQR = true}}<form class="quick-qr" method="post" action="/services/{{.Name}}/login" data-title="{{.Title}}" hidden>
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+<input type="hidden" name="binding" value="{{.QuickQR.Binding}}">
+<input type="hidden" name="method" value="{{.QuickQR.Method}}">
+<button type="submit" class="qr-button" title="Scan with Smart-ID" aria-label="Connect {{.Title}} with Smart-ID QR" aria-haspopup="dialog">{{template "qr-icon"}}</button>
+</form>
+{{end}}{{end}}</div>
+<div class="service-details" id="details-{{.Name}}" hidden>
+{{if .ReasonText}}<p class="meta">{{.StateText}}: {{.ReasonText}}</p>{{end}}
 {{if .Connected}}<dl class="details">
 <dt>Identity</dt><dd>{{.PrincipalName}}</dd>
 <dt>Valid until</dt><dd>{{.ExpiresAt}}{{if .ExpiryBasisText}} <span class="{{if .ExpiryBasisWarning}}stale{{else}}meta{{end}}">{{.ExpiryBasisText}}</span>{{end}}</dd>
@@ -42,7 +70,9 @@
 {{end}}</tbody>
 </table>
 {{end}}{{if .ActorsError}}<p class="actors-error">Identities unavailable: {{.ActorsError}}</p>
-{{end}}{{if .CareChanges}}<ul class="care-notices">
+{{end}}{{if .Connected}}<form method="post" action="/services/{{.Name}}/rediscover"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Rediscover identities</button></form>
+{{end}}
+{{if .CareChanges}}<ul class="care-notices">
 {{range .CareChanges}}<li class="care-change">Family doctor changed for {{.Person}} <span class="changed-at">{{.ChangedAt}}</span></li>
 {{end}}</ul>
 {{end}}{{if .OwnerCare}}<section class="owner-care">
@@ -70,19 +100,13 @@
 </form>
 {{end}}</div>
 {{end}}</section>
-{{end}}<div class="actions">
-{{if .Disabled}}<form method="post" action="/services/{{.Name}}/enable"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Enable</button></form>
-{{else}}<form method="post" action="/services/{{.Name}}/disable"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Disable</button></form>
-{{end}}{{if or .NotConnected .Expired}}<a class="connect" href="/services/{{.Name}}/login">Connect</a>
-{{if .QuickQR}}{{$hasQR = true}}<form class="quick-qr" method="post" action="/services/{{.Name}}/login" data-title="{{.Title}}" hidden>
-<input type="hidden" name="csrf" value="{{$.CSRF}}">
-<input type="hidden" name="binding" value="{{.QuickQR.Binding}}">
-<input type="hidden" name="method" value="{{.QuickQR.Method}}">
-<button type="submit" class="qr-button" title="Scan with Smart-ID" aria-label="Connect {{.Title}} with Smart-ID QR" aria-haspopup="dialog">{{template "qr-icon"}}</button>
-</form>
-{{end}}{{end}}{{if .Connected}}<form method="post" action="/services/{{.Name}}/rediscover"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Rediscover identities</button></form>
-{{end}}</div>
+{{end}}
+{{if not (or .Actors .ActorsError .Connected .ReasonText)}}<p class="meta">No identities available.</p>{{end}}
+</div>
 </section>
+{{end}}</div>
+</div>
+{{end}}<script src="/static/services.js" defer></script>
 {{end}}{{if $hasQR}}<dialog class="qr-dialog" aria-labelledby="qr-title qr-service">
 <button type="button" class="qr-close" aria-label="Close" autofocus><svg aria-hidden="true" width="18" height="18" viewBox="0 0 18 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="m4 4 10 10M14 4 4 14"/></svg></button>
 <h2 id="qr-title">Smart-ID</h2>
@@ -98,7 +122,7 @@
 </dialog>
 <script src="/static/login.js" defer></script>
 <script src="/static/quick-qr.js" defer></script>
-{{end}}{{if not .Data.Services}}{{if not .Data.Catalog.Show}}<p class="empty">No services available.</p>
+{{end}}{{if not .Data.Groups}}{{if not .Data.Catalog.Show}}<p class="empty">No services available.</p>
 {{end}}{{end}}{{if .Data.Catalog.Show}}
 <div class="catalog" id="add-portal">
 <h2>Add a portal</h2>
@@ -112,12 +136,14 @@
 <div class="catalog-list">
 {{range .Services}}
 <section class="service" data-state="disabled" data-catalog-entry data-search="{{.Title}} {{.Name}} {{$group.Label}}">
+<form class="favorite" method="post" action="/services/{{.Name}}/favorite">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+{{template "heart" .}}</form>
 <div class="summary">
 {{template "catalog-icon" .}}
-<div>
-<h2>{{.Title}} <code>{{.Name}}</code></h2>
-<p class="state">{{.StateText}}</p>
-</div></div>
+<span class="service-name">{{.Title}} <code>{{.Name}}</code></span>
+<span class="state">{{.StateText}}</span>
+</div>
 <div class="actions">
 <form method="post" action="/services/{{.Name}}/enable"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Enable</button></form>
 </div>
@@ -127,5 +153,5 @@
 {{end}}</div>
 <script src="/static/catalog.js" defer></script>
 {{end}}{{end}}
+{{define "heart"}}<button type="submit" aria-pressed="{{.Favorite}}" aria-label="Favorite {{.Title}}" title="{{if .Favorite}}Remove from favorites{{else}}Add to favorites{{end}}"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 21 3.8 13a5.8 5.8 0 0 1 8.2-8.2A5.8 5.8 0 0 1 20.2 13Z"/></svg></button>{{end}}
 {{define "qr-icon"}}<svg aria-hidden="true" width="21" height="21" viewBox="0 0 21 21" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M2 2h6v6H2zM13 2h6v6h-6zM2 13h6v6H2zM12 12h3v3h4m-7 1v3h3m4-8v2m0 4v3"/></svg>{{end}}
-{{define "catalog-icon"}}{{if eq .Icon "cross"}}<svg class="service-icon" aria-hidden="true" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><path d="M9 3h6v6h6v6h-6v6H9v-6H3V9h6Z"/></svg>{{else if eq .Icon "car"}}<svg class="service-icon" aria-hidden="true" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><path d="M3 13l2-5h14l2 5v5h-3m-12 0H3v-5m4 5a2 2 0 1 0 4 0 2 2 0 1 0-4 0m8 0a2 2 0 1 0 4 0 2 2 0 1 0-4 0"/></svg>{{else if eq .Icon "flag"}}<svg class="service-icon" aria-hidden="true" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><path d="M6 21V4m0 0h11l-2 4 2 4H6"/></svg>{{else}}<span class="icon-text" aria-hidden="true">{{.IconText}}</span>{{end}}{{end}}
