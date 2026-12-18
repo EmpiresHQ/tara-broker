@@ -3810,3 +3810,322 @@ func TestActiveNamedOwnerRuleRelation(t *testing.T) {
 		t.Error("the active named-owner rule on the self-only service does not show its SELF relation beside the service")
 	}
 }
+
+// mayLoginField is the creation and edit form checkbox of the token-level
+// login opt-in, and mayLoginYes is the value a browser sends when it is ticked.
+const (
+	mayLoginField = "may_login"
+	mayLoginYes   = "yes"
+
+	// mayLoginExplanation is the sentence both token forms show beside the
+	// box so that the owner knows what the opt-in allows.
+	mayLoginExplanation = "This includes sending approved-method pushes for granted services."
+
+	// mayLoginBadText is the fixed sentence a forged login option value gets.
+	mayLoginBadText = "The login option is invalid. Reload the page."
+)
+
+// seedTokenWithAccess stores one token with the given MayLogin flag directly,
+// without the creation form. No failure message prints the hash.
+func seedTokenWithAccess(t *testing.T, s *store.Store, label string, mayLogin bool, grants ...store.Grant) (store.Token, []byte) {
+	t.Helper()
+	_, hash, err := tara.NewAgentToken()
+	if err != nil {
+		t.Fatalf("NewAgentToken: %v", err)
+	}
+	tok, err := s.CreateTokenWithAccess(label, hash, store.Access{Grants: grants, MayLogin: mayLogin}, testStart.Unix(), nil)
+	if err != nil {
+		t.Fatalf("CreateTokenWithAccess: %v", err)
+	}
+	return tok, hash
+}
+
+// tokenWithLabel returns the stored token with this label.
+func tokenWithLabel(t *testing.T, s *store.Store, label string) store.Token {
+	t.Helper()
+	tokens, err := s.ListTokens()
+	if err != nil {
+		t.Fatalf("ListTokens returned an error: %v", err)
+	}
+	for _, tok := range tokens {
+		if tok.Label == label {
+			return tok
+		}
+	}
+	t.Fatalf("the store holds no token with the label %q", label)
+	return store.Token{}
+}
+
+// TestMayLoginSaved: the login opt-in is a token property the owner sets and
+// clears on the tokens forms, and the Access column shows a login badge.
+func TestMayLoginSaved(t *testing.T) {
+	fx := newTokensFixture(t)
+	selfVal := ruleValue("health", store.GrantSelf)
+	allVal := ruleValue("health", store.GrantAllRepresented)
+	badge := `<span class="badge login">login</span>`
+
+	// The creation form offers the box unticked and explains its reach.
+	page := fx.getTokens(t)
+	found, checked := checkboxIn(t, page, mayLoginField, mayLoginYes)
+	if !found {
+		t.Error("the creation form has no may_login checkbox")
+	}
+	if checked {
+		t.Error("the creation form ticks may_login by default")
+	}
+	if !strings.Contains(page, mayLoginExplanation) {
+		t.Error("the creation form does not explain that the opt-in includes sending approved-method pushes for granted services")
+	}
+
+	// Creation with the box ticked stores MayLogin true.
+	form := fx.tokensForm(t, "login-token", selfVal)
+	form.Add("alltools", selfVal)
+	form.Set(mayLoginField, mayLoginYes)
+	rec := fx.send(t, http.MethodPost, "/tokens", form)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /tokens with may_login ticked: status %d, want 200", rec.Code)
+	}
+	loginTok := tokenWithLabel(t, fx.store, "login-token")
+	if !loginTok.MayLogin {
+		t.Error("a token created with may_login ticked has MayLogin false")
+	}
+
+	// Creation without the box stores MayLogin false.
+	rec = fx.createToken(t, "plain-token", selfVal)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /tokens without may_login: status %d, want 200", rec.Code)
+	}
+	plainTok := tokenWithLabel(t, fx.store, "plain-token")
+	if plainTok.MayLogin {
+		t.Error("a token created without may_login ticked has MayLogin true")
+	}
+
+	// The Access cell shows the login badge for the opted-in token only.
+	list := fx.getTokens(t)
+	if !strings.Contains(tokenRow(t, list, "login-token"), badge) {
+		t.Error("the Access cell of an opted-in token does not show the login badge")
+	}
+	if strings.Contains(tokenRow(t, list, "plain-token"), badge) {
+		t.Error("the Access cell of a token without MayLogin shows the login badge")
+	}
+
+	// The edit page redisplays the stored flag and explains the reach.
+	editPage := fx.editPage(t, loginTok.ID)
+	found, checked = checkboxIn(t, editPage, mayLoginField, mayLoginYes)
+	if !found {
+		t.Error("the edit page has no may_login checkbox")
+	}
+	if !checked {
+		t.Error("the edit page does not redisplay MayLogin true as a ticked box")
+	}
+	if !strings.Contains(editPage, mayLoginExplanation) {
+		t.Error("the edit page does not explain that the opt-in includes sending approved-method pushes for granted services")
+	}
+
+	// Saving the edit keeps the flag when the box stays ticked.
+	editForm := fx.editForm(t, loginTok.ID, []string{selfVal, allVal}, nil)
+	editForm.Add("alltools", selfVal)
+	editForm.Add("alltools", allVal)
+	editForm.Set(mayLoginField, mayLoginYes)
+	if rec := fx.postEdit(t, loginTok.ID, editForm); rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /tokens/%d/edit with may_login ticked: status %d, want 303", loginTok.ID, rec.Code)
+	}
+	if !tokenWithLabel(t, fx.store, "login-token").MayLogin {
+		t.Error("saving an edit with may_login ticked cleared MayLogin")
+	}
+
+	// Unchecking the box on edit clears the flag and the badge.
+	uncheckForm := fx.editForm(t, loginTok.ID, []string{selfVal}, nil)
+	uncheckForm.Add("alltools", selfVal)
+	if rec := fx.postEdit(t, loginTok.ID, uncheckForm); rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /tokens/%d/edit with may_login unticked: status %d, want 303", loginTok.ID, rec.Code)
+	}
+	if tokenWithLabel(t, fx.store, "login-token").MayLogin {
+		t.Error("saving an edit with may_login unticked left MayLogin true")
+	}
+	list = fx.getTokens(t)
+	if strings.Contains(tokenRow(t, list, "login-token"), badge) {
+		t.Error("the Access cell still shows the login badge after unchecking MayLogin")
+	}
+	editPage = fx.editPage(t, loginTok.ID)
+	if found, checked := checkboxIn(t, editPage, mayLoginField, mayLoginYes); !found || checked {
+		t.Errorf("after unchecking MayLogin the edit page checkbox is found=%v checked=%v, want found=true checked=false", found, checked)
+	}
+
+	// Editing a token that was created without the flag can turn it on.
+	plainEdit := fx.editForm(t, plainTok.ID, []string{selfVal}, nil)
+	plainEdit.Add("alltools", selfVal)
+	plainEdit.Set(mayLoginField, mayLoginYes)
+	if rec := fx.postEdit(t, plainTok.ID, plainEdit); rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /tokens/%d/edit with may_login ticked: status %d, want 303", plainTok.ID, rec.Code)
+	}
+	if !tokenWithLabel(t, fx.store, "plain-token").MayLogin {
+		t.Error("saving an edit with may_login ticked did not set MayLogin")
+	}
+	list = fx.getTokens(t)
+	if !strings.Contains(tokenRow(t, list, "plain-token"), badge) {
+		t.Error("the Access cell does not show the login badge after MayLogin was ticked on edit")
+	}
+}
+
+// TestMayLoginValidation: a refused submission keeps the login selection in the
+// redisplayed form without committing it or bypassing existing validation.
+func TestMayLoginValidation(t *testing.T) {
+	fx := newTokensFixture(t)
+	selfVal := ruleValue("health", store.GrantSelf)
+
+	// A creation with an invalid label keeps the ticked box and stores nothing.
+	form := fx.tokensForm(t, "", selfVal)
+	form.Add("alltools", selfVal)
+	form.Set(mayLoginField, mayLoginYes)
+	rec := fx.send(t, http.MethodPost, "/tokens", form)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("POST /tokens with an invalid label and may_login: status %d, want 400", rec.Code)
+	}
+	page := body(t, rec)
+	if found, checked := checkboxIn(t, page, mayLoginField, mayLoginYes); !found || !checked {
+		t.Errorf("after a refused creation the may_login checkbox is found=%v checked=%v, want found=true checked=true", found, checked)
+	}
+	if n := tokenCount(t, fx.store); n != 0 {
+		t.Errorf("the store holds %d tokens after a refused creation, want 0", n)
+	}
+	for _, row := range auditRows(t, fx.store) {
+		if row.Tool == "token-create" {
+			t.Error("a refused creation wrote a token-create audit row")
+		}
+	}
+
+	// A creation that names a service this daemon does not have is refused by
+	// the existing scope validation, keeping the box ticked.
+	unknownVal := ruleValue("nosuch", store.GrantSelf)
+	form = fx.tokensForm(t, "refused-service", unknownVal)
+	form.Add("alltools", unknownVal)
+	form.Set(mayLoginField, mayLoginYes)
+	rec = fx.send(t, http.MethodPost, "/tokens", form)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("POST /tokens with an unknown service and may_login: status %d, want 400", rec.Code)
+	}
+	page = body(t, rec)
+	if !strings.Contains(page, unknownServiceText) {
+		t.Errorf("POST /tokens with an unknown service does not say %q", unknownServiceText)
+	}
+	if found, checked := checkboxIn(t, page, mayLoginField, mayLoginYes); !found || !checked {
+		t.Errorf("after a refused unknown-service creation the may_login checkbox is found=%v checked=%v, want found=true checked=true", found, checked)
+	}
+	if n := tokenCount(t, fx.store); n != 0 {
+		t.Errorf("the store holds %d tokens after the refused unknown-service creation, want 0", n)
+	}
+
+	// A forged login option value is refused with a fixed sentence and stored
+	// nothing, on creation.
+	for _, bad := range []struct {
+		name   string
+		values []string
+	}{
+		{"wrong value", []string{"1"}},
+		{"empty value", []string{""}},
+		{"repeated value", []string{mayLoginYes, mayLoginYes}},
+	} {
+		form = fx.tokensForm(t, "bad-option "+bad.name, selfVal)
+		form.Add("alltools", selfVal)
+		form[mayLoginField] = bad.values
+		rec = fx.send(t, http.MethodPost, "/tokens", form)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("POST /tokens with %s: status %d, want 400", bad.name, rec.Code)
+			continue
+		}
+		page = body(t, rec)
+		if !strings.Contains(page, mayLoginBadText) {
+			t.Errorf("POST /tokens with %s does not show the fixed login option sentence", bad.name)
+		}
+		if found, checked := checkboxIn(t, page, mayLoginField, mayLoginYes); !found || checked {
+			t.Errorf("after an invalid login option on creation the checkbox is found=%v checked=%v, want found=true checked=false", found, checked)
+		}
+		if n := tokenCount(t, fx.store); n != 0 {
+			t.Errorf("the store holds %d tokens after an invalid login option, want 0", n)
+		}
+	}
+
+	// A refused edit keeps the ticked selection but stores neither the option
+	// nor the grant change.
+	locked, _ := seedTokenWithAccess(t, fx.store, "locked-token", false, store.Grant{
+		Service: "health", Selector: store.GrantSelf,
+	})
+	editPage := fx.editPage(t, locked.ID)
+	rowsBefore := len(auditRows(t, fx.store))
+	editForm := url.Values{
+		"csrf":      {csrfOfPage(t, editPage)},
+		"grant":     {selfVal},
+		"may_login": {mayLoginYes},
+	}
+	rec = fx.postEdit(t, locked.ID, editForm) // no shown digest: stale form
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("POST edit without the shown digest and may_login ticked: status %d, want 400", rec.Code)
+	}
+	page = body(t, rec)
+	if !strings.Contains(page, staleRuleFormText) {
+		t.Errorf("the refused edit does not say %q", staleRuleFormText)
+	}
+	if found, checked := checkboxIn(t, page, mayLoginField, mayLoginYes); !found || !checked {
+		t.Errorf("after a refused edit the may_login checkbox is found=%v checked=%v, want found=true checked=true", found, checked)
+	}
+	if tokenWithLabel(t, fx.store, "locked-token").MayLogin {
+		t.Error("a refused edit committed MayLogin true")
+	}
+	wantGrants(t, fx.store, locked.ID, []store.Grant{
+		{Service: "health", Selector: store.GrantSelf},
+	})
+	assertNoEditAudit(t, fx.store, rowsBefore)
+
+	// A refused edit of a token that has MayLogin set keeps the box unticked
+	// in the redisplayed form and leaves the stored flag true.
+	open, _ := seedTokenWithAccess(t, fx.store, "open-token", true, store.Grant{
+		Service: "health", Selector: store.GrantSelf,
+	})
+	editPage = fx.editPage(t, open.ID)
+	if found, checked := checkboxIn(t, editPage, mayLoginField, mayLoginYes); !found || !checked {
+		t.Errorf("the edit page of a MayLogin token is found=%v checked=%v, want found=true checked=true", found, checked)
+	}
+	rowsBefore = len(auditRows(t, fx.store))
+	rec = fx.postEdit(t, open.ID, url.Values{
+		"csrf":  {csrfOfPage(t, editPage)},
+		"grant": {selfVal},
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("POST edit without the shown digest and may_login unticked: status %d, want 400", rec.Code)
+	}
+	page = body(t, rec)
+	if found, checked := checkboxIn(t, page, mayLoginField, mayLoginYes); !found || checked {
+		t.Errorf("after a refused unchecked edit the may_login checkbox is found=%v checked=%v, want found=true checked=false", found, checked)
+	}
+	if !tokenWithLabel(t, fx.store, "open-token").MayLogin {
+		t.Error("a refused edit cleared MayLogin")
+	}
+	assertNoEditAudit(t, fx.store, rowsBefore)
+
+	// A forged login option value on edit is refused with the fixed sentence,
+	// keeps the submitted unticked box and leaves the stored flag true.
+	editPage = fx.editPage(t, open.ID)
+	rowsBefore = len(auditRows(t, fx.store))
+	rec = fx.postEdit(t, open.ID, url.Values{
+		"csrf":      {csrfOfPage(t, editPage)},
+		"shown":     {shownField(t, editPage)},
+		"grant":     {selfVal},
+		"alltools":  {selfVal},
+		"may_login": {"no"},
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("POST edit with an invalid login option: status %d, want 400", rec.Code)
+	}
+	page = body(t, rec)
+	if !strings.Contains(page, mayLoginBadText) {
+		t.Error("POST edit with an invalid login option does not show the fixed login option sentence")
+	}
+	if found, checked := checkboxIn(t, page, mayLoginField, mayLoginYes); !found || checked {
+		t.Errorf("after an invalid login option on edit the checkbox is found=%v checked=%v, want found=true checked=false", found, checked)
+	}
+	if !tokenWithLabel(t, fx.store, "open-token").MayLogin {
+		t.Error("a refused edit with an invalid login option cleared MayLogin")
+	}
+	assertNoEditAudit(t, fx.store, rowsBefore)
+}

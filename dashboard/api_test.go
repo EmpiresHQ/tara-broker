@@ -914,3 +914,64 @@ func TestAPITokenNotLogged(t *testing.T) {
 		t.Error("the log contains the admin password")
 	}
 }
+
+// TestInstallerCannotOptIn: the installer's JSON token route refuses any
+// may_login field, in either value, and tokens it creates default to false.
+func TestInstallerCannotOptIn(t *testing.T) {
+	fx := newAPIFixture(t, apiTestMCPURL, apiHealthService())
+	cookie, csrf := fx.formSession(t)
+	fx.recordGrants(t, cookie)
+
+	// may_login is not a field of the installer's token creation body: both
+	// values are refused as unknown fields before any token is stored.
+	for _, tc := range []struct{ name, field string }{
+		{"may_login true", `"may_login":true`},
+		{"may_login false", `"may_login":false`},
+	} {
+		payload := `{"label":"` + apiLabel + `","grants":[{"service":"health","actor":"` +
+			tokenChild + `"}],` + tc.field + `}`
+		rec := fx.send(t, apiRequest{
+			method: http.MethodPost,
+			path:   "/api/tokens",
+			body:   payload,
+			cookie: cookie,
+			csrf:   csrf,
+			origin: apiOrigin,
+		})
+		assertAPIError(t, rec, http.StatusBadRequest, apiBadBodyText)
+	}
+	if n := tokenCount(t, fx.store); n != 0 {
+		t.Errorf("the store holds %d tokens after refused may_login bodies, want 0", n)
+	}
+	for _, row := range auditRows(t, fx.store) {
+		if row.Tool == "token-create" {
+			t.Error("a refused may_login body wrote a token-create audit row")
+		}
+	}
+
+	// A valid installer creation succeeds and its token has MayLogin false.
+	rec := fx.send(t, apiRequest{
+		method: http.MethodPost,
+		path:   "/api/tokens",
+		body: apiJSONBody(t, map[string]any{
+			"label":  apiLabel,
+			"grants": []map[string]string{{"service": "health", "actor": tokenChild}},
+		}),
+		cookie: cookie,
+		csrf:   csrf,
+		origin: apiOrigin,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/tokens without may_login: status %d, want 200", rec.Code)
+	}
+	var out struct {
+		Token string `json:"token"`
+	}
+	decodeAPIAnswer(t, rec, &out)
+	if !tokenPattern.MatchString(out.Token) {
+		t.Fatal("POST /api/tokens: the answer carries no agent token")
+	}
+	if tok := tokenWithLabel(t, fx.store, apiLabel); tok.MayLogin {
+		t.Error("the installer created a token with MayLogin true; it must default off")
+	}
+}

@@ -72,7 +72,32 @@ const (
 	// toolWriteText is shown when a write is asked for a tool that was not
 	// chosen, or for a tool that only reads.
 	toolWriteText = "Write access needs the tool to be chosen and to be a writing tool."
+	// loginOptionText is shown when the login opt-in checkbox carries any
+	// value except the one value a ticked box sends.
+	loginOptionText = "The login option is invalid. Reload the page."
 )
+
+// The token forms' login opt-in checkbox: the form field name and the one
+// value a browser sends for a ticked box. Absent means unticked.
+const (
+	tokenMayLoginField = "may_login"
+	tokenMayLoginValue = "yes"
+)
+
+// parseMayLoginChoice reads the login opt-in checkbox of a token form. Absent
+// means unticked; the only ticked value is tokenMayLoginValue. Any other value, a
+// repeated value included, is refused.
+func parseMayLoginChoice(values []string) (bool, bool) {
+	switch len(values) {
+	case 0:
+		return false, true
+	case 1:
+		if values[0] == tokenMayLoginValue {
+			return true, true
+		}
+	}
+	return false, false
+}
 
 // tokensPage is what tokens.html renders.
 type tokensPage struct {
@@ -89,6 +114,9 @@ type tokensPage struct {
 	// Errors are the sentences of a refused submission. They are written by
 	// us and never quote the store.
 	Errors []string
+	// MayLogin is the state of the login opt-in checkbox: false on a fresh
+	// page and the submitted selection after a refused submission.
+	MayLogin bool
 }
 
 // tokenView is one row of the token table: the label, the two times and the
@@ -104,6 +132,8 @@ type tokenView struct {
 	// dormant or active state. Grants are its legacy exact triples.
 	Rules  []ruleView
 	Grants []grantView
+	// MayLogin is true when the token's owner opted it into starting logins.
+	MayLogin bool
 }
 
 // grantView is one grant as the page shows it: "service: actor name
@@ -145,6 +175,9 @@ type tokenEditPage struct {
 	Kept []grantView
 	// Errors are the sentences of a refused submission.
 	Errors []string
+	// MayLogin is the state of the login opt-in checkbox: the stored flag on
+	// a normal edit page and the submitted selection after a refused edit.
+	MayLogin bool
 }
 
 // grantFormView is the rendered view of one grant form: the shared model's
@@ -220,7 +253,7 @@ type createdTokenPage struct {
 // getTokens shows the tokens and the creation form. It changes nothing: no
 // page of this dashboard starts a login, a refresh or anything else by itself.
 func (d *Dashboard) getTokens(w http.ResponseWriter, r *http.Request) {
-	page, err := d.tokensPage("")
+	page, err := d.tokensPage("", false)
 	if err != nil {
 		// The store's own message may quote a label or the database; the log
 		// gets a fixed sentence and nothing the owner typed.
@@ -236,6 +269,7 @@ func (d *Dashboard) getTokens(w http.ResponseWriter, r *http.Request) {
 // and no audit row, so the audit cannot announce a token that does not exist.
 func (d *Dashboard) postTokens(w http.ResponseWriter, r *http.Request) {
 	label := r.PostFormValue("label")
+	mayLogin, mayLoginValid := parseMayLoginChoice(r.PostForm[tokenMayLoginField])
 
 	grants, problems, err := d.decodeGrantForm(0, r.PostForm)
 	if err != nil {
@@ -246,21 +280,25 @@ func (d *Dashboard) postTokens(w http.ResponseWriter, r *http.Request) {
 	if len(problems) == 0 && len(grants) == 0 {
 		problems = append(problems, grantRequiredText)
 	}
+	if !mayLoginValid {
+		mayLogin = false
+		problems = append(problems, loginOptionText)
+	}
 	if !validTokenLabel(label) {
 		problems = append([]string{labelText}, problems...)
 	}
 	if len(problems) > 0 {
-		d.renderTokenProblems(w, r, label, problems, http.StatusBadRequest)
+		d.renderTokenProblems(w, r, label, mayLogin, problems, http.StatusBadRequest)
 		return
 	}
 
-	created, token, err := d.createToken(label, grants)
+	created, token, err := d.createTokenWithAccess(label, grants, mayLogin)
 	if err != nil {
 		if errors.Is(err, errTokenRandom) {
 			writeText(w, http.StatusInternalServerError, "Internal Server Error")
 			return
 		}
-		d.renderTokenProblems(w, r, label, []string{tokenNotCreatedText}, http.StatusInternalServerError)
+		d.renderTokenProblems(w, r, label, mayLogin, []string{tokenNotCreatedText}, http.StatusInternalServerError)
 		return
 	}
 	if d.afterTokenCreate != nil {
@@ -329,8 +367,9 @@ func (d *Dashboard) postRevokeToken(w http.ResponseWriter, r *http.Request) {
 	redirect(w, "/tokens")
 }
 
-// tokensPage reads everything the page shows.
-func (d *Dashboard) tokensPage(label string) (tokensPage, error) {
+// tokensPage reads everything the page shows. mayLogin is the state of the
+// creation form's login opt-in checkbox.
+func (d *Dashboard) tokensPage(label string, mayLogin bool) (tokensPage, error) {
 	tokens, err := d.tokenViews()
 	if err != nil {
 		return tokensPage{}, err
@@ -339,7 +378,13 @@ func (d *Dashboard) tokensPage(label string) (tokensPage, error) {
 	if err != nil {
 		return tokensPage{}, err
 	}
-	return tokensPage{Tokens: tokens, Form: d.newGrantFormView(form), PrincipalChanged: d.principalChanged(), Label: label}, nil
+	return tokensPage{
+		Tokens:           tokens,
+		Form:             d.newGrantFormView(form),
+		PrincipalChanged: d.principalChanged(),
+		Label:            label,
+		MayLogin:         mayLogin,
+	}, nil
 }
 
 // principalChanged reports whether a connected service answered another
@@ -389,6 +434,7 @@ func (d *Dashboard) tokenViews() ([]tokenView, error) {
 			ID:        tok.ID,
 			Label:     tok.Label,
 			CreatedAt: localTimeText(time.Unix(tok.CreatedAt, 0)),
+			MayLogin:  tok.MayLogin,
 		}
 		if tok.RevokedAt != 0 {
 			v.RevokedAt = localTimeText(time.Unix(tok.RevokedAt, 0))
@@ -894,7 +940,13 @@ func (d *Dashboard) tokenEditPage(tok store.Token) (tokenEditPage, error) {
 	}
 	names := make(map[grantKey]map[string]actorName)
 	people := d.registryPeople()
-	page := tokenEditPage{ID: tok.ID, Label: tok.Label, Form: d.newGrantFormView(form), PrincipalChanged: d.principalChanged()}
+	page := tokenEditPage{
+		ID:               tok.ID,
+		Label:            tok.Label,
+		Form:             d.newGrantFormView(form),
+		PrincipalChanged: d.principalChanged(),
+		MayLogin:         tok.MayLogin,
+	}
 	for _, g := range current {
 		if g.Selector != "" {
 			continue
@@ -935,14 +987,19 @@ func (d *Dashboard) postTokenEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	mayLogin, mayLoginValid := parseMayLoginChoice(r.PostForm[tokenMayLoginField])
 	selection, problems, err := d.decodeGrantFormSelection(tok.ID, r.PostForm)
 	if err != nil {
 		d.logger.Error("dashboard: cannot read the grant form")
 		writeText(w, http.StatusServiceUnavailable, storageFailureText)
 		return
 	}
+	if !mayLoginValid {
+		mayLogin = false
+		problems = append(problems, loginOptionText)
+	}
 	if len(problems) > 0 {
-		d.renderTokenEditProblems(w, r, tok, problems)
+		d.renderTokenEditProblems(w, r, tok, mayLogin, problems)
 		return
 	}
 
@@ -969,7 +1026,7 @@ func (d *Dashboard) postTokenEdit(w http.ResponseWriter, r *http.Request) {
 	next = append(next, selection.Grants...)
 
 	now := d.clock.Now()
-	err = d.store.ReplaceGrants(tok.ID, next, now.Unix(), &store.AuditRow{
+	err = d.store.ReplaceAccess(tok.ID, store.Access{Grants: next, MayLogin: mayLogin}, now.Unix(), &store.AuditRow{
 		At:             now.Unix(),
 		Kind:           "admin",
 		Agent:          adminAgent,
@@ -996,14 +1053,16 @@ func (d *Dashboard) postTokenEdit(w http.ResponseWriter, r *http.Request) {
 type grantTriple struct{ service, principalID, actorID string }
 
 // renderTokenEditProblems shows the edit form again with what was wrong with
-// the submission. Nothing changed, so the boxes show the token's stored grants.
-func (d *Dashboard) renderTokenEditProblems(w http.ResponseWriter, r *http.Request, tok store.Token, problems []string) {
+// the submission. Nothing changed, so the scope boxes show the token's stored
+// grants, while the login opt-in checkbox keeps the submitted selection.
+func (d *Dashboard) renderTokenEditProblems(w http.ResponseWriter, r *http.Request, tok store.Token, mayLogin bool, problems []string) {
 	page, err := d.tokenEditPage(tok)
 	if err != nil {
 		d.logger.Error("dashboard: cannot read the tokens")
 		writeText(w, http.StatusServiceUnavailable, storageFailureText)
 		return
 	}
+	page.MayLogin = mayLogin
 	page.Errors = problems
 	d.render(w, r, http.StatusBadRequest, "token_edit", page)
 }
@@ -1040,26 +1099,53 @@ func validTokenLabel(label string) bool {
 // string, before the store was touched.
 var errTokenRandom = errors.New("cannot make an agent token")
 
-// createToken makes one agent token, stores it with its grants and writes the
-// creation audit row in the same transaction. It returns the stored token and
-// the token string the route shows once. Any other error means the store
-// refused the token.
-func (d *Dashboard) createToken(label string, grants []store.Grant) (store.Token, string, error) {
+// newAgentTokenDraft makes the token string and the creation audit row of one
+// new agent token. It writes nothing.
+func (d *Dashboard) newAgentTokenDraft(label string) (string, []byte, int64, *store.AuditRow, error) {
 	token, hash, err := tara.NewAgentToken()
 	if err != nil {
 		d.logger.Error("dashboard: cannot make an agent token")
-		return store.Token{}, "", errTokenRandom
+		return "", nil, 0, nil, errTokenRandom
 	}
-
-	now := d.clock.Now()
-	created, err := d.store.CreateToken(label, hash, grants, now.Unix(), &store.AuditRow{
-		At:             now.Unix(),
+	at := d.clock.Now().Unix()
+	return token, hash, at, &store.AuditRow{
+		At:             at,
 		Kind:           "admin",
 		Agent:          adminAgent,
 		Tool:           "token-create",
 		RequestedActor: label,
 		Outcome:        "ok",
-	})
+	}, nil
+}
+
+// createToken is the installer's legacy creation: it stores one agent token
+// with its grants, without the login opt-in, and writes the creation audit row
+// in the same transaction. It returns the stored token and the token string
+// the route shows once. Any other error means the store refused the token.
+func (d *Dashboard) createToken(label string, grants []store.Grant) (store.Token, string, error) {
+	token, hash, at, audit, err := d.newAgentTokenDraft(label)
+	if err != nil {
+		return store.Token{}, "", err
+	}
+	created, err := d.store.CreateToken(label, hash, grants, at, audit)
+	if err != nil {
+		// The store's message quotes the label and may quote the database, so
+		// neither the owner nor the log gets it.
+		d.logger.Error("dashboard: cannot store an agent token")
+		return store.Token{}, "", err
+	}
+	return created, token, nil
+}
+
+// createTokenWithAccess is the token form's creation: it stores one agent token
+// with its grants and the login opt-in in one transaction together with the
+// creation audit row.
+func (d *Dashboard) createTokenWithAccess(label string, grants []store.Grant, mayLogin bool) (store.Token, string, error) {
+	token, hash, at, audit, err := d.newAgentTokenDraft(label)
+	if err != nil {
+		return store.Token{}, "", err
+	}
+	created, err := d.store.CreateTokenWithAccess(label, hash, store.Access{Grants: grants, MayLogin: mayLogin}, at, audit)
 	if err != nil {
 		// The store's message quotes the label and may quote the database, so
 		// neither the owner nor the log gets it.
@@ -1086,10 +1172,10 @@ func (d *Dashboard) tokenByID(id int64) (store.Token, bool, error) {
 }
 
 // renderTokenProblems shows the creation form again with what was wrong with
-// the submission and the label it carried.
+// the submission, the label it carried and the login opt-in selection.
 func (d *Dashboard) renderTokenProblems(w http.ResponseWriter, r *http.Request,
-	label string, problems []string, status int) {
-	page, err := d.tokensPage(label)
+	label string, mayLogin bool, problems []string, status int) {
+	page, err := d.tokensPage(label, mayLogin)
 	if err != nil {
 		d.logger.Error("dashboard: cannot read the tokens")
 		writeText(w, http.StatusServiceUnavailable, storageFailureText)
