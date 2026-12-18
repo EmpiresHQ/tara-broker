@@ -190,6 +190,7 @@ func (c *Core) readActors(ctx context.Context, s *svc, sess *session, gen uint64
 				break
 			}
 		}
+		s.careRosterOK = true
 		s.lastErr = ""
 		return nil
 	})
@@ -206,6 +207,20 @@ func (c *Core) readActors(ctx context.Context, s *svc, sess *session, gen uint64
 		return c.discoveryFailed(ctx, s, sess, gen, Errf(CodeStorage, "could not save the actor list"))
 	}
 	return nil
+}
+
+// noteDiscovery records whether one discovery run succeeded in this
+// generation, so the background care pass uses the current authorized cache
+// only after a principal-scoped discovery succeeded and restricts itself to
+// the proven principal after a failed one.
+func (c *Core) noteDiscovery(s *svc, gen uint64, ok bool) {
+	if !c.careSourceFor(s) {
+		return
+	}
+	_, _ = s.publish(gen, func() error {
+		s.careRosterOK = ok
+		return nil
+	})
 }
 
 // identityCall runs one call into the plugin's identity interface with a panic

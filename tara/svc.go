@@ -44,6 +44,15 @@ type svc struct {
 	recoverRetryAt time.Time
 	recoverBackoff time.Duration
 
+	// The background care change-detection pass, guarded by the state mutex and
+	// bound to one session generation (E19-T10f).
+	careDue       time.Time       // when the next pass is due; zero when none is scheduled
+	careStart     time.Time       // when the current pass started
+	careRemaining []string        // actor ids left in the current pass
+	careTried     map[string]bool // actors already attempted in the current pass
+	careActive    bool            // a pass is in progress
+	careRosterOK  bool            // a principal-scoped discovery succeeded in this generation
+
 	// What is in memory but not yet in the store. Memory is always changed
 	// first; a failed write leaves the flag set and is retried.
 	expiryDirty    bool

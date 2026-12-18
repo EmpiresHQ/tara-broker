@@ -167,6 +167,22 @@ func completeLoginAs(t *testing.T, c *tara.Core, p *fakeportal.Portal, person st
 		t.Fatalf("after a completed login the service is in state %q, want %q",
 			status.State, tara.StateConnected)
 	}
+	// Let the automatic connect care pass finish its practitioner reads before
+	// returning, so setup traffic cannot mix with the test's own request
+	// snapshots. The fake clock stays frozen while it runs.
+	fakeportal.Eventually(t, func() bool {
+		actors, err := c.Actors(integrationService)
+		if err != nil || len(actors) == 0 {
+			return false
+		}
+		want := 0
+		for _, actor := range actors {
+			if actor.Kind == "person" && actor.Switchable != tara.SwitchNo {
+				want++
+			}
+		}
+		return want > 0 && requestCount(p, http.MethodGet, "/api/settings/practitioner") >= want
+	})
 	return status
 }
 
@@ -252,9 +268,12 @@ func TestLoginAndDiscovery(t *testing.T) {
 	if actors[1].ID != integrationChildID || actors[1].Name != integrationChildName {
 		t.Fatalf("the second discovered identity is not the child")
 	}
-	if actors[1].Relation != "CHILD1" || actors[1].Switchable != tara.SwitchUnknown {
+	// The automatic connect care pass verifies the child's unknown
+	// switchability through the ordinary guarded switch and read-back, so the
+	// cached row records the verified yes.
+	if actors[1].Relation != "CHILD1" || actors[1].Switchable != tara.SwitchYes {
 		t.Fatalf("the child is discovered with relation %q and switchable %q, want %q and %q",
-			actors[1].Relation, actors[1].Switchable, "CHILD1", tara.SwitchUnknown)
+			actors[1].Relation, actors[1].Switchable, "CHILD1", tara.SwitchYes)
 	}
 }
 
@@ -377,5 +396,339 @@ func TestExpiredSession(t *testing.T) {
 	if got := integrationStatus(t, c).State; got != tara.StateNotConnected {
 		t.Fatalf("after the expired call the service is in state %q, want %q",
 			got, tara.StateNotConnected)
+	}
+}
+
+// The synthetic practitioner answer and values of the care scheduler tests.
+// None is a real doctor, clinic or platform, and no failure message prints a
+// personal code.
+const (
+	dailyCareGPCode           = "G7"
+	dailyCareGPName           = "Doctor Seven"
+	dailyCareGPList           = "List Seven"
+	dailyCarePracticeReg      = "00123457"
+	dailyCarePracticeName     = "Clinic Seven"
+	dailyCarePlatformCode     = "PC7"
+	dailyCarePlatformName     = "Platform Seven"
+	dailyCarePlatformHost     = "seven.example"
+	dailyCareSyntheticTTL     = 72 * time.Hour
+	dailyCarePractitionerBody = `{"result":{"practitionerCode":"G7","practitionerName":"Doctor Seven",` +
+		`"practitionerListName":"List Seven","organizationName":"Clinic Seven",` +
+		`"organizationRegCode":"00123457","platform":{"code":"PC7","name":"Platform Seven",` +
+		`"url":"https://Seven.Example/info?x=1#frag"},"contacts":[{"phone":"123"}]}}`
+)
+
+// dailyCareWant is the observation the synthetic practitioner answer must
+// yield through every path.
+func dailyCareWant() tara.CareData {
+	return tara.CareData{
+		GPCode:       dailyCareGPCode,
+		GPName:       dailyCareGPName,
+		GPList:       dailyCareGPList,
+		PracticeReg:  dailyCarePracticeReg,
+		PracticeName: dailyCarePracticeName,
+		PlatformCode: dailyCarePlatformCode,
+		PlatformName: dailyCarePlatformName,
+		PlatformHost: dailyCarePlatformHost,
+	}
+}
+
+// requireDailyCareEvidence compares one stored record with the expected
+// observation without printing an identity or the whole record.
+func requireDailyCareEvidence(t *testing.T, what string, got store.CareRecord, want tara.CareData) {
+	t.Helper()
+	requireCareFields(t, what, tara.CareData{
+		GPCode:       got.GPCode,
+		GPName:       got.GPName,
+		GPList:       got.GPList,
+		PracticeReg:  got.PracticeReg,
+		PracticeName: got.PracticeName,
+		PlatformCode: got.PlatformCode,
+		PlatformName: got.PlatformName,
+		PlatformHost: got.PlatformHost,
+	}, want)
+}
+
+// newDailyCareIntegrationCore builds a health core with a long synthetic
+// session, the registry-backed owner and child, and every fixture the
+// overview and profile tools read.
+func newDailyCareIntegrationCore(t *testing.T) (*tara.Core, *fakeportal.Portal, *Service, *store.Store) {
+	t.Helper()
+	p := fakeportal.New(t)
+	p.AddPerson(integrationRegistryPrincipalID, integrationRegistryPrincipalName)
+	p.AddPerson(integrationRegistryChildID, integrationRegistryChildName)
+	p.AddChild(integrationRegistryPrincipalID, integrationRegistryChildID)
+	p.SetTTL(dailyCareSyntheticTTL)
+	p.SetData("/api/settings/practitioner", integrationRegistryPrincipalID, dailyCarePractitionerBody)
+	p.SetData("/api/settings/practitioner", integrationRegistryChildID, dailyCarePractitionerBody)
+	p.SetData("/api/benefits/dental-benefit", integrationRegistryPrincipalID, testdata(t, "dental-benefit.json"))
+	p.SetData("/api/appointments", integrationRegistryPrincipalID, testdata(t, "appointments.json"))
+	p.SetData("/api/referrals", integrationRegistryPrincipalID, testdata(t, "referrals.json"))
+	p.SetData("/api/prescriptions", integrationRegistryPrincipalID, testdata(t, "prescriptions.json"))
+	p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, testdata(t, "contact-details.json"))
+	p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, testdata(t, "ehic.json"))
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatalf("store.Open returned an error")
+	}
+	t.Cleanup(func() { st.Close() })
+
+	svc := New(Options{Origin: p.URL})
+	c, err := tara.New(tara.Options{
+		Store:      st,
+		Services:   []tara.Service{svc},
+		Clock:      p.Clock,
+		Transport:  p.Transport(),
+		TARABase:   p.TARAURL,
+		GovSSOHost: "govsso.test",
+		Policies:   map[string]tara.Policy{svc.Name(): svc.Manifest().Policy},
+	})
+	if err != nil {
+		t.Fatalf("tara.New returned an error")
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error")
+	}
+	t.Cleanup(c.Close)
+	if err := c.Enable(integrationService, "admin"); err != nil {
+		t.Fatalf("Enable returned an error")
+	}
+	return c, p, svc, st
+}
+
+// healthCareAuditCount returns the number of background care-check audit rows.
+func healthCareAuditCount(st *store.Store) (int, error) {
+	rows, err := st.AuditList(0, 200)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, row := range rows {
+		if row.Tool == "care-check" {
+			n++
+		}
+	}
+	return n, nil
+}
+
+// waitHealthCareAudits waits until exactly want background care audit rows
+// exist and their records are already stored.
+func waitHealthCareAudits(t *testing.T, st *store.Store, want int) {
+	t.Helper()
+	fakeportal.Eventually(t, func() bool {
+		n, err := healthCareAuditCount(st)
+		return err == nil && n >= want
+	})
+	n, err := healthCareAuditCount(st)
+	if err != nil {
+		t.Fatalf("AuditList returned an error")
+	}
+	if n != want {
+		t.Fatalf("the care passes wrote %d care audit rows, want %d", n, want)
+	}
+}
+
+// healthRegistryPersonID resolves one known person reference.
+func healthRegistryPersonID(t *testing.T, st *store.Store, code string) int64 {
+	t.Helper()
+	id, err := st.KnownIdentity(code)
+	if err != nil {
+		t.Fatalf("the registry holds no reference for an expected person")
+	}
+	return id.PersonID
+}
+
+// runHealthToolAsPrincipal runs one health tool as the logged-in principal.
+func runHealthToolAsPrincipal(t *testing.T, c *tara.Core, svc *Service, name string) map[string]any {
+	t.Helper()
+	tool := integrationTool(t, svc, name)
+	result, subject, err := c.Run(context.Background(), integrationService, "", tara.RunHooks{},
+		func(ctx context.Context, op *tara.Op) (any, error) {
+			return tool.Handler(ctx, op, json.RawMessage(`{}`))
+		})
+	if err != nil {
+		t.Fatalf("%s returned an error (code %q)", name, tara.CodeOf(err))
+	}
+	if subject.ID != integrationRegistryPrincipalID {
+		t.Fatalf("%s did not act as the logged-in principal", name)
+	}
+	output, ok := result.(map[string]any)
+	if !ok {
+		t.Fatalf("%s returned no object", name)
+	}
+	return output
+}
+
+// requireCarePractitionerProjection checks the projected practitioner of an
+// overview or profile answer still carries the expected code fields.
+func requireCarePractitionerProjection(t *testing.T, what string, output map[string]any, want tara.CareData) {
+	t.Helper()
+	part, ok := output["practitioner"].(map[string]any)
+	if !ok {
+		t.Fatalf("%s has no practitioner projection", what)
+	}
+	if part["practitionerCode"] != want.GPCode || part["organizationRegCode"] != want.PracticeReg {
+		t.Fatalf("%s practitioner projection changed", what)
+	}
+}
+
+// TestDailyCarePass checks the connect and daily background passes on the real
+// health plugin: one practitioner GET per eligible actor per pass, identical
+// evidence across the connect, overview, profile and daily paths, and no
+// background traffic before the 24 h due time.
+func TestDailyCarePass(t *testing.T) {
+	c, p, svc, st := newDailyCareIntegrationCore(t)
+	completeRegistryLogin(t, c, p)
+	waitHealthCareAudits(t, st, 2)
+
+	want := dailyCareWant()
+	ownerPerson := healthRegistryPersonID(t, st, integrationRegistryPrincipalID)
+	childPerson := healthRegistryPersonID(t, st, integrationRegistryChildID)
+	connectAt := p.Clock.Now().Unix()
+
+	if got := requestCount(p, http.MethodGet, "/api/settings/practitioner"); got != 2 {
+		t.Fatalf("the connect pass made %d practitioner GET(s), want 2", got)
+	}
+	for _, item := range []struct {
+		what   string
+		person int64
+	}{
+		{"principal after connect", ownerPerson},
+		{"child after connect", childPerson},
+	} {
+		rec := careHealthCurrent(t, item.what, healthCarePage(t, st, item.person))
+		requireDailyCareEvidence(t, item.what, rec, want)
+		if rec.CheckSeq != 1 {
+			t.Fatalf("%s: check sequence = %d, want 1", item.what, rec.CheckSeq)
+		}
+		if rec.LastCheckedAt != connectAt {
+			t.Fatalf("%s: check time is not the connect time", item.what)
+		}
+	}
+
+	fakeportal.Never(t, func() bool {
+		return requestCount(p, http.MethodGet, "/api/settings/practitioner") != 2
+	})
+	p.Clock.Advance(23*time.Hour + 59*time.Minute + 50*time.Second)
+	fakeportal.Never(t, func() bool {
+		return requestCount(p, http.MethodGet, "/api/settings/practitioner") != 2
+	})
+
+	overview := runHealthToolAsPrincipal(t, c, svc, "overview")
+	requireCarePractitionerProjection(t, "overview", overview, want)
+	if got := requestCount(p, http.MethodGet, "/api/settings/practitioner"); got != 3 {
+		t.Fatalf("overview brought the practitioner GET count to %d, want 3", got)
+	}
+	rec := careHealthCurrent(t, "principal after overview", healthCarePage(t, st, ownerPerson))
+	requireDailyCareEvidence(t, "principal after overview", rec, want)
+	if rec.CheckSeq != 2 {
+		t.Fatalf("overview left check sequence %d, want 2", rec.CheckSeq)
+	}
+	if rec.LastCheckedAt != p.Clock.Now().Unix() {
+		t.Fatal("overview did not record its own check time")
+	}
+
+	profile := runHealthToolAsPrincipal(t, c, svc, "profile")
+	requireCarePractitionerProjection(t, "profile", profile, want)
+	if got := requestCount(p, http.MethodGet, "/api/settings/practitioner"); got != 4 {
+		t.Fatalf("profile brought the practitioner GET count to %d, want 4", got)
+	}
+	rec = careHealthCurrent(t, "principal after profile", healthCarePage(t, st, ownerPerson))
+	requireDailyCareEvidence(t, "principal after profile", rec, want)
+	if rec.CheckSeq != 3 {
+		t.Fatalf("profile left check sequence %d, want 3", rec.CheckSeq)
+	}
+	if n, err := healthCareAuditCount(st); err != nil || n != 2 {
+		t.Fatalf("the foreground reads wrote background care audit rows, want exactly 2")
+	}
+
+	// AdvanceUntil reaches the 24 h due time and runs one background pass.
+	due := time.Unix(connectAt, 0).Add(24 * time.Hour)
+	p.Clock.AdvanceUntil(t, time.Second, func() bool {
+		return requestCount(p, http.MethodGet, "/api/settings/practitioner") >= 6
+	})
+	waitHealthCareAudits(t, st, 4)
+	fakeportal.Never(t, func() bool {
+		n, err := healthCareAuditCount(st)
+		return err != nil || requestCount(p, http.MethodGet, "/api/settings/practitioner") != 6 || n != 4
+	})
+
+	rec = careHealthCurrent(t, "principal after daily pass", healthCarePage(t, st, ownerPerson))
+	requireDailyCareEvidence(t, "principal after daily pass", rec, want)
+	if rec.CheckSeq != 4 {
+		t.Fatalf("the daily pass left check sequence %d, want 4", rec.CheckSeq)
+	}
+	if rec.LastCheckedAt < due.Unix() || rec.LastCheckedAt > p.Clock.Now().Unix() {
+		t.Fatal("the daily check time is not the 24 h due time")
+	}
+	childRec := careHealthCurrent(t, "child after daily pass", healthCarePage(t, st, childPerson))
+	requireDailyCareEvidence(t, "child after daily pass", childRec, want)
+	if childRec.CheckSeq != 2 {
+		t.Fatalf("the daily pass left child check sequence %d, want 2", childRec.CheckSeq)
+	}
+}
+
+// TestProfileBetweenPasses checks that overview and profile record verified
+// observations without starting a second scheduler or moving the anchored
+// daily pass.
+func TestProfileBetweenPasses(t *testing.T) {
+	c, p, svc, st := newDailyCareIntegrationCore(t)
+	completeRegistryLogin(t, c, p)
+	waitHealthCareAudits(t, st, 2)
+
+	want := dailyCareWant()
+	ownerPerson := healthRegistryPersonID(t, st, integrationRegistryPrincipalID)
+	childPerson := healthRegistryPersonID(t, st, integrationRegistryChildID)
+	connectAt := p.Clock.Now().Unix()
+	if got := requestCount(p, http.MethodGet, "/api/settings/practitioner"); got != 2 {
+		t.Fatalf("the connect pass made %d practitioner GET(s), want 2", got)
+	}
+
+	overview := runHealthToolAsPrincipal(t, c, svc, "overview")
+	requireCarePractitionerProjection(t, "overview", overview, want)
+	profile := runHealthToolAsPrincipal(t, c, svc, "profile")
+	requireCarePractitionerProjection(t, "profile", profile, want)
+	if got := requestCount(p, http.MethodGet, "/api/settings/practitioner"); got != 4 {
+		t.Fatalf("the two foreground reads brought the practitioner GET count to %d, want 4", got)
+	}
+	rec := careHealthCurrent(t, "principal between passes", healthCarePage(t, st, ownerPerson))
+	requireDailyCareEvidence(t, "principal between passes", rec, want)
+	if rec.CheckSeq != 3 {
+		t.Fatalf("the foreground reads left check sequence %d, want 3", rec.CheckSeq)
+	}
+	if n, err := healthCareAuditCount(st); err != nil || n != 2 {
+		t.Fatal("the foreground reads started a background care pass")
+	}
+
+	fakeportal.Never(t, func() bool {
+		return requestCount(p, http.MethodGet, "/api/settings/practitioner") != 4
+	})
+	p.Clock.Advance(23*time.Hour + 59*time.Minute + 50*time.Second)
+	fakeportal.Never(t, func() bool {
+		return requestCount(p, http.MethodGet, "/api/settings/practitioner") != 4
+	})
+
+	p.Clock.AdvanceUntil(t, time.Second, func() bool {
+		return requestCount(p, http.MethodGet, "/api/settings/practitioner") >= 6
+	})
+	waitHealthCareAudits(t, st, 4)
+	fakeportal.Never(t, func() bool {
+		n, err := healthCareAuditCount(st)
+		return err != nil || requestCount(p, http.MethodGet, "/api/settings/practitioner") != 6 || n != 4
+	})
+
+	rec = careHealthCurrent(t, "principal after the daily pass", healthCarePage(t, st, ownerPerson))
+	requireDailyCareEvidence(t, "principal after the daily pass", rec, want)
+	if rec.CheckSeq != 4 {
+		t.Fatalf("the daily pass left check sequence %d, want 4", rec.CheckSeq)
+	}
+	if rec.LastCheckedAt < time.Unix(connectAt, 0).Add(24*time.Hour).Unix() {
+		t.Fatal("the daily pass ran before its anchored due time")
+	}
+	childRec := careHealthCurrent(t, "child after the daily pass", healthCarePage(t, st, childPerson))
+	requireDailyCareEvidence(t, "child after the daily pass", childRec, want)
+	if childRec.CheckSeq != 2 {
+		t.Fatalf("the daily pass left child check sequence %d, want 2", childRec.CheckSeq)
 	}
 }

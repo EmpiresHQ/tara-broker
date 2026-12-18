@@ -209,6 +209,7 @@ func (c *Core) recover(s *svc, sess *session, gen uint64) {
 			s.refreshRetryAt = time.Time{}
 			s.refreshBackoff = 0
 			s.lastErr = ""
+			c.armCarePassLocked(s, now)
 			return nil
 		})
 		if writeErr != nil {

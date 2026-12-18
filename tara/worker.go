@@ -7,6 +7,12 @@ import "time"
 // next, before actRefresh.
 const actExpire action = actJob + 1
 
+// actCare runs one actor check of the background care change-detection pass.
+// It is the lowest-priority action: expiry, recovery, persistence, refresh,
+// discovery and queued operations all come first, and it has its own slot
+// distinct from actExpire.
+const actCare action = actJob + 2
+
 // setExpiry records a verified expiry and decides when to refresh next: at
 // exp - RefreshMargin, but never earlier than now + RetryMin, so that a portal
 // with a very short lifetime cannot make the worker refresh in a loop.
@@ -51,6 +57,10 @@ func (c *Core) next(s *svc, now time.Time) (a action, j *job, wait time.Duration
 		s.running = j
 		return actJob, j, 0
 	}
+	if s.state == StateConnected && s.sess != nil &&
+		c.careSourceFor(s) && s.careDueLocked(now) {
+		return actCare, nil, 0
+	}
 	return actWait, nil, c.waitUntil(s, now)
 }
 
@@ -88,6 +98,9 @@ func (c *Core) waitUntil(s *svc, now time.Time) time.Duration {
 			gate = s.refreshRetryAt
 		}
 		consider(gate)
+		if c.careSourceFor(s) && !s.careDue.IsZero() {
+			consider(s.careDue)
+		}
 	}
 	if s.state == StateRecovering && s.needRecover {
 		consider(s.recoverRetryAt)
@@ -169,12 +182,15 @@ func (c *Core) worker(s *svc) {
 			// The callers of Rediscover are answered only now, when the work they
 			// asked for is over.
 			err := c.discover(s, snap.sess, snap.gen, snap.principal, snap.reset)
+			c.noteDiscovery(s, snap.gen, err == nil)
 			answerAll(snap.waiters, err)
 		case actJob:
 			c.execute(s, j)
 			s.mu.Lock()
 			s.running = nil
 			s.mu.Unlock()
+		case actCare:
+			c.careTurn(s, snap.gen)
 		case actWait:
 			var timer <-chan time.Time // nil: never fires
 			before := c.clock.Now()
