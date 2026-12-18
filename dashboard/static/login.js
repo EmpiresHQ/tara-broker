@@ -1,16 +1,11 @@
 /* login.js polls the status of the login identified by data-status-url.
    It stops when the attempt ends, clears expired frames on their own timer,
    and stops at the attempt deadline even when a poll stalls or fails. */
-(function () {
+function watchLogin(box, onDone, onFailure) {
 	"use strict";
 
 	var POLL_MS = 1000;
 	var DEADLINE_TEXT = "The login timed out. Start it again.";
-
-	var box = document.querySelector("[data-status-url]");
-	if (!box) {
-		return;
-	}
 
 	var statusURL = box.getAttribute("data-status-url");
 	var attemptID = box.getAttribute("data-attempt-id");
@@ -40,6 +35,7 @@
 
 	function stop() {
 		stopped = true;
+		clearFrame();
 		if (timer !== null) {
 			clearTimeout(timer);
 			timer = null;
@@ -123,6 +119,10 @@
 
 	function fail(text) {
 		stop();
+		if (onFailure) {
+			onFailure(text === DEADLINE_TEXT);
+			return;
+		}
 		if (!failure) {
 			return;
 		}
@@ -156,22 +156,19 @@
 		}
 		clear();
 
-		// The page belongs to one exact attempt. A status for a different id
-		// is a replacement attempt that this tab must not paint over: stop,
-		// clear and render the page for whatever is current.
-		if (attemptID && data.attempt_id && data.attempt_id !== attemptID) {
+		// A cancelled or replaced attempt must never display another tab's
+		// credentials. The dialog offers retry in place.
+		if (!data.state || (attemptID && data.attempt_id !== attemptID)) {
+			if (onFailure) {
+				fail();
+				return;
+			}
 			stop();
-			window.location.reload();
-			return;
-		}
-
-		// No state means no attempt any more: it was cancelled in another tab,
-		// was replaced, or the service was disabled there. Stop, so that a poll
-		// nobody is waiting for stops renewing the admin session, and go back
-		// to the page that can start a new attempt.
-		if (!data.state) {
-			stop();
-			window.location.assign("/");
+			if (data.state) {
+				window.location.reload();
+			} else {
+				window.location.assign("/");
+			}
 			return;
 		}
 
@@ -181,7 +178,7 @@
 		// the method is looked at and before any value is set.
 		if (data.state === "done") {
 			stop();
-			window.location.assign("/");
+			onDone();
 			return;
 		}
 		if (data.state === "failed") {
@@ -192,6 +189,10 @@
 		// Only a login still in flight can be replaced by one of the other
 		// method under this page.
 		if (otherMethod(data)) {
+			if (onFailure) {
+				fail();
+				return;
+			}
 			stop();
 			window.location.reload();
 			return;
@@ -264,6 +265,9 @@
 			credentials: "same-origin",
 			headers: { "Accept": "application/json" }
 		}).then(function (response) {
+			if (stopped) {
+				return null;
+			}
 			// fetch follows the 303 that the session guard answers with, so the
 			// status request of a session that ended comes back as the login
 			// page. That is not a status: parsing it as JSON throws, and a poll
@@ -277,8 +281,7 @@
 			}
 			if (response.status === 404) {
 				// The service is gone from this daemon: polling again cannot help.
-				stop();
-				clear();
+				fail();
 				return null;
 			}
 			if (!response.ok) {
@@ -302,5 +305,11 @@
 	if (initialDeadline > 0) {
 		scheduleDeadlineAt(Date.now() + initialDeadline);
 	}
-	timer = setTimeout(poll, POLL_MS);
-})();
+	poll();
+	return stop;
+}
+
+const progress = document.querySelector("[data-status-url]");
+if (progress) {
+	watchLogin(progress, function () { window.location.assign("/"); });
+}
