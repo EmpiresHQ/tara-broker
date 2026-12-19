@@ -25,6 +25,7 @@ const (
 	integrationChildName     = "Jaan Maasikas"
 	integrationTTL           = 20 * time.Minute
 	integrationDone          = "done"
+	integrationPhone         = "+37250000000"
 
 	// IntegrationRegistry constants are canonical synthetic Estonian person
 	// codes used only by the registry test. No failure message prints them.
@@ -744,5 +745,164 @@ func TestProfileBetweenPasses(t *testing.T) {
 	requireDailyCareEvidence(t, "child after the daily pass", childRec, want)
 	if childRec.CheckSeq != 2 {
 		t.Fatalf("the daily pass left child check sequence %d, want 2", childRec.CheckSeq)
+	}
+}
+
+// TestRecoveredChildNotAssumed restarts a session that was acting for the
+// child. Recovery keeps the stored principal and rediscovery must verify and
+// switch back to that principal before it reads the actor list.
+func TestRecoveredChildNotAssumed(t *testing.T) {
+	p := fakeportal.New(t)
+	p.AddPerson(integrationPrincipalID, integrationPrincipalName)
+	p.AddPerson(integrationChildID, integrationChildName)
+	p.AddChild(integrationPrincipalID, integrationChildID)
+	p.SetTTL(integrationTTL)
+
+	dir := filepath.Join(t.TempDir(), "state")
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open returned an error: %v", err)
+	}
+	var current *tara.Core
+	var currentStore *store.Store = st
+	t.Cleanup(func() {
+		if current != nil {
+			current.Close()
+		}
+		if currentStore != nil {
+			currentStore.Close()
+		}
+	})
+
+	svc := New(Options{Origin: p.URL})
+	openCore := func(st *store.Store) *tara.Core {
+		t.Helper()
+		c, err := tara.New(tara.Options{
+			Store:      st,
+			Services:   []tara.Service{svc},
+			Clock:      p.Clock,
+			Transport:  p.Transport(),
+			TARABase:   p.TARAURL,
+			GovSSOHost: "govsso.test",
+			Policies:   map[string]tara.Policy{svc.Name(): svc.Manifest().Policy},
+		})
+		if err != nil {
+			t.Fatalf("tara.New returned an error: %v", err)
+		}
+		if err := c.Start(); err != nil {
+			c.Close()
+			t.Fatalf("Start returned an error: %v", err)
+		}
+		return c
+	}
+
+	c := openCore(st)
+	current = c
+	if err := c.Enable(integrationService, "admin"); err != nil {
+		t.Fatalf("Enable returned an error: %v", err)
+	}
+	completeIntegrationLogin(t, c, p)
+
+	whoami := integrationTool(t, svc, "whoami")
+	runWhoami := func(c *tara.Core, actorID string) (any, tara.Actor, error) {
+		t.Helper()
+		return c.Run(context.Background(), integrationService, actorID, tara.RunHooks{},
+			func(ctx context.Context, op *tara.Op) (any, error) {
+				return whoami.Handler(ctx, op, json.RawMessage(`{}`))
+			})
+	}
+
+	result, subject, err := runWhoami(c, integrationChildID)
+	if err != nil {
+		t.Fatalf("the child call before restart returned an error with code %q", tara.CodeOf(err))
+	}
+	if subject.ID != integrationChildID || subject.Relation != "CHILD1" {
+		t.Fatal("the call before restart did not act for the child")
+	}
+	if got := integrationWhoami(t, result); got["id"] != integrationChildID {
+		t.Fatal("the child call before restart returned a result for the wrong person")
+	}
+	if got := p.Subject(p.LastSession()); got != integrationChildID {
+		t.Fatal("the session before restart did not resolve to the child")
+	}
+
+	// Close the core and store as a daemon restart would.
+	c.Close()
+	current = nil
+	if err := st.Close(); err != nil {
+		t.Fatalf("closing the store returned an error: %v", err)
+	}
+	currentStore = nil
+
+	st2, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("reopening the store returned an error: %v", err)
+	}
+	currentStore = st2
+	release := p.Hold(http.MethodGet, "/api/auth/representatives")
+	defer release()
+	p.ResetRequests()
+
+	c2 := openCore(st2)
+	current = c2
+	p.WaitRequest(t, http.MethodGet, "/api/auth/representatives")
+
+	// The actor-list read is held before it is answered. At this moment the
+	// session must already have been verified and switched back to the stored
+	// principal.
+	if got := p.Subject(p.LastSession()); got != integrationPrincipalID {
+		t.Fatal("rediscovery ran before the recovered session was switched to the principal")
+	}
+	requests := p.Requests()
+	representativesAt, switchedAt := -1, -1
+	for i, rec := range requests {
+		if rec.Method == http.MethodGet && rec.Path == "/api/auth/representatives" && representativesAt < 0 {
+			representativesAt = i
+		}
+		if rec.Method == http.MethodPut && rec.Path == "/api/auth/current-user" {
+			switchedAt = i
+		}
+	}
+	if representativesAt < 0 {
+		t.Fatal("the recovered session sent no actor-list request")
+	}
+	if switchedAt < 0 || switchedAt > representativesAt {
+		t.Fatal("the recovered session read the actor list before switching to the principal")
+	}
+	// After the switch PUT, the core must confirm the principal with a
+	// current-user read-back, and ListActors reads the current person again
+	// before the representatives request. Bypassing the read-back leaves only
+	// the ListActors read.
+	confirmations := 0
+	for i := switchedAt + 1; i < representativesAt; i++ {
+		rec := requests[i]
+		if rec.Method == http.MethodGet && rec.Path == "/api/auth/current-user" {
+			confirmations++
+		}
+	}
+	if confirmations < 2 {
+		t.Fatal("the recovered session did not confirm the principal switch before reading the actor list")
+	}
+	status, err := c2.Status(integrationService)
+	if err != nil {
+		t.Fatalf("Status returned an error with code %q", tara.CodeOf(err))
+	}
+	if status.State != tara.StateConnected {
+		t.Fatalf("the recovered service is in state %q, want connected", status.State)
+	}
+	if status.Principal == nil || status.Principal.ID != integrationPrincipalID {
+		t.Fatal("the recovered service did not report the stored principal")
+	}
+
+	release()
+	result, subject, err = runWhoami(c2, integrationChildID)
+	if err != nil {
+		t.Fatalf("the child call after restart returned an error with code %q", tara.CodeOf(err))
+	}
+	if subject.ID != integrationChildID || subject.Name != integrationChildName || subject.Relation != "CHILD1" {
+		t.Fatal("the call after restart did not act for the rediscovered child")
+	}
+	if got := integrationWhoami(t, result); got["id"] != integrationChildID || got["name"] != integrationChildName {
+		t.Fatal("the child call after restart returned a result for the wrong person")
 	}
 }
