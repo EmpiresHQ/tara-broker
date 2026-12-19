@@ -213,3 +213,7 @@ Include `EstEIDThales.hpp` for the Estonian profile. Confirm the authentication 
   and `cmd/tara-brokerd/card_platform_other.go` for the build-constrained shared
   card guard and helper process operations, with unsupported-platform
   implementations.
+
+## Additions (senior, 2026-12-19): schema-version assertions (E17-T3b)
+
+- Option 2, as a standing rule: any task that applies a new schema version may update the plain `schema_version` equality assertions in any `store/*_test.go` file (today `store/contacts_test.go` and `store/service_list_test.go`) to the new number without asking. Nothing else in those files changes.
