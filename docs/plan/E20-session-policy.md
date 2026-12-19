@@ -359,3 +359,24 @@ The 12 h GovSSO cap is an owner decision (E18) and E20-T2a enforces it as writte
 
 - Add `services/fines/service_test.go` to E20-T7's files, only to update the expected endpoints in `TestOnlyDeclaredEndpoints` (`received` and `noted` gain `OnlyTool: "fine"`); moving that test into `services/fines/endpoints_test.go` is also fine.
 - No `Compile` rule in `service/manifest.go`: the plan forbids a general exception mechanism. Validate the designated exception in the fines declarations and tests: only `fine` carries `Effect: "acknowledges receipt"`, and `list` and every other fines tool are proven unable to reach `received`/`noted`.
+
+## E20-T11b. Share the portal helpers before the scaffold
+
+Senior row added 2026-12-19 (answers the E20-T12a question; option 1). It does the owner Addition "Before E20-T12a" (audit findings 2 and 11) as its own task, so E20-T12a's templates can use the shared names instead of copies.
+
+**Goal** — One copy of the portal helpers and of the portal test helpers.
+
+**Files:** `service/helpers.go`, `service/helpers_test.go`, `tara/taratest/portaltest.go`, `tara/taratest/portaltest_test.go`, `services/health/*.go`, `services/fines/*.go`, `services/eesti/*.go` (only to replace the copies with calls to the shared names), `docs/plan/contracts.md` (§7 only).
+
+**Do**
+
+1. Add to `service/`: `CopyEndpoints`, `CheckOp`, `CheckSize`, `DecodeOne`, `NoArguments`, with the behaviour of today's copies. Where the copies differ, keep the strictest behaviour and say so in the commit message.
+2. Add to `tara/taratest` the portal test helpers copied in the three portals' tests (`requireJSON`, `decodeJSON`, `requireActor`, `toolNamed`, `jsonText`, `testdata`, `requireAccept`, `requireNoQuery` or their exported equivalents).
+3. Replace every copy in `services/{health,fines,eesti}` with the shared names. No behaviour change in any portal.
+4. Name the new `service` helpers in contracts §7.
+
+**Tests:** `service/helpers_test.go` covers each helper's accept and refuse cases (oversized value, trailing JSON, undeclared op, unexpected arguments). The existing portal tests pass unchanged apart from calling the shared helpers.
+
+**Accept:** `GOPROXY=off go test -race -count=1 ./service/... ./tara/... ./services/... && sh scripts/check-imports.sh`
+
+**Do not** change any portal's requests, responses or tool output, or touch `internal/portalgen/`.
