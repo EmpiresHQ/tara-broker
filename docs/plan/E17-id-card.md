@@ -193,3 +193,10 @@ Include `EstEIDThales.hpp` for the Estonian profile. Confirm the authentication 
 ## Additions (senior, 2026-12-19): schema version shift
 
 - v7 is taken by the dashboard services list (`services.favorite`, released in v0.3.8). E17-T3b applies its reconnect-eligibility columns as v8; every "v7" in this epic means v8. The two schema-version assertions in `store/contacts_test.go` move from 7 to 8.
+
+## Additions (senior, 2026-12-19): E17-T1a answers
+
+- **Offer visibility (option a).** Add `tara/svc.go` and `tara/core.go` to E17-T1a's files, only for the card-offer eligibility filter (tested adapter, enabled service, configured `CardServices` entry, `Options.Card` set) and the `Options.Card`/`CardServices` plumbing into the offer snapshot. `Options` stays in `tara/broker.go`.
+- **Wire validation (option b).** `authn` gets only the JSON tags on `WebEIDToken`; no new exported `authn` names and no contracts change. The token checks (ES384, `web-eid:1.0`, standard Base64, 96-byte signature, bounded appVersion) and the digest live unexported in `providers/govsso/card.go`. `TestIDCardDigest` tests that govsso digest against a fixed vector; the fake portal keeps its own verifier and imports no module package.
+- **nativeAppVersion.** The fixed literal `tara-cardsign 1` (helper protocol version 1, as `cmd/tara-cardsign` speaks). No build-info lookup.
+- **Eligibility (option a).** T1a admits `Owner` card attempts only; `AutomaticCard` stays refused in `BeginLogin` until E17-T3b adds durable eligibility. The runtime may already accept the source so T3b only opens the gate.
