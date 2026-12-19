@@ -1459,3 +1459,236 @@ func TestHardCapSurvivesRestart(t *testing.T) {
 		}
 	})
 }
+
+// TestRestartPreservesSuspension checks the durable card transitions across a
+// restart: manual cancellation suspends, unreadable cookies suspend or keep a
+// prior suspension, and a missing session row never infers eligibility.
+func TestRestartPreservesSuspension(t *testing.T) {
+	t.Run("manual cancellation survives restart", func(t *testing.T) {
+		p, signer := cardPortal(t)
+		c, st := newCardCore(t, p, func(o *Options) {
+			o.Card = signer
+			o.CardServices = []string{runService}
+		})
+		enableCardService(t, c)
+		enrollCardOwner(t, c, p, st)
+		expireForTest(t, c, testSvc(t, c), expiryCauseConfirmed)
+		expectCardState(t, "after the confirmed expiry", cardStateOf(t, st, runService),
+			registryOwnerCode, "eligible", "")
+
+		release := p.Hold(http.MethodPost, "/auth/id/init")
+		t.Cleanup(release)
+		if id, err := c.BeginLogin(runService, LoginOptions{Source: AutomaticCard}); err != nil || id == "" {
+			t.Fatalf("eligible automatic card login was not admitted: id empty=%v err=%v", id == "", err)
+		}
+		p.WaitRequest(t, http.MethodPost, "/auth/id/init")
+		c.CancelLogin(runService)
+		release()
+		expectCardState(t, "after CancelLogin", cardStateOf(t, st, runService),
+			registryOwnerCode, "suspended", "cancelled")
+		if signer.count() != 0 {
+			t.Fatalf("a cancelled automatic login called the signer %d time(s), want 0", signer.count())
+		}
+
+		c.Close()
+		restarted := newCardCoreWith(t, st, p, signer, nil)
+		expectCardState(t, "after the restart", cardStateOf(t, st, runService),
+			registryOwnerCode, "suspended", "cancelled")
+		status, err := restarted.Status(runService)
+		if err != nil {
+			t.Fatalf("Status returned an error: %v", err)
+		}
+		if status.CardEligible {
+			t.Error("a suspended service reports card eligibility after restart")
+		}
+		if status.CardStop != "cancelled" {
+			t.Errorf("a suspended service reports stop %q, want %q", status.CardStop, "cancelled")
+		}
+		if id, err := restarted.BeginLogin(runService, LoginOptions{Source: AutomaticCard}); err == nil || id != "" {
+			t.Fatal("automatic card login was admitted while suspended after restart")
+		}
+	})
+
+	t.Run("unreadable cookies suspend a saved enrollment", func(t *testing.T) {
+		p, signer := cardPortal(t)
+		rs := openRecoveryStore(t)
+		now := p.Clock.Now()
+		if err := rs.SetServiceEnabled(runService, true, nil); err != nil {
+			t.Fatalf("SetServiceEnabled returned an error: %v", err)
+		}
+		value := p.NewSession(registryOwnerCode)
+		err := rs.SaveLogin(store.Principal{ID: registryOwnerCode, Name: registryOwnerName}, store.Session{
+			Service:     runService,
+			UserAgent:   DefaultUserAgent,
+			Cookies:     []store.Cookie{{Name: "__Host-SESSION", Value: value, Domain: "portal.test", HostOnly: true, Path: "/", Secure: true, HTTPOnly: true, Expires: now.Add(time.Hour).Unix()}},
+			ExpiresAt:   now.Add(time.Hour).Unix(),
+			RefreshedAt: now.Unix(),
+			CreatedAt:   now.Unix(),
+			LoginPerson: true,
+			EnrollCard:  true,
+		})
+		if err != nil {
+			t.Fatalf("SaveLogin returned an error: %v", err)
+		}
+		expectCardState(t, "after the saved owner login", cardStateOf(t, rs.Store, runService),
+			registryOwnerCode, "enrolled", "")
+		rs.rawSQL(t, `UPDATE sessions SET cookies = ? WHERE service = ?`, `{"broken":`, runService)
+		p.ResetRequests()
+
+		c := newCardCoreWith(t, rs.Store, p, signer, nil)
+		fakeportal.Eventually(t, func() bool { return stateOf(testSvc(t, c)) == StateNotConnected })
+		status := recoveryStatus(t, c)
+		if status.State != StateNotConnected || status.Reason != "unreadable" {
+			t.Fatalf("an unreadable session left state %q reason %q, want %q and %q",
+				status.State, status.Reason, StateNotConnected, "unreadable")
+		}
+		if n := len(p.Requests()); n != 0 {
+			t.Fatalf("an unreadable session sent %d requests, want none", n)
+		}
+		expectCardState(t, "after unreadable cookies", cardStateOf(t, rs.Store, runService),
+			registryOwnerCode, "suspended", "unreadable")
+		if _, ok := storedRow(t, rs.Store); ok {
+			t.Fatal("an unreadable session row survived the restart")
+		}
+
+		c.Close()
+		restarted := newCardCoreWith(t, rs.Store, p, signer, nil)
+		expectCardState(t, "after the second restart", cardStateOf(t, rs.Store, runService),
+			registryOwnerCode, "suspended", "unreadable")
+		if status := recoveryStatus(t, restarted); status.CardEligible || status.CardStop != "unreadable" {
+			t.Errorf("the restart reports card eligible=%v stop=%q, want false and %q",
+				status.CardEligible, status.CardStop, "unreadable")
+		}
+	})
+
+	t.Run("existing suspension is preserved by unreadable cookies", func(t *testing.T) {
+		p, signer := cardPortal(t)
+		rs := openRecoveryStore(t)
+		now := p.Clock.Now()
+		if err := rs.SetServiceEnabled(runService, true, nil); err != nil {
+			t.Fatalf("SetServiceEnabled returned an error: %v", err)
+		}
+		value := p.NewSession(registryOwnerCode)
+		err := rs.SaveLogin(store.Principal{ID: registryOwnerCode, Name: registryOwnerName}, store.Session{
+			Service:     runService,
+			UserAgent:   DefaultUserAgent,
+			Cookies:     []store.Cookie{{Name: "__Host-SESSION", Value: value, Domain: "portal.test", HostOnly: true, Path: "/", Secure: true, HTTPOnly: true, Expires: now.Add(time.Hour).Unix()}},
+			ExpiresAt:   now.Add(time.Hour).Unix(),
+			RefreshedAt: now.Unix(),
+			CreatedAt:   now.Unix(),
+			LoginPerson: true,
+			EnrollCard:  true,
+		})
+		if err != nil {
+			t.Fatalf("SaveLogin returned an error: %v", err)
+		}
+		rs.rawSQL(t, `UPDATE services SET card_state = 'suspended', card_stop = 'cancelled' WHERE name = ?`, runService)
+		rs.rawSQL(t, `UPDATE sessions SET cookies = ? WHERE service = ?`, `{"broken":`, runService)
+		p.ResetRequests()
+
+		c := newCardCoreWith(t, rs.Store, p, signer, nil)
+		fakeportal.Eventually(t, func() bool { return stateOf(testSvc(t, c)) == StateNotConnected })
+		expectCardState(t, "after unreadable cookies", cardStateOf(t, rs.Store, runService),
+			registryOwnerCode, "suspended", "cancelled")
+	})
+
+	t.Run("missing session row never infers eligibility", func(t *testing.T) {
+		p, signer := cardPortal(t)
+		st := testStore(t)
+		now := p.Clock.Now()
+		if err := st.SetServiceEnabled(runService, true, nil); err != nil {
+			t.Fatalf("SetServiceEnabled returned an error: %v", err)
+		}
+		err := st.SaveLogin(store.Principal{ID: registryOwnerCode, Name: registryOwnerName}, store.Session{
+			Service:     runService,
+			UserAgent:   DefaultUserAgent,
+			Cookies:     []store.Cookie{},
+			ExpiresAt:   now.Add(time.Hour).Unix(),
+			RefreshedAt: now.Unix(),
+			CreatedAt:   now.Unix(),
+			LoginPerson: true,
+			EnrollCard:  true,
+		})
+		if err != nil {
+			t.Fatalf("SaveLogin returned an error: %v", err)
+		}
+		if err := st.DeleteSession(runService); err != nil {
+			t.Fatalf("DeleteSession returned an error: %v", err)
+		}
+		p.ResetRequests()
+
+		c := newCardCoreWith(t, st, p, signer, nil)
+		expectCardState(t, "with no session row", cardStateOf(t, st, runService),
+			registryOwnerCode, "enrolled", "")
+		status, err := c.Status(runService)
+		if err != nil {
+			t.Fatalf("Status returned an error: %v", err)
+		}
+		if status.CardEligible || status.CardStop != "" {
+			t.Fatalf("a missing session row reports card eligible=%v stop=%q, want false and empty",
+				status.CardEligible, status.CardStop)
+		}
+		if id, err := c.BeginLogin(runService, LoginOptions{Source: AutomaticCard}); err == nil || id != "" {
+			t.Fatal("automatic card login was admitted from a missing session row")
+		}
+		if n := len(p.Requests()); n != 0 {
+			t.Fatalf("a missing session row sent %d requests, want none", n)
+		}
+	})
+
+	t.Run("live identity mismatch suspends card", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.AddPerson(registryOwnerCode, registryOwnerName)
+		def := &selfOnlyService{
+			plainService: &plainService{inner: newTestService(p)},
+			current:      Actor{ID: registryOwnerCode, Name: registryOwnerName, Kind: "person", Relation: "SELF"},
+		}
+		signer := &testCardSigner{}
+		st := testStore(t)
+		c := newCardCoreFor(t, st, p, def, signer)
+		if err := c.Enable(runService, "admin"); err != nil {
+			t.Fatalf("Enable returned an error: %v", err)
+		}
+		enrollCardOwner(t, c, p, st)
+		s := testSvc(t, c)
+		s.mu.Lock()
+		sess, gen := s.sess, s.gen
+		principal := *s.principal
+		s.mu.Unlock()
+		def.setSelf(Actor{ID: selfOtherID, Name: "Someone Else", Kind: "person", Relation: "SELF"}, nil)
+		if _, err := c.verifySelf(context.Background(), s, sess, gen, principal); err == nil {
+			t.Fatal("a mismatched identity check returned no error")
+		}
+		expectCardState(t, "after the live identity mismatch", cardStateOf(t, st, runService),
+			registryOwnerCode, "suspended", "owner_changed")
+	})
+
+	t.Run("recovery identity mismatch suspends card", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.AddPerson(registryOwnerCode, registryOwnerName)
+		def := &selfOnlyService{
+			plainService: &plainService{inner: newTestService(p)},
+			current:      Actor{ID: registryOwnerCode, Name: registryOwnerName, Kind: "person", Relation: "SELF"},
+		}
+		signer := &testCardSigner{}
+		st := testStore(t)
+		c := newCardCoreFor(t, st, p, def, signer)
+		if err := c.Enable(runService, "admin"); err != nil {
+			t.Fatalf("Enable returned an error: %v", err)
+		}
+		enrollCardOwner(t, c, p, st)
+		c.Close()
+
+		def.setSelf(Actor{ID: selfOtherID, Name: "Someone Else", Kind: "person", Relation: "SELF"}, nil)
+		restarted := newCardCoreFor(t, st, p, def, signer)
+		eventually(t, "the mismatched recovery did not end the session", func() bool {
+			status, err := restarted.Status(runService)
+			return err == nil && status.State == StateNotConnected
+		})
+		expectCardState(t, "after the recovery identity mismatch", cardStateOf(t, st, runService),
+			registryOwnerCode, "suspended", "owner_changed")
+		if _, ok := storedRow(t, st); ok {
+			t.Fatal("a mismatched recovery left a stored session")
+		}
+	})
+}

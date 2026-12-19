@@ -173,7 +173,7 @@ func verifySelfActor(ctx context.Context, def Service, sess *session, principal 
 // and the cached actors stay. The caller gets the fixed verification refusal.
 func (c *Core) quarantineSelf(s *svc, sess *session, gen uint64, cause error) error {
 	name := s.def.Name()
-	if c.expire(s, gen, expiryCauseConfirmed) && c.opts.Logger != nil {
+	if c.expire(s, gen, expiryCauseIdentity) && c.opts.Logger != nil {
 		c.opts.Logger.Warn("portal session quarantined after identity mismatch", "service", name)
 	}
 	if cause == nil {

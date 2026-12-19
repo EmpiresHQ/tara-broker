@@ -234,3 +234,13 @@ ALTER TABLE sessions ADD COLUMN auth_at INTEGER;
 const schemaV7 = `
 ALTER TABLE services ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0 CHECK(favorite IN (0,1));
 `
+
+// schemaV8 adds the durable card reconnect state of a service: the enrolled
+// owner key, the state (off, enrolled, eligible or suspended) and the fixed
+// stop code while suspended.
+const schemaV8 = `
+ALTER TABLE services ADD COLUMN card_owner TEXT NOT NULL DEFAULT '';
+ALTER TABLE services ADD COLUMN card_state TEXT NOT NULL DEFAULT 'off'
+    CHECK(card_state IN ('off','enrolled','eligible','suspended'));
+ALTER TABLE services ADD COLUMN card_stop TEXT NOT NULL DEFAULT '';
+`

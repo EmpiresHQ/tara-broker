@@ -19,6 +19,7 @@ const (
 	expiryCauseEstimate                         // the estimated deadline ran out
 	expiryCauseRecovery                         // recovery could not prove the session before its bound
 	expiryCauseUnsettled                        // three session checks gave no verdict
+	expiryCauseIdentity                         // an identity mismatch quarantined the session
 )
 
 // reason maps the internal cause to the public Status.Reason string.
@@ -72,8 +73,42 @@ func (c *Core) expire(s *svc, gen uint64, cause expiryCause) bool {
 	var waiters []chan error
 
 	ran, _ := s.publish(gen, func() error {
-		if err := c.opts.Store.DeleteSession(name); err != nil {
-			s.lastErr = CodeStorage
+		sessionHandled := false
+		if cause == expiryCauseConfirmed || cause == expiryCauseDeadline || cause == expiryCauseIdentity {
+			card, known, cerr := c.storedCardState(name)
+			if cerr != nil {
+				s.lastErr = CodeStorage
+			} else if known {
+				switch {
+				case cause == expiryCauseIdentity:
+					if (card.State == cardStateEnrolled || card.State == cardStateEligible) && card.Owner != "" {
+						next := card
+						next.State, next.Stop = cardStateSuspended, cardStopOwnerChanged
+						if err := c.opts.Store.SetCardState(name, next); err != nil {
+							s.lastErr = CodeStorage
+						}
+						// SetCardState removes the session atomically; never delete it
+						// separately when that transition fails.
+						sessionHandled = true
+					}
+				case card.State == cardStateEnrolled && card.Owner != "":
+					next := card
+					if s.principal != nil && s.principal.ID == card.Owner {
+						next.State, next.Stop = cardStateEligible, ""
+					} else {
+						next.State, next.Stop = cardStateSuspended, cardStopOwnerChanged
+					}
+					if err := c.opts.Store.SetCardState(name, next); err != nil {
+						s.lastErr = CodeStorage
+					}
+					sessionHandled = true
+				}
+			}
+		}
+		if !sessionHandled {
+			if err := c.opts.Store.DeleteSession(name); err != nil {
+				s.lastErr = CodeStorage
+			}
 		}
 		s.gen++
 		s.sess = nil

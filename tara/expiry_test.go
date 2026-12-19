@@ -1092,3 +1092,313 @@ func TestEstimateUsesClock(t *testing.T) {
 		}
 	})
 }
+
+// TestAutoOnlyAfterExpiry checks that automatic card reconnect is enabled only
+// by an authoritative expiry or a proven cap, and never by estimate exhaustion
+// or a transient portal failure.
+func TestAutoOnlyAfterExpiry(t *testing.T) {
+	newAutoCore := func(t *testing.T, tweak func(*Options)) (*Core, *fakeportal.Portal, *store.Store, *testCardSigner) {
+		t.Helper()
+		p, signer := cardPortal(t)
+		c, st := newCardCore(t, p, func(o *Options) {
+			o.Card = signer
+			o.CardServices = []string{runService}
+			if tweak != nil {
+				tweak(o)
+			}
+		})
+		enableCardService(t, c)
+		enrollCardOwner(t, c, p, st)
+		return c, p, st, signer
+	}
+
+	t.Run("confirmed expiry becomes eligible and reconnects", func(t *testing.T) {
+		c, _, st, signer := newAutoCore(t, nil)
+		status, err := c.Status(runService)
+		if err != nil {
+			t.Fatalf("Status returned an error: %v", err)
+		}
+		if status.CardEligible || status.CardStop != "" {
+			t.Fatalf("a fresh enrolled service reports card eligible=%v stop=%q, want false and empty",
+				status.CardEligible, status.CardStop)
+		}
+		expireForTest(t, c, testSvc(t, c), expiryCauseConfirmed)
+		expectCardState(t, "after the confirmed expiry", cardStateOf(t, st, runService),
+			registryOwnerCode, "eligible", "")
+		if _, ok := storedRow(t, st); ok {
+			t.Fatal("the confirmed expiry left a session row")
+		}
+		status, err = c.Status(runService)
+		if err != nil {
+			t.Fatalf("Status after expiry returned an error: %v", err)
+		}
+		if status.State != StateNotConnected || status.Reason != "expired" {
+			t.Fatalf("the expired service is in state %q reason %q, want %q and %q",
+				status.State, status.Reason, StateNotConnected, "expired")
+		}
+		if !status.CardEligible || status.CardStop != "" {
+			t.Fatalf("the expired service reports card eligible=%v stop=%q, want true and empty",
+				status.CardEligible, status.CardStop)
+		}
+
+		id, err := c.BeginLogin(runService, LoginOptions{Source: AutomaticCard})
+		if err != nil || id == "" {
+			t.Fatalf("eligible automatic card login was not admitted: err=%v empty=%v", err, id == "")
+		}
+		fakeportal.Eventually(t, func() bool { return loginIsOver(loginOf(c).State) })
+		view := loginOf(c)
+		if view.State != loginStateDone || view.Source != AutomaticCard || view.Error != "" {
+			t.Fatalf("automatic card login ended in state %q source %v error %q, want done automatic without error",
+				view.State, view.Source, view.Error)
+		}
+		status, err = c.Status(runService)
+		if err != nil {
+			t.Fatalf("Status after reconnect returned an error: %v", err)
+		}
+		if status.State != StateConnected || status.Principal == nil || status.Principal.ID != registryOwnerCode {
+			t.Fatal("the automatic reconnect did not connect the enrolled owner")
+		}
+		if signer.count() != 1 {
+			t.Fatalf("the automatic reconnect called the signer %d time(s), want 1", signer.count())
+		}
+		expectCardState(t, "after the automatic reconnect", cardStateOf(t, st, runService),
+			registryOwnerCode, "enrolled", "")
+	})
+
+	t.Run("proven hard cap becomes eligible", func(t *testing.T) {
+		c, p, st, _ := newAutoCore(t, func(o *Options) {
+			policy := o.Policies[runService]
+			policy.Session.MaxAge = 10 * time.Minute
+			o.Policies[runService] = policy
+		})
+		status, err := c.Status(runService)
+		if err != nil {
+			t.Fatalf("Status returned an error: %v", err)
+		}
+		if status.ExpiryBasis != "capped" {
+			t.Fatalf("the capped session reports basis %q, want %q", status.ExpiryBasis, "capped")
+		}
+		p.ResetRequests()
+		p.Clock.Advance(11 * time.Minute)
+		testSvc(t, c).signal()
+		fakeportal.Eventually(t, func() bool { return stateOf(testSvc(t, c)) == StateNotConnected })
+		status, err = c.Status(runService)
+		if err != nil {
+			t.Fatalf("Status after the cap returned an error: %v", err)
+		}
+		if status.Reason != "expired" {
+			t.Fatalf("the capped expiry left reason %q, want %q", status.Reason, "expired")
+		}
+		expectCardState(t, "after the proven cap", cardStateOf(t, st, runService),
+			registryOwnerCode, "eligible", "")
+		if n := countRequests(p, http.MethodGet, "/sso/token-info") +
+			countRequests(p, http.MethodGet, "/sso/refresh"); n != 0 {
+			t.Fatalf("a capped expiry sent %d maintenance requests, want none", n)
+		}
+	})
+
+	t.Run("estimate exhaustion stays enrolled", func(t *testing.T) {
+		c, p, st, signer := newAutoCore(t, nil)
+		expireForTest(t, c, testSvc(t, c), expiryCauseEstimate)
+		expectCardState(t, "after estimate exhaustion", cardStateOf(t, st, runService),
+			registryOwnerCode, "enrolled", "")
+		if _, ok := storedRow(t, st); ok {
+			t.Fatal("estimate exhaustion left a session row")
+		}
+		status, err := c.Status(runService)
+		if err != nil {
+			t.Fatalf("Status returned an error: %v", err)
+		}
+		if status.CardEligible {
+			t.Fatal("estimate exhaustion made card reconnect eligible")
+		}
+		p.ResetRequests()
+		before := signer.count()
+		if id, err := c.BeginLogin(runService, LoginOptions{Source: AutomaticCard}); err == nil || id != "" {
+			t.Fatal("automatic card login was admitted after estimate exhaustion")
+		}
+		if signer.count() != before || len(p.Requests()) != 0 {
+			t.Fatal("estimate exhaustion started card or portal work")
+		}
+	})
+
+	t.Run("transient 500 stays enrolled and connected", func(t *testing.T) {
+		c, p, st, _ := newAutoCore(t, nil)
+		s := testSvc(t, c)
+		s.mu.Lock()
+		sess := s.sess
+		gen := s.gen
+		s.mu.Unlock()
+		if sess == nil {
+			t.Fatal("the connected service has no session")
+		}
+		p.FailNext(http.MethodGet, "/sso/token-info", http.StatusInternalServerError, "")
+		expired, err := c.confirmExpiry(context.Background(), s, sess, gen)
+		if expired {
+			t.Fatal("a transient 500 confirmed the session expired")
+		}
+		if err == nil || CodeOf(err) != CodeUpstream {
+			t.Fatalf("a transient 500 gave error %v code %q, want %q", err, CodeOf(err), CodeUpstream)
+		}
+		expectCardState(t, "after the transient 500", cardStateOf(t, st, runService),
+			registryOwnerCode, "enrolled", "")
+		if stateOf(s) != StateConnected {
+			t.Fatalf("a transient 500 left the service in state %q, want %q", stateOf(s), StateConnected)
+		}
+		if _, ok := storedRow(t, st); !ok {
+			t.Fatal("a transient 500 removed the stored session")
+		}
+		status, err := c.Status(runService)
+		if err != nil {
+			t.Fatalf("Status returned an error: %v", err)
+		}
+		if status.CardEligible {
+			t.Fatal("a transient 500 made card reconnect eligible")
+		}
+	})
+
+	t.Run("proven hard cap survives restart with estimate policy", func(t *testing.T) {
+		p, signer := cardPortal(t)
+		tweak := func(o *Options) {
+			policy := o.Policies[runService]
+			policy.Session = SessionPolicy{
+				Mode: Probe, Every: time.Minute, Estimate: 14 * time.Minute, MaxAge: 10 * time.Minute,
+			}
+			o.Policies[runService] = policy
+		}
+		c, st := newCardCore(t, p, func(o *Options) {
+			o.Card = signer
+			o.CardServices = []string{runService}
+			tweak(o)
+		})
+		enableCardService(t, c)
+		enrollCardOwner(t, c, p, st)
+		status, err := c.Status(runService)
+		if err != nil {
+			t.Fatalf("Status returned an error: %v", err)
+		}
+		if status.ExpiryBasis != "capped" {
+			t.Fatalf("the capped session reports basis %q, want %q", status.ExpiryBasis, "capped")
+		}
+		c.Close()
+		p.Clock.Advance(11 * time.Minute)
+		p.ResetRequests()
+
+		restarted := newCardCoreWith(t, st, p, signer, tweak)
+		status, err = restarted.Status(runService)
+		if err != nil {
+			t.Fatalf("Status after restart returned an error: %v", err)
+		}
+		if status.State != StateNotConnected || status.Reason != "expired" {
+			t.Fatalf("the restarted capped session is in state %q reason %q, want %q and %q",
+				status.State, status.Reason, StateNotConnected, "expired")
+		}
+		expectCardState(t, "after the capped restart", cardStateOf(t, st, runService),
+			registryOwnerCode, "eligible", "")
+		if n := len(p.Requests()); n != 0 {
+			t.Fatalf("a proven capped restart sent %d requests, want none", n)
+		}
+	})
+
+	t.Run("failed atomic eligibility keeps both changes unchanged", func(t *testing.T) {
+		p, signer := cardPortal(t)
+		rs := openRecoveryStore(t)
+		now := p.Clock.Now()
+		if err := rs.SetServiceEnabled(runService, true, nil); err != nil {
+			t.Fatalf("SetServiceEnabled returned an error: %v", err)
+		}
+		value := p.NewSession(registryOwnerCode)
+		err := rs.SaveLogin(store.Principal{ID: registryOwnerCode, Name: registryOwnerName}, store.Session{
+			Service:     runService,
+			UserAgent:   DefaultUserAgent,
+			Cookies:     []store.Cookie{{Name: "__Host-SESSION", Value: value, Domain: "portal.test", HostOnly: true, Path: "/", Secure: true, HTTPOnly: true, Expires: now.Add(time.Hour).Unix()}},
+			ExpiresAt:   now.Add(time.Hour).Unix(),
+			RefreshedAt: now.Unix(),
+			CreatedAt:   now.Unix(),
+			AuthAt:      now.Unix(),
+			Binding:     "govsso",
+			LoginPerson: true,
+			EnrollCard:  true,
+		})
+		if err != nil {
+			t.Fatalf("SaveLogin returned an error: %v", err)
+		}
+		expectCardState(t, "before the forced failure", cardStateOf(t, rs.Store, runService),
+			registryOwnerCode, "enrolled", "")
+		rs.rawSQL(t, `CREATE TRIGGER block_card_eligible BEFORE UPDATE OF card_state ON services
+			WHEN NEW.card_state = 'eligible' BEGIN SELECT RAISE(ABORT, 'forced'); END`)
+		c := newCardCoreWith(t, rs.Store, p, signer, nil)
+		fakeportal.Eventually(t, func() bool { return stateOf(testSvc(t, c)) == StateConnected })
+
+		expireForTest(t, c, testSvc(t, c), expiryCauseConfirmed)
+		expectCardState(t, "after the forced eligibility failure", cardStateOf(t, rs.Store, runService),
+			registryOwnerCode, "enrolled", "")
+		if _, ok := storedRow(t, rs.Store); !ok {
+			t.Fatal("a failed eligibility transition deleted the session row")
+		}
+	})
+
+	t.Run("new session consumes stale eligibility", func(t *testing.T) {
+		p := fakeportal.New(t)
+		now := p.Clock.Now().Unix()
+		st := testStore(t)
+		if err := st.SetServiceEnabled(runService, true, nil); err != nil {
+			t.Fatalf("SetServiceEnabled returned an error: %v", err)
+		}
+		owner := store.Principal{ID: registryOwnerCode, Name: registryOwnerName}
+		seed := store.Session{
+			Service:     runService,
+			UserAgent:   DefaultUserAgent,
+			Cookies:     []store.Cookie{},
+			ExpiresAt:   now + 3600,
+			RefreshedAt: now,
+			CreatedAt:   now,
+			LoginPerson: true,
+			EnrollCard:  true,
+		}
+		if err := st.SaveLogin(owner, seed); err != nil {
+			t.Fatalf("SaveLogin returned an error: %v", err)
+		}
+		personID, err := st.LoginPerson(runService, registryOwnerCode)
+		if err != nil || personID <= 0 {
+			t.Fatalf("LoginPerson returned %d (err %v), want a positive reference", personID, err)
+		}
+
+		if err := st.SetCardState(runService, store.CardState{
+			Owner: registryOwnerCode, State: "eligible",
+		}); err != nil {
+			t.Fatalf("SetCardState eligible returned an error: %v", err)
+		}
+		nonEnrolling := seed
+		nonEnrolling.EnrollCard = false
+		nonEnrolling.ExpectedPersonID = personID
+		if err := st.SaveLogin(owner, nonEnrolling); err != nil {
+			t.Fatalf("non-enrolling SaveLogin returned an error: %v", err)
+		}
+		expectCardState(t, "after the non-enrolling owner session",
+			cardStateOf(t, st, runService), registryOwnerCode, "enrolled", "")
+
+		if err := st.SetCardState(runService, store.CardState{
+			Owner: registryOwnerCode, State: "eligible",
+		}); err != nil {
+			t.Fatalf("SetCardState eligible returned an error: %v", err)
+		}
+		tok, err := st.CreateTokenWithAccess("card-consume-agent", HashAgentToken("tb_card_consume_agent"), store.Access{
+			Grants: []store.Grant{{
+				Service: runService, PrincipalID: registryOwnerCode, ActorID: registryOwnerCode,
+			}},
+			MayLogin: true,
+		}, now, nil)
+		if err != nil {
+			t.Fatalf("CreateTokenWithAccess returned an error: %v", err)
+		}
+		agentSess := seed
+		agentSess.EnrollCard = false
+		agentSess.ExpectedPersonID = personID
+		if err := st.SaveAgentLogin(owner, agentSess, tok.ID, 0); err != nil {
+			t.Fatalf("SaveAgentLogin returned an error: %v", err)
+		}
+		expectCardState(t, "after the agent session",
+			cardStateOf(t, st, runService), registryOwnerCode, "enrolled", "")
+	})
+}

@@ -286,6 +286,7 @@ func (s *Store) migrate() error {
 		{from: 4, to: 5, sql: schemaV5},
 		{from: 5, to: 6, sql: schemaV6},
 		{from: 6, to: 7, sql: schemaV7},
+		{from: 7, to: 8, sql: schemaV8},
 	}
 	latest := steps[len(steps)-1].to
 	if version > latest {

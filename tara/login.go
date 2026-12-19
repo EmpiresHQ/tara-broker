@@ -136,8 +136,22 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 			return "", Errf(CodeBadRequest, loginErrAgentCard)
 		}
 	case AutomaticCard:
-		// Automatic card login arrives with E17.
-		return "", Errf(CodeBadRequest, loginErrSourceUnavailable)
+		if opt.TokenID != 0 || opt.ExpectedPrincipal != "" {
+			return "", Errf(CodeBadRequest, loginErrSourceConflict)
+		}
+		if opt.Phone != "" || opt.IDCode != "" {
+			return "", Errf(CodeBadRequest, loginErrSourceInputs)
+		}
+		if !c.cardCapable(serviceName) {
+			return "", Errf(CodeBadRequest, loginErrSourceUnavailable)
+		}
+		if opt.Method != "" && opt.Method != LoginIDCard {
+			return "", Errf(CodeBadRequest, loginErrMethodUnsupported)
+		}
+		if s.state == StateLoggingIn {
+			return "", Errf(CodeBadRequest, loginErrAttemptConflict)
+		}
+		opt.Method = LoginIDCard
 	default:
 		return "", Errf(CodeBadRequest, loginErrUnknownSource)
 	}
@@ -169,6 +183,17 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 	}
 
 	var pin *loginPin
+	if opt.Source == AutomaticCard {
+		if !offer.LocalCard || offer.Method != LoginIDCard ||
+			offer.Input != authn.InputNone || offer.Surface != authn.SurfaceNone {
+			return "", Errf(CodeBadRequest, loginErrSourceUnavailable)
+		}
+		p, perr := c.admitAutomaticCard(serviceName)
+		if perr != nil {
+			return "", perr
+		}
+		pin = p
+	}
 	if opt.Source == Agent {
 		allowed, cerr := c.opts.Store.CanLogin(opt.TokenID, serviceName, opt.ExpectedPrincipal)
 		if cerr != nil {
@@ -255,6 +280,9 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 		view.StarterID = opt.TokenID
 		view.PinnedPersonID = pin.personID
 	}
+	if opt.Source == AutomaticCard && pin != nil {
+		view.PinnedPersonID = pin.personID
+	}
 	a := &loginAttempt{
 		id:           id,
 		gen:          s.gen,
@@ -309,10 +337,15 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 		Show: func(p authn.Prompt) error {
 			return c.applyLoginPrompt(s, a, p)
 		},
-		Card:          c.opts.Card,
-		CardOrigin:    strings.TrimSuffix(c.opts.TARABase, "/"),
-		CardAllowed:   localCardAttempt(offer, opt.Source),
-		BeforeCard:    c.cardBeforeSign(s, a),
+		Card:        c.opts.Card,
+		CardOrigin:  strings.TrimSuffix(c.opts.TARABase, "/"),
+		CardAllowed: localCardAttempt(offer, opt.Source),
+		BeforeCard: func(ctx context.Context) error {
+			if err := c.checkCardBeforeSign(s, a); err != nil {
+				return errLoginRuntimeNoCard
+			}
+			return c.cardBeforeSign(s, a)(ctx)
+		},
 		OriginAliases: c.loginOriginAliases(),
 		Deadline:      deadline,
 	})
@@ -362,6 +395,33 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 	c.wg.Add(1)
 	go l.run(ctx)
 	return id, nil
+}
+
+// checkCardBeforeSign rechecks the card attempt's durable authorization
+// immediately before a signer call: enabled service, helper capability, the
+// local-card offer shape, and for an automatic attempt the exact eligibility
+// and enrolled owner key resolved through the registry guard.
+func (c *Core) checkCardBeforeSign(s *svc, a *loginAttempt) error {
+	if c == nil || s == nil || s.def == nil || a == nil || c.opts.Store == nil {
+		return errCardNotEligible
+	}
+	name := s.def.Name()
+	if !c.cardCapable(name) || !a.offer.LocalCard || a.offer.Method != LoginIDCard ||
+		a.offer.Input != authn.InputNone || a.offer.Surface != authn.SurfaceNone {
+		return errCardNotEligible
+	}
+	enabled, err := c.opts.Store.ServiceEnabled(name)
+	if err != nil || !enabled {
+		return errCardNotEligible
+	}
+	switch a.view.Source {
+	case Owner:
+		return nil
+	case AutomaticCard:
+		return c.cardEligibilityError(name, a.pin)
+	default:
+		return errCardNotEligible
+	}
 }
 
 // activeLoginAttemptLocked returns the service's live login attempt when it is
@@ -663,6 +723,9 @@ func (c *Core) CancelLogin(service string) {
 	if s.state != StateLoggingIn || s.login == nil {
 		return
 	}
+	if err := c.suspendCardIfActive(s.def.Name(), cardStopCancelled); err != nil {
+		s.lastErr = CodeStorage
+	}
 	c.closeLoginAuditLocked(s.login, "cancelled", "")
 	s.login.cancel()
 	s.login = nil
@@ -686,6 +749,9 @@ func (c *Core) CancelAttempt(service, attemptID string) bool {
 	}
 	if s.login.id != attemptID || s.login.gen != s.gen {
 		return false
+	}
+	if err := c.suspendCardIfActive(s.def.Name(), cardStopCancelled); err != nil {
+		s.lastErr = CodeStorage
 	}
 	c.closeLoginAuditLocked(s.login, "cancelled", "")
 	s.login.cancel()

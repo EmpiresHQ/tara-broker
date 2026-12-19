@@ -13,9 +13,10 @@ import (
 // the session to hand to the portal's own session check, or the reason there is
 // none.
 type storedSession struct {
-	row    *store.Session // the session to recover; nil when there is none
-	reason string         // "never", "expired" or "unreadable"; empty with a row
-	drop   bool           // the stored row has to be deleted
+	row           *store.Session // the session to recover; nil when there is none
+	reason        string         // "never", "expired" or "unreadable"; empty with a row
+	drop          bool           // the stored row has to be deleted
+	provenHardCap bool           // the stored deadline was a binding or portal hard cap now due
 }
 
 // readStoredSession reads what an earlier run left for one enabled service. A
@@ -44,7 +45,10 @@ func readStoredSession(st *store.Store, name string, havePrincipal bool, policy 
 	case row.ExpiresAt <= now.Unix():
 		// The stored lifetime is over. The portal is not asked: its answer could
 		// only be about a session the store has already given up on.
-		return storedSession{reason: "expired", drop: true}, nil
+		return storedSession{
+			reason: "expired", drop: true,
+			provenHardCap: storedHardCapDue(name, row, policy, now),
+		}, nil
 	}
 	binding, ok := resolveStoredBinding(name, row.Binding, policy)
 	if !ok {
@@ -57,7 +61,10 @@ func readStoredSession(st *store.Store, name string, havePrincipal bool, policy 
 		storedSessionAnchor(row), now); err != nil {
 		return storedSession{reason: "unreadable", drop: true}, nil
 	} else if !exp.After(now) {
-		return storedSession{reason: "expired", drop: true}, nil
+		return storedSession{
+			reason: "expired", drop: true,
+			provenHardCap: storedHardCapDue(name, row, policy, now),
+		}, nil
 	}
 	if policy != nil && len(policy.Cookies) > 0 {
 		accepted, ok := validateStoredShape(policy, row.Cookies, now, false)
@@ -120,6 +127,108 @@ func (c *Core) sessionFromStored(gen uint64, row store.Session, now time.Time, p
 		sess.unsettledSince = time.Unix(row.UnsettledSince, 0)
 	}
 	return sess, nil
+}
+
+// storedHardCapDue reports whether the stored authentication anchor plus an
+// applicable policy or binding MaxAge cap has elapsed. It is the proof needed
+// to treat a stored expiry as a proven hard-cap expiry even when the policy
+// also supports estimated lifetimes.
+func storedHardCapDue(service string, row store.Session, policy *Policy, now time.Time) bool {
+	if policy == nil {
+		return false
+	}
+	anchor := storedSessionAnchor(row)
+	if anchor.IsZero() {
+		return false
+	}
+	binding, ok := resolveStoredBinding(service, row.Binding, policy)
+	if !ok {
+		return false
+	}
+	var capAt time.Time
+	consider := func(d time.Duration) {
+		if d <= 0 {
+			return
+		}
+		at := anchor.Add(d)
+		if capAt.IsZero() || at.Before(capAt) {
+			capAt = at
+		}
+	}
+	consider(policy.Session.MaxAge)
+	for _, b := range policy.Login.Bindings {
+		if b.Key == binding {
+			consider(b.MaxAge)
+			break
+		}
+	}
+	return !capAt.IsZero() && !now.Before(capAt)
+}
+
+// reconcileStartCardState applies the durable card transition of what Start
+// found for one enabled service. A stored row that expired is a known bound
+// and makes an enrolled owner eligible; an unreadable row or a different
+// principal suspends without changing the enrolled owner; a missing session
+// row never infers eligibility. Deleting an unreadable row and suspending are
+// both durable.
+func (c *Core) reconcileStartCardState(service string, card store.CardState, cardKnown bool,
+	principal *Actor, drop bool, reason string, provenHardCap bool, policy *Policy) (bool, error) {
+	if !drop {
+		if cardKnown && card.State == cardStateEnrolled && card.Owner != "" &&
+			principal != nil && principal.ID != card.Owner {
+			next := card
+			next.State, next.Stop = cardStateSuspended, cardStopOwnerChanged
+			if err := c.opts.Store.SetCardState(service, next); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+		return false, nil
+	}
+	switch reason {
+	case "unreadable":
+		if cardKnown && card.Owner != "" &&
+			(card.State == cardStateEnrolled || card.State == cardStateEligible) {
+			next := card
+			next.State, next.Stop = cardStateSuspended, cardStopUnreadable
+			if err := c.opts.Store.SetCardState(service, next); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+		if err := c.opts.Store.DeleteSession(service); err != nil {
+			return false, err
+		}
+		return true, nil
+	case "expired":
+		if cardKnown && card.State == cardStateEnrolled && card.Owner != "" {
+			if principal == nil || principal.ID != card.Owner {
+				next := card
+				next.State, next.Stop = cardStateSuspended, cardStopOwnerChanged
+				if err := c.opts.Store.SetCardState(service, next); err != nil {
+					return false, err
+				}
+				return true, nil
+			}
+			if policy == nil || policy.Session.Estimate == 0 || provenHardCap {
+				next := card
+				next.State, next.Stop = cardStateEligible, ""
+				if err := c.opts.Store.SetCardState(service, next); err != nil {
+					return false, err
+				}
+				return true, nil
+			}
+		}
+		if err := c.opts.Store.DeleteSession(service); err != nil {
+			return false, err
+		}
+		return true, nil
+	default:
+		if err := c.opts.Store.DeleteSession(service); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
 }
 
 // recoveryCause names why a failing recovery gave the session up at its bound:
@@ -205,12 +314,12 @@ func (c *Core) recover(s *svc, sess *session, gen uint64) {
 	selfOnly := selfVerifier != nil
 	if selfOnly {
 		if reportConflict {
-			c.expire(s, gen, expiryCauseConfirmed)
+			c.expire(s, gen, expiryCauseIdentity)
 			return
 		}
 		if hasReport && hasPrincipal {
 			if verr := validateSelfReport(name, principal, report); verr != nil {
-				c.expire(s, gen, expiryCauseConfirmed)
+				c.expire(s, gen, expiryCauseIdentity)
 				return
 			}
 		}
@@ -227,7 +336,7 @@ func (c *Core) recover(s *svc, sess *session, gen uint64) {
 			hasReport = false
 		} else if verr := validateSelfReport(name, principal, report); verr != nil {
 			if selfOnly {
-				c.expire(s, gen, expiryCauseConfirmed)
+				c.expire(s, gen, expiryCauseIdentity)
 				return
 			}
 			// An unexpected principal is an identity failure: the session check
@@ -241,12 +350,12 @@ func (c *Core) recover(s *svc, sess *session, gen uint64) {
 	// the session at once and preserves the pinned principal.
 	if err == nil && selfOnly {
 		if !hasPrincipal {
-			c.expire(s, gen, expiryCauseConfirmed)
+			c.expire(s, gen, expiryCauseIdentity)
 			return
 		}
 		_, mismatch, verr := verifySelfActor(ctx, s.def, sess, principal)
 		if mismatch {
-			c.expire(s, gen, expiryCauseConfirmed)
+			c.expire(s, gen, expiryCauseIdentity)
 			return
 		}
 		if verr != nil {

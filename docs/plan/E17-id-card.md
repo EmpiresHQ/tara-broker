@@ -217,3 +217,7 @@ Include `EstEIDThales.hpp` for the Estonian profile. Confirm the authentication 
 ## Additions (senior, 2026-12-19): schema-version assertions (E17-T3b)
 
 - Option 2, as a standing rule: any task that applies a new schema version may update the plain `schema_version` equality assertions in any `store/*_test.go` file (today `store/contacts_test.go` and `store/service_list_test.go`) to the new number without asking. Nothing else in those files changes.
+
+## Additions (senior, 2026-12-19): E17-T3b scope amendment
+
+- **Scope amendment (E17-T3b rework).** Add `tara/identity.go` to E17-T3b's files, only for the one-line `quarantineSelf` expiry cause so an identity mismatch quarantines with its own cause and suspends card reconnect instead of making it eligible.

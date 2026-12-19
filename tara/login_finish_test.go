@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
@@ -957,7 +958,24 @@ func TestPinSameCodeDifferentName(t *testing.T) {
 		{name: "automatic", source: AutomaticCard},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c, p, st := newEnrolledPinTest(t, false)
+			var (
+				c  *Core
+				p  *fakeportal.Portal
+				st *store.Store
+			)
+			if tc.source == AutomaticCard {
+				var signer *testCardSigner
+				p, signer = cardPortal(t)
+				c, st = newCardCore(t, p, func(o *Options) {
+					o.Card = signer
+					o.CardServices = []string{runService}
+				})
+				enableCardService(t, c)
+				completeLogin(t, c, p, registryOwnerCode)
+				expireForTest(t, c, testSvc(t, c), expiryCauseConfirmed)
+			} else {
+				c, p, st = newEnrolledPinTest(t, false)
+			}
 			personID, err := st.LoginPerson(runService, registryOwnerCode)
 			if err != nil || personID <= 0 {
 				t.Fatalf("LoginPerson returned %d (err %v), want the enrolled person", personID, err)
@@ -978,6 +996,13 @@ func TestPinSameCodeDifferentName(t *testing.T) {
 			attempt.pin = pin
 			attempt.view.Source = tc.source
 			attempt.view.PinnedPersonID = pin.personID
+			if tc.source == AutomaticCard {
+				attempt.offer = authn.Offer{
+					Binding: "govsso", Provider: "govsso",
+					Method: authn.MethodIDCard, Input: authn.InputNone,
+					Surface: authn.SurfaceNone, LocalCard: true,
+				}
+			}
 			if tc.source == Agent {
 				tok, terr := st.CreateTokenWithAccess(agentLoginLabel, HashAgentToken("tb_pin_agent_token"), store.Access{
 					Grants: []store.Grant{{
@@ -1767,4 +1792,188 @@ func TestAgentPanicAuditOutcomeFailed(t *testing.T) {
 	if row.Outcome != "failed" || row.FinishedAt == 0 {
 		t.Fatal("the panicking agent login did not record the failed audit outcome")
 	}
+}
+
+// TestAutoWrongPrincipal checks that automatic card publication refuses any
+// authenticated principal other than the enrolled card owner, that a registry
+// entry alone never enables card use, and that the transactional save guard
+// repeats the same checks.
+func TestAutoWrongPrincipal(t *testing.T) {
+	newEligibleCard := func(t *testing.T) (*Core, *fakeportal.Portal, *store.Store, *testCardSigner) {
+		t.Helper()
+		p, signer := cardPortal(t)
+		p.AddPerson(registryChildCode, registryChildName)
+		c, st := newCardCore(t, p, func(o *Options) {
+			o.Card = signer
+			o.CardServices = []string{runService}
+		})
+		enableCardService(t, c)
+		now := p.Clock.Now().Unix()
+		err := st.SaveLogin(store.Principal{ID: registryChildCode, Name: registryChildName}, store.Session{
+			Service:     "other",
+			UserAgent:   DefaultUserAgent,
+			Cookies:     []store.Cookie{},
+			ExpiresAt:   now + 3600,
+			RefreshedAt: now,
+			CreatedAt:   now,
+			LoginPerson: true,
+		})
+		if err != nil {
+			t.Fatalf("seeding the second known identity returned an error: %v", err)
+		}
+		enrollCardOwner(t, c, p, st)
+		expireForTest(t, c, testSvc(t, c), expiryCauseConfirmed)
+		expectCardState(t, "after the confirmed expiry", cardStateOf(t, st, runService),
+			registryOwnerCode, "eligible", "")
+		return c, p, st, signer
+	}
+
+	t.Run("different known principal is not published", func(t *testing.T) {
+		c, p, st, signer := newEligibleCard(t)
+		// The fake card now authenticates the other known person.
+		p.SetCard(registryChildCode, signer.cert)
+		p.ResetRequests()
+		id, err := c.BeginLogin(runService, LoginOptions{Source: AutomaticCard})
+		if err != nil || id == "" {
+			t.Fatalf("an eligible automatic card login was not admitted: err=%v empty=%v", err, id == "")
+		}
+		fakeportal.Eventually(t, func() bool { return loginIsOver(loginOf(c).State) })
+		view := loginOf(c)
+		if view.State != loginStateFailed || view.Error != loginMsgDifferentPerson {
+			t.Fatalf("another principal ended in state %q with error %q, want %q and %q",
+				view.State, view.Error, loginStateFailed, loginMsgDifferentPerson)
+		}
+		if _, ok := storedRow(t, st); ok {
+			t.Fatal("a different principal stored a session")
+		}
+		principal, err := st.LoadPrincipal(runService)
+		if err != nil {
+			t.Fatalf("LoadPrincipal returned an error: %v", err)
+		}
+		if principal.ID != registryOwnerCode {
+			t.Fatal("a rejected automatic login changed the stored principal")
+		}
+		expectCardState(t, "after the rejected principal", cardStateOf(t, st, runService),
+			registryOwnerCode, "suspended", "owner_changed")
+		ids, err := st.KnownIdentities()
+		if err != nil {
+			t.Fatalf("KnownIdentities returned an error: %v", err)
+		}
+		if len(ids) != 2 {
+			t.Fatalf("a rejected automatic login left %d known identities, want 2", len(ids))
+		}
+	})
+
+	t.Run("registry entry alone does not enable card use", func(t *testing.T) {
+		c, p, st, signer := newEligibleCard(t)
+		if err := st.SetCardState(runService, store.CardState{
+			Owner: registryChildCode, State: "eligible",
+		}); err != nil {
+			t.Fatalf("SetCardState returned an error: %v", err)
+		}
+		p.ResetRequests()
+		before := signer.count()
+		id, err := c.BeginLogin(runService, LoginOptions{Source: AutomaticCard})
+		if err == nil || id != "" {
+			t.Fatal("automatic card login was admitted for a registry person who is not the enrolled principal")
+		}
+		if signer.count() != before {
+			t.Fatalf("a refused admission called the signer %d time(s), want none", signer.count()-before)
+		}
+		if n := len(p.Requests()); n != 0 {
+			t.Fatalf("a refused admission sent %d requests, want none", n)
+		}
+		expectCardState(t, "after the refused admission", cardStateOf(t, st, runService),
+			registryChildCode, "eligible", "")
+	})
+
+	t.Run("transactional save guard refuses wrong principal and eligibility", func(t *testing.T) {
+		_, p, st, _ := newEligibleCard(t)
+		personID, err := st.LoginPerson(runService, registryOwnerCode)
+		if err != nil || personID <= 0 {
+			t.Fatalf("LoginPerson returned %d (err %v), want a positive reference", personID, err)
+		}
+		now := p.Clock.Now().Unix()
+		sess := store.Session{
+			Service:          runService,
+			UserAgent:        DefaultUserAgent,
+			Cookies:          []store.Cookie{},
+			ExpiresAt:        now + 600,
+			RefreshedAt:      now,
+			CreatedAt:        now,
+			LoginPerson:      true,
+			ExpectedPersonID: personID,
+		}
+		if err := st.SaveCardLogin(store.Principal{ID: registryChildCode, Name: registryChildName}, sess, true); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("SaveCardLogin accepted another principal: %v", err)
+		}
+		if _, ok := storedRow(t, st); ok {
+			t.Fatal("a refused automatic save stored a session")
+		}
+		expectCardState(t, "after the refused principal", cardStateOf(t, st, runService),
+			registryOwnerCode, "eligible", "")
+		badExpected := sess
+		badExpected.ExpectedPersonID = personID + 1
+		if err := st.SaveCardLogin(store.Principal{ID: registryOwnerCode, Name: registryOwnerName}, badExpected, true); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("SaveCardLogin accepted a wrong expected person: %v", err)
+		}
+		expectCardState(t, "after the wrong expected person", cardStateOf(t, st, runService),
+			registryOwnerCode, "eligible", "")
+		if err := st.SaveCardLogin(store.Principal{ID: registryOwnerCode, Name: registryOwnerName}, sess, true); err != nil {
+			t.Fatalf("SaveCardLogin refused the eligible owner: %v", err)
+		}
+		expectCardState(t, "after the guarded save", cardStateOf(t, st, runService),
+			registryOwnerCode, "enrolled", "")
+		if _, ok := storedRow(t, st); !ok {
+			t.Fatal("SaveCardLogin stored no session")
+		}
+	})
+
+	t.Run("changed owner login preserves the previous owner", func(t *testing.T) {
+		c, p, st, _ := newEligibleCard(t)
+		completeLogin(t, c, p, registryChildCode)
+		expectCardState(t, "after an owner login as another principal",
+			cardStateOf(t, st, runService), registryOwnerCode, "suspended", "owner_changed")
+	})
+
+	t.Run("suspension is persisted before the failed attempt is exposed", func(t *testing.T) {
+		c, p, st, _ := newEligibleCard(t)
+		personID, err := st.LoginPerson(runService, registryOwnerCode)
+		if err != nil || personID <= 0 {
+			t.Fatalf("LoginPerson returned %d (err %v), want a positive reference", personID, err)
+		}
+		s := testSvc(t, c)
+		deadline := p.Clock.Now().Add(LoginTimeout)
+		attempt := startAttempt(t, s, "auto-audit-hook", deadline)
+		attempt.pin = &loginPin{personID: personID, principalID: registryOwnerCode}
+		attempt.view.Source = AutomaticCard
+		attempt.view.PinnedPersonID = personID
+		attempt.offer = authn.Offer{
+			Binding: "govsso", Provider: "govsso",
+			Method: authn.MethodIDCard, Input: authn.InputNone,
+			Surface: authn.SurfaceNone, LocalCard: true,
+		}
+		attempt.auditID = 1
+		hookRan := false
+		attempt.auditFinish = func(int64, string, string, int64) error {
+			hookRan = true
+			return st.SetCardState(runService, store.CardState{
+				Owner: registryOwnerCode, State: "enrolled", Stop: "",
+			})
+		}
+		session := p.NewSession(registryChildCode)
+		if published, _ := c.completePortalAttempt(context.Background(), s, attempt,
+			portalJar(t, p, session), deadline); published {
+			t.Fatal("a different principal published a session")
+		}
+		if !hookRan {
+			t.Fatal("the failed attempt did not reach its audit hook")
+		}
+		if attempt.view.State != loginStateFailed || attempt.view.Error != loginMsgDifferentPerson {
+			t.Fatalf("the failed attempt ended in state %q with error %q, want %q and %q",
+				attempt.view.State, attempt.view.Error, loginStateFailed, loginMsgDifferentPerson)
+		}
+		expectCardState(t, "after the later owner decision", cardStateOf(t, st, runService),
+			registryOwnerCode, "enrolled", "")
+	})
 }

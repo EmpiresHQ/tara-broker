@@ -98,17 +98,19 @@ const (
 
 // Status is one service as the dashboard and the router see it.
 type Status struct {
-	Offers      []authn.Offer
-	ExpiryBasis string // reported, estimated or capped
-	Service     string
-	Title       string
-	State       State
-	Reason      string // for not_connected: "never", "expired", "unreadable"; else ""
-	Principal   *Actor // nil when unknown
-	ExpiresAt   time.Time
-	RefreshedAt time.Time
-	LastError   Code // "" when the last refresh or recovery step succeeded
-	Unsettled   bool
+	Offers       []authn.Offer
+	ExpiryBasis  string // reported, estimated or capped
+	Service      string
+	Title        string
+	State        State
+	Reason       string // for not_connected: "never", "expired", "unreadable"; else ""
+	Principal    *Actor // nil when unknown
+	ExpiresAt    time.Time
+	RefreshedAt  time.Time
+	LastError    Code // "" when the last refresh or recovery step succeeded
+	Unsettled    bool
+	CardEligible bool
+	CardStop     string
 }
 
 // LoginMethod is how a person identifies themselves to a portal.

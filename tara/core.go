@@ -39,6 +39,149 @@ type Core struct {
 // A *Core is what the router and the dashboard take.
 var _ Broker = (*Core)(nil)
 
+// The durable card reconnect state values and the fixed stop codes the core
+// writes. They mirror docs/plan/contracts.md section 9 and carry no secrets.
+const (
+	cardStateOff       = "off"
+	cardStateEnrolled  = "enrolled"
+	cardStateEligible  = "eligible"
+	cardStateSuspended = "suspended"
+
+	cardStopCancelled    = "cancelled"
+	cardStopOwnerChanged = "owner_changed"
+	cardStopUnreadable   = "unreadable"
+)
+
+// errCardNotEligible is the internal refusal of a card attempt whose durable
+// enrollment, helper capability or expiry evidence no longer permits it.
+var errCardNotEligible = errors.New("card login is not eligible")
+
+// cardCapable reports whether the configured helper is enabled for service.
+func (c *Core) cardCapable(service string) bool {
+	if c == nil || c.opts.Card == nil || service == "" {
+		return false
+	}
+	return c.cardServices[service]
+}
+
+// storedCardState reads one service's durable card enrollment. A missing
+// service row is reported as no known enrollment.
+func (c *Core) storedCardState(service string) (store.CardState, bool, error) {
+	if c == nil || c.opts.Store == nil || service == "" {
+		return store.CardState{}, false, nil
+	}
+	card, err := c.opts.Store.CardState(service)
+	if errors.Is(err, store.ErrNotFound) {
+		return store.CardState{}, false, nil
+	}
+	if err != nil {
+		return store.CardState{}, false, err
+	}
+	return card, true, nil
+}
+
+// suspendCardIfActive records one durable suspension of an enrolled or
+// eligible service without touching an already suspended stop or an off state.
+func (c *Core) suspendCardIfActive(service, stop string) error {
+	card, known, err := c.storedCardState(service)
+	if err != nil || !known {
+		return err
+	}
+	if card.State != cardStateEnrolled && card.State != cardStateEligible {
+		return nil
+	}
+	card.State = cardStateSuspended
+	card.Stop = stop
+	return c.opts.Store.SetCardState(service, card)
+}
+
+// suspendIncompatibleCard suspends an active enrollment after an automatic
+// attempt proved a different principal than the enrolled owner key. The owner
+// key itself is preserved.
+func (c *Core) suspendIncompatibleCard(service, verifiedID string) error {
+	card, known, err := c.storedCardState(service)
+	if err != nil || !known {
+		return err
+	}
+	if card.State != cardStateEnrolled && card.State != cardStateEligible {
+		return nil
+	}
+	if card.Owner == "" || (verifiedID != "" && card.Owner == verifiedID) {
+		return nil
+	}
+	card.State = cardStateSuspended
+	card.Stop = cardStopOwnerChanged
+	return c.opts.Store.SetCardState(service, card)
+}
+
+// cardEligibilityError checks the current enabled service, helper capability,
+// durable eligibility and enrolled owner key through the registry guard. It
+// returns errCardNotEligible for any refusal that is not a storage failure.
+func (c *Core) cardEligibilityError(service string, pin *loginPin) error {
+	if !c.cardCapable(service) {
+		return errCardNotEligible
+	}
+	enabled, err := c.opts.Store.ServiceEnabled(service)
+	if err != nil {
+		return err
+	}
+	if !enabled {
+		return errCardNotEligible
+	}
+	card, known, err := c.storedCardState(service)
+	if err != nil {
+		return err
+	}
+	if !known || card.State != cardStateEligible || card.Owner == "" || card.Stop != "" {
+		return errCardNotEligible
+	}
+	if pin == nil || card.Owner != pin.principalID {
+		return errCardNotEligible
+	}
+	resolved, err := c.pinLoginPerson(service, card.Owner)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return errCardNotEligible
+		}
+		return err
+	}
+	if resolved.personID != pin.personID || resolved.principalID != pin.principalID {
+		return errCardNotEligible
+	}
+	return nil
+}
+
+// admitAutomaticCard applies the admission guard of an automatic card login:
+// enabled service, helper capability, durable eligibility and the exact
+// enrolled owner resolved through the registry guard.
+func (c *Core) admitAutomaticCard(service string) (*loginPin, error) {
+	if !c.cardCapable(service) {
+		return nil, Errf(CodeBadRequest, loginErrSourceUnavailable)
+	}
+	enabled, err := c.opts.Store.ServiceEnabled(service)
+	if err != nil {
+		return nil, Errf(CodeStorage, "could not check the login authorization")
+	}
+	if !enabled {
+		return nil, Errf(CodeBadRequest, loginErrSourceUnavailable)
+	}
+	card, known, err := c.storedCardState(service)
+	if err != nil {
+		return nil, Errf(CodeStorage, "could not check the login authorization")
+	}
+	if !known || card.State != cardStateEligible || card.Owner == "" || card.Stop != "" {
+		return nil, Errf(CodeBadRequest, loginErrSourceUnavailable)
+	}
+	pin, perr := c.pinLoginPerson(service, card.Owner)
+	if perr != nil {
+		if errors.Is(perr, store.ErrNotFound) {
+			return nil, Errf(CodeBadRequest, loginErrSourceUnavailable)
+		}
+		return nil, Errf(CodeStorage, "could not check the login authorization")
+	}
+	return pin, nil
+}
+
 // New validates the options and builds one svc per service, disabled.
 func New(opts Options) (*Core, error) {
 	if opts.Store == nil {
@@ -192,6 +335,8 @@ func (c *Core) Start() error {
 		enabled   bool
 		principal *Actor
 		session   storedSession
+		card      store.CardState
+		cardKnown bool
 	}
 	restored := make(map[string]stored, len(c.order))
 	now := c.clock.Now()
@@ -214,6 +359,14 @@ func (c *Core) Start() error {
 			return err
 		}
 		found := stored{enabled: enabled, principal: principal}
+		card, cardErr := c.opts.Store.CardState(name)
+		switch {
+		case cardErr == nil:
+			found.card, found.cardKnown = card, true
+		case errors.Is(cardErr, store.ErrNotFound):
+		default:
+			return cardErr
+		}
 		if enabled {
 			found.session, err = readStoredSession(c.opts.Store, name, principal != nil, c.svcs[name].policy, now)
 			if err != nil {
@@ -227,10 +380,22 @@ func (c *Core) Start() error {
 		s := c.svcs[name]
 		got := restored[name]
 		var dropErr error
-		if got.session.drop {
-			// A row nobody may use is removed before the worker starts, so that
-			// the next restart does not find it either. It is not a read: a store
-			// that cannot take the delete does not keep the daemon from starting.
+		if got.enabled {
+			// A row nobody may use is removed before the worker starts, together
+			// with the durable card transition its reason calls for. It is not a
+			// read: a store that cannot take the write does not keep the daemon
+			// from starting.
+			removed, rerr := c.reconcileStartCardState(name, got.card, got.cardKnown,
+				got.principal, got.session.drop, got.session.reason,
+				got.session.provenHardCap, c.svcs[name].policy)
+			if rerr != nil {
+				dropErr = rerr
+			}
+			if removed && got.session.row != nil {
+				got.session.row = nil
+				got.session.reason = "expired"
+			}
+		} else if got.session.drop {
 			dropErr = c.opts.Store.DeleteSession(name)
 		}
 		if got.session.row != nil {
@@ -364,6 +529,10 @@ func (c *Core) Status(service string) (Status, error) {
 func (c *Core) status(s *svc) Status {
 	name, title := s.def.Name(), s.def.Title()
 	offers := copyOfferList(c.offers[name])
+	card, cardKnown, cardErr := c.storedCardState(name)
+	if cardErr != nil {
+		cardKnown = false
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -407,6 +576,15 @@ func (c *Core) status(s *svc) Status {
 		status.RefreshedAt = s.sess.refreshedAt
 		status.ExpiryBasis = s.sess.expiryBasis
 		status.Unsettled = !s.sess.unsettledSince.IsZero()
+	}
+	if cardKnown {
+		if card.State == cardStateSuspended {
+			status.CardStop = card.Stop
+		}
+		if s.state == StateNotConnected && card.State == cardStateEligible &&
+			card.Owner != "" && c.cardCapable(name) {
+			status.CardEligible = true
+		}
 	}
 	return status
 }

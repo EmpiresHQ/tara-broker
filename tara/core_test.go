@@ -1341,3 +1341,215 @@ func TestAdoptSessionPolicy(t *testing.T) {
 		}
 	})
 }
+
+// cardStateOf reads a service's stored card enrollment, failing on a store
+// error without printing any stored value.
+func cardStateOf(t *testing.T, st *store.Store, service string) store.CardState {
+	t.Helper()
+	got, err := st.CardState(service)
+	if err != nil {
+		t.Fatalf("CardState returned an error: %v", err)
+	}
+	return got
+}
+
+// expectCardState checks the exact card enrollment of a service. The owner is
+// compared without ever printing a personal code.
+func expectCardState(t *testing.T, what string, got store.CardState, wantOwner, wantState, wantStop string) {
+	t.Helper()
+	if got.Owner != wantOwner {
+		if wantOwner == "" {
+			t.Errorf("%s: card owner is not empty", what)
+		} else if got.Owner == "" {
+			t.Errorf("%s: card owner is empty", what)
+		} else {
+			t.Errorf("%s: card owner does not match", what)
+		}
+	}
+	if got.State != wantState {
+		t.Errorf("%s: card state is %q, want %q", what, got.State, wantState)
+	}
+	if got.Stop != wantStop {
+		t.Errorf("%s: card stop is %q, want %q", what, got.Stop, wantStop)
+	}
+}
+
+// newCardCoreWith starts a card-configured core on an existing store, so that
+// restart tests reopen the same saved state.
+func newCardCoreWith(t *testing.T, st *store.Store, p *fakeportal.Portal, signer CardSigner, tweak func(*Options)) *Core {
+	t.Helper()
+	def := newTestService(p)
+	opts := testCoreOptions(st, p, def)
+	opts.Policies = testLoginPoliciesFor(def)
+	opts.Card = signer
+	opts.CardServices = []string{runService}
+	if tweak != nil {
+		tweak(&opts)
+	}
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	return c
+}
+
+// newCardCoreFor starts a card-configured core for one explicit service
+// definition, so a test can use a self-only or other scripted plugin.
+func newCardCoreFor(t *testing.T, st *store.Store, p *fakeportal.Portal, def Service, signer CardSigner) *Core {
+	t.Helper()
+	opts := testCoreOptions(st, p, def)
+	opts.Policies = testLoginPoliciesFor(def)
+	opts.Card = signer
+	opts.CardServices = []string{runService}
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	return c
+}
+
+// enrollCardOwner completes one owner login on a card-configured service and
+// asserts the saved enrollment.
+func enrollCardOwner(t *testing.T, c *Core, p *fakeportal.Portal, st *store.Store) {
+	t.Helper()
+	completeLogin(t, c, p, registryOwnerCode)
+	expectCardState(t, "after the owner login", cardStateOf(t, st, runService),
+		registryOwnerCode, "enrolled", "")
+}
+
+// expireForTest ends the service's current session with one explicit cause.
+func expireForTest(t *testing.T, c *Core, s *svc, cause expiryCause) {
+	t.Helper()
+	s.mu.Lock()
+	if s.sess == nil {
+		s.mu.Unlock()
+		t.Fatal("the service has no session to expire")
+	}
+	gen := s.gen
+	s.mu.Unlock()
+	if !c.expire(s, gen, cause) {
+		t.Fatal("expire did not end the service's session")
+	}
+}
+
+// TestDisableReenableNoAutologin checks that disabling clears the card
+// enrollment and eligibility together with the session, and that re-enabling
+// or restarting never enrolls the service or admits an automatic card login.
+func TestDisableReenableNoAutologin(t *testing.T) {
+	p, signer := cardPortal(t)
+	c, st := newCardCore(t, p, func(o *Options) {
+		o.Card = signer
+		o.CardServices = []string{runService}
+	})
+	enableCardService(t, c)
+	enrollCardOwner(t, c, p, st)
+
+	expireForTest(t, c, testSvc(t, c), expiryCauseConfirmed)
+	expectCardState(t, "after the confirmed expiry", cardStateOf(t, st, runService),
+		registryOwnerCode, "eligible", "")
+
+	if err := c.Disable(runService, "admin"); err != nil {
+		t.Fatalf("Disable returned an error: %v", err)
+	}
+	expectCardState(t, "after Disable", cardStateOf(t, st, runService), "", "off", "")
+	if _, ok := storedRow(t, st); ok {
+		t.Fatal("Disable left a stored session")
+	}
+
+	if err := c.Enable(runService, "admin"); err != nil {
+		t.Fatalf("Enable returned an error: %v", err)
+	}
+	expectCardState(t, "after re-enable", cardStateOf(t, st, runService), "", "off", "")
+	status, err := c.Status(runService)
+	if err != nil {
+		t.Fatalf("Status returned an error: %v", err)
+	}
+	if status.CardEligible || status.CardStop != "" {
+		t.Fatalf("a re-enabled service reports card eligible=%v stop=%q, want false and empty",
+			status.CardEligible, status.CardStop)
+	}
+	if id, err := c.BeginLogin(runService, LoginOptions{Source: AutomaticCard}); err == nil || id != "" {
+		t.Fatal("automatic card login was admitted after disable and re-enable")
+	}
+
+	c.Close()
+	p.ResetRequests()
+	restarted := newCardCoreWith(t, st, p, signer, nil)
+	expectCardState(t, "after the restart", cardStateOf(t, st, runService), "", "off", "")
+	status, err = restarted.Status(runService)
+	if err != nil {
+		t.Fatalf("Status after the restart returned an error: %v", err)
+	}
+	if status.CardEligible || status.CardStop != "" {
+		t.Fatalf("a restarted service reports card eligible=%v stop=%q, want false and empty",
+			status.CardEligible, status.CardStop)
+	}
+	if id, err := restarted.BeginLogin(runService, LoginOptions{Source: AutomaticCard}); err == nil || id != "" {
+		t.Fatal("automatic card login was admitted after a restart following disable")
+	}
+	if n := len(p.Requests()); n != 0 {
+		t.Fatalf("the restart sent %d requests, want none", n)
+	}
+
+	t.Run("low-level disable clears card state", func(t *testing.T) {
+		p2, signer2 := cardPortal(t)
+		c2, st2 := newCardCore(t, p2, func(o *Options) {
+			o.Card = signer2
+			o.CardServices = []string{runService}
+		})
+		enableCardService(t, c2)
+		enrollCardOwner(t, c2, p2, st2)
+		if err := st2.SetCardState(runService, store.CardState{
+			Owner: registryOwnerCode, State: "eligible",
+		}); err != nil {
+			t.Fatalf("SetCardState returned an error: %v", err)
+		}
+		if err := st2.SetServiceEnabled(runService, false, nil); err != nil {
+			t.Fatalf("SetServiceEnabled(false) returned an error: %v", err)
+		}
+		expectCardState(t, "after SetServiceEnabled(false)", cardStateOf(t, st2, runService), "", "off", "")
+		if err := st2.SetServiceEnabled(runService, true, nil); err != nil {
+			t.Fatalf("SetServiceEnabled(true) returned an error: %v", err)
+		}
+		expectCardState(t, "after SetServiceEnabled(true)", cardStateOf(t, st2, runService), "", "off", "")
+	})
+
+	t.Run("card stop codes are a fixed allowlist", func(t *testing.T) {
+		st := testStore(t)
+		if err := st.SetServiceEnabled(runService, true, nil); err != nil {
+			t.Fatalf("SetServiceEnabled returned an error: %v", err)
+		}
+		if err := st.SetCardState(runService, store.CardState{
+			Owner: registryOwnerCode, State: "enrolled",
+		}); err != nil {
+			t.Fatalf("SetCardState enrolled returned an error: %v", err)
+		}
+		if err := st.SetCardState(runService, store.CardState{
+			Owner: registryOwnerCode, State: "suspended", Stop: "1234",
+		}); err == nil {
+			t.Fatal("SetCardState accepted a PIN-shaped stop code")
+		}
+		if err := st.SetCardState(runService, store.CardState{
+			Owner: registryOwnerCode, State: "suspended", Stop: "arbitrary_note",
+		}); err == nil {
+			t.Fatal("SetCardState accepted an arbitrary stop string")
+		}
+		expectCardState(t, "after refused stop codes", cardStateOf(t, st, runService),
+			registryOwnerCode, "enrolled", "")
+		if err := st.SetCardState(runService, store.CardState{
+			Owner: registryOwnerCode, State: "suspended", Stop: "wrong_pin",
+		}); err != nil {
+			t.Fatalf("SetCardState refused a fixed stop code: %v", err)
+		}
+		expectCardState(t, "after the fixed stop code", cardStateOf(t, st, runService),
+			registryOwnerCode, "suspended", "wrong_pin")
+	})
+}

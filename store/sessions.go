@@ -40,6 +40,292 @@ type Session struct {
 	// verified login. It is write-only metadata and never persisted as a
 	// session column.
 	PhoneHint string
+	// EnrollCard requests enrollment of the verified principal as the service's
+	// card owner on an owner save path. It is write-only metadata, never
+	// persisted as a session column.
+	EnrollCard bool
+}
+
+// CardState is the stored reconnect eligibility of one service's local card
+// login: the enrolled owner key, the state (off, enrolled, eligible or
+// suspended) and the fixed stop code when suspended.
+type CardState struct {
+	Owner, State, Stop string
+}
+
+// The stored card reconnect states and the fixed stop codes written here.
+const (
+	cardStateOff       = "off"
+	cardStateEnrolled  = "enrolled"
+	cardStateEligible  = "eligible"
+	cardStateSuspended = "suspended"
+
+	cardStopOwnerChanged = "owner_changed"
+	cardStopUnreadable   = "unreadable"
+)
+
+// validCardStateName reports one of the four stored card states.
+func validCardStateName(state string) bool {
+	switch state {
+	case cardStateOff, cardStateEnrolled, cardStateEligible, cardStateSuspended:
+		return true
+	}
+	return false
+}
+
+// validCardStop reports an empty stop or one of the fixed machine stop codes.
+// A stop reason is never arbitrary caller text or personal data.
+func validCardStop(stop string) bool {
+	switch stop {
+	case "", "cancelled", "owner_changed", "unreadable",
+		"wrong_pin", "locked_by_us", "pin_tries_low", "pin_file", "unsupported_card",
+		"no_reader", "no_card", "card_busy", "card_removed", "bad_request", "internal",
+		"ambiguous_proof":
+		return true
+	}
+	return false
+}
+
+// validCardState validates every field of a card enrollment for service.
+func validCardState(service string, state CardState) error {
+	if service == "" {
+		return userError(errors.New("card state has no service"))
+	}
+	if !validCardStateName(state.State) {
+		return userError(errors.New("card state is invalid"))
+	}
+	if !validCardStop(state.Stop) {
+		return userError(errors.New("card stop is invalid"))
+	}
+	if state.State == cardStateOff {
+		if state.Owner != "" || state.Stop != "" {
+			return userError(errors.New("off card state has fields"))
+		}
+		return nil
+	}
+	if state.State == cardStateSuspended {
+		if state.Stop == "" {
+			return userError(errors.New("suspension needs a stop reason"))
+		}
+	} else if state.Stop != "" {
+		return userError(errors.New("card stop requires suspension"))
+	}
+	if state.Owner == "" {
+		if state.State == cardStateEnrolled || state.State == cardStateEligible {
+			return userError(errors.New("card enrollment needs an owner"))
+		}
+		return nil
+	}
+	if _, ok := canonicalPersonCode(service, state.Owner); !ok {
+		return userError(errors.New("card owner is invalid"))
+	}
+	return nil
+}
+
+// CardState returns the stored card enrollment of a service.
+func (s *Store) CardState(service string) (CardState, error) {
+	if service == "" {
+		return CardState{}, userError(errors.New("card state has no service"))
+	}
+	var out CardState
+	err := s.read(func(tx *sql.Tx) error {
+		return tx.QueryRow(
+			`SELECT card_owner, card_state, card_stop FROM services WHERE name = ?`, service).
+			Scan(&out.Owner, &out.State, &out.Stop)
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return CardState{}, ErrNotFound
+	}
+	if err != nil {
+		return CardState{}, err
+	}
+	if !validCardStateName(out.State) {
+		return CardState{}, fmt.Errorf("unreadable card state for service %q: %w", service, ErrCorrupt)
+	}
+	return out, nil
+}
+
+// SetCardState stores the card state of a service. Marking a service eligible
+// removes its session row in the same transaction: eligibility exists only
+// after a session has ended.
+func (s *Store) SetCardState(service string, state CardState) error {
+	if err := validCardState(service, state); err != nil {
+		return err
+	}
+	return s.write(func(tx *sql.Tx) error {
+		res, err := tx.Exec(
+			`UPDATE services SET card_owner = ?, card_state = ?, card_stop = ? WHERE name = ?`,
+			state.Owner, state.State, state.Stop, service)
+		if err != nil {
+			return err
+		}
+		if err := requireOneRow(res); err != nil {
+			return err
+		}
+		if state.State == cardStateEligible || state.State == cardStateSuspended {
+			if _, err := tx.Exec(`DELETE FROM sessions WHERE service = ?`, service); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// applyOwnerCardTx records the card enrollment transitions of an owner login
+// save path in the caller's transaction. An explicit enrollment stores the
+// verified principal key as owner and marks the service enrolled; a login by
+// a different principal without enrollment suspends an existing enrollment
+// without changing its enrolled owner.
+func applyOwnerCardTx(tx *sql.Tx, p Principal, sess Session) error {
+	if p.ID == "" {
+		return userError(errors.New("login has no principal"))
+	}
+	var enabled int64
+	var owner, state string
+	err := tx.QueryRow(
+		`SELECT enabled, card_owner, card_state FROM services WHERE name = ?`, sess.Service).
+		Scan(&enabled, &owner, &state)
+	if errors.Is(err, sql.ErrNoRows) {
+		if sess.EnrollCard {
+			return userError(ErrNotFound)
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if owner != "" && owner != p.ID {
+		// An incompatible existing owner is never replaced by a login save:
+		// preserve the enrolled owner key and suspend until a fresh explicit
+		// enrollment after the state is cleared.
+		if state == cardStateSuspended {
+			return nil
+		}
+		_, err = tx.Exec(
+			`UPDATE services SET card_state = ?, card_stop = ? WHERE name = ?`,
+			cardStateSuspended, cardStopOwnerChanged, sess.Service)
+		return err
+	}
+	if sess.EnrollCard {
+		if !sess.LoginPerson {
+			return userError(errors.New("card enrollment needs a verified person"))
+		}
+		if _, ok := canonicalPersonCode(sess.Service, p.ID); !ok {
+			return userError(errors.New("card enrollment needs a person principal"))
+		}
+		if enabled == 0 {
+			return userError(ErrNotFound)
+		}
+		_, err := tx.Exec(
+			`UPDATE services SET card_owner = ?, card_state = ?, card_stop = '' WHERE name = ?`,
+			p.ID, cardStateEnrolled, sess.Service)
+		return err
+	}
+	return consumeEligibilityForSessionTx(tx, sess.Service, p, owner, state)
+}
+
+// consumeEligibilityForSessionTx records a session established outside an
+// explicit card enrollment (agent or non-enrolling owner). Stale eligibility is
+// consumed into enrolled for the same owner; an incompatible existing owner is
+// suspended without changing the enrolled owner key.
+func consumeEligibilityForSessionTx(tx *sql.Tx, service string, p Principal, owner, state string) error {
+	if owner == "" || state == cardStateOff {
+		return nil
+	}
+	if owner != p.ID {
+		if state == cardStateSuspended {
+			return nil
+		}
+		_, err := tx.Exec(
+			`UPDATE services SET card_state = ?, card_stop = ? WHERE name = ?`,
+			cardStateSuspended, cardStopOwnerChanged, service)
+		return err
+	}
+	if state == cardStateEligible {
+		_, err := tx.Exec(
+			`UPDATE services SET card_state = ?, card_stop = '' WHERE name = ?`,
+			cardStateEnrolled, service)
+		return err
+	}
+	return nil
+}
+
+// consumeStaleEligibilityTx reads one service's card enrollment and consumes
+// stale eligibility after a session save that does not enroll the card.
+func consumeStaleEligibilityTx(tx *sql.Tx, service string, p Principal) error {
+	var owner, state string
+	err := tx.QueryRow(
+		`SELECT card_owner, card_state FROM services WHERE name = ?`, service).
+		Scan(&owner, &state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return consumeEligibilityForSessionTx(tx, service, p, owner, state)
+}
+
+// SaveCardLogin stores a card login. An automatic attempt requires the service
+// to be enabled and card-eligible for the exact enrolled owner key, rechecks
+// the pinned registry person through the standard login guard in the same
+// transaction, and moves the enrollment back to enrolled on success. A
+// non-automatic save follows the owner save path for enrollment intent.
+func (s *Store) SaveCardLogin(p Principal, sess Session, automatic bool) error {
+	if sess.Service == "" {
+		return userError(errors.New("card login has no service"))
+	}
+	if p.ID == "" {
+		return userError(errors.New("card login has no principal"))
+	}
+	if !sess.LoginPerson {
+		return userError(errors.New("card login needs a verified person"))
+	}
+	if sess.PhoneHint != "" && !validPhone(sess.PhoneHint) {
+		return userError(errors.New("card login has an invalid phone suggestion"))
+	}
+	if automatic && sess.ExpectedPersonID <= 0 {
+		return userError(errors.New("automatic card login needs a positive expected person"))
+	}
+	return s.writeClearingRoster(sess.Service, func(tx *sql.Tx) error {
+		var enabled int64
+		if automatic {
+			var owner, state, stop string
+			err := tx.QueryRow(
+				`SELECT enabled, card_owner, card_state, card_stop FROM services WHERE name = ?`, sess.Service).
+				Scan(&enabled, &owner, &state, &stop)
+			if errors.Is(err, sql.ErrNoRows) {
+				return userError(ErrNotFound)
+			}
+			if err != nil {
+				return err
+			}
+			if enabled == 0 || state != cardStateEligible || stop != "" || owner == "" || owner != p.ID {
+				return userError(ErrNotFound)
+			}
+			if err := saveLoginTx(tx, p, sess); err != nil {
+				return err
+			}
+			res, err := tx.Exec(
+				`UPDATE services SET card_state = ?, card_stop = '' WHERE name = ? AND card_state = ?`,
+				cardStateEnrolled, sess.Service, cardStateEligible)
+			if err != nil {
+				return err
+			}
+			return requireOneRow(res)
+		}
+		err := tx.QueryRow(`SELECT enabled FROM services WHERE name = ?`, sess.Service).Scan(&enabled)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && enabled == 0) {
+			return userError(ErrNotFound)
+		}
+		if err != nil {
+			return err
+		}
+		if err := saveLoginTx(tx, p, sess); err != nil {
+			return err
+		}
+		return applyOwnerCardTx(tx, p, sess)
+	})
 }
 
 // ServiceEnabled reports whether the service is enabled. An unknown name is
@@ -101,6 +387,11 @@ func upsertService(tx *sql.Tx, name string, enabled bool) error {
 		return err
 	}
 	if !enabled {
+		if _, err := tx.Exec(
+			`UPDATE services SET card_owner = '', card_state = 'off', card_stop = '' WHERE name = ?`,
+			name); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(`DELETE FROM grant_scope WHERE service = ?`, name); err != nil {
 			return err
 		}
@@ -137,7 +428,10 @@ func (s *Store) SaveOwnerLogin(p Principal, sess Session, contactRevision int64)
 		if !ok || contact.IDCode == "" || code != contact.IDCode {
 			return userError(errors.New("owner login does not match the owner contact"))
 		}
-		return saveLoginTx(tx, p, sess)
+		if err := saveLoginTx(tx, p, sess); err != nil {
+			return err
+		}
+		return applyOwnerCardTx(tx, p, sess)
 	})
 }
 
@@ -163,6 +457,9 @@ func (s *Store) SaveAgentLogin(p Principal, sess Session, tokenID, contactRevisi
 	}
 	if sess.PhoneHint != "" && !validPhone(sess.PhoneHint) {
 		return userError(errors.New("agent login has an invalid phone suggestion"))
+	}
+	if sess.EnrollCard {
+		return userError(errors.New("agent login may not enroll card use"))
 	}
 	return s.writeClearingRoster(sess.Service, func(tx *sql.Tx) error {
 		var enabled int64
@@ -199,7 +496,10 @@ func (s *Store) SaveAgentLogin(p Principal, sess Session, tokenID, contactRevisi
 				return userError(ErrNotFound)
 			}
 		}
-		return saveLoginTx(tx, p, sess)
+		if err := saveLoginTx(tx, p, sess); err != nil {
+			return err
+		}
+		return consumeStaleEligibilityTx(tx, sess.Service, p)
 	})
 }
 
@@ -207,7 +507,10 @@ func (s *Store) SaveAgentLogin(p Principal, sess Session, tokenID, contactRevisi
 // principal's updated_at is the session's creation time.
 func (s *Store) SaveLogin(p Principal, sess Session) error {
 	return s.writeClearingRoster(sess.Service, func(tx *sql.Tx) error {
-		return saveLoginTx(tx, p, sess)
+		if err := saveLoginTx(tx, p, sess); err != nil {
+			return err
+		}
+		return applyOwnerCardTx(tx, p, sess)
 	})
 }
 

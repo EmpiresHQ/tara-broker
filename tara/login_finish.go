@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/store"
 )
 
@@ -120,11 +121,15 @@ func (c *Core) completePortalAttempt(ctx context.Context, s *svc, a *loginAttemp
 	// The shared pre-publication comparison: a guarded attempt must still
 	// resolve to the person and exact principal pinned before it started.
 	if perr := c.checkAttemptPin(s.def.Name(), a.view.Source, a.pin, principal); perr != nil {
+		msg := loginMsgNotCompleted
 		if errors.Is(perr, errLoginDifferentPerson) {
-			c.loginFail(s, a, loginMsgDifferentPerson)
-		} else {
-			c.loginFail(s, a, loginMsgNotCompleted)
+			msg = loginMsgDifferentPerson
+			if a.view.Source == AutomaticCard {
+				c.failAutomaticDifferentPerson(s, a, msg, principal.ID)
+				return false, loginClientDetail(proved, perr)
+			}
 		}
+		c.loginFail(s, a, msg)
 		return false, loginClientDetail(proved, perr)
 	}
 	sess.binding = a.view.Binding
@@ -138,6 +143,21 @@ func (c *Core) completePortalAttempt(ctx context.Context, s *svc, a *loginAttemp
 		return true, loginLogDetail{}
 	}
 	return false, loginClientDetail(proved, nil)
+}
+
+// failAutomaticDifferentPerson persists the incompatible-owner suspension
+// inside the same guarded login update that exposes the failed automatic
+// attempt. A stale attempt cannot reach the update, and no automatic admission
+// can observe the failed attempt before the suspension is durable.
+func (c *Core) failAutomaticDifferentPerson(s *svc, a *loginAttempt, msg, verifiedID string) {
+	c.loginUpdate(s, a, func() {
+		if err := c.suspendIncompatibleCard(s.def.Name(), verifiedID); err != nil {
+			s.lastErr = CodeStorage
+		}
+		a.view.State = loginStateFailed
+		a.view.Error = msg
+		s.state = StateNotConnected
+	})
 }
 
 // publishLogin writes the completed session and makes the service connected.
@@ -182,11 +202,54 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 			a.view.State = loginStateFailed
 			if errors.Is(perr, errLoginDifferentPerson) {
 				a.view.Error = loginMsgDifferentPerson
+				if a.view.Source == AutomaticCard {
+					if serr := c.suspendIncompatibleCard(name, principal.ID); serr != nil {
+						s.lastErr = CodeStorage
+					}
+				}
 			} else {
 				a.view.Error = loginMsgNotCompleted
 			}
 			s.state = StateNotConnected
 			return
+		}
+		enabled, eerr := c.opts.Store.ServiceEnabled(name)
+		if eerr != nil {
+			a.view.State = loginStateFailed
+			a.view.Error = loginMsgNotSaved
+			s.state = StateNotConnected
+			return
+		}
+		if !enabled {
+			a.view.State = loginStateFailed
+			a.view.Error = loginMsgNotCompleted
+			s.state = StateNotConnected
+			return
+		}
+		if a.offer.LocalCard && !c.cardCapable(name) {
+			a.view.State = loginStateFailed
+			a.view.Error = loginMsgNotCompleted
+			s.state = StateNotConnected
+			return
+		}
+		if a.view.Source == AutomaticCard {
+			if !a.offer.LocalCard || a.offer.Method != LoginIDCard ||
+				a.offer.Input != authn.InputNone || a.offer.Surface != authn.SurfaceNone {
+				a.view.State = loginStateFailed
+				a.view.Error = loginMsgNotCompleted
+				s.state = StateNotConnected
+				return
+			}
+			if cerr := c.cardEligibilityError(name, a.pin); cerr != nil {
+				a.view.State = loginStateFailed
+				if errors.Is(cerr, errCardNotEligible) {
+					a.view.Error = loginMsgNotCompleted
+				} else {
+					a.view.Error = loginMsgNotSaved
+				}
+				s.state = StateNotConnected
+				return
+			}
 		}
 		phoneHint := ""
 		if hasReport {
@@ -217,12 +280,15 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 			LoginPerson:      principal.Kind == "person",
 			ExpectedPersonID: expectedPersonID,
 			PhoneHint:        phoneHint,
+			EnrollCard:       a.view.Source == Owner && principal.Kind == "person" && c.cardCapable(name),
 		}
 		principalRow := store.Principal{ID: principal.ID, Name: principal.Name}
 		var saveErr error
 		switch {
 		case a.view.Source == Agent:
 			saveErr = c.opts.Store.SaveAgentLogin(principalRow, row, a.starterID, a.pushRevision)
+		case a.view.Source == AutomaticCard:
+			saveErr = c.opts.Store.SaveCardLogin(principalRow, row, true)
 		case a.push != nil && a.push.push.stored:
 			saveErr = c.opts.Store.SaveOwnerLogin(principalRow, row, a.push.push.revision)
 		default:
@@ -230,9 +296,12 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 		}
 		if saveErr != nil {
 			a.view.State = loginStateFailed
-			if (a.view.Source == Agent || a.pin != nil) && errors.Is(saveErr, store.ErrNotFound) {
+			switch {
+			case errors.Is(saveErr, store.ErrNotFound) && a.view.Source == AutomaticCard:
+				a.view.Error = loginMsgNotCompleted
+			case errors.Is(saveErr, store.ErrNotFound) && (a.view.Source == Agent || a.pin != nil):
 				a.view.Error = loginMsgDifferentPerson
-			} else {
+			default:
 				a.view.Error = loginMsgNotSaved
 			}
 			s.state = StateNotConnected
