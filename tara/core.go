@@ -18,8 +18,10 @@ type Core struct {
 	opts          Options
 	clock         Clock
 	svcs          map[string]*svc
-	order         []string                 // service names in Options.Services order
-	offers        map[string][]authn.Offer // immutable offer snapshot per service
+	order         []string                                // service names in Options.Services order
+	offers        map[string][]authn.Offer                // immutable offer snapshot per service
+	cardRoutes    map[string]map[string]cardRouteSnapshot // service -> binding -> card snapshot
+	cardServices  map[string]bool                         // opted-in services with a configured card signer
 	platforms     *PlatformIndex
 	workCtx       context.Context // cancelled when the shutdown grace is over
 	cancelWork    context.CancelFunc
@@ -126,10 +128,23 @@ func New(opts Options) (*Core, error) {
 	// Provider offers are immutable declarations: read them once before any
 	// worker exists, so selection and status never call provider methods
 	// while another goroutine may hold a service mutex.
+	c.cardServices = make(map[string]bool, len(c.opts.CardServices))
+	if c.opts.Card != nil {
+		for _, name := range c.opts.CardServices {
+			if name != "" {
+				c.cardServices[name] = true
+			}
+		}
+	}
 	c.offers = make(map[string][]authn.Offer, len(c.order))
+	c.cardRoutes = make(map[string]map[string]cardRouteSnapshot, len(c.order))
 	for _, name := range c.order {
-		if list := c.svcs[name].offerList(); list != nil {
-			c.offers[name] = list
+		snap := c.svcs[name].offerSnapshot(c.opts.Card != nil && c.cardServices[name])
+		if snap.offers != nil {
+			c.offers[name] = snap.offers
+		}
+		if len(snap.cardRoutes) > 0 {
+			c.cardRoutes[name] = snap.cardRoutes
 		}
 	}
 
@@ -353,6 +368,24 @@ func (c *Core) status(s *svc) Status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.state == StateDisabled {
+		hasLocalCard := false
+		for _, o := range offers {
+			if o.LocalCard {
+				hasLocalCard = true
+				break
+			}
+		}
+		if hasLocalCard {
+			filtered := make([]authn.Offer, 0, len(offers))
+			for _, o := range offers {
+				if !o.LocalCard {
+					filtered = append(filtered, o)
+				}
+			}
+			offers = filtered
+		}
+	}
 	status := Status{
 		Offers:    offers,
 		Service:   name,

@@ -35,7 +35,7 @@ Include `EstEIDThales.hpp` for the Estonian profile. Confirm the authentication 
 
 **Goal** — Run TARA card login against a fake signer only.
 
-**Files:** `authn/authn.go`, `authn/authn_test.go`, `tara/broker.go`, `tara/broker_test.go`, `tara/card.go`, `tara/card_test.go`, `tara/login_runtime.go`, `tara/login_runtime_test.go`, `tara/login.go`, `tara/login_test.go`, `providers/govsso/bind.go`, `providers/govsso/bind_test.go`, `providers/govsso/card.go`, `providers/govsso/card_test.go`, `testutil/fakeportal/login.go`, `testutil/fakeportal/login_test.go`.
+**Files:** `authn/authn.go`, `authn/authn_test.go`, `tara/broker.go`, `tara/broker_test.go`, `tara/card.go`, `tara/card_test.go`, `tara/login_runtime.go`, `tara/login_runtime_test.go`, `tara/login.go`, `tara/login_test.go`, `providers/govsso/bind.go`, `providers/govsso/bind_test.go`, `providers/govsso/card.go`, `providers/govsso/card_test.go`, `testutil/fakeportal/login.go`, `testutil/fakeportal/login_test.go`, `daemon/identity_test.go`, `services/eesti/portal_test.go`, `services/fines/portal_test.go`, `services/health/portal_test.go`.
 
 **Do**
 
@@ -200,3 +200,4 @@ Include `EstEIDThales.hpp` for the Estonian profile. Confirm the authentication 
 - **Wire validation (option b).** `authn` gets only the JSON tags on `WebEIDToken`; no new exported `authn` names and no contracts change. The token checks (ES384, `web-eid:1.0`, standard Base64, 96-byte signature, bounded appVersion) and the digest live unexported in `providers/govsso/card.go`. `TestIDCardDigest` tests that govsso digest against a fixed vector; the fake portal keeps its own verifier and imports no module package.
 - **nativeAppVersion.** The fixed literal `tara-cardsign 1` (helper protocol version 1, as `cmd/tara-cardsign` speaks). No build-info lookup.
 - **Eligibility (option a).** T1a admits `Owner` card attempts only; `AutomaticCard` stays refused in `BeginLogin` until E17-T3b adds durable eligibility. The runtime may already accept the source so T3b only opens the gate.
+- **Scope amendment (E17-T1a rework).** Add `daemon/identity_test.go` and `services/eesti/portal_test.go`, `services/fines/portal_test.go`, `services/health/portal_test.go` to E17-T1a's files for the manifest and wrapper fixtures that assert the newly declared GovSSO card capability.

@@ -1,14 +1,23 @@
 package fakeportal
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha512"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 // csrfValueRe reads the CSRF token out of TARA's login page.
@@ -791,5 +800,136 @@ func TestLoginRoutesUnderAPI(t *testing.T) {
 	}
 	if p.LastSession() == "" {
 		t.Fatal("the configured /api login routes created no session")
+	}
+}
+
+// cardFakeKey builds a synthetic P-384 certificate and key for the fake card
+// protocol test. It is test material only.
+func cardFakeKey(t *testing.T) (*ecdsa.PrivateKey, []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generating synthetic P-384 key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "synthetic card"},
+		NotBefore:    time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		NotAfter:     time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("creating synthetic certificate: %v", err)
+	}
+	return key, der
+}
+
+func cardFakeDigest(origin, nonce string) [48]byte {
+	o := sha512.Sum384([]byte(origin))
+	n := sha512.Sum384([]byte(nonce))
+	buf := make([]byte, 0, 96)
+	buf = append(buf, o[:]...)
+	buf = append(buf, n[:]...)
+	return sha512.Sum384(buf)
+}
+
+func cardFakeLoginBody(t *testing.T, key *ecdsa.PrivateKey, certDER []byte, nonce string) string {
+	t.Helper()
+	digest := cardFakeDigest(cardTARAOrigin, nonce)
+	r, s, err := ecdsa.Sign(rand.Reader, key, digest[:])
+	if err != nil {
+		t.Fatalf("signing synthetic card proof: %v", err)
+	}
+	raw := make([]byte, 96)
+	rb := r.Bytes()
+	sb := s.Bytes()
+	copy(raw[48-len(rb):48], rb)
+	copy(raw[96-len(sb):], sb)
+	return `{"authToken":{"unverifiedCertificate":"` + base64.StdEncoding.EncodeToString(certDER) +
+		`","algorithm":"ES384","signature":"` + base64.StdEncoding.EncodeToString(raw) +
+		`","format":"web-eid:1.0","appVersion":"https://github.com/EmpiresHQ/tara-broker"},` +
+		`"extensionVersion":"none","nativeAppVersion":"tara-cardsign 1","statusDurationMs":"0"}`
+}
+
+func startCardInit(t *testing.T, p *Portal, c *http.Client, csrf string) string {
+	t.Helper()
+	req := browserRequest(t, http.MethodPost, p.TARAURL+"/auth/id/init", nil)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("X-CSRF-TOKEN", csrf)
+	req.Header.Set("Origin", p.TARAURL)
+	req.Header.Set("Referer", p.TARAURL+"/auth/init?login_challenge=CHAL")
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatalf("the card init got no answer: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("the card init answered %d, want 200", resp.StatusCode)
+	}
+	var ans struct {
+		Nonce string `json:"nonce"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&ans); err != nil {
+		t.Fatal("the card init answer is not JSON")
+	}
+	if len(ans.Nonce) < 44 || len(ans.Nonce) > 128 {
+		t.Fatal("the card init answered a nonce outside the protocol length")
+	}
+	return ans.Nonce
+}
+
+func postCardLogin(t *testing.T, p *Portal, c *http.Client, csrf, body string) int {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPost, p.TARAURL+"/auth/id/login", strings.NewReader(body))
+	if err != nil {
+		t.Fatal("the card login request could not be built")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("X-CSRF-TOKEN", csrf)
+	req.Header.Set("Origin", p.TARAURL)
+	req.Header.Set("Referer", p.TARAURL+"/auth/init?login_challenge=CHAL")
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatalf("the card login got no answer: %v", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode
+}
+
+// TestCardLoginFake covers the fake TARA card protocol: a synthetic P-384
+// signature over the exact digest is accepted, the nonce is bound to its
+// session and consumed once.
+func TestCardLoginFake(t *testing.T) {
+	p := newPortal(t)
+	p.AddPerson("P1", "Mari Maasikas")
+	key, certDER := cardFakeKey(t)
+	p.SetCard("P1", certDER)
+
+	first := loginBrowser(t, p)
+	csrfFirst := reachTARA(t, p, first)
+	nonceFirst := startCardInit(t, p, first, csrfFirst)
+
+	second := loginBrowser(t, p)
+	csrfSecond := reachTARA(t, p, second)
+	nonceSecond := startCardInit(t, p, second, csrfSecond)
+
+	// A proof signed over the other session's nonce is refused.
+	if status := postCardLogin(t, p, second, csrfSecond, cardFakeLoginBody(t, key, certDER, nonceFirst)); status != http.StatusBadRequest {
+		t.Fatalf("a proof over another session's nonce answered %d, want 400", status)
+	}
+	// The matching session's nonce succeeds once.
+	body := cardFakeLoginBody(t, key, certDER, nonceFirst)
+	if status := postCardLogin(t, p, first, csrfFirst, body); status != http.StatusOK {
+		t.Fatalf("a valid card proof answered %d, want 200", status)
+	}
+	// A replay is refused: the nonce was consumed.
+	if status := postCardLogin(t, p, first, csrfFirst, body); status != http.StatusBadRequest {
+		t.Fatalf("a replayed card proof answered %d, want 400", status)
+	}
+	if nonceFirst == "" || nonceSecond == "" {
+		t.Fatal("the card init answered no nonce")
 	}
 }

@@ -70,7 +70,11 @@ type Options struct {
 	// fixtures, with login disabled and the legacy maintenance defaults; a
 	// non-nil map must exactly cover Services with entries that pass
 	// ValidatePolicy, which tara.New checks from E18-T8.
-	Policies          map[string]Policy
+	Policies map[string]Policy
+	// Card is the local ID-card signer. When nil no local-card offer is visible.
+	Card CardSigner
+	// CardServices lists the services whose local-card offer is enabled.
+	CardServices      []string
 	Store             *store.Store
 	Services          []Service
 	Clock             Clock             // nil means RealClock
@@ -116,6 +120,12 @@ const (
 	LoginMobileID    LoginMethod = "mobile-id"
 	LoginIDCard      LoginMethod = "id-card"
 )
+
+// CardSigner signs one issuer-bound authentication proof. It is the local
+// helper adapter; a provider never receives the signer itself.
+type CardSigner interface {
+	Sign(context.Context, string, string) (cert, sig []byte, err error)
+}
 
 // LoginSource says who started a login attempt. Owner is the zero value.
 type LoginSource uint8

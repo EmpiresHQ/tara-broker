@@ -104,7 +104,7 @@ func TestHealthManifest(t *testing.T) {
 	if b.MaxAge != 12*time.Hour {
 		t.Errorf("binding MaxAge = %v, want the 12h GovSSO cap", b.MaxAge)
 	}
-	if want := []authn.Method{authn.MethodSmartIDQR, authn.MethodMobileID}; !reflect.DeepEqual(b.Allowed, want) {
+	if want := []authn.Method{authn.MethodSmartIDQR, authn.MethodMobileID, authn.MethodIDCard}; !reflect.DeepEqual(b.Allowed, want) {
 		t.Errorf("binding Allowed = %v, want %v", b.Allowed, want)
 	}
 	wantOffers := []authn.Offer{
@@ -112,6 +112,8 @@ func TestHealthManifest(t *testing.T) {
 			Input: authn.InputNone, Surface: authn.SurfaceQRLink},
 		{Binding: "govsso", Provider: "govsso", Method: authn.MethodMobileID,
 			Input: authn.InputPhoneAndCode, Surface: authn.SurfaceCompare, StoredPush: true},
+		{Binding: "govsso", Provider: "govsso", Method: authn.MethodIDCard,
+			Input: authn.InputNone, Surface: authn.SurfaceNone, LocalCard: true},
 	}
 	if got := b.Provider.Offers(); !reflect.DeepEqual(got, wantOffers) {
 		t.Errorf("provider Offers = %+v, want the QR and Mobile-ID forms", got)

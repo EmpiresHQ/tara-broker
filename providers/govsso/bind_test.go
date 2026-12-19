@@ -48,7 +48,7 @@ func TestBindingValidates(t *testing.T) {
 		if b.Provider.ID() != "govsso" {
 			t.Errorf("provider ID = %q, want %q", b.Provider.ID(), "govsso")
 		}
-		if want := []authn.Method{authn.MethodSmartIDQR, authn.MethodMobileID}; !reflect.DeepEqual(b.Allowed, want) {
+		if want := []authn.Method{authn.MethodSmartIDQR, authn.MethodMobileID, authn.MethodIDCard}; !reflect.DeepEqual(b.Allowed, want) {
 			t.Errorf("allowed methods = %v, want exactly %v", b.Allowed, want)
 		}
 		if b.MaxAge != 12*time.Hour {
@@ -81,6 +81,7 @@ func TestBindingValidates(t *testing.T) {
 		wantOffers := []authn.Offer{
 			{Binding: "govsso", Provider: "govsso", Method: authn.MethodSmartIDQR, Input: authn.InputNone, Surface: authn.SurfaceQRLink},
 			{Binding: "govsso", Provider: "govsso", Method: authn.MethodMobileID, Input: authn.InputPhoneAndCode, Surface: authn.SurfaceCompare, StoredPush: true},
+			{Binding: "govsso", Provider: "govsso", Method: authn.MethodIDCard, Input: authn.InputNone, Surface: authn.SurfaceNone, LocalCard: true},
 		}
 		if !reflect.DeepEqual(offers, wantOffers) {
 			t.Errorf("the offer list is not the two fixed TARA forms")

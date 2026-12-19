@@ -114,7 +114,7 @@ func TestFinesManifest(t *testing.T) {
 	if b.MaxAge != 0 {
 		t.Errorf("binding MaxAge = %v, want 0: the SMIT route never passes through GovSSO", b.MaxAge)
 	}
-	if want := []authn.Method{authn.MethodSmartIDQR, authn.MethodMobileID}; !reflect.DeepEqual(b.Allowed, want) {
+	if want := []authn.Method{authn.MethodSmartIDQR, authn.MethodMobileID, authn.MethodIDCard}; !reflect.DeepEqual(b.Allowed, want) {
 		t.Errorf("binding Allowed = %v, want %v", b.Allowed, want)
 	}
 

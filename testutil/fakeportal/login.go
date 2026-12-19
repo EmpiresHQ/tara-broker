@@ -1,13 +1,22 @@
 package fakeportal
 
 import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha512"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 const (
@@ -29,6 +38,8 @@ const (
 	// firstAuthCode is the authentication code the first device link carries;
 	// every later poll adds one, so that no two links show the same code.
 	firstAuthCode = 1000
+	// cardTARAOrigin is the fixed protocol origin the Web eID digest covers.
+	cardTARAOrigin = "https://tara.ria.ee"
 )
 
 // loginState is the login side of the fake: who a completed login
@@ -47,18 +58,23 @@ type loginState struct {
 	returnPath  string                   // SetLoginRoutes: portal callback path
 	landing     string                   // SetLoginRoutes: portal landing path
 	taraReturn  string                   // SetTARACallback: TARA accept redirect target
+	cardPerson  string                   // SetCard: person the card authenticates
+	cardCertDER []byte                   // SetCard: synthetic certificate DER
+	cardKey     *ecdsa.PublicKey         // SetCard: synthetic public key
 }
 
 // loginAttempt is one login the fake is walking: what TARA's login page handed
 // to one browser. A confirmation belongs to one attempt, so that a replacement
 // login has to be confirmed in its own right.
 type loginAttempt struct {
-	csrf         string // the token TARA's login page carries
-	dead         bool   // a POST to the poll endpoint ended this attempt
-	polls        int    // QR polls answered so far
-	sessionToken string // the Smart-ID session the device link names
-	confirmed    bool   // this attempt's own confirmation
-	as           string // the person that confirmed this attempt
+	csrf           string    // the token TARA's login page carries
+	dead           bool      // a POST to the poll endpoint ended this attempt
+	polls          int       // QR polls answered so far
+	sessionToken   string    // the Smart-ID session the device link names
+	confirmed      bool      // this attempt's own confirmation
+	as             string    // the person that confirmed this attempt
+	cardNonce      string    // single-use card login nonce bound to this attempt
+	cardNonceUntil time.Time // card nonce expiry on the fake clock
 }
 
 // The pages and answers of the login. They are plain strings, so that the shape
@@ -66,7 +82,9 @@ type loginAttempt struct {
 const (
 	taraLoginPage = `<!DOCTYPE html><html><head><title>TARA</title></head><body>` +
 		`<form id="sidQrCodeForm" method="post">` +
-		`<input type="hidden" name="_csrf" value="%s"/></form></body></html>`
+		`<input type="hidden" name="_csrf" value="%[1]s"/></form>` +
+		`<form id="idCardForm" method="post">` +
+		`<input type="hidden" name="_csrf" value="%[1]s"/></form></body></html>`
 	taraGonePage      = `<!DOCTYPE html><html><body><p>Your session has expired.</p></body></html>`
 	taraMIDInitPage   = `<!DOCTYPE html><html><body><p>Kontrollkood: %s</p></body></html>`
 	portalLandingPage = `<html>shell</html>`
@@ -95,6 +113,23 @@ type errorAnswer struct {
 	Status  string `json:"status"`
 	Error   string `json:"error"`
 	Message string `json:"message"`
+}
+
+type cardInitAnswer struct {
+	Nonce string `json:"nonce"`
+}
+
+type cardLoginBody struct {
+	AuthToken struct {
+		UnverifiedCertificate string `json:"unverifiedCertificate"`
+		Algorithm             string `json:"algorithm"`
+		Signature             string `json:"signature"`
+		Format                string `json:"format"`
+		AppVersion            string `json:"appVersion"`
+	} `json:"authToken"`
+	ExtensionVersion string `json:"extensionVersion"`
+	NativeAppVersion string `json:"nativeAppVersion"`
+	StatusDurationMs string `json:"statusDurationMs"`
 }
 
 // LoginAs records who is authenticated when the login is confirmed. An empty
@@ -317,6 +352,10 @@ func (p *Portal) serveTARA(w http.ResponseWriter, r *http.Request) {
 		p.serveMIDInit(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/auth/mid/poll":
 		p.serveMIDPoll(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/auth/id/init":
+		p.serveCardInit(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/auth/id/login":
+		p.serveCardLogin(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/auth/accept":
 		p.serveAccept(w, r)
 	default:
@@ -594,4 +633,160 @@ func (p *Portal) serveLoginCallback(w http.ResponseWriter, r *http.Request) {
 // serveLoginLanding answers GET /toolaud/et/, where the chain ends.
 func (p *Portal) serveLoginLanding(w http.ResponseWriter, r *http.Request) {
 	writeHTML(w, portalLandingPage)
+}
+
+// SetCard registers the synthetic card certificate, public key and person the
+// fake card login authenticates. Invalid material is ignored.
+func (p *Portal) SetCard(id string, certDER []byte) {
+	if id == "" || len(certDER) == 0 {
+		return
+	}
+	cert, err := x509.ParseCertificate(certDER)
+	if err != nil {
+		return
+	}
+	pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+	if !ok || pub.Curve != elliptic.P384() {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.loginLocked()
+	p.login.cardPerson = id
+	p.login.cardCertDER = append([]byte(nil), certDER...)
+	p.login.cardKey = pub
+}
+
+// randomNonceLocked returns a 48-character hex nonce. Call it with p.mu held.
+func (p *Portal) randomNonceLocked() string {
+	var b [24]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	p.nextID++
+	return fmt.Sprintf("%048x", p.nextID)
+}
+
+// cardRequestHeadersOK checks the exact headers of TARA's card operations.
+func (p *Portal) cardRequestHeadersOK(r *http.Request, a *loginAttempt, wantJSON bool) bool {
+	if r.Header.Get("Accept") != "application/json" {
+		return false
+	}
+	if r.Header.Get("X-CSRF-TOKEN") != a.csrf {
+		return false
+	}
+	origin := canonicalOrigin(p.TARAURL)
+	if r.Header.Get("Origin") != origin {
+		return false
+	}
+	ref, err := url.Parse(r.Header.Get("Referer"))
+	if err != nil {
+		return false
+	}
+	if got, ok := originOfURL(ref); !ok || got != origin || ref.Path != "/auth/init" {
+		return false
+	}
+	ct := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]))
+	if wantJSON {
+		return ct == "application/json"
+	}
+	return ct == ""
+}
+
+// serveCardInit answers POST /auth/id/init with a fresh nonce bound to the
+// TARA login session.
+func (p *Portal) serveCardInit(w http.ResponseWriter, r *http.Request) {
+	p.mu.Lock()
+	p.loginLocked()
+	a := p.login.attempts[loginCookieValue(r, loginSessionCookieName)]
+	if a == nil || a.dead || !p.cardRequestHeadersOK(r, a, false) {
+		p.mu.Unlock()
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	nonce := p.randomNonceLocked()
+	a.cardNonce = nonce
+	a.cardNonceUntil = p.Clock.Now().Add(5 * time.Minute)
+	p.mu.Unlock()
+	writeJSON(w, http.StatusOK, cardInitAnswer{Nonce: nonce})
+}
+
+// cardDigestFake verifies the exact Web eID digest over the fixed protocol
+// origin and the nonce as sent, independently of the provider package.
+func cardDigestFake(origin, nonce string) [48]byte {
+	o := sha512.Sum384([]byte(origin))
+	n := sha512.Sum384([]byte(nonce))
+	buf := make([]byte, 0, 96)
+	buf = append(buf, o[:]...)
+	buf = append(buf, n[:]...)
+	return sha512.Sum384(buf)
+}
+
+func validCardLoginFake(body []byte, certDER []byte, pub *ecdsa.PublicKey, nonce string) bool {
+	var req cardLoginBody
+	if err := json.Unmarshal(body, &req); err != nil {
+		return false
+	}
+	if req.AuthToken.Algorithm != "ES384" || req.AuthToken.Format != "web-eid:1.0" ||
+		req.AuthToken.AppVersion != "https://github.com/EmpiresHQ/tara-broker" ||
+		req.ExtensionVersion != "none" || req.NativeAppVersion != "tara-cardsign 1" ||
+		req.StatusDurationMs != "0" {
+		return false
+	}
+	cert, err := base64.StdEncoding.Strict().DecodeString(req.AuthToken.UnverifiedCertificate)
+	if err != nil || !bytes.Equal(cert, certDER) {
+		return false
+	}
+	sig, err := base64.StdEncoding.Strict().DecodeString(req.AuthToken.Signature)
+	if err != nil || len(sig) != 96 {
+		return false
+	}
+	digest := cardDigestFake(cardTARAOrigin, nonce)
+	rr := new(big.Int).SetBytes(sig[:48])
+	ss := new(big.Int).SetBytes(sig[48:])
+	return ecdsa.Verify(pub, digest[:], rr, ss)
+}
+
+// serveCardLogin verifies one issuer-bound card proof, consumes the session's
+// nonce exactly once, and marks the attempt confirmed for the shared accept
+// chain.
+func (p *Portal) serveCardLogin(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 64<<10+1))
+	if err != nil || len(body) > 64<<10 {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	p.mu.Lock()
+	p.loginLocked()
+	a := p.login.attempts[loginCookieValue(r, loginSessionCookieName)]
+	if a == nil || a.dead || !p.cardRequestHeadersOK(r, a, true) ||
+		p.login.cardPerson == "" || len(p.login.cardCertDER) == 0 || p.login.cardKey == nil {
+		p.mu.Unlock()
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	nonce := a.cardNonce
+	until := a.cardNonceUntil
+	a.cardNonce = ""
+	a.cardNonceUntil = time.Time{}
+	if nonce == "" || !p.Clock.Now().Before(until) {
+		p.mu.Unlock()
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	certDER := append([]byte(nil), p.login.cardCertDER...)
+	pub := p.login.cardKey
+	person := p.login.cardPerson
+	p.mu.Unlock()
+
+	if !validCardLoginFake(body, certDER, pub, nonce) {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	p.mu.Lock()
+	a.confirmed = true
+	a.as = person
+	p.mu.Unlock()
+	writeJSON(w, http.StatusOK, statusAnswer{Status: "COMPLETED"})
 }

@@ -135,11 +135,11 @@ type BrowserResult struct {
 // A WebEIDToken is an unverified Web eID signature proof. The certificate is
 // unverified until the portal itself accepts the proof.
 type WebEIDToken struct {
-	UnverifiedCertificate string
-	Algorithm             string
-	Signature             string
-	Format                string
-	AppVersion            string
+	UnverifiedCertificate string `json:"unverifiedCertificate"`
+	Algorithm             string `json:"algorithm"`
+	Signature             string `json:"signature"`
+	Format                string `json:"format"`
+	AppVersion            string `json:"appVersion"`
 }
 
 // PortalIO is the same-origin face of one attempt: JSON takes a declared

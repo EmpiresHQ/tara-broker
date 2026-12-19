@@ -2,6 +2,8 @@ package authn
 
 import (
 	"context"
+	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -263,5 +265,41 @@ func TestValidateBinding(t *testing.T) {
 	b.Routes[0].Path = "/sso/re%252Fsume"
 	if err := ValidateBinding(b, portal); err != nil {
 		t.Errorf("ValidateBinding(route path /sso/re%%252Fsume) = %v, want nil", err)
+	}
+}
+
+// TestWebEIDTokenJSON pins the exact web-eid wire field names on WebEIDToken.
+func TestWebEIDTokenJSON(t *testing.T) {
+	tok := WebEIDToken{
+		UnverifiedCertificate: "cert-marker",
+		Algorithm:             "ES384",
+		Signature:             "sig-marker",
+		Format:                "web-eid:1.0",
+		AppVersion:            "app-marker",
+	}
+	raw, err := json.Marshal(tok)
+	if err != nil {
+		t.Fatalf("marshalling WebEIDToken: %v", err)
+	}
+	var fields map[string]string
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal("WebEIDToken did not marshal as a JSON object with string fields")
+	}
+	want := map[string]string{
+		"unverifiedCertificate": "cert-marker",
+		"algorithm":             "ES384",
+		"signature":             "sig-marker",
+		"format":                "web-eid:1.0",
+		"appVersion":            "app-marker",
+	}
+	if !reflect.DeepEqual(fields, want) {
+		t.Fatal("WebEIDToken JSON field names differ from the web-eid wire names")
+	}
+	var round WebEIDToken
+	if err := json.Unmarshal(raw, &round); err != nil {
+		t.Fatal("WebEIDToken could not be decoded from its wire form")
+	}
+	if round != tok {
+		t.Fatal("WebEIDToken did not survive a JSON round trip")
 	}
 }

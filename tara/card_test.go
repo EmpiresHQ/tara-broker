@@ -1,0 +1,682 @@
+package tara
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha512"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"errors"
+	"math/big"
+	"net/http"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/EmpiresHQ/tara-broker/authn"
+	"github.com/EmpiresHQ/tara-broker/store"
+	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+)
+
+const cardTestOrigin = "https://tara.ria.ee"
+
+func syntheticCardIdentity(t *testing.T) (*ecdsa.PrivateKey, []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generating synthetic P-384 key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "synthetic card"},
+		NotBefore:    time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		NotAfter:     time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("creating synthetic certificate: %v", err)
+	}
+	return key, der
+}
+
+func cardTestDigest(origin, nonce string) [48]byte {
+	o := sha512.Sum384([]byte(origin))
+	n := sha512.Sum384([]byte(nonce))
+	buf := make([]byte, 0, 96)
+	buf = append(buf, o[:]...)
+	buf = append(buf, n[:]...)
+	return sha512.Sum384(buf)
+}
+
+func signCardRaw(key *ecdsa.PrivateKey, origin, nonce string) ([]byte, error) {
+	digest := cardTestDigest(origin, nonce)
+	r, s, err := ecdsa.Sign(rand.Reader, key, digest[:])
+	if err != nil {
+		return nil, err
+	}
+	raw := make([]byte, 96)
+	rb := r.Bytes()
+	sb := s.Bytes()
+	if len(rb) > 48 || len(sb) > 48 {
+		return nil, errors.New("signature exceeds P-384 width")
+	}
+	copy(raw[48-len(rb):48], rb)
+	copy(raw[96-len(sb):], sb)
+	return raw, nil
+}
+
+type testCardSigner struct {
+	mu      sync.Mutex
+	key     *ecdsa.PrivateKey
+	cert    []byte
+	calls   int
+	origins []string
+	nonces  []string
+}
+
+func (s *testCardSigner) Sign(ctx context.Context, origin, nonce string) ([]byte, []byte, error) {
+	s.mu.Lock()
+	s.calls++
+	s.origins = append(s.origins, origin)
+	s.nonces = append(s.nonces, nonce)
+	s.mu.Unlock()
+	if ctx == nil {
+		return nil, nil, errors.New("no context")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	sig, err := signCardRaw(s.key, origin, nonce)
+	if err != nil {
+		return nil, nil, err
+	}
+	return append([]byte(nil), s.cert...), sig, nil
+}
+
+func (s *testCardSigner) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
+}
+
+func (s *testCardSigner) lastOrigin() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.origins) == 0 {
+		return ""
+	}
+	return s.origins[len(s.origins)-1]
+}
+
+func (s *testCardSigner) lastNonce() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.nonces) == 0 {
+		return ""
+	}
+	return s.nonces[len(s.nonces)-1]
+}
+
+func cardPortal(t *testing.T) (*fakeportal.Portal, *testCardSigner) {
+	t.Helper()
+	p := fakeportal.New(t)
+	p.TARAURL = cardTestOrigin
+	p.AddPerson(registryOwnerCode, registryOwnerName)
+	key, certDER := syntheticCardIdentity(t)
+	p.SetCard(registryOwnerCode, certDER)
+	return p, &testCardSigner{key: key, cert: certDER}
+}
+
+func newCardCore(t *testing.T, p *fakeportal.Portal, tweak func(*Options)) (*Core, *store.Store) {
+	t.Helper()
+	st := testStore(t)
+	def := newTestService(p)
+	opts := testCoreOptions(st, p, def)
+	opts.Policies = testLoginPoliciesFor(def)
+	if tweak != nil {
+		tweak(&opts)
+	}
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	return c, st
+}
+
+func enableCardService(t *testing.T, c *Core) {
+	t.Helper()
+	if err := c.Enable(runService, "admin"); err != nil {
+		t.Fatalf("Enable returned an error: %v", err)
+	}
+}
+
+func offerMethods(offers []authn.Offer) []authn.Method {
+	methods := make([]authn.Method, 0, len(offers))
+	for _, o := range offers {
+		methods = append(methods, o.Method)
+	}
+	return methods
+}
+
+func TestIDCardLogin(t *testing.T) {
+	p, signer := cardPortal(t)
+	c, st := newCardCore(t, p, func(o *Options) {
+		o.Card = signer
+		o.CardServices = []string{runService}
+	})
+	enableCardService(t, c)
+
+	id, err := c.BeginLogin(runService, LoginOptions{Method: LoginIDCard})
+	if err != nil || id == "" {
+		t.Fatal("a local-card login could not begin")
+	}
+	if view := loginOf(c); view.Method != LoginIDCard || view.Source != Owner ||
+		view.Surface != authn.SurfaceNone || view.Need != authn.InputNone {
+		t.Fatal("the local-card attempt view does not carry the selected card offer")
+	}
+	fakeportal.Eventually(t, func() bool { return loginIsOver(loginOf(c).State) })
+	view := loginOf(c)
+	if view.State != loginStateDone || view.Error != "" {
+		t.Fatalf("the card login ended in state %q with error %q, want done", view.State, view.Error)
+	}
+	if signer.count() != 1 {
+		t.Fatalf("the card signer was called %d time(s), want exactly 1", signer.count())
+	}
+	if signer.lastOrigin() != cardTestOrigin {
+		t.Fatal("the signer origin is not the configured TARA base")
+	}
+	if nonce := signer.lastNonce(); len(nonce) < 44 || len(nonce) > 128 {
+		t.Fatal("the signer did not receive a bounded nonce")
+	}
+	status, err := c.Status(runService)
+	if err != nil {
+		t.Fatalf("Status returned an error: %v", err)
+	}
+	if status.State != StateConnected || status.Principal == nil || status.Principal.ID != registryOwnerCode {
+		t.Fatal("the card login did not connect the verified principal")
+	}
+	if row, ok := storedRow(t, st); !ok || len(row.Cookies) == 0 {
+		t.Fatal("the completed card login stored no session")
+	}
+}
+
+func TestIDCardSignOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{"400", http.StatusBadRequest},
+		{"403", http.StatusForbidden},
+		{"500", http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, signer := cardPortal(t)
+			p.FailNext(http.MethodPost, "/auth/id/login", tc.status, "")
+			c, st := newCardCore(t, p, func(o *Options) {
+				o.Card = signer
+				o.CardServices = []string{runService}
+			})
+			enableCardService(t, c)
+			if _, err := c.BeginLogin(runService, LoginOptions{Method: LoginIDCard}); err != nil {
+				t.Fatal("a local-card login could not begin")
+			}
+			fakeportal.Eventually(t, func() bool { return loginIsOver(loginOf(c).State) })
+			if loginOf(c).State != loginStateFailed {
+				t.Fatal("a refused card login did not fail")
+			}
+			if signer.count() != 1 {
+				t.Fatalf("the card signer was called %d time(s), want 1", signer.count())
+			}
+			if got := countRequests(p, http.MethodPost, "/auth/id/init"); got != 1 {
+				t.Fatalf("the card init was sent %d time(s), want 1", got)
+			}
+			if got := countRequests(p, http.MethodPost, "/auth/id/login"); got != 1 {
+				t.Fatalf("the card login was sent %d time(s), want no retry", got)
+			}
+			if _, ok := storedRow(t, st); ok {
+				t.Fatal("a refused card login stored a session")
+			}
+		})
+	}
+}
+
+func TestIDCardNoSigner(t *testing.T) {
+	checkMethods := func(t *testing.T, c *Core, want ...authn.Method) {
+		t.Helper()
+		st, err := c.Status(runService)
+		if err != nil {
+			t.Fatalf("Status returned an error: %v", err)
+		}
+		if got := offerMethods(st.Offers); !reflect.DeepEqual(got, want) {
+			t.Fatal("Status.Offers does not contain the expected methods")
+		}
+	}
+
+	t.Run("no signer", func(t *testing.T) {
+		p, _ := cardPortal(t)
+		c, _ := newCardCore(t, p, func(o *Options) { o.CardServices = []string{runService} })
+		enableCardService(t, c)
+		checkMethods(t, c, authn.MethodSmartIDQR, authn.MethodMobileID)
+	})
+
+	t.Run("not configured", func(t *testing.T) {
+		p, signer := cardPortal(t)
+		c, _ := newCardCore(t, p, func(o *Options) { o.Card = signer })
+		enableCardService(t, c)
+		checkMethods(t, c, authn.MethodSmartIDQR, authn.MethodMobileID)
+	})
+
+	t.Run("other service", func(t *testing.T) {
+		p, signer := cardPortal(t)
+		c, _ := newCardCore(t, p, func(o *Options) {
+			o.Card = signer
+			o.CardServices = []string{"other"}
+		})
+		enableCardService(t, c)
+		checkMethods(t, c, authn.MethodSmartIDQR, authn.MethodMobileID)
+	})
+
+	t.Run("disabled", func(t *testing.T) {
+		p, signer := cardPortal(t)
+		c, _ := newCardCore(t, p, func(o *Options) {
+			o.Card = signer
+			o.CardServices = []string{runService}
+		})
+		checkMethods(t, c, authn.MethodSmartIDQR, authn.MethodMobileID)
+	})
+
+	t.Run("ready", func(t *testing.T) {
+		p, signer := cardPortal(t)
+		c, _ := newCardCore(t, p, func(o *Options) {
+			o.Card = signer
+			o.CardServices = []string{runService}
+		})
+		enableCardService(t, c)
+		checkMethods(t, c, authn.MethodSmartIDQR, authn.MethodMobileID, authn.MethodIDCard)
+		st, err := c.Status(runService)
+		if err != nil {
+			t.Fatalf("Status returned an error: %v", err)
+		}
+		var found bool
+		for _, o := range st.Offers {
+			if o.Method != authn.MethodIDCard {
+				continue
+			}
+			found = true
+			if o.Binding != "govsso" || o.Provider != "govsso" || o.Input != authn.InputNone ||
+				o.Surface != authn.SurfaceNone || !o.LocalCard || o.StoredPush {
+				t.Fatal("the visible card offer does not have the local-card shape")
+			}
+		}
+		if !found {
+			t.Fatal("the enabled configured service does not advertise the local-card offer")
+		}
+	})
+
+	t.Run("provider has no card offer", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.TARAURL = cardTestOrigin
+		key, certDER := syntheticCardIdentity(t)
+		signer := &testCardSigner{key: key, cert: certDER}
+		prov := snapshotProvider{id: "snap", offers: []authn.Offer{{
+			Binding: "govsso", Provider: "snap",
+			Method: authn.MethodSmartIDQR, Input: authn.InputNone, Surface: authn.SurfaceQRLink,
+		}}}
+		binding := authn.Binding{
+			Key:      "govsso",
+			Provider: prov,
+			Allowed:  []authn.Method{authn.MethodSmartIDQR},
+			Prepare: func(context.Context, authn.PortalIO, authn.Offer) (authn.Start, error) {
+				return authn.Start{}, nil
+			},
+			Finalize: func(context.Context, authn.PortalIO, authn.Proof) error { return nil },
+		}
+		st := testStore(t)
+		def := newTestService(p)
+		opts := testCoreOptions(st, p, def)
+		opts.Policies = map[string]Policy{def.Name(): testLoginPolicy(binding)}
+		opts.Card = signer
+		opts.CardServices = []string{runService}
+		c, err := New(opts)
+		if err != nil {
+			t.Fatalf("New returned an error: %v", err)
+		}
+		if err := c.Start(); err != nil {
+			t.Fatalf("Start returned an error: %v", err)
+		}
+		t.Cleanup(c.Close)
+		enableCardService(t, c)
+		checkMethods(t, c, authn.MethodSmartIDQR)
+	})
+}
+
+type cardInitSignalTransport struct {
+	base http.RoundTripper
+	done atomic.Bool
+}
+
+func (t *cardInitSignalTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(r)
+	if r.Method == http.MethodPost && r.URL.Path == "/auth/id/init" {
+		t.done.Store(true)
+	}
+	return resp, err
+}
+
+func TestIDCardCancelBeforeSign(t *testing.T) {
+	p, signer := cardPortal(t)
+	release := p.Hold(http.MethodPost, "/auth/id/init")
+	t.Cleanup(release)
+	tr := &cardInitSignalTransport{base: p.Transport()}
+	c, _ := newCardCore(t, p, func(o *Options) {
+		o.Card = signer
+		o.CardServices = []string{runService}
+		o.Transport = tr
+	})
+	enableCardService(t, c)
+
+	if _, err := c.BeginLogin(runService, LoginOptions{Method: LoginIDCard}); err != nil {
+		t.Fatal("a local-card login could not begin")
+	}
+	p.WaitRequest(t, http.MethodPost, "/auth/id/init")
+	c.CancelLogin(runService)
+	fakeportal.Eventually(t, func() bool { return tr.done.Load() })
+	c.Close()
+
+	if signer.count() != 0 {
+		t.Fatalf("a cancelled card login called the signer %d time(s), want 0", signer.count())
+	}
+	if got := countRequests(p, http.MethodPost, "/auth/id/login"); got != 0 {
+		t.Fatalf("a cancelled card login posted %d proof request(s), want 0", got)
+	}
+}
+
+type cardRedirectTransport struct {
+	base     http.RoundTripper
+	location string
+}
+
+func (t *cardRedirectTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == http.MethodGet && r.URL.Hostname() == "tara.ria.ee" && r.URL.Path == "/auth/init" {
+		h := http.Header{}
+		h.Set("Location", t.location)
+		return &http.Response{
+			StatusCode: http.StatusFound,
+			Header:     h,
+			Body:       http.NoBody,
+			Request:    r,
+		}, nil
+	}
+	return t.base.RoundTrip(r)
+}
+
+func TestOriginPinned(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		location string
+	}{
+		{"another host", "https://evil.example/auth/init"},
+		{"host suffix", "https://tara.ria.ee.evil.example/auth/init"},
+		{"userinfo", "https://user@tara.ria.ee/auth/init"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, signer := cardPortal(t)
+			tr := &cardRedirectTransport{base: p.Transport(), location: tc.location}
+			c, st := newCardCore(t, p, func(o *Options) {
+				o.Card = signer
+				o.CardServices = []string{runService}
+				o.Transport = tr
+			})
+			enableCardService(t, c)
+
+			if _, err := c.BeginLogin(runService, LoginOptions{Method: LoginIDCard}); err != nil {
+				t.Fatal("a local-card login could not begin")
+			}
+			fakeportal.Eventually(t, func() bool { return loginIsOver(loginOf(c).State) })
+			if loginOf(c).State != loginStateFailed {
+				t.Fatal("a redirected card login was not refused")
+			}
+			if signer.count() != 0 {
+				t.Fatalf("a redirected card login called the signer %d time(s), want 0", signer.count())
+			}
+			if got := countRequests(p, http.MethodPost, "/auth/id/init"); got != 0 {
+				t.Fatalf("a redirected card login sent %d card init request(s), want 0", got)
+			}
+			if requestsToHost(p, "evil.example") || requestsToHost(p, "tara.ria.ee.evil.example") {
+				t.Fatal("the card login sent a request to the substituted host")
+			}
+			if _, ok := storedRow(t, st); ok {
+				t.Fatal("a redirected card login stored a session")
+			}
+		})
+	}
+}
+
+func TestLoginBoundariesSeeOnlyPortalIO(t *testing.T) {
+	p, signer := cardPortal(t)
+	def := newTestService(p)
+	base, ok := testGovssoBinding(def, true)
+	if !ok {
+		t.Fatal("the test service has no login start")
+	}
+	origPrepare, origFinalize := base.Prepare, base.Finalize
+	prepareRuntime, finalizeRuntime := 0, 0
+	base.Prepare = func(ctx context.Context, pio authn.PortalIO, offer authn.Offer) (authn.Start, error) {
+		if rt, ok := pio.(authn.Runtime); ok {
+			prepareRuntime++
+			_, _ = rt.CardProof(ctx, strings.Repeat("A", 44))
+		}
+		return origPrepare(ctx, pio, offer)
+	}
+	base.Finalize = func(ctx context.Context, pio authn.PortalIO, proof authn.Proof) error {
+		if rt, ok := pio.(authn.Runtime); ok {
+			finalizeRuntime++
+			_, _ = rt.CardProof(ctx, strings.Repeat("A", 44))
+		}
+		return origFinalize(ctx, pio, proof)
+	}
+	st := testStore(t)
+	opts := testCoreOptions(st, p, def)
+	opts.Policies = map[string]Policy{def.Name(): testLoginPolicy(base)}
+	opts.Card = signer
+	opts.CardServices = []string{runService}
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	enableCardService(t, c)
+
+	if _, err := c.BeginLogin(runService, LoginOptions{Method: LoginIDCard}); err != nil {
+		t.Fatal("a local-card login could not begin")
+	}
+	fakeportal.Eventually(t, func() bool { return loginIsOver(loginOf(c).State) })
+	if loginOf(c).State != loginStateDone {
+		t.Fatal("the card login did not finish after Prepare and Finalize")
+	}
+	if prepareRuntime != 0 || finalizeRuntime != 0 {
+		t.Fatal("Prepare or Finalize received a runtime instead of a restricted PortalIO")
+	}
+	if signer.count() != 1 {
+		t.Fatalf("the card signer was called %d time(s), want exactly 1", signer.count())
+	}
+}
+
+func TestCardOfferRequiresAdapterAndAllowed(t *testing.T) {
+	t.Run("QR-only binding hides the adapter card offer", func(t *testing.T) {
+		p, signer := cardPortal(t)
+		def := newTestService(p)
+		base, ok := testGovssoBinding(def, true)
+		if !ok {
+			t.Fatal("the test service has no login start")
+		}
+		base.Allowed = []authn.Method{authn.MethodSmartIDQR}
+		st := testStore(t)
+		opts := testCoreOptions(st, p, def)
+		opts.Policies = map[string]Policy{def.Name(): testLoginPolicy(base)}
+		opts.Card = signer
+		opts.CardServices = []string{runService}
+		c, err := New(opts)
+		if err != nil {
+			t.Fatalf("New returned an error: %v", err)
+		}
+		if err := c.Start(); err != nil {
+			t.Fatalf("Start returned an error: %v", err)
+		}
+		t.Cleanup(c.Close)
+		enableCardService(t, c)
+		status, err := c.Status(runService)
+		if err != nil {
+			t.Fatalf("Status returned an error: %v", err)
+		}
+		if got := offerMethods(status.Offers); !reflect.DeepEqual(got, []authn.Method{authn.MethodSmartIDQR}) {
+			t.Fatal("a QR-only binding still advertised the adapter's local-card offer")
+		}
+	})
+
+	t.Run("provider without the adapter cannot advertise a card offer", func(t *testing.T) {
+		p, signer := cardPortal(t)
+		prov := snapshotProvider{id: "snap", offers: []authn.Offer{
+			{Binding: "govsso", Provider: "snap", Method: authn.MethodSmartIDQR, Input: authn.InputNone, Surface: authn.SurfaceQRLink},
+			{Binding: "govsso", Provider: "snap", Method: authn.MethodMobileID, Input: authn.InputPhoneAndCode, Surface: authn.SurfaceCompare},
+			{Binding: "govsso", Provider: "snap", Method: authn.MethodIDCard, Input: authn.InputNone, Surface: authn.SurfaceNone, LocalCard: true},
+		}}
+		binding := authn.Binding{
+			Key:      "govsso",
+			Provider: prov,
+			Allowed:  []authn.Method{authn.MethodSmartIDQR, authn.MethodMobileID, authn.MethodIDCard},
+			Prepare: func(context.Context, authn.PortalIO, authn.Offer) (authn.Start, error) {
+				return authn.Start{}, nil
+			},
+			Finalize: func(context.Context, authn.PortalIO, authn.Proof) error { return nil },
+		}
+		st := testStore(t)
+		def := newTestService(p)
+		opts := testCoreOptions(st, p, def)
+		opts.Policies = map[string]Policy{def.Name(): testLoginPolicy(binding)}
+		opts.Card = signer
+		opts.CardServices = []string{runService}
+		c, err := New(opts)
+		if err != nil {
+			t.Fatalf("New returned an error: %v", err)
+		}
+		if err := c.Start(); err != nil {
+			t.Fatalf("Start returned an error: %v", err)
+		}
+		t.Cleanup(c.Close)
+		enableCardService(t, c)
+		status, err := c.Status(runService)
+		if err != nil {
+			t.Fatalf("Status returned an error: %v", err)
+		}
+		if got := offerMethods(status.Offers); !reflect.DeepEqual(got, []authn.Method{authn.MethodSmartIDQR, authn.MethodMobileID}) {
+			t.Fatal("a provider without the card adapter advertised a local-card offer")
+		}
+	})
+}
+
+type lockCheckingCardProvider struct {
+	inner authn.Provider
+	check func()
+}
+
+func (p lockCheckingCardProvider) ID() string { return p.inner.ID() }
+
+func (p lockCheckingCardProvider) Offers() []authn.Offer { return p.inner.Offers() }
+
+func (p lockCheckingCardProvider) Run(ctx context.Context, rt authn.Runtime, offer authn.Offer, start authn.Start) (authn.Proof, error) {
+	<-ctx.Done()
+	return authn.Proof{}, ctx.Err()
+}
+
+func (p lockCheckingCardProvider) LocalCardOffer() (authn.Offer, bool) {
+	p.check()
+	return authn.Offer{
+		Binding:   "govsso",
+		Provider:  p.inner.ID(),
+		Method:    authn.MethodIDCard,
+		Input:     authn.InputNone,
+		Surface:   authn.SurfaceNone,
+		LocalCard: true,
+	}, true
+}
+
+func (p lockCheckingCardProvider) LocalCardOrigin() string {
+	p.check()
+	return cardTestOrigin
+}
+
+func (p lockCheckingCardProvider) LocalCardRoutes() []authn.Route {
+	p.check()
+	return []authn.Route{
+		{Key: "card-init", Method: "POST", Path: "/auth/id/init"},
+		{Key: "card-login", Method: "POST", Path: "/auth/id/login"},
+	}
+}
+
+func TestCardAdapterReadOutsideServiceLock(t *testing.T) {
+	p, signer := cardPortal(t)
+	def := newTestService(p)
+	base, ok := testGovssoBinding(def, true)
+	if !ok {
+		t.Fatal("the test service has no login start")
+	}
+	var armed, underLock atomic.Bool
+	var calls atomic.Int32
+	var s *svc
+	base.Provider = lockCheckingCardProvider{
+		inner: base.Provider,
+		check: func() {
+			calls.Add(1)
+			if !armed.Load() || s == nil {
+				return
+			}
+			if s.mu.TryLock() {
+				s.mu.Unlock()
+				return
+			}
+			underLock.Store(true)
+		},
+	}
+	st := testStore(t)
+	opts := testCoreOptions(st, p, def)
+	opts.Policies = map[string]Policy{def.Name(): testLoginPolicy(base)}
+	opts.Card = signer
+	opts.CardServices = []string{runService}
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	enableCardService(t, c)
+	s = testSvc(t, c)
+	before := calls.Load()
+	armed.Store(true)
+	if _, err := c.BeginLogin(runService, LoginOptions{Method: LoginIDCard}); err != nil {
+		t.Fatal("a local-card login could not begin")
+	}
+	armed.Store(false)
+	c.CancelLogin(runService)
+	if calls.Load() != before {
+		t.Fatal("BeginLogin called the card adapter instead of using the Core.New snapshot")
+	}
+	if underLock.Load() {
+		t.Fatal("a card adapter method was called while the service mutex was held")
+	}
+}

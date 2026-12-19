@@ -76,7 +76,7 @@ func Bind(c Config) authn.Binding {
 	return authn.Binding{
 		Key:            key,
 		Provider:       provider{key: key},
-		Allowed:        []authn.Method{authn.MethodSmartIDQR, authn.MethodMobileID},
+		Allowed:        []authn.Method{authn.MethodSmartIDQR, authn.MethodMobileID, authn.MethodIDCard},
 		ProviderRoutes: rules,
 		Prepare:        prepareStart(c.Start),
 		Finalize:       finalizeProof,
@@ -90,13 +90,12 @@ type provider struct{ key string }
 
 func (p provider) ID() string { return providerID }
 
-// Offers lists what this provider can do for its binding: the two forms
-// TARA's login page really runs. TARA production answers the
+// Offers lists what this provider can do for its binding: Smart-ID QR,
+// Mobile-ID and the local ID card. TARA production answers the
 // notification-based Smart-ID route with 404 (docs/tara-login.md), so
-// classic is never advertised, and the card is no route of this provider.
-// Mobile-ID takes the phone number and the personal code and shows the
-// comparison (E18-T4). The offer is pure data, fresh slices, identical
-// between calls.
+// classic is never advertised. Mobile-ID takes the phone number and the
+// personal code and shows the comparison (E18-T4). The offer is pure data,
+// fresh slices, identical between calls.
 func (p provider) Offers() []authn.Offer {
 	return []authn.Offer{{
 		Binding:  p.key,
@@ -111,6 +110,13 @@ func (p provider) Offers() []authn.Offer {
 		Input:      authn.InputPhoneAndCode,
 		Surface:    authn.SurfaceCompare,
 		StoredPush: true,
+	}, {
+		Binding:   p.key,
+		Provider:  providerID,
+		Method:    authn.MethodIDCard,
+		Input:     authn.InputNone,
+		Surface:   authn.SurfaceNone,
+		LocalCard: true,
 	}}
 }
 
@@ -135,9 +141,14 @@ func (p provider) Run(ctx context.Context, rt authn.Runtime, offer authn.Offer, 
 		return runQR(ctx, rt, start)
 	case authn.MethodMobileID:
 		return runMobile(ctx, rt, start)
+	case authn.MethodIDCard:
+		if !offer.LocalCard || offer.Input != authn.InputNone || offer.Surface != authn.SurfaceNone {
+			return authn.Proof{}, errBadMethod
+		}
+		return runCard(ctx, rt, start)
 	default:
 		// smartid-code is disabled on TARA (docs/tara-login.md); the card
-		// is never this provider's route.
+		// is handled above only in its local-card shape.
 		return authn.Proof{}, errBadMethod
 	}
 }

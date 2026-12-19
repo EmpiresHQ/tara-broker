@@ -292,14 +292,44 @@ func (s *svc) failPending(err error) {
 	s.pending = nil
 }
 
-// offerList returns fresh deep copies of the effective login offers this
-// service advertises: the provider offers allowed by each declared binding,
-// without browser-only or local-card forms that are not enabled yet.
-func (s *svc) offerList() []authn.Offer {
+// localCardAdapter is the optional provider capability that supplies the
+// tested local-card offer and its issuer routes. The core only asks for it
+// when a service is enabled and opted in with a configured card signer.
+type localCardAdapter interface {
+	LocalCardOffer() (authn.Offer, bool)
+	LocalCardOrigin() string
+	LocalCardRoutes() []authn.Route
+}
+
+// cardRouteSnapshot is the immutable card origin and routes captured with the
+// offer snapshot in Core.New.
+type cardRouteSnapshot struct {
+	origin string
+	routes []authn.Route
+}
+
+// offerSnapshot is the immutable per-service offer and card-route snapshot
+// built once in Core.New.
+type offerSnapshot struct {
+	offers     []authn.Offer
+	cardRoutes map[string]cardRouteSnapshot
+}
+
+// offerList returns the effective offers of s, kept for callers that only
+// need the offer list.
+func (s *svc) offerList(allowCard bool) []authn.Offer {
+	return s.offerSnapshot(allowCard).offers
+}
+
+// offerSnapshot builds fresh deep copies of the effective login offers and the
+// card adapter routes for one service. Local-card offers come only from the
+// tested adapter and are intersected with Binding.Allowed.
+func (s *svc) offerSnapshot(allowCard bool) offerSnapshot {
 	if s.policy == nil {
-		return nil
+		return offerSnapshot{}
 	}
 	var out []authn.Offer
+	var cardRoutes map[string]cardRouteSnapshot
 	for _, b := range s.policy.Login.Bindings {
 		if b.Provider == nil {
 			continue
@@ -307,6 +337,10 @@ func (s *svc) offerList() []authn.Offer {
 		providerID := b.Provider.ID()
 		for _, o := range b.Provider.Offers() {
 			if o.Binding != b.Key || o.Provider != providerID {
+				continue
+			}
+			if o.LocalCard {
+				// A local-card offer is only ever taken from the tested adapter.
 				continue
 			}
 			if !loginMethodAllowed(b.Allowed, o.Method) {
@@ -317,8 +351,46 @@ func (s *svc) offerList() []authn.Offer {
 			}
 			out = append(out, copyLoginOffer(o))
 		}
+		if !allowCard {
+			continue
+		}
+		adapter, ok := b.Provider.(localCardAdapter)
+		if !ok {
+			continue
+		}
+		offer, ok := adapter.LocalCardOffer()
+		if !ok || offer.Binding != b.Key || offer.Provider != providerID ||
+			offer.Method != authn.MethodIDCard || offer.Input != authn.InputNone ||
+			offer.Surface != authn.SurfaceNone || !offer.LocalCard {
+			continue
+		}
+		if !loginMethodAllowed(b.Allowed, offer.Method) {
+			continue
+		}
+		origin := adapter.LocalCardOrigin()
+		routes := adapter.LocalCardRoutes()
+		if origin == "" || len(routes) == 0 {
+			continue
+		}
+		duplicate := false
+		for _, existing := range out {
+			if existing.Binding == offer.Binding && existing.Method == offer.Method {
+				duplicate = true
+				break
+			}
+		}
+		if duplicate {
+			continue
+		}
+		out = append(out, copyLoginOffer(offer))
+		if cardRoutes == nil {
+			cardRoutes = make(map[string]cardRouteSnapshot)
+		}
+		copiedRoutes := make([]authn.Route, len(routes))
+		copy(copiedRoutes, routes)
+		cardRoutes[b.Key] = cardRouteSnapshot{origin: origin, routes: copiedRoutes}
 	}
-	return out
+	return offerSnapshot{offers: out, cardRoutes: cardRoutes}
 }
 
 // loginMethodAllowed reports whether one binding's allowed list names m.
@@ -331,12 +403,10 @@ func loginMethodAllowed(allowed []authn.Method, m authn.Method) bool {
 	return false
 }
 
-// loginOfferVisible hides the browser-only and local-card forms until their
-// epics enable them.
+// loginOfferVisible hides the browser-only forms until their epic enables
+// them. Local-card visibility is decided separately with the card-offer
+// eligibility filter.
 func loginOfferVisible(o authn.Offer) bool {
-	if o.LocalCard {
-		return false
-	}
 	if o.Surface == authn.SurfaceWidget || o.Surface == authn.SurfaceRedirect {
 		return false
 	}

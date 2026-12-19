@@ -93,6 +93,13 @@ type loginRuntimeConfig struct {
 	// Show receives every accepted prompt of the attempt. It is required when
 	// a provider shows a prompt to the person.
 	Show func(authn.Prompt) error
+	// Card is the local signer adapter, CardOrigin the pinned issuer origin,
+	// CardAllowed whether this attempt selected an eligible local card and
+	// BeforeCard the generation and deadline recheck before signing.
+	Card        CardSigner
+	CardOrigin  string
+	CardAllowed bool
+	BeforeCard  func(context.Context) error
 	// OriginAliases map a declared issuer origin to the transport origin used
 	// for it. It is the test-only base override (TARABase and GovSSOHost);
 	// production runs with no alias at all.
@@ -146,11 +153,16 @@ type loginRuntime struct {
 	browser        *browserController          // one browser controller per attempt
 	browserOrigins map[string]bool             // separately approved browser integration origins
 	show           func(authn.Prompt) error
+	card           CardSigner                  // local signer adapter, nil when none
+	cardOrigin     string                      // pinned configured TARA base origin
+	cardAllowed    bool                        // selected offer/source may use the local card
+	beforeCard     func(context.Context) error // generation and deadline recheck before signing
 
 	aliases        map[string]string // declared issuer origin -> transport origin
 	reverseAliases map[string]string // transport origin -> declared issuer origin
 
 	mu           sync.Mutex
+	cardUsed     bool                         // one card proof per attempt
 	start        string                       // the one approved start URL, "" when none
 	redirects    map[string]*authorizedTarget // redirect targets the runtime approved
 	portalLanded bool                         // a successful landing on the portal was observed
@@ -204,6 +216,14 @@ func newLoginRuntime(parent context.Context, cfg loginRuntimeConfig) (*loginRunt
 		return nil, errLoginRuntimeArgs
 	}
 	cfg.Jar.requireExactIssuer()
+	if cfg.Card != nil {
+		if cfg.CardOrigin == "" {
+			return nil, errLoginRuntimeArgs
+		}
+		if _, err := declaredRuntimeOrigin(cfg.CardOrigin, cfg.AllowInsecure); err != nil {
+			return nil, errLoginRuntimeArgs
+		}
+	}
 	rt := &loginRuntime{
 		clock:            cfg.Clock,
 		logger:           cfg.Logger,
@@ -224,6 +244,10 @@ func newLoginRuntime(parent context.Context, cfg loginRuntimeConfig) (*loginRunt
 		reverseAliases:   make(map[string]string),
 		show:             cfg.Show,
 		recheck:          cfg.Recheck,
+		card:             cfg.Card,
+		cardOrigin:       cfg.CardOrigin,
+		cardAllowed:      cfg.CardAllowed,
+		beforeCard:       cfg.BeforeCard,
 	}
 	// The measured static paths of the login chains the broker walks: the
 	// portal login starts, their returns and the GovSSO, SMIT and TARA hops
@@ -743,18 +767,6 @@ func (rt *loginRuntime) clearFrameOnClose() {
 	rt.frameMu.Lock()
 	defer rt.frameMu.Unlock()
 	_ = rt.clearFrameLocked()
-}
-
-// CardProof is never available on the TARA route: the card helper and its
-// selected local-card offer arrive with E17.
-func (rt *loginRuntime) CardProof(ctx context.Context, nonce string) (authn.WebEIDToken, error) {
-	if rt == nil {
-		return authn.WebEIDToken{}, errLoginRuntimeArgs
-	}
-	if ctx == nil {
-		return authn.WebEIDToken{}, errLoginRuntimeContext
-	}
-	return authn.WebEIDToken{}, errLoginRuntimeNoCard
 }
 
 // validRuntimePrompt checks the shape of one prompt: a surface the broker

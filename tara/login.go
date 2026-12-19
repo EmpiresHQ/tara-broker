@@ -83,6 +83,19 @@ type loginRun struct {
 	offer    authn.Offer
 }
 
+// restrictedPortalIO is the only face Prepare and Finalize receive: JSON for
+// declared portal operations, never the attempt runtime or its card signer.
+type restrictedPortalIO struct {
+	pio authn.PortalIO
+}
+
+func (r restrictedPortalIO) JSON(ctx context.Context, key string, in, out any) error {
+	if r.pio == nil {
+		return errLoginRuntimeArgs
+	}
+	return r.pio.JSON(ctx, key, in, out)
+}
+
 // BeginLogin starts a login attempt on the service and returns its id. The
 // attempt resolves the selected binding's offer, prepares it, runs the
 // provider, finalizes the proof and proves the portal session through the
@@ -147,6 +160,10 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 	}
 	switch offer.Method {
 	case LoginSmartIDQR, LoginSmartIDCode, LoginMobileID:
+	case LoginIDCard:
+		if !offer.LocalCard {
+			return "", Errf(CodeBadRequest, loginErrMethodUnsupported)
+		}
 	default:
 		return "", Errf(CodeBadRequest, loginErrMethodUnsupported)
 	}
@@ -179,13 +196,21 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 		}
 	}
 
-	if !offer.StoredPush && (offer.Method == LoginSmartIDCode || offer.Method == LoginMobileID) &&
-		opt.Phone == "" && opt.IDCode == "" {
-		return "", Errf(CodeBadRequest, loginErrStoredPushMissing)
-	}
-	push, err := c.resolveOwnerPush(opt, offer.Method)
-	if err != nil {
-		return "", err
+	var push *loginPushInputs
+	if offer.Method == LoginIDCard {
+		if opt.Phone != "" || opt.IDCode != "" {
+			return "", Errf(CodeBadRequest, "login details are not accepted for this method")
+		}
+		push = &loginPushInputs{method: offer.Method}
+	} else {
+		if !offer.StoredPush && (offer.Method == LoginSmartIDCode || offer.Method == LoginMobileID) &&
+			opt.Phone == "" && opt.IDCode == "" {
+			return "", Errf(CodeBadRequest, loginErrStoredPushMissing)
+		}
+		push, err = c.resolveOwnerPush(opt, offer.Method)
+		if err != nil {
+			return "", err
+		}
 	}
 	if offer.Method == LoginMobileID {
 		if push == nil || push.push.idCode == "" || push.push.phone == "" {
@@ -261,6 +286,12 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 			return nil
 		}
 	}
+	providerRoutes := binding.ProviderRoutes
+	if offer.LocalCard {
+		if snap, ok := c.cardRoutes[serviceName][offer.Binding]; ok {
+			providerRoutes = cardProviderRoutes(providerRoutes, snap.origin, snap.routes)
+		}
+	}
 	rt, err := newLoginRuntime(ctx, loginRuntimeConfig{
 		Clock:            c.clock,
 		Logger:           c.opts.Logger,
@@ -270,7 +301,7 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 		AllowInsecure:    c.opts.AllowInsecureHTTP,
 		PortalOrigin:     s.def.Origin(),
 		Routes:           binding.Routes,
-		ProviderRoutes:   binding.ProviderRoutes,
+		ProviderRoutes:   providerRoutes,
 		AllowHTTPLanding: true,
 		Inputs:           push,
 		Recheck:          recheck,
@@ -278,6 +309,10 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 		Show: func(p authn.Prompt) error {
 			return c.applyLoginPrompt(s, a, p)
 		},
+		Card:          c.opts.Card,
+		CardOrigin:    strings.TrimSuffix(c.opts.TARABase, "/"),
+		CardAllowed:   localCardAttempt(offer, opt.Source),
+		BeforeCard:    c.cardBeforeSign(s, a),
 		OriginAliases: c.loginOriginAliases(),
 		Deadline:      deadline,
 	})
@@ -749,7 +784,8 @@ func (l *loginRun) run(ctx context.Context) {
 	defer l.rt.Close()
 	defer l.a.browser.retire()
 
-	start, err := l.binding.Prepare(ctx, l.rt, l.offer)
+	pio := restrictedPortalIO{pio: l.rt}
+	start, err := l.binding.Prepare(ctx, pio, l.offer)
 	if err != nil {
 		l.handleError(ctx, err)
 		return
@@ -772,7 +808,7 @@ func (l *loginRun) run(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	if err := l.binding.Finalize(ctx, l.rt, proof); err != nil {
+	if err := l.binding.Finalize(ctx, pio, proof); err != nil {
 		l.handleError(ctx, err)
 		return
 	}
@@ -964,7 +1000,8 @@ func loginErrorClass(err error) string {
 		return "prompt"
 	case errors.Is(err, errLoginRuntimeAuth):
 		return "auth"
-	case errors.Is(err, errLoginRuntimeNoCard):
+	case errors.Is(err, errLoginRuntimeNoCard), errors.Is(err, errLoginRuntimeCard),
+		errors.Is(err, errLoginRuntimeCardUsed):
 		return "card"
 	case errors.Is(err, errLoginRuntimeContact):
 		return "contact"
@@ -1046,7 +1083,8 @@ func loginFailureMessage(err error) string {
 		return loginMsgNotUnderstood
 	case errors.Is(err, errLoginRuntimeLateLanding):
 		return loginMsgNotCompleted
-	case errors.Is(err, errLoginRuntimeNoCard), errors.Is(err, errProofLanding):
+	case errors.Is(err, errLoginRuntimeNoCard), errors.Is(err, errLoginRuntimeCard),
+		errors.Is(err, errLoginRuntimeCardUsed), errors.Is(err, errProofLanding):
 		return loginMsgNotCompleted
 	case errors.Is(err, errLoginRuntimeUsed), errors.Is(err, errLoginRuntimeInput):
 		return loginMsgNotCompleted

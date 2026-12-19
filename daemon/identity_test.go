@@ -199,6 +199,10 @@ func (p *identityTestProvider) Offers() []authn.Offer {
 			Binding: p.bindingKey, Provider: p.id, Method: authn.MethodMobileID,
 			Input: authn.InputPhoneAndCode, Surface: authn.SurfaceCompare, StoredPush: true,
 		},
+		{
+			Binding: p.bindingKey, Provider: p.id, Method: authn.MethodIDCard,
+			Input: authn.InputNone, Surface: authn.SurfaceNone, LocalCard: true,
+		},
 	}
 }
 
