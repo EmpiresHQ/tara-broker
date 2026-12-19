@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha512"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -15,33 +16,60 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func idemiaTestATR() []byte {
+	// electronic-id.cpp:37-40, EstEID Idemia Cosmo 8.1/8.2.
 	return []byte{0x3B, 0xDB, 0x96, 0x00, 0x80, 0xB1, 0xFE, 0x45, 0x1F, 0x83,
 		0x00, 0x12, 0x23, 0x3F, 0x53, 0x65, 0x49, 0x44, 0x0F, 0x90, 0x00, 0xF1}
 }
 
+func idemiaTestATR2() []byte {
+	// electronic-id.cpp:41-44, EstEID Idemia Cosmo X.
+	return []byte{0x3B, 0xDC, 0x96, 0x00, 0x80, 0xB1, 0xFE, 0x45, 0x1F, 0x83, 0x00, 0x12,
+		0x23, 0x3F, 0x54, 0x65, 0x49, 0x44, 0x32, 0x0F, 0x90, 0x00, 0xC3}
+}
+
 func idemiaTestMainAID() []byte {
-	return []byte{0xA0, 0x00, 0x00, 0x00, 0x77, 0x01, 0x08, 0x00, 0x07, 0x00, 0x00, 0xFE}
+	// EIDIDEMIA.cpp:22-24.
+	return []byte{0xA0, 0x00, 0x00, 0x00, 0x77, 0x01, 0x08, 0x00, 0x07,
+		0x00, 0x00, 0xFE, 0x00, 0x00, 0x01, 0x00}
 }
 
 func idemiaTestADF1AID() []byte {
-	return []byte{0xA0, 0x00, 0x00, 0x00, 0x77, 0x01, 0x08, 0x00, 0x07, 0x00, 0x01, 0xFE}
+	// EIDIDEMIA.cpp:25-26.
+	return []byte{0xE8, 0x28, 0xBD, 0x08, 0x0F, 0xF2, 0x50, 0x4F, 0x54, 0x20, 0x41, 0x57, 0x50}
 }
 
 func idemiaTestSelectAID(aid []byte) []byte {
+	// CommandApdu::select (pcsc-cpp.hpp:182-185).
 	apdu := []byte{0x00, 0xA4, 0x04, 0x0C, byte(len(aid))}
 	return append(apdu, aid...)
 }
 
 func idemiaTestSelectEF(path []byte) []byte {
-	apdu := []byte{0x00, 0xA4, 0x09, 0x0C, byte(len(path))}
-	return append(apdu, path...)
+	// CommandApdu::selectEF (pcsc-cpp.hpp:192-195): P2=0x04 and Le=0x00.
+	apdu := []byte{0x00, 0xA4, 0x09, 0x04, byte(len(path))}
+	apdu = append(apdu, path...)
+	return append(apdu, 0x00)
 }
 
+func idemiaTestReadBinaryChunk(offset int, le byte) []byte {
+	// CommandApdu::readBinary (pcsc-cpp.hpp:208-211).
+	return []byte{0x00, 0xB0, byte(offset >> 8), byte(offset), le}
+}
+
+// idemiaTestReadBinary is kept for the shared T2c guard fixtures, which script
+// the older 0xC0-chunk exchange.
 func idemiaTestReadBinary(offset int) []byte {
-	return []byte{0x00, 0xB0, byte(offset >> 8), byte(offset), 0xC0}
+	return idemiaTestReadBinaryChunk(offset, 0xC0)
+}
+
+func idemiaTestFCI(length int) []byte {
+	// pcsc-common.hpp:61-69: 62 -> 80 with a two-byte file length.
+	size := []byte{byte(length >> 8), byte(length)}
+	return idemiaTestTLV([]byte{0x62}, idemiaTestTLV([]byte{0x80}, size))
 }
 
 func idemiaTestGetDataAPDU(ref byte) []byte {
@@ -219,40 +247,20 @@ func idemiaTestRequireProfile(t *testing.T) cardProfile {
 func idemiaTestBaseSteps(cert []byte, counterResponse []byte) []idemiaScriptStep {
 	steps := []idemiaScriptStep{
 		{name: "select main", want: idemiaTestSelectAID(idemiaTestMainAID()), response: idemiaTestOK(nil)},
-		{name: "select auth cert", want: idemiaTestSelectEF([]byte{0xAD, 0xF1, 0x34, 0x01}), response: idemiaTestOK(nil)},
+		{name: "select auth cert", want: idemiaTestSelectEF([]byte{0xAD, 0xF1, 0x34, 0x01}), response: idemiaTestOK(idemiaTestFCI(len(cert)))},
 	}
-	offset := 0
-	for offset < len(cert) {
-		end := offset + 0xC0
-		if end > len(cert) {
-			end = len(cert)
+	for offset := 0; offset < len(cert); {
+		chunkLen := len(cert) - offset
+		if chunkLen > 0xC0 {
+			chunkLen = 0xC0
 		}
-		chunk := cert[offset:end]
-		if end == len(cert) && len(chunk) == 0xC0 {
-			steps = append(steps, idemiaScriptStep{
-				name:     "read cert",
-				want:     idemiaTestReadBinary(offset),
-				response: idemiaTestOK(chunk),
-			})
-			steps = append(steps, idemiaScriptStep{
-				name:     "read cert end",
-				want:     idemiaTestReadBinary(end),
-				response: []byte{0x6B, 0x00},
-			})
-		} else if end == len(cert) {
-			steps = append(steps, idemiaScriptStep{
-				name:     "read cert tail",
-				want:     idemiaTestReadBinary(offset),
-				response: append(append([]byte(nil), chunk...), 0x62, 0x82),
-			})
-		} else {
-			steps = append(steps, idemiaScriptStep{
-				name:     "read cert",
-				want:     idemiaTestReadBinary(offset),
-				response: idemiaTestOK(chunk),
-			})
-		}
-		offset = end
+		chunk := cert[offset : offset+chunkLen]
+		steps = append(steps, idemiaScriptStep{
+			name:     "read cert",
+			want:     idemiaTestReadBinaryChunk(offset, byte(chunkLen)),
+			response: idemiaTestOK(chunk),
+		})
+		offset += chunkLen
 	}
 	steps = append(steps, idemiaScriptStep{
 		name:     "reselect main",
@@ -409,12 +417,31 @@ func TestIDEMIAATR(t *testing.T) {
 	if !bytes.Equal(atr, idemiaTestATR()) {
 		t.Fatal("implementation and fixture ATRs differ")
 	}
-	var checksum byte
-	for _, b := range atr[1:] {
-		checksum ^= b
+	profile := idemiaTestRequireProfile(t)
+	atrs := []struct {
+		atr  []byte
+		size int
+	}{
+		{idemiaTestATR(), 22},
+		{idemiaTestATR2(), 23},
 	}
-	if checksum != 0 {
-		t.Fatalf("ATR checksum = 0x%02X, want 0x00", checksum)
+	for i, tc := range atrs {
+		if len(tc.atr) != tc.size {
+			t.Fatalf("fixture ATR %d length = %d, want %d", i, len(tc.atr), tc.size)
+		}
+		if !profile.matchesATR(tc.atr) {
+			t.Fatalf("IDEMIA profile does not match EstEID IDEMIA ATR fixture %d", i)
+		}
+		var checksum byte
+		for _, b := range tc.atr[1:] {
+			checksum ^= b
+		}
+		if checksum != 0 {
+			t.Fatalf("ATR fixture %d checksum = 0x%02X, want 0x00", i, checksum)
+		}
+	}
+	if profile.matchesATR([]byte{0x3B, 0xFE}) {
+		t.Fatal("IDEMIA profile matched an unrelated ATR")
 	}
 }
 
@@ -605,6 +632,281 @@ func TestNoVerifyWhenCounterUnreadable(t *testing.T) {
 				t.Fatal("lock marker was written for an unreadable counter")
 			}
 		})
+	}
+}
+
+func TestNoVerifyWhenFCIMissing(t *testing.T) {
+	dir := t.TempDir()
+	pinPath := filepath.Join(dir, "card.pin")
+	lockPath := filepath.Join(dir, "card.lock")
+	if err := os.WriteFile(pinPath, []byte(testPIN), 0600); err != nil {
+		t.Fatal("write pin fixture")
+	}
+	const certSubject = "IDEMIA-MISSING-FCI-SUBJECT"
+	cert, _ := makeTestCert(t, elliptic.P384(), certSubject)
+	steps := []idemiaScriptStep{
+		{name: "select main", want: idemiaTestSelectAID(idemiaTestMainAID()), response: idemiaTestOK(nil)},
+		{name: "select auth cert", want: idemiaTestSelectEF([]byte{0xAD, 0xF1, 0x34, 0x01}), response: idemiaTestOK(nil)},
+	}
+	for offset := 0; offset < len(cert); {
+		chunkLen := len(cert) - offset
+		if chunkLen > 0xC0 {
+			chunkLen = 0xC0
+		}
+		chunk := cert[offset : offset+chunkLen]
+		response := idemiaTestOK(chunk)
+		if offset+chunkLen == len(cert) {
+			response = append(append([]byte(nil), chunk...), 0x62, 0x82)
+		}
+		steps = append(steps, idemiaScriptStep{
+			name:     "legacy read cert",
+			want:     idemiaTestReadBinary(offset),
+			response: response,
+		})
+		offset += chunkLen
+	}
+	card := newIDEMIAScriptCard(idemiaTestATR(), steps)
+	deps := helperDeps{
+		open:     func() (cardTransport, error) { return card, nil },
+		profiles: builtinProfiles(),
+	}
+	var out, errOut bytes.Buffer
+	code := runHelper([]string{"-pin-file", pinPath, "-lock-file", lockPath},
+		strings.NewReader(validRequestLine()), &out, &errOut, deps)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
+	}
+	if out.String() != `{"error":"internal"}`+"\n" {
+		t.Fatal("stdout is not the internal error")
+	}
+	if errOut.Len() != 0 {
+		t.Fatal("stderr was not empty")
+	}
+	if card.verifyAttempts != 0 {
+		t.Fatalf("VERIFY attempts = %d, want 0", card.verifyAttempts)
+	}
+	if card.mismatch >= 0 {
+		t.Fatalf("card received an unexpected command at script step %d", card.mismatch)
+	}
+	if card.next != 2 {
+		t.Fatalf("scripted card used %d of 2 expected commands", card.next)
+	}
+	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+		t.Fatal("lock marker was written for a missing FCI")
+	}
+	idemiaTestAssertNoSecrets(t, out.String(), errOut.String(), testPIN, certSubject)
+}
+
+func TestVerifyRejectsUnexpectedData(t *testing.T) {
+	dir := t.TempDir()
+	pinPath := filepath.Join(dir, "card.pin")
+	lockPath := filepath.Join(dir, "card.lock")
+	if err := os.WriteFile(pinPath, []byte(testPIN), 0600); err != nil {
+		t.Fatal("write pin fixture")
+	}
+	const certSubject = "IDEMIA-VERIFY-DATA-SUBJECT"
+	cert, _ := makeTestCert(t, elliptic.P384(), certSubject)
+	sawLock := false
+	verifyStep := idemiaTestVerifyStep(testPIN, lockPath, &sawLock)
+	verifyStep.response = idemiaTestOK([]byte{0x00})
+	steps := idemiaTestBaseSteps(cert, idemiaTestCounterResponse(3, 3))
+	steps = append(steps,
+		idemiaScriptStep{name: "select adf1", want: idemiaTestSelectAID(idemiaTestADF1AID()), response: idemiaTestOK(nil)},
+		idemiaScriptStep{name: "mse", want: idemiaTestMSEAPDU(), response: idemiaTestOK(nil)},
+		verifyStep,
+	)
+	card := newIDEMIAScriptCard(idemiaTestATR(), steps)
+	deps := helperDeps{
+		open:     func() (cardTransport, error) { return card, nil },
+		profiles: builtinProfiles(),
+	}
+	var out, errOut bytes.Buffer
+	code := runHelper([]string{"-pin-file", pinPath, "-lock-file", lockPath},
+		strings.NewReader(validRequestLine()), &out, &errOut, deps)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
+	}
+	if out.String() != `{"error":"internal"}`+"\n" {
+		t.Fatal("stdout is not the internal error")
+	}
+	if errOut.Len() != 0 {
+		t.Fatal("stderr was not empty")
+	}
+	if card.verifyAttempts != 1 {
+		t.Fatalf("VERIFY attempts = %d, want 1", card.verifyAttempts)
+	}
+	if !sawLock {
+		t.Fatal("lock marker was not present when VERIFY was sent")
+	}
+	if card.mismatch >= 0 {
+		t.Fatalf("card received an unexpected command after VERIFY at script step %d", card.mismatch)
+	}
+	if card.next != len(steps) {
+		t.Fatalf("scripted card used %d of %d expected commands", card.next, len(steps))
+	}
+	if _, err := os.Stat(lockPath); err != nil {
+		t.Fatal("lock marker was removed after an unexpected VERIFY response")
+	}
+	idemiaTestAssertNoSecrets(t, out.String(), errOut.String(), testPIN, certSubject)
+}
+
+func idemiaTestCraftedDER96(t *testing.T, digest [48]byte) (cert, derSig, raw []byte) {
+	t.Helper()
+	curve := elliptic.P384()
+	params := curve.Params()
+	p, n := params.P, params.N
+	r := new(big.Int).Lsh(big.NewInt(1), 352)
+	s := new(big.Int).Add(new(big.Int).Lsh(big.NewInt(1), 352), big.NewInt(7))
+	for {
+		r3 := new(big.Int).Mul(r, r)
+		r3.Mul(r3, r)
+		r3.Mod(r3, p)
+		threeR := new(big.Int).Mul(big.NewInt(3), r)
+		threeR.Mod(threeR, p)
+		rhs := new(big.Int).Sub(r3, threeR)
+		rhs.Add(rhs, params.B)
+		rhs.Mod(rhs, p)
+		y := new(big.Int).ModSqrt(rhs, p)
+		if y == nil {
+			r.Add(r, big.NewInt(1))
+			continue
+		}
+		w := new(big.Int).ModInverse(s, n)
+		if w == nil {
+			t.Fatal("crafted s is not invertible")
+		}
+		z := new(big.Int).SetBytes(digest[:])
+		u1 := new(big.Int).Mul(z, w)
+		u1.Mod(u1, n)
+		u2 := new(big.Int).Mul(r, w)
+		u2.Mod(u2, n)
+		u2Inv := new(big.Int).ModInverse(u2, n)
+		if u2Inv == nil {
+			r.Add(r, big.NewInt(1))
+			continue
+		}
+		gx, gy := curve.ScalarBaseMult(u1.Bytes())
+		negGY := new(big.Int).Sub(p, gy)
+		sx, sy := curve.Add(r, y, gx, negGY)
+		if sx == nil || sy == nil {
+			r.Add(r, big.NewInt(1))
+			continue
+		}
+		qx, qy := curve.ScalarMult(sx, sy, u2Inv.Bytes())
+		if qx == nil || qy == nil {
+			r.Add(r, big.NewInt(1))
+			continue
+		}
+		pub := &ecdsa.PublicKey{Curve: curve, X: qx, Y: qy}
+		if !ecdsa.Verify(pub, digest[:], r, s) {
+			r.Add(r, big.NewInt(1))
+			continue
+		}
+		der := idemiaTestDERSignature(r, s)
+		if len(der) != 96 {
+			t.Fatalf("crafted DER length = %d, want 96", len(der))
+		}
+		if verifyES384(pub, digest[:], der) {
+			r.Add(r, big.NewInt(1))
+			continue
+		}
+		caKey, err := ecdsa.GenerateKey(curve, rand.Reader)
+		if err != nil {
+			t.Fatal("generate synthetic CA key")
+		}
+		notBefore := time.Unix(0, 0)
+		notAfter := time.Unix(1, 0)
+		caTmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(1),
+			Subject:               pkix.Name{CommonName: "SYNTHETIC-IDEMIA-CA"},
+			NotBefore:             notBefore,
+			NotAfter:              notAfter,
+			IsCA:                  true,
+			BasicConstraintsValid: true,
+			KeyUsage:              x509.KeyUsageCertSign,
+		}
+		caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+		if err != nil {
+			t.Fatal("create synthetic CA certificate")
+		}
+		caCert, err := x509.ParseCertificate(caDER)
+		if err != nil {
+			t.Fatal("parse synthetic CA certificate")
+		}
+		leafTmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(2),
+			Subject:      pkix.Name{CommonName: "SYNTHETIC-IDEMIA-96-SUBJECT"},
+			NotBefore:    notBefore,
+			NotAfter:     notAfter,
+		}
+		leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, pub, caKey)
+		if err != nil {
+			t.Fatal("create synthetic IDEMIA certificate")
+		}
+		return leafDER, der, idemiaTestRawRS(r, s)
+	}
+}
+
+func TestDER96SignatureAccepted(t *testing.T) {
+	dir := t.TempDir()
+	pinPath := filepath.Join(dir, "card.pin")
+	lockPath := filepath.Join(dir, "card.lock")
+	if err := os.WriteFile(pinPath, []byte(testPIN), 0600); err != nil {
+		t.Fatal("write pin fixture")
+	}
+	const origin = "https://tara.ria.ee"
+	digest := idemiaTestDigest(origin, testNonce())
+	cert, derSig, wantRaw := idemiaTestCraftedDER96(t, digest)
+	if len(derSig) != 96 || len(wantRaw) != 96 {
+		t.Fatal("crafted signature is not 96 bytes")
+	}
+	sawLock := false
+	steps := idemiaTestBaseSteps(cert, idemiaTestCounterResponse(3, 3))
+	steps = append(steps,
+		idemiaScriptStep{name: "select adf1", want: idemiaTestSelectAID(idemiaTestADF1AID()), response: idemiaTestOK(nil)},
+		idemiaScriptStep{name: "mse", want: idemiaTestMSEAPDU(), response: idemiaTestOK(nil)},
+		idemiaTestVerifyStep(testPIN, lockPath, &sawLock),
+		idemiaScriptStep{
+			name:     "internal auth",
+			want:     idemiaTestInternalAuthAPDU(digest[:]),
+			response: idemiaTestOK(derSig),
+		},
+	)
+	card := newIDEMIAScriptCard(idemiaTestATR(), steps)
+	deps := helperDeps{
+		open:     func() (cardTransport, error) { return card, nil },
+		profiles: builtinProfiles(),
+	}
+	var out, errOut bytes.Buffer
+	code := runHelper([]string{"-pin-file", pinPath, "-lock-file", lockPath},
+		strings.NewReader(validRequestLine()), &out, &errOut, deps)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (script step %d)", code, card.next)
+	}
+	if errOut.Len() != 0 {
+		t.Fatal("stderr was not empty")
+	}
+	if card.mismatch >= 0 {
+		t.Fatalf("card saw an unexpected command at script step %d", card.mismatch)
+	}
+	if card.next != len(steps) {
+		t.Fatalf("scripted card used %d of %d expected commands", card.next, len(steps))
+	}
+	if card.verifyAttempts != 1 {
+		t.Fatalf("VERIFY attempts = %d, want 1", card.verifyAttempts)
+	}
+	if !sawLock {
+		t.Fatal("lock marker was not present when VERIFY was sent")
+	}
+	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+		t.Fatal("lock marker remained after a successful proof")
+	}
+	got := decodeOutput(t, out.String())
+	if got["certificate"] != base64.StdEncoding.EncodeToString(cert) {
+		t.Fatal("certificate does not match the authentication certificate")
+	}
+	if got["signature"] != base64.StdEncoding.EncodeToString(wantRaw) {
+		t.Fatal("signature is not the normalized 96-byte r||s proof")
 	}
 }
 
@@ -814,6 +1116,15 @@ func TestIDEMIAFailureSuite(t *testing.T) {
 				}
 				if err := os.Chmod(path, 0644); err != nil {
 					t.Fatal("chmod pin fixture")
+				}
+			}},
+			{"symlink", func(t *testing.T, path string) {
+				target := filepath.Join(filepath.Dir(path), "real.pin")
+				if err := os.WriteFile(target, []byte(testPIN), 0600); err != nil {
+					t.Fatal("write pin target")
+				}
+				if err := os.Symlink(target, path); err != nil {
+					t.Fatal("make pin symlink")
 				}
 			}},
 			{"letters", func(t *testing.T, path string) {

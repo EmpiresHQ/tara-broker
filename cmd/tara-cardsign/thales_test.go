@@ -284,34 +284,20 @@ func thalesTestCertSteps(cert []byte) []scriptStep {
 func idemiaTestCertSteps(cert []byte) []scriptStep {
 	steps := []scriptStep{
 		{name: "select main", want: idemiaTestSelectAID(idemiaTestMainAID()), response: scriptOK(nil)},
-		{name: "select auth cert", want: idemiaTestSelectEF([]byte{0xAD, 0xF1, 0x34, 0x01}), response: scriptOK(nil)},
+		{name: "select auth cert", want: idemiaTestSelectEF([]byte{0xAD, 0xF1, 0x34, 0x01}), response: scriptOK(idemiaTestFCI(len(cert)))},
 	}
 	for offset := 0; offset < len(cert); {
-		end := offset + 0xC0
-		if end > len(cert) {
-			end = len(cert)
+		chunkLen := len(cert) - offset
+		if chunkLen > 0xC0 {
+			chunkLen = 0xC0
 		}
-		chunk := cert[offset:end]
-		switch {
-		case end == len(cert) && len(chunk) == 0xC0:
-			steps = append(steps,
-				scriptStep{name: "read cert", want: idemiaTestReadBinary(offset), response: scriptOK(chunk)},
-				scriptStep{name: "read cert end", want: idemiaTestReadBinary(end), response: []byte{0x6B, 0x00}},
-			)
-		case end == len(cert):
-			steps = append(steps, scriptStep{
-				name:     "read cert tail",
-				want:     idemiaTestReadBinary(offset),
-				response: append(append([]byte(nil), chunk...), 0x62, 0x82),
-			})
-		default:
-			steps = append(steps, scriptStep{
-				name:     "read cert",
-				want:     idemiaTestReadBinary(offset),
-				response: scriptOK(chunk),
-			})
-		}
-		offset = end
+		chunk := cert[offset : offset+chunkLen]
+		steps = append(steps, scriptStep{
+			name:     "read cert",
+			want:     idemiaTestReadBinaryChunk(offset, byte(chunkLen)),
+			response: scriptOK(chunk),
+		})
+		offset += chunkLen
 	}
 	return steps
 }

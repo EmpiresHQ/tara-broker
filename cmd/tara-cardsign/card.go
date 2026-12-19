@@ -308,6 +308,21 @@ func verifyES384(pub *ecdsa.PublicKey, digest, sig []byte) bool {
 	return ecdsa.Verify(pub, digest, r, s)
 }
 
+// verifyCardSignature accepts the fixed-width r||s proof directly. When the
+// raw interpretation does not verify a 96-byte DER proof, it normalizes and
+// verifies the DER interpretation before rejecting the proof.
+func verifyCardSignature(pub *ecdsa.PublicKey, digest, sig []byte) ([]byte, bool) {
+	if verifyES384(pub, digest, sig) {
+		return sig, true
+	}
+	if len(sig) == 96 {
+		if rs, err := derToRS(sig); err == nil && verifyES384(pub, digest, rs) {
+			return rs, true
+		}
+	}
+	return nil, false
+}
+
 type successResponse struct {
 	Certificate string `json:"certificate"`
 	Signature   string `json:"signature"`
@@ -435,9 +450,11 @@ func signWithCard(req signRequest, pinFile, lockFile string, ops *lockOps, open 
 	if err != nil {
 		return nil, nil, codeOf(err)
 	}
-	if !verifyES384(publicKey, digest[:], sig) {
+	verifiedSig, ok := verifyCardSignature(publicKey, digest[:], sig)
+	if !ok {
 		return nil, nil, codeInternal
 	}
+	sig = verifiedSig
 
 	if err := tr.EndTransaction(); err != nil {
 		txStarted = false

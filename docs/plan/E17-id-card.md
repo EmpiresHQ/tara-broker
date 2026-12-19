@@ -201,3 +201,7 @@ Include `EstEIDThales.hpp` for the Estonian profile. Confirm the authentication 
 - **nativeAppVersion.** The fixed literal `tara-cardsign 1` (helper protocol version 1, as `cmd/tara-cardsign` speaks). No build-info lookup.
 - **Eligibility (option a).** T1a admits `Owner` card attempts only; `AutomaticCard` stays refused in `BeginLogin` until E17-T3b adds durable eligibility. The runtime may already accept the source so T3b only opens the gate.
 - **Scope amendment (E17-T1a rework).** Add `daemon/identity_test.go` and `services/eesti/portal_test.go`, `services/fines/portal_test.go`, `services/health/portal_test.go` to E17-T1a's files for the manifest and wrapper fixtures that assert the newly declared GovSSO card capability.
+
+## Additions (senior, 2026-12-19): E17-T2b rework scope
+
+- **Scope amendment (E17-T2b rework).** Add `cmd/tara-cardsign/thales_test.go` to E17-T2b's files, only for the corrected `idemiaTestCertSteps` fixture after the pinned IDEMIA certificate read now requires the select FCI.
