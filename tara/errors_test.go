@@ -1,11 +1,15 @@
 package tara
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
 
 func TestCodeOf(t *testing.T) {
@@ -94,5 +98,237 @@ func TestDeliveryUnknownError(t *testing.T) {
 	}
 	if got, want := err.Error(), "delivery_unknown: delivery unknown, check the conversation before sending again"; got != want {
 		t.Errorf("deliveryUnknownError = %q, want %q", got, want)
+	}
+}
+
+// markerRefreshService is the test plugin whose refresh fails with a marker
+// inside its error. The core must log only fixed local text.
+type markerRefreshService struct {
+	*testService
+	code   Code
+	marker string
+}
+
+func (s *markerRefreshService) Refresh(ctx context.Context, c Client) (time.Time, error) {
+	if _, err := s.testService.Refresh(ctx, c); err != nil {
+		return time.Time{}, err
+	}
+	return time.Time{}, Errf(s.code, "%s", s.marker)
+}
+
+// TestErrorMarkerNeverLogged scans returned errors and every log line for
+// plugin marker text: an arbitrary plugin message, code or panic value must
+// never reach an agent or the log.
+func TestErrorMarkerNeverLogged(t *testing.T) {
+	const marker = "MARKER-NEVER-LOG-9f3c"
+
+	assertClean := func(t *testing.T, err error, wantCode Code, wantText string, sink *logSink) {
+		t.Helper()
+		if CodeOf(err) != wantCode {
+			t.Fatalf("error code = %q, want %q", CodeOf(err), wantCode)
+		}
+		if err == nil || err.Error() != wantText {
+			t.Fatalf("error text has %d bytes, want the fixed local text of %d bytes",
+				len(errString(err)), len(wantText))
+		}
+		if strings.Contains(errString(err), marker) {
+			t.Fatal("the returned error contains the plugin marker")
+		}
+		if sink != nil && strings.Contains(sink.allText(), marker) {
+			t.Fatal("a log line contains the plugin marker")
+		}
+	}
+
+	t.Run("handler error", func(t *testing.T) {
+		f, _, sink := newLoggedRefreshTest(t)
+		_, _, err := f.c.Run(context.Background(), runService, "", RunHooks{},
+			func(context.Context, *Op) (any, error) {
+				return nil, Errf(CodeUpstream, "%s", marker)
+			})
+		assertClean(t, err, CodeUpstream, "upstream_failure: upstream failure", sink)
+	})
+
+	t.Run("unknown plugin code", func(t *testing.T) {
+		f, _, sink := newLoggedRefreshTest(t)
+		_, _, err := f.c.Run(context.Background(), runService, "", RunHooks{},
+			func(context.Context, *Op) (any, error) {
+				return nil, Errf(Code(marker), "%s", marker)
+			})
+		assertClean(t, err, CodeUpstream, "upstream_failure: upstream failure", sink)
+	})
+
+	t.Run("handler panic", func(t *testing.T) {
+		f, _, sink := newLoggedRefreshTest(t)
+		_, _, err := f.c.Run(context.Background(), runService, "", RunHooks{},
+			func(context.Context, *Op) (any, error) {
+				panic(marker)
+			})
+		assertClean(t, err, CodeUpstream, "upstream_failure: internal error", sink)
+	})
+
+	t.Run("refresh diagnostic", func(t *testing.T) {
+		p := fakeportal.New(t)
+		st := testStore(t)
+		sink := &logSink{}
+		def := &markerRefreshService{testService: newTestService(p), code: CodeUpstream, marker: marker}
+		opts := testCoreOptions(st, p, def)
+		opts.Logger = slog.New(sink)
+		c, err := New(opts)
+		if err != nil {
+			t.Fatalf("New returned an error: %v", err)
+		}
+		if err := c.Start(); err != nil {
+			t.Fatalf("Start returned an error: %v", err)
+		}
+		t.Cleanup(c.Close)
+		if err := c.Enable(runService, "admin"); err != nil {
+			t.Fatalf("enabling the service returned an error")
+		}
+		start := connectForRefresh(t, c, p)
+		f := &execTest{c: c, p: p, st: st, s: testSvc(t, c), now: start}
+		advanceToRefresh(t, f, 5*time.Second)
+		waitFor(t, "the marker refresh was not logged", func() bool {
+			return len(sink.withMessage("refresh failed")) > 0
+		})
+		records := sink.withMessage("refresh failed")
+		if got := stringAttr(t, records[0], "code"); got != string(CodeUpstream) {
+			t.Fatalf("refresh failed logged code %q, want %q", got, CodeUpstream)
+		}
+		if got := stringAttr(t, records[0], "error"); got != "upstream_failure: upstream failure" {
+			t.Fatalf("refresh failed logged error %q, want the fixed local text", got)
+		}
+		if strings.Contains(sink.allText(), marker) {
+			t.Fatal("a refresh log line contains the plugin marker")
+		}
+	})
+
+	t.Run("unknown refresh code", func(t *testing.T) {
+		p := fakeportal.New(t)
+		st := testStore(t)
+		sink := &logSink{}
+		def := &markerRefreshService{testService: newTestService(p), code: Code(marker), marker: marker}
+		opts := testCoreOptions(st, p, def)
+		opts.Logger = slog.New(sink)
+		c, err := New(opts)
+		if err != nil {
+			t.Fatalf("New returned an error: %v", err)
+		}
+		if err := c.Start(); err != nil {
+			t.Fatalf("Start returned an error: %v", err)
+		}
+		t.Cleanup(c.Close)
+		if err := c.Enable(runService, "admin"); err != nil {
+			t.Fatalf("enabling the service returned an error")
+		}
+		start := connectForRefresh(t, c, p)
+		f := &execTest{c: c, p: p, st: st, s: testSvc(t, c), now: start}
+		advanceToRefresh(t, f, 5*time.Second)
+		waitFor(t, "the marker refresh was not logged", func() bool {
+			return len(sink.withMessage("refresh failed")) > 0
+		})
+		records := sink.withMessage("refresh failed")
+		if got := stringAttr(t, records[0], "code"); got != string(CodeUpstream) {
+			t.Fatalf("refresh failed logged code %q, want %q", got, CodeUpstream)
+		}
+		if strings.Contains(sink.allText(), marker) {
+			t.Fatal("a refresh log line contains the plugin marker code")
+		}
+	})
+
+	t.Run("self verifier error", func(t *testing.T) {
+		f, def := newSelfOnlyTest(t)
+		def.setSelf(Actor{}, Errf(CodeUpstream, "%s", marker))
+		f.p.ResetRequests()
+		ran, err := runSelfData(t, f, "")
+		if ran {
+			t.Fatal("the handler ran after VerifySelf failed")
+		}
+		if err == nil || err.Error() != "upstream_failure: identity check failed" {
+			t.Fatalf("a failed VerifySelf gave code %q, want the fixed identity check failure", CodeOf(err))
+		}
+		if strings.Contains(err.Error(), marker) {
+			t.Fatal("a failed VerifySelf error contains the plugin marker")
+		}
+		if got := len(dataRequests(f.p)); got != 0 {
+			t.Fatalf("a failed VerifySelf sent %d data request(s), want none", got)
+		}
+	})
+
+	t.Run("completion error", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.AddPerson(testPrincipalID, runPrincipalName)
+		st := testStore(t)
+		def := &markerCompleteService{testService: newTestService(p), marker: marker}
+		c := newTestCore(t, st, p, def)
+		if err := c.Enable(runService, "admin"); err != nil {
+			t.Fatalf("enabling the service returned an error")
+		}
+		s := testSvc(t, c)
+		session := p.NewSession(testPrincipalID)
+		deadline := p.Clock.Now().Add(LoginTimeout)
+		attempt := startAttempt(t, s, "marker-proof", deadline)
+		published, detail := c.completePortalAttempt(context.Background(), s, attempt, portalJar(t, p, session), deadline)
+		if published {
+			t.Fatal("a completion with a marker error published a session")
+		}
+		if attempt.view.State != loginStateFailed || attempt.view.Error != loginMsgNotCompleted {
+			t.Fatalf("a marker completion ended in state %q with error %q, want the fixed failure",
+				attempt.view.State, attempt.view.Error)
+		}
+		if strings.Contains(attempt.view.Error, marker) || strings.Contains(detail.step, marker) || strings.Contains(detail.class, marker) {
+			t.Fatal("a completion diagnostic contains the plugin marker")
+		}
+		if _, ok := storedRow(t, st); ok {
+			t.Fatal("a marker completion stored a session")
+		}
+	})
+}
+
+// markerCompleteService fails CompleteLogin with a marker text.
+type markerCompleteService struct {
+	*testService
+	marker string
+}
+
+func (s *markerCompleteService) CompleteLogin(context.Context, Client) (Actor, time.Time, error) {
+	return Actor{}, time.Time{}, Errf(CodeUpstream, "%s", s.marker)
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// TestDocumentedSafeMessagesPreserved checks that the safe fixed messages of
+// the reviewed plugins keep their text and code through the core's error
+// shaping instead of collapsing to the generic per-code fallback.
+func TestDocumentedSafeMessagesPreserved(t *testing.T) {
+	cases := []struct {
+		msg  string
+		code Code
+	}{
+		{"invalid from date", CodeBadRequest},
+		{"invalid to date", CodeBadRequest},
+		{"invalid date date", CodeBadRequest},
+		{"limit must be between 1 and 1000", CodeBadRequest},
+		{"the portal refused this fine: OK_NO_DATA", CodeBadRequest},
+		{"the portal refused this fine: OK_NOT_ACCEPTED", CodeBadRequest},
+		{"the portal refused this fine: FORBIDDEN", CodeBadRequest},
+		{"the portal refused this fine: BAD_REQUEST", CodeBadRequest},
+		{"the portal refused this fine: INVALID_DATASET", CodeBadRequest},
+		{"the portal refused this fine: CANNOT_SERVE", CodeBadRequest},
+		{"the portal refused this search", CodeBadRequest},
+		{"unknown id: pass record_id of a history item unchanged", CodeBadRequest},
+	}
+	for _, tc := range cases {
+		got := shapeError(Errf(tc.code, "%s", tc.msg))
+		if CodeOf(got) != tc.code {
+			t.Fatalf("documented message %q got code %q, want %q", tc.msg, CodeOf(got), tc.code)
+		}
+		if got == nil || got.Error() != string(tc.code)+": "+tc.msg {
+			t.Fatalf("documented message %q lost its fixed text", tc.msg)
+		}
 	}
 }

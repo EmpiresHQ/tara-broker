@@ -141,6 +141,10 @@ func (c *Core) recover(s *svc, sess *session, gen uint64) {
 	if s == nil || s.def == nil || sess == nil {
 		return
 	}
+	if _, _, ierr := identityStrategy(s.def); ierr != nil {
+		c.expire(s, gen, expiryCauseConfirmed)
+		return
+	}
 	// One session check, with its own deadline: a portal that does not answer
 	// must not hold the worker longer than one request may take.
 	ctx, cancel := context.WithTimeout(c.workCtx, RequestTimeout)
@@ -197,6 +201,20 @@ func (c *Core) recover(s *svc, sess *session, gen uint64) {
 		return
 	}
 
+	_, selfVerifier, _ := identityStrategy(s.def)
+	selfOnly := selfVerifier != nil
+	if selfOnly {
+		if reportConflict {
+			c.expire(s, gen, expiryCauseConfirmed)
+			return
+		}
+		if hasReport && hasPrincipal {
+			if verr := validateSelfReport(name, principal, report); verr != nil {
+				c.expire(s, gen, expiryCauseConfirmed)
+				return
+			}
+		}
+	}
 	switch {
 	case reportConflict:
 		err = selfConflictError()
@@ -208,10 +226,48 @@ func (c *Core) recover(s *svc, sess *session, gen uint64) {
 		if !hasPrincipal {
 			hasReport = false
 		} else if verr := validateSelfReport(name, principal, report); verr != nil {
+			if selfOnly {
+				c.expire(s, gen, expiryCauseConfirmed)
+				return
+			}
 			// An unexpected principal is an identity failure: the session check
 			// must not be accepted as recovery.
 			err = verr
 			hasReport = false
+		}
+	}
+	// A self-only portal must prove the same canonical owner on recovery
+	// before the stored session may be accepted again. A mismatch quarantines
+	// the session at once and preserves the pinned principal.
+	if err == nil && selfOnly {
+		if !hasPrincipal {
+			c.expire(s, gen, expiryCauseConfirmed)
+			return
+		}
+		_, mismatch, verr := verifySelfActor(ctx, s.def, sess, principal)
+		if mismatch {
+			c.expire(s, gen, expiryCauseConfirmed)
+			return
+		}
+		if verr != nil {
+			err = verr
+		}
+	}
+	// VerifySelf may have taken time or ended the operation scope: the current
+	// time, cancellation and the session's expiry bounds are read again before
+	// anything is confirmed or published.
+	if err == nil {
+		if ctx.Err() != nil {
+			err = selfCanceledError()
+		} else {
+			now = c.clock.Now()
+			s.mu.Lock()
+			expiredEstimate := estimateExhausted(s.policy, sess, now)
+			s.mu.Unlock()
+			if expiredEstimate {
+				c.expire(s, gen, expiryCauseEstimate)
+				return
+			}
 		}
 	}
 	effective := time.Time{}

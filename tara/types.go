@@ -158,6 +158,19 @@ type IdentityService interface {
 	ListActors(ctx context.Context, c Client) ([]Actor, error)
 }
 
+// identityStrategy resolves the optional identity interfaces of a service. A
+// portal declares at most one strategy: SelfVerifier for a portal that only
+// ever acts as the logged-in person, or IdentityService for one that may act
+// for others. Declaring both is refused, because neither would be authoritative.
+func identityStrategy(def Service) (IdentityService, SelfVerifier, error) {
+	ident, hasIdent := def.(IdentityService)
+	self, hasSelf := def.(SelfVerifier)
+	if hasIdent && hasSelf {
+		return nil, nil, Errf(CodeUpstream, "service declares two identity strategies")
+	}
+	return ident, self, nil
+}
+
 // SwitchResult is what a switch request achieved.
 type SwitchResult int
 

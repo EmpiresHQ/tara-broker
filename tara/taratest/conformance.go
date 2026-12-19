@@ -186,6 +186,9 @@ func (s *suite) runAll() {
 		}
 		s.run("service/list-actors", func() []string { return s.checkListActors(identity) })
 	}
+	if self, ok := s.p.(tara.SelfVerifier); ok {
+		s.run("service/verify-self", func() []string { return s.checkVerifySelf(self) })
+	}
 }
 
 // findings collects the problems of one subtest. A message names what was
@@ -1202,5 +1205,29 @@ func (s *suite) checkListActors(identity tara.IdentityService) []string {
 	}
 	r.want(actors[0].ID == s.id.PrincipalID,
 		"ListActors did not put the principal of the identity case first")
+	return r.msgs
+}
+
+// checkVerifySelf exercises the optional SelfVerifier of a self-only portal.
+// A provider may not declare both identity strategies, and a self-only check
+// must report the principal of the identity case without raising an error.
+func (s *suite) checkVerifySelf(self tara.SelfVerifier) []string {
+	r := &findings{}
+	if _, dual := s.p.(tara.IdentityService); dual {
+		r.add("the provider declares both SelfVerifier and IdentityService")
+		return r.msgs
+	}
+	actor, err := self.VerifySelf(context.Background(), s.identityClient())
+	if err != nil {
+		r.add("VerifySelf returned an error: code %q", tara.CodeOf(err))
+		return r.msgs
+	}
+	r.want(actor.ID != "", "VerifySelf reported an empty actor")
+	r.want(actor.ID == s.id.PrincipalID,
+		"VerifySelf did not report the principal of the identity case")
+	r.want(actor.Kind == "person",
+		"VerifySelf did not report a person actor")
+	r.want(actor.Relation == "" || actor.Relation == "SELF",
+		"VerifySelf reported a represented role")
 	return r.msgs
 }

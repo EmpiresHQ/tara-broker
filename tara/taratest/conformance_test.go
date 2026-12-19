@@ -1745,3 +1745,103 @@ func TestWriteConformance(t *testing.T) {
 		}, "cases/writer/write-lost")
 	})
 }
+
+// selfOnlyProvider is a correct self-only plugin: it implements Service,
+// SelfVerifier and Provider, but no IdentityService.
+type selfOnlyProvider struct{}
+
+var (
+	_ service.Provider  = selfOnlyProvider{}
+	_ tara.SelfVerifier = selfOnlyProvider{}
+	_ tara.Refresher    = selfOnlyProvider{}
+	_ tara.Service      = selfOnlyProvider{}
+)
+
+func (selfOnlyProvider) Name() string               { return tinyProvider{}.Name() }
+func (selfOnlyProvider) Title() string              { return tinyProvider{}.Title() }
+func (selfOnlyProvider) Origin() string             { return tinyProvider{}.Origin() }
+func (selfOnlyProvider) Endpoints() []tara.Endpoint { return tinyProvider{}.Endpoints() }
+func (selfOnlyProvider) Tools() []service.Tool      { return tinyProvider{}.Tools() }
+
+func (selfOnlyProvider) CompleteLogin(ctx context.Context, c tara.Client) (tara.Actor, time.Time, error) {
+	return tinyProvider{}.CompleteLogin(ctx, c)
+}
+
+func (selfOnlyProvider) Liveness(ctx context.Context, c tara.Client) (time.Time, error) {
+	return tinyProvider{}.Liveness(ctx, c)
+}
+
+func (selfOnlyProvider) Refresh(ctx context.Context, c tara.Client) (time.Time, error) {
+	return tinyProvider{}.Refresh(ctx, c)
+}
+
+func (selfOnlyProvider) VerifySelf(ctx context.Context, c tara.Client) (tara.Actor, error) {
+	doc, err := requestDoc(ctx, c, nil)
+	if err != nil {
+		return tara.Actor{}, err
+	}
+	return actorByID(doc, doc.Current), nil
+}
+
+// badSelfProvider reports a different person from VerifySelf.
+type badSelfProvider struct{ selfOnlyProvider }
+
+func (badSelfProvider) VerifySelf(context.Context, tara.Client) (tara.Actor, error) {
+	return tara.Actor{ID: conformanceOtherSubject, Name: "Other Person", Kind: "person", Relation: "SELF"}, nil
+}
+
+// badSelfEmptyKind reports a matching principal without a kind.
+type badSelfEmptyKind struct{ selfOnlyProvider }
+
+func (badSelfEmptyKind) VerifySelf(context.Context, tara.Client) (tara.Actor, error) {
+	return tara.Actor{ID: conformancePrincipal, Name: "Principal Person", Relation: "SELF"}, nil
+}
+
+// dualProvider combines the two identity strategies.
+type dualProvider struct{ tinyProvider }
+
+func (dualProvider) VerifySelf(ctx context.Context, c tara.Client) (tara.Actor, error) {
+	return tinyProvider{}.Current(ctx, c)
+}
+
+// TestSelfVerifierConformance checks that the suite exercises VerifySelf for a
+// self-only provider, detects a wrong reported owner and rejects a provider
+// that declares both identity strategies.
+func TestSelfVerifierConformance(t *testing.T) {
+	selfID := goodIdentity()
+	selfID.ChildID = ""
+
+	failures, ran := runChecks(selfOnlyProvider{}, goodCases(), selfID)
+	for _, f := range failures {
+		t.Errorf("check() failed %q: %s", f.Subtest, f.Msg)
+	}
+	if len(failures) != 0 {
+		t.Fatalf("check() reported %d failures for a self-only provider, want 0", len(failures))
+	}
+	sawVerify := false
+	for _, name := range ran {
+		if name == "service/verify-self" {
+			sawVerify = true
+		}
+	}
+	if !sawVerify {
+		t.Fatal("the suite ran no service/verify-self row for a self-only provider")
+	}
+
+	assertOnlyRow := func(t *testing.T, p service.Provider, id IdentityCase) {
+		t.Helper()
+		failures, _ := runChecks(p, goodCases(), id)
+		if len(failures) != 1 || failures[0].Subtest != "service/verify-self" {
+			t.Fatalf("check() reported %d failure(s), want one in service/verify-self", len(failures))
+		}
+	}
+	t.Run("wrong actor", func(t *testing.T) {
+		assertOnlyRow(t, badSelfProvider{}, selfID)
+	})
+	t.Run("empty kind", func(t *testing.T) {
+		assertOnlyRow(t, badSelfEmptyKind{}, selfID)
+	})
+	t.Run("dual strategy", func(t *testing.T) {
+		assertOnlyRow(t, dualProvider{tinyProvider{}}, goodIdentity())
+	})
+}

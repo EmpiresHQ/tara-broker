@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1062,4 +1063,576 @@ func TestBlockedIdentityCheckKeepsCode(t *testing.T) {
 			t.Fatalf("an ambiguous blocked switch did not flag the session unsettled")
 		}
 	})
+}
+
+// selfOnlyService is the test plugin of a portal that only ever acts as the
+// person who logged in: it implements SelfVerifier and has no IdentityService.
+// VerifySelf answers with the scripted actor, so a test can change the person
+// the portal claims without another request.
+type selfOnlyService struct {
+	*plainService
+
+	mu       sync.Mutex
+	current  Actor
+	err      error
+	calls    int
+	verify   func(context.Context, Client) (Actor, error)
+	liveness func(context.Context, Client) error
+}
+
+var _ SelfVerifier = (*selfOnlyService)(nil)
+
+func newSelfOnlyService(p *fakeportal.Portal) *selfOnlyService {
+	return &selfOnlyService{
+		plainService: &plainService{inner: newTestService(p)},
+		current:      wantPrincipal,
+	}
+}
+
+func (s *selfOnlyService) VerifySelf(ctx context.Context, c Client) (Actor, error) {
+	s.mu.Lock()
+	s.calls++
+	cur, err, hook := s.current, s.err, s.verify
+	s.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, c)
+	}
+	if err != nil {
+		return Actor{}, err
+	}
+	return cur, nil
+}
+
+func (s *selfOnlyService) Liveness(ctx context.Context, c Client) (time.Time, error) {
+	exp, err := s.plainService.Liveness(ctx, c)
+	if err != nil {
+		return time.Time{}, err
+	}
+	s.mu.Lock()
+	hook := s.liveness
+	s.mu.Unlock()
+	if hook != nil {
+		if herr := hook(ctx, c); herr != nil {
+			return time.Time{}, herr
+		}
+	}
+	return exp, nil
+}
+
+func (s *selfOnlyService) setVerify(fn func(context.Context, Client) (Actor, error)) {
+	s.mu.Lock()
+	s.verify = fn
+	s.mu.Unlock()
+}
+
+func (s *selfOnlyService) setLivenessHook(fn func(context.Context, Client) error) {
+	s.mu.Lock()
+	s.liveness = fn
+	s.mu.Unlock()
+}
+
+func (s *selfOnlyService) setSelf(actor Actor, err error) {
+	s.mu.Lock()
+	s.current, s.err = actor, err
+	s.mu.Unlock()
+}
+
+func (s *selfOnlyService) callCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
+}
+
+// newSelfOnlyTest builds a connected core around a self-only plugin with the
+// canonical owner as its principal.
+func newSelfOnlyTest(t *testing.T) (*execTest, *selfOnlyService) {
+	t.Helper()
+	p := fakeportal.New(t)
+	st := testStore(t)
+	def := newSelfOnlyService(p)
+	c := newTestCore(t, st, p, def)
+	if err := c.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service returned an error")
+	}
+	connectSession(t, c, p)
+	return &execTest{c: c, p: p, st: st, s: testSvc(t, c), now: p.Clock.Now()}, def
+}
+
+// selfOtherID is the second person a self-only test uses. It is a stand-in and
+// never appears in a failure message.
+const selfOtherID = "P9"
+
+// runSelfData runs one operation as the principal and reads the data route
+// through its own client. It reports whether the handler ran.
+func runSelfData(t *testing.T, f *execTest, actorID string) (ran bool, err error) {
+	t.Helper()
+	_, _, err = f.c.Run(context.Background(), runService, actorID, RunHooks{},
+		func(ctx context.Context, op *Op) (any, error) {
+			ran = true
+			resp, derr := op.Client.Do(ctx, execDataRequest(op.Subject.ID))
+			if derr != nil {
+				return nil, derr
+			}
+			return resp.Status, nil
+		})
+	return ran, err
+}
+
+// TestChangedPatientNoHandler checks that a self-only portal verifies the
+// current canonical owner before every operation, at completion and on
+// recovery. A different person is quarantined before any handler or tool
+// request runs, and the pinned owner stays.
+func TestChangedPatientNoHandler(t *testing.T) {
+	t.Run("before every tool", func(t *testing.T) {
+		f, def := newSelfOnlyTest(t)
+		f.p.SetData("/api/data", testPrincipalID, `{"result":[]}`)
+		f.p.ResetRequests()
+
+		ran, err := runSelfData(t, f, "")
+		if err != nil {
+			t.Fatalf("an operation as the verified owner returned code %q", CodeOf(err))
+		}
+		if !ran {
+			t.Fatal("the handler did not run for the verified owner")
+		}
+		if got := len(dataRequests(f.p)); got != 1 {
+			t.Fatalf("the first operation sent %d data request(s), want 1", got)
+		}
+		if def.callCount() != 1 {
+			t.Fatalf("VerifySelf ran %d time(s) before the first tool, want once", def.callCount())
+		}
+
+		// A self-only portal has no other identities and no switch.
+		ran, err = runSelfData(t, f, identityChildA)
+		if CodeOf(err) != CodeActorRefused || ran {
+			t.Fatalf("an operation as another identity gave code %q and ran=%v, want %q and no handler",
+				CodeOf(err), ran, CodeActorRefused)
+		}
+		if got := len(dataRequests(f.p)); got != 1 {
+			t.Fatalf("an operation as another identity sent a data request")
+		}
+
+		def.setSelf(Actor{ID: selfOtherID, Name: "Someone Else", Kind: "person", Relation: "SELF"}, nil)
+		ran, err = runSelfData(t, f, "")
+		if err == nil {
+			t.Fatal("a changed patient returned no error")
+		}
+		if ran {
+			t.Fatal("the handler ran after the portal resolved the session to a different person")
+		}
+		if got := len(dataRequests(f.p)); got != 1 {
+			t.Fatalf("a changed patient sent %d data request(s), want none", got-1)
+		}
+		if got := def.callCount(); got != 2 {
+			t.Fatalf("VerifySelf ran %d time(s), want one call before every tool", got)
+		}
+		if state := stateOf(f.s); state != StateNotConnected {
+			t.Fatalf("a changed patient left the service in state %q, want %q", state, StateNotConnected)
+		}
+		if _, ok := storedRow(t, f.st); ok {
+			t.Fatal("a changed patient left a stored session")
+		}
+		status, serr := f.c.Status(runService)
+		if serr != nil {
+			t.Fatalf("Status returned an error")
+		}
+		if status.Principal == nil || status.Principal.ID != testPrincipalID {
+			t.Fatal("a changed patient did not preserve the pinned owner")
+		}
+
+		ran, err = runSelfData(t, f, "")
+		if err == nil || ran {
+			t.Fatalf("an operation after quarantine gave code %q and ran=%v, want a refusal and no handler",
+				CodeOf(err), ran)
+		}
+		if got := len(dataRequests(f.p)); got != 1 {
+			t.Fatalf("an operation after quarantine sent a data request")
+		}
+	})
+
+	t.Run("at completion", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.AddPerson(testPrincipalID, runPrincipalName)
+		st := testStore(t)
+		def := newSelfOnlyService(p)
+		def.setSelf(Actor{ID: selfOtherID, Name: "Someone Else", Kind: "person", Relation: "SELF"}, nil)
+		c := newTestCore(t, st, p, def)
+		if err := c.Enable(runService, "admin"); err != nil {
+			t.Fatalf("enabling the service returned an error")
+		}
+		s := testSvc(t, c)
+		session := p.NewSession(testPrincipalID)
+		deadline := p.Clock.Now().Add(LoginTimeout)
+		attempt := startAttempt(t, s, "self-mismatch", deadline)
+		published, _ := c.completePortalAttempt(context.Background(), s, attempt, portalJar(t, p, session), deadline)
+		if published {
+			t.Fatal("a completion whose current person differs from its proof published a session")
+		}
+		if attempt.view.State != loginStateFailed || attempt.view.Error != loginMsgNotCompleted {
+			t.Fatalf("a mismatched completion ended in state %q with error %q, want %q and %q",
+				attempt.view.State, attempt.view.Error, loginStateFailed, loginMsgNotCompleted)
+		}
+		if _, ok := storedRow(t, st); ok {
+			t.Fatal("a mismatched completion stored a session")
+		}
+		if def.callCount() != 1 {
+			t.Fatalf("VerifySelf ran %d time(s) at completion, want once", def.callCount())
+		}
+		if got := len(dataRequests(p)); got != 0 {
+			t.Fatalf("a mismatched completion sent %d data request(s), want none", got)
+		}
+	})
+
+	t.Run("on recovery", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.AddPerson(testPrincipalID, runPrincipalName)
+		st := testStore(t)
+		def := newSelfOnlyService(p)
+		c1 := newTestCore(t, st, p, def)
+		if err := c1.Enable(runService, "admin"); err != nil {
+			t.Fatalf("enabling the service returned an error")
+		}
+		connectSession(t, c1, p)
+		c1.Close()
+
+		def.setSelf(Actor{ID: selfOtherID, Name: "Someone Else", Kind: "person", Relation: "SELF"}, nil)
+		c2 := newTestCore(t, st, p, def)
+		eventually(t, "the mismatched recovery was not quarantined", func() bool {
+			status, err := c2.Status(runService)
+			return err == nil && status.State == StateNotConnected
+		})
+		if _, ok := storedRow(t, st); ok {
+			t.Fatal("a mismatched recovery left a stored session")
+		}
+		status, err := c2.Status(runService)
+		if err != nil {
+			t.Fatalf("Status returned an error")
+		}
+		if status.Principal == nil || status.Principal.ID != testPrincipalID {
+			t.Fatal("a mismatched recovery did not preserve the pinned owner")
+		}
+		if def.callCount() == 0 {
+			t.Fatal("recovery accepted the session without calling VerifySelf")
+		}
+		if got := len(dataRequests(p)); got != 0 {
+			t.Fatalf("a mismatched recovery sent %d data request(s), want none", got)
+		}
+	})
+
+	t.Run("conflicting self report on verifier error", func(t *testing.T) {
+		f, def := newSelfOnlyTest(t)
+		const marker = "MARKER-VERIFY-CONFLICT"
+		def.setVerify(func(ctx context.Context, c Client) (Actor, error) {
+			_ = ReportSelf(c, Actor{ID: testPrincipalID, Name: runPrincipalName, Kind: "person", Relation: "SELF"}, "")
+			_ = ReportSelf(c, Actor{ID: selfOtherID, Name: "Someone Else", Kind: "person", Relation: "SELF"}, "")
+			return Actor{}, Errf(CodeUpstream, "%s", marker)
+		})
+		f.p.ResetRequests()
+
+		ran, err := runSelfData(t, f, "")
+		if ran {
+			t.Fatal("the handler ran after VerifySelf latched a conflicting self report")
+		}
+		if err == nil || err.Error() != "upstream_failure: reported identity does not match the principal" {
+			t.Fatalf("a conflicting self report gave code %q, want the fixed identity conflict", CodeOf(err))
+		}
+		if state := stateOf(f.s); state != StateNotConnected {
+			t.Fatalf("a conflicting self report left the service in state %q, want %q", state, StateNotConnected)
+		}
+		if _, ok := storedRow(t, f.st); ok {
+			t.Fatal("a conflicting self report left a stored session")
+		}
+		if got := len(dataRequests(f.p)); got != 0 {
+			t.Fatalf("a conflicting self report sent %d data request(s), want none", got)
+		}
+	})
+
+	t.Run("liveness self conflict on recovery", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.AddPerson(testPrincipalID, runPrincipalName)
+		st := testStore(t)
+		def := newSelfOnlyService(p)
+		def.setLivenessHook(func(ctx context.Context, c Client) error {
+			_ = ReportSelf(c, Actor{ID: testPrincipalID, Name: runPrincipalName, Kind: "person", Relation: "SELF"}, "")
+			_ = ReportSelf(c, Actor{ID: selfOtherID, Name: "Someone Else", Kind: "person", Relation: "SELF"}, "")
+			return nil
+		})
+		c1 := newTestCore(t, st, p, def)
+		if err := c1.Enable(runService, "admin"); err != nil {
+			t.Fatalf("enabling the service returned an error")
+		}
+		connectSession(t, c1, p)
+		c1.Close()
+
+		c2 := newTestCore(t, st, p, def)
+		eventually(t, "a conflicting liveness report was not quarantined", func() bool {
+			status, err := c2.Status(runService)
+			return err == nil && status.State == StateNotConnected
+		})
+		if _, ok := storedRow(t, st); ok {
+			t.Fatal("a conflicting liveness report left a stored session")
+		}
+		status, err := c2.Status(runService)
+		if err != nil {
+			t.Fatalf("Status returned an error")
+		}
+		if status.Principal == nil || status.Principal.ID != testPrincipalID {
+			t.Fatal("a conflicting liveness report did not preserve the pinned owner")
+		}
+	})
+
+	t.Run("resource denial from verifier", func(t *testing.T) {
+		f, def := newSelfOnlyTest(t)
+		def.setVerify(func(context.Context, Client) (Actor, error) {
+			return Actor{}, Errf(CodeResourceDenied, "MARKER-RESOURCE-DENIED")
+		})
+		f.p.ResetRequests()
+		ran, err := runSelfData(t, f, "")
+		if ran {
+			t.Fatal("the handler ran after VerifySelf was resource-denied")
+		}
+		if err == nil || err.Error() != "resource_denied: the portal refused this request" {
+			t.Fatalf("a resource-denied VerifySelf gave code %q, want the sanitized %q",
+				CodeOf(err), CodeResourceDenied)
+		}
+		if got := len(dataRequests(f.p)); got != 0 {
+			t.Fatalf("a resource-denied VerifySelf sent %d data request(s), want none", got)
+		}
+	})
+
+	t.Run("recovery does not publish past expiry after VerifySelf", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.SetTTL(5 * time.Second)
+		st := testStore(t)
+		def := newSelfOnlyService(p)
+		now := p.Clock.Now()
+		recoverySession(t, st, p, now.Add(time.Hour), time.Time{})
+		def.setVerify(func(ctx context.Context, c Client) (Actor, error) {
+			p.Clock.Advance(6 * time.Second)
+			return wantPrincipal, nil
+		})
+
+		opts := testCoreOptions(st, p, def)
+		if policies := testLoginPoliciesFor(def); policies != nil {
+			opts.Policies = policies
+		}
+		c, err := New(opts)
+		if err != nil {
+			t.Fatalf("New returned an error: %v", err)
+		}
+		t.Cleanup(c.Close)
+		s := testSvc(t, c)
+		row, err := st.LoadSession(runService)
+		if err != nil {
+			t.Fatalf("LoadSession returned an error: %v", err)
+		}
+		s.gen++
+		sess, err := c.sessionFromStored(s.gen, row, now, s.policy)
+		if err != nil {
+			t.Fatalf("sessionFromStored returned an error: %v", err)
+		}
+		s.mu.Lock()
+		s.principal = &Actor{ID: testPrincipalID, Name: runPrincipalName, Kind: "person"}
+		s.sess = sess
+		s.state = StateRecovering
+		s.needRecover = true
+		gen := s.gen
+		s.mu.Unlock()
+
+		c.recover(s, sess, gen)
+		if state := stateOf(s); state == StateConnected {
+			t.Fatal("recovery published a session whose expiry passed while VerifySelf ran")
+		}
+		if _, ok := storedRow(t, st); ok {
+			t.Fatal("recovery left a stored session whose expiry passed while VerifySelf ran")
+		}
+	})
+}
+
+// representedPrincipalService connects the self-only plugin but reports a
+// represented principal from CompleteLogin.
+type representedPrincipalService struct {
+	*selfOnlyService
+}
+
+func (s *representedPrincipalService) CompleteLogin(ctx context.Context, c Client) (Actor, time.Time, error) {
+	actor, exp, err := s.selfOnlyService.CompleteLogin(ctx, c)
+	if err != nil {
+		return Actor{}, time.Time{}, err
+	}
+	actor.Relation = "CHILD1"
+	return actor, exp, nil
+}
+
+// dualIdentityService is the ambiguous plugin that declares both identity
+// strategies: an IdentityService and a SelfVerifier.
+type dualIdentityService struct {
+	*testService
+	calls int
+}
+
+var _ SelfVerifier = (*dualIdentityService)(nil)
+
+func (s *dualIdentityService) VerifySelf(context.Context, Client) (Actor, error) {
+	s.calls++
+	return wantPrincipal, nil
+}
+
+// TestAmbiguousOwnerRefused checks that a provider cannot combine the two
+// identity strategies and that a self-only portal refuses a mixed or empty
+// role instead of trusting it.
+func TestAmbiguousOwnerRefused(t *testing.T) {
+	t.Run("dual identity strategies", func(t *testing.T) {
+		p := fakeportal.New(t)
+		st := testStore(t)
+		def := &dualIdentityService{testService: newTestService(p)}
+		c := newTestCore(t, st, p, def)
+		if err := c.Enable(runService, "admin"); err != nil {
+			t.Fatalf("enabling the service returned an error")
+		}
+		connectSession(t, c, p)
+		f := &execTest{c: c, p: p, st: st, s: testSvc(t, c), now: p.Clock.Now()}
+		f.p.ResetRequests()
+
+		ran, err := runSelfData(t, f, "")
+		if err == nil || err.Error() != "upstream_failure: service declares two identity strategies" {
+			t.Fatalf("a service with two identity strategies gave code %q, want the fixed refusal", CodeOf(err))
+		}
+		if ran {
+			t.Fatal("the handler ran for a service with two identity strategies")
+		}
+		if got := len(dataRequests(p)); got != 0 {
+			t.Fatalf("a service with two identity strategies sent %d data request(s), want none", got)
+		}
+	})
+
+	t.Run("represented principal at completion", func(t *testing.T) {
+		p := fakeportal.New(t)
+		p.AddPerson(testPrincipalID, runPrincipalName)
+		st := testStore(t)
+		def := &representedPrincipalService{selfOnlyService: newSelfOnlyService(p)}
+		c := newTestCore(t, st, p, def)
+		if err := c.Enable(runService, "admin"); err != nil {
+			t.Fatalf("enabling the service returned an error")
+		}
+		s := testSvc(t, c)
+		session := p.NewSession(testPrincipalID)
+		deadline := p.Clock.Now().Add(LoginTimeout)
+		attempt := startAttempt(t, s, "represented-principal", deadline)
+		published, _ := c.completePortalAttempt(context.Background(), s, attempt, portalJar(t, p, session), deadline)
+		if published {
+			t.Fatal("a completion whose principal is a represented role published a session")
+		}
+		if attempt.view.State != loginStateFailed || attempt.view.Error != loginMsgNotCompleted {
+			t.Fatalf("a represented principal ended in state %q with error %q, want the fixed failure",
+				attempt.view.State, attempt.view.Error)
+		}
+		if _, ok := storedRow(t, st); ok {
+			t.Fatal("a represented principal stored a session")
+		}
+	})
+
+	mixed := []struct {
+		name  string
+		actor Actor
+	}{
+		{"company", Actor{ID: testPrincipalID, Name: "Example OÜ", Kind: "company", Relation: "SELF"}},
+		{"represented role", Actor{ID: testPrincipalID, Name: runPrincipalName, Kind: "person", Relation: "CHILD1"}},
+		{"empty person", Actor{Name: runPrincipalName, Kind: "person", Relation: "SELF"}},
+	}
+	for _, tc := range mixed {
+		t.Run(tc.name, func(t *testing.T) {
+			f, def := newSelfOnlyTest(t)
+			def.setSelf(tc.actor, nil)
+			f.p.ResetRequests()
+
+			ran, err := runSelfData(t, f, "")
+			if err == nil || err.Error() != "upstream_failure: identity could not be verified" {
+				t.Fatalf("a mixed role gave code %q, want the fixed verification refusal", CodeOf(err))
+			}
+			if ran {
+				t.Fatal("the handler ran for a mixed role")
+			}
+			if got := len(dataRequests(f.p)); got != 0 {
+				t.Fatalf("a mixed role sent %d data request(s), want none", got)
+			}
+			if state := stateOf(f.s); state != StateNotConnected {
+				t.Fatalf("a mixed role left the service in state %q, want %q", state, StateNotConnected)
+			}
+			status, serr := f.c.Status(runService)
+			if serr != nil {
+				t.Fatalf("Status returned an error")
+			}
+			if status.Principal == nil || status.Principal.ID != testPrincipalID {
+				t.Fatal("a mixed role did not preserve the pinned owner")
+			}
+		})
+	}
+}
+
+// TestRepresentationStillSwitches checks that a portal with an IdentityService
+// keeps its representation flow: after recovery it still lists the child and
+// switches to it before reading data.
+func TestRepresentationStillSwitches(t *testing.T) {
+	p := fakeportal.New(t)
+	st := testStore(t)
+	p.AddPerson(testPrincipalID, runPrincipalName)
+	p.AddPerson(identityChildA, "Jaan Maasikas")
+	p.AddChild(testPrincipalID, identityChildA)
+	p.SetData("/api/data", identityChildA, `{"result":[]}`)
+	def := newTestService(p)
+
+	c1 := newTestCore(t, st, p, def)
+	if err := c1.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service returned an error")
+	}
+	connectSession(t, c1, p)
+	c1.Close()
+
+	c2 := newTestCore(t, st, p, def)
+	eventually(t, "the recovered service did not discover its identities", func() bool {
+		status, err := c2.Status(runService)
+		if err != nil || status.State != StateConnected {
+			return false
+		}
+		actors, aerr := c2.Actors(runService)
+		return aerr == nil && len(actors) == 2
+	})
+	p.ResetRequests()
+
+	ran, result, subject, err := runRepresentation(t, c2)
+	if err != nil {
+		t.Fatalf("an operation as a represented child gave code %q", CodeOf(err))
+	}
+	if !ran || result != http.StatusOK {
+		t.Fatalf("the child's handler ran=%v result=%v, want a successful read", ran, result)
+	}
+	if subject.ID != identityChildA {
+		t.Fatal("the operation did not return the represented child as subject")
+	}
+	want := []string{
+		"GET /api/auth/current-user",
+		"PUT /api/auth/current-user",
+		"GET /api/auth/current-user",
+		"GET /api/data",
+	}
+	if got := requestLog(p); !reflect.DeepEqual(got, want) {
+		t.Fatalf("the represented operation sent %v, want the identity check, switch, read-back and data", got)
+	}
+}
+
+// runRepresentation runs one operation as the child of the principal and reads
+// the data route.
+func runRepresentation(t *testing.T, c *Core) (ran bool, result any, subject Actor, err error) {
+	t.Helper()
+	result, subject, err = c.Run(context.Background(), runService, identityChildA, RunHooks{},
+		func(ctx context.Context, op *Op) (any, error) {
+			ran = true
+			resp, derr := op.Client.Do(ctx, execDataRequest(op.Subject.ID))
+			if derr != nil {
+				return nil, derr
+			}
+			return resp.Status, nil
+		})
+	return ran, result, subject, err
 }

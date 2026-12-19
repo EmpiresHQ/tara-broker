@@ -3,6 +3,7 @@ package tara
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
 
 var (
@@ -62,14 +63,374 @@ func Errf(code Code, format string, args ...any) *Error {
 	return &Error{Code: code, Msg: fmt.Sprintf(format, args...)}
 }
 
-// CodeOf reports the code of err. Any other non-nil error is CodeUpstream.
+// CodeOf reports the code of err. Any other non-nil error is CodeUpstream,
+// and so is a plugin error whose code is not one of the declared codes.
 func CodeOf(err error) Code {
 	if err == nil {
 		return ""
 	}
 	var e *Error
-	if errors.As(err, &e) {
+	if errors.As(err, &e) && e != nil && knownCode(e.Code) {
 		return e.Code
 	}
 	return CodeUpstream
+}
+
+// knownCode reports whether c is one of the stable codes of contracts section
+// 3. A plugin cannot invent a code, so an unknown string never reaches an
+// agent or a log line.
+func knownCode(c Code) bool {
+	switch c {
+	case CodeNotConnected, CodeDenied, CodeActorRefused, CodeResourceDenied,
+		CodeBlocked, CodeBadRequest, CodeQueueFull, CodeTimeout, CodeUpstream,
+		CodeStorage, CodeDeliveryUnknown:
+		return true
+	}
+	return false
+}
+
+// defaultMessages are the fixed local messages of the stable codes: the only
+// text an arbitrary plugin error can turn into.
+var defaultMessages = map[Code]string{
+	CodeNotConnected:    "log in through the dashboard",
+	CodeDenied:          "the token may not do this",
+	CodeActorRefused:    "the portal does not allow acting as this identity",
+	CodeResourceDenied:  "the portal refused this request",
+	CodeBlocked:         "the portal's firewall refused the request; retry later",
+	CodeBadRequest:      "invalid request",
+	CodeQueueFull:       "too many operations are waiting",
+	CodeTimeout:         "request timed out",
+	CodeUpstream:        "upstream failure",
+	CodeStorage:         "could not save state",
+	CodeDeliveryUnknown: deliveryUnknownMessage,
+}
+
+// errorKey is one explicitly allowed (code, message) pair. Every fixed
+// message our own core and reviewed plugins may produce is listed here with
+// its code; anything else from a plugin is replaced by defaultMessages.
+type errorKey struct {
+	code Code
+	msg  string
+}
+
+// safeMessages is the explicit mapping of known safe messages. A plugin error
+// carrying any other text cannot leak it to an agent or a log line.
+var safeMessages = map[errorKey]bool{
+	{code: CodeDenied, msg: "the token may not do this"}:                                                                  true,
+	{code: CodeUpstream, msg: "service declares two identity strategies"}:                                                 true,
+	{code: CodeActorRefused, msg: "the actor is not a person"}:                                                            true,
+	{code: CodeActorRefused, msg: "the portal does not allow acting as this identity"}:                                    true,
+	{code: CodeActorRefused, msg: "this service has no other identities"}:                                                 true,
+	{code: CodeActorRefused, msg: "unknown actor"}:                                                                        true,
+	{code: CodeBadRequest, msg: "a service has no name"}:                                                                  true,
+	{code: CodeBadRequest, msg: "agent is required"}:                                                                      true,
+	{code: CodeBadRequest, msg: "ambiguous request body"}:                                                                 true,
+	{code: CodeBadRequest, msg: "args must be an object"}:                                                                 true,
+	{code: CodeBadRequest, msg: "at least one service is required"}:                                                       true,
+	{code: CodeBadRequest, msg: "care report has an invalid platform host"}:                                               true,
+	{code: CodeBadRequest, msg: "care report has an invalid practice registration"}:                                       true,
+	{code: CodeBadRequest, msg: "care report has no GP code"}:                                                             true,
+	{code: CodeBadRequest, msg: "care report is not a person"}:                                                            true,
+	{code: CodeBadRequest, msg: "care report is not authenticated"}:                                                       true,
+	{code: CodeBadRequest, msg: "care reporting is not enabled"}:                                                          true,
+	{code: CodeBadRequest, msg: "client is nil"}:                                                                          true,
+	{code: CodeBadRequest, msg: "client is not usable"}:                                                                   true,
+	{code: CodeBadRequest, msg: "conflicting care report"}:                                                                true,
+	{code: CodeBadRequest, msg: "conflicting self report"}:                                                                true,
+	{code: CodeBadRequest, msg: "context is nil"}:                                                                         true,
+	{code: CodeBadRequest, msg: "cookie rule has no usable name"}:                                                         true,
+	{code: CodeBadRequest, msg: "could not build the confirmation body"}:                                                  true,
+	{code: CodeBadRequest, msg: "could not build the request"}:                                                            true,
+	{code: CodeBadRequest, msg: "could not build the switch body"}:                                                        true,
+	{code: CodeBadRequest, msg: "could not start a login"}:                                                                true,
+	{code: CodeBadRequest, msg: "counties must be up to 20 codes of 1 to 4 digits"}:                                       true,
+	{code: CodeBadRequest, msg: "duplicate binding key"}:                                                                  true,
+	{code: CodeBadRequest, msg: "duplicate header"}:                                                                       true,
+	{code: CodeBadRequest, msg: "duplicate platform code"}:                                                                true,
+	{code: CodeBadRequest, msg: "duplicate platform host"}:                                                                true,
+	{code: CodeBadRequest, msg: "duplicate practice registration"}:                                                        true,
+	{code: CodeBadRequest, msg: "eesti.ee is acting as a company in this session; switch back to yourself on the portal"}: true,
+	{code: CodeBadRequest, msg: "endpoint has no name"}:                                                                   true,
+	{code: CodeBadRequest, msg: "endpoint not available to tools"}:                                                        true,
+	{code: CodeBadRequest, msg: "from is after to"}:                                                                       true,
+	{code: CodeBadRequest, msg: "from must be a date in YYYY-MM-DD form"}:                                                 true,
+	{code: CodeBadRequest, msg: "from must not be before today"}:                                                          true,
+	{code: CodeBadRequest, msg: "header not allowed"}:                                                                     true,
+	{code: CodeBadRequest, msg: "id is required"}:                                                                         true,
+	{code: CodeBadRequest, msg: "id must not be blank"}:                                                                   true,
+	{code: CodeBadRequest, msg: "identity is required"}:                                                                   true,
+	{code: CodeBadRequest, msg: "invalid arguments"}:                                                                      true,
+	{code: CodeBadRequest, msg: "invalid browser login arguments"}:                                                        true,
+	{code: CodeBadRequest, msg: "invalid from date"}:                                                                      true,
+	{code: CodeBadRequest, msg: "invalid to date"}:                                                                        true,
+	{code: CodeBadRequest, msg: "invalid date date"}:                                                                      true,
+	{code: CodeBadRequest, msg: "limit must be between 1 and 1000"}:                                                       true,
+	{code: CodeBadRequest, msg: "the portal refused this fine: OK_NO_DATA"}:                                               true,
+	{code: CodeBadRequest, msg: "the portal refused this fine: OK_NOT_ACCEPTED"}:                                          true,
+	{code: CodeBadRequest, msg: "the portal refused this fine: FORBIDDEN"}:                                                true,
+	{code: CodeBadRequest, msg: "the portal refused this fine: BAD_REQUEST"}:                                              true,
+	{code: CodeBadRequest, msg: "the portal refused this fine: INVALID_DATASET"}:                                          true,
+	{code: CodeBadRequest, msg: "the portal refused this fine: CANNOT_SERVE"}:                                             true,
+	{code: CodeBadRequest, msg: "the portal refused this search"}:                                                         true,
+	{code: CodeBadRequest, msg: "unknown id: pass record_id of a history item unchanged"}:                                 true,
+	{code: CodeBadRequest, msg: "invalid fine number"}:                                                                    true,
+	{code: CodeBadRequest, msg: "invalid register code"}:                                                                  true,
+	{code: CodeBadRequest, msg: "invalid request body"}:                                                                   true,
+	{code: CodeBadRequest, msg: "kind must be examination, ambulance or epicrisis"}:                                       true,
+	{code: CodeBadRequest, msg: "login binding has no provider"}:                                                          true,
+	{code: CodeBadRequest, msg: "login binding is not available"}:                                                         true,
+	{code: CodeBadRequest, msg: "login details are not accepted for this method"}:                                         true,
+	{code: CodeBadRequest, msg: "login details are not accepted for this source"}:                                         true,
+	{code: CodeBadRequest, msg: "login method is not offered"}:                                                            true,
+	{code: CodeBadRequest, msg: "login plan has no binding"}:                                                              true,
+	{code: CodeBadRequest, msg: "login selection is ambiguous"}:                                                           true,
+	{code: CodeBadRequest, msg: "months_ahead must be between 0 and 24"}:                                                  true,
+	{code: CodeBadRequest, msg: "months_back must be between 0 and 60"}:                                                   true,
+	{code: CodeBadRequest, msg: "multiplexed POST requires a body validator"}:                                             true,
+	{code: CodeBadRequest, msg: "no browser interaction is waiting"}:                                                      true,
+	{code: CodeBadRequest, msg: "no operation"}:                                                                           true,
+	{code: CodeBadRequest, msg: "no providers to compile"}:                                                                true,
+	{code: CodeBadRequest, msg: "no such login attempt"}:                                                                  true,
+	{code: CodeBadRequest, msg: "not the browser controller of this login"}:                                               true,
+	{code: CodeBadRequest, msg: "offset out of range"}:                                                                    true,
+	{code: CodeBadRequest, msg: "operation has no subject"}:                                                               true,
+	{code: CodeBadRequest, msg: "operation is nil"}:                                                                       true,
+	{code: CodeBadRequest, msg: "operation is over"}:                                                                      true,
+	{code: CodeBadRequest, msg: "origin does not parse"}:                                                                  true,
+	{code: CodeBadRequest, msg: "origin has a fragment"}:                                                                  true,
+	{code: CodeBadRequest, msg: "origin has a path"}:                                                                      true,
+	{code: CodeBadRequest, msg: "origin has a query"}:                                                                     true,
+	{code: CodeBadRequest, msg: "origin has no host"}:                                                                     true,
+	{code: CodeBadRequest, msg: "origin scheme must be https"}:                                                            true,
+	{code: CodeBadRequest, msg: "page must be at least 1"}:                                                                true,
+	{code: CodeBadRequest, msg: "passive has no schedule to declare"}:                                                     true,
+	{code: CodeBadRequest, msg: "path arguments do not match"}:                                                            true,
+	{code: CodeBadRequest, msg: "phone hint is not a phone number"}:                                                       true,
+	{code: CodeBadRequest, msg: "platform claims have no service name"}:                                                   true,
+	{code: CodeBadRequest, msg: "platform code is empty"}:                                                                 true,
+	{code: CodeBadRequest, msg: "platform host is not a normalized DNS host"}:                                             true,
+	{code: CodeBadRequest, msg: "portal origin does not parse"}:                                                           true,
+	{code: CodeBadRequest, msg: "practice registration is not eight ASCII digits"}:                                        true,
+	{code: CodeBadRequest, msg: "practice report has an invalid GP code"}:                                                 true,
+	{code: CodeBadRequest, msg: "practice report has an invalid local GP"}:                                                true,
+	{code: CodeBadRequest, msg: "practice report has an invalid local practice"}:                                          true,
+	{code: CodeBadRequest, msg: "practice report has an invalid membership"}:                                              true,
+	{code: CodeBadRequest, msg: "practice report has an invalid practice registration"}:                                   true,
+	{code: CodeBadRequest, msg: "practice report has no local practice"}:                                                  true,
+	{code: CodeBadRequest, msg: "practice report is not a person"}:                                                        true,
+	{code: CodeBadRequest, msg: "practice report is not authenticated"}:                                                   true,
+	{code: CodeBadRequest, msg: "practice reporting is not enabled"}:                                                      true,
+	{code: CodeBadRequest, msg: "principal is required"}:                                                                  true,
+	{code: CodeBadRequest, msg: "probe estimate must be longer than its interval"}:                                        true,
+	{code: CodeBadRequest, msg: "probe needs a positive interval"}:                                                        true,
+	{code: CodeBadRequest, msg: "providers must be up to 20 codes of 8 digits"}:                                           true,
+	{code: CodeBadRequest, msg: "query must be 3 to 64 characters"}:                                                       true,
+	{code: CodeBadRequest, msg: "query parameter not declared"}:                                                           true,
+	{code: CodeBadRequest, msg: "query parameter repeated"}:                                                               true,
+	{code: CodeBadRequest, msg: "renew margin must be shorter than its maximum age"}:                                      true,
+	{code: CodeBadRequest, msg: "renew needs a positive margin"}:                                                          true,
+	{code: CodeBadRequest, msg: "request body too large"}:                                                                 true,
+	{code: CodeBadRequest, msg: "request headers too large"}:                                                              true,
+	{code: CodeBadRequest, msg: "self report is not a person"}:                                                            true,
+	{code: CodeBadRequest, msg: "self report needs an actor id"}:                                                          true,
+	{code: CodeBadRequest, msg: "service has no identity interface"}:                                                      true,
+	{code: CodeBadRequest, msg: "service has no name"}:                                                                    true,
+	{code: CodeBadRequest, msg: "service is missing"}:                                                                     true,
+	{code: CodeBadRequest, msg: "service is nil"}:                                                                         true,
+	{code: CodeBadRequest, msg: "service is not waiting for a login"}:                                                     true,
+	{code: CodeBadRequest, msg: "service is required"}:                                                                    true,
+	{code: CodeBadRequest, msg: "service must be 3 to 12 capital letters or digits"}:                                      true,
+	{code: CodeBadRequest, msg: "session binding is not available"}:                                                       true,
+	{code: CodeBadRequest, msg: "session policy has a negative interval"}:                                                 true,
+	{code: CodeBadRequest, msg: "session policy has no maintenance mode"}:                                                 true,
+	{code: CodeBadRequest, msg: "since must be a date in YYYY-MM-DD form"}:                                                true,
+	{code: CodeBadRequest, msg: "store is required"}:                                                                      true,
+	{code: CodeBadRequest, msg: "the browser interaction is over"}:                                                        true,
+	{code: CodeBadRequest, msg: "the browser result does not match the launch"}:                                           true,
+	{code: CodeBadRequest, msg: "the browser result was already submitted"}:                                               true,
+	{code: CodeBadRequest, msg: "the login attempt already has a controller"}:                                             true,
+	{code: CodeBadRequest, msg: "the portal refused this fine"}:                                                           true,
+	{code: CodeBadRequest, msg: "the providers hold a nil provider"}:                                                      true,
+	{code: CodeBadRequest, msg: "the window must be at most 12 months"}:                                                   true,
+	{code: CodeBadRequest, msg: "this login may not use a browser"}:                                                       true,
+	{code: CodeBadRequest, msg: "time_of_day must be any, morning, afternoon or evening"}:                                 true,
+	{code: CodeBadRequest, msg: "to must be a date in YYYY-MM-DD form"}:                                                   true,
+	{code: CodeBadRequest, msg: "to must not be before from"}:                                                             true,
+	{code: CodeBadRequest, msg: "too many registers"}:                                                                     true,
+	{code: CodeBadRequest, msg: "too many requests for this operation"}:                                                   true,
+	{code: CodeBadRequest, msg: "tool is required"}:                                                                       true,
+	{code: CodeBadRequest, msg: "undeclared endpoint"}:                                                                    true,
+	{code: CodeBadRequest, msg: "unknown fine number"}:                                                                    true,
+	{code: CodeBadRequest, msg: "unknown login method"}:                                                                   true,
+	{code: CodeBadRequest, msg: "unknown service"}:                                                                        true,
+	{code: CodeBadRequest, msg: "unknown tool"}:                                                                           true,
+	{code: CodeBadRequest, msg: "unsafe header value"}:                                                                    true,
+	{code: CodeBadRequest, msg: "weekdays must be up to 7 of MONDAY to SUNDAY"}:                                           true,
+	{code: CodeBlocked, msg: "the portal's firewall refused the request; retry later"}:                                    true,
+	{code: CodeDenied, msg: "no access to this service"}:                                                                  true,
+	{code: CodeDenied, msg: "not allowed to act as this identity"}:                                                        true,
+	{code: CodeDenied, msg: "not allowed to use this token"}:                                                              true,
+	{code: CodeDenied, msg: "not allowed to use this tool"}:                                                               true,
+	{code: CodeDenied, msg: "unauthenticated"}:                                                                            true,
+	{code: CodeNotConnected, msg: "log in through the dashboard"}:                                                         true,
+	{code: CodeNotConnected, msg: "recovering"}:                                                                           true,
+	{code: CodeNotConnected, msg: "service disabled"}:                                                                     true,
+	{code: CodeNotConnected, msg: "session changed"}:                                                                      true,
+	{code: CodeNotConnected, msg: "session expired"}:                                                                      true,
+	{code: CodeNotConnected, msg: "session is missing"}:                                                                   true,
+	{code: CodeNotConnected, msg: "shutting down"}:                                                                        true,
+	{code: CodeQueueFull, msg: "too many operations are waiting"}:                                                         true,
+	{code: CodeResourceDenied, msg: "not found"}:                                                                          true,
+	{code: CodeResourceDenied, msg: "resource denied"}:                                                                    true,
+	{code: CodeResourceDenied, msg: "the portal refused this request"}:                                                    true,
+	{code: CodeStorage, msg: "audit unavailable"}:                                                                         true,
+	{code: CodeStorage, msg: "could not audit the login"}:                                                                 true,
+	{code: CodeStorage, msg: "could not check the login authorization"}:                                                   true,
+	{code: CodeStorage, msg: "could not check the token"}:                                                                 true,
+	{code: CodeStorage, msg: "could not read care history"}:                                                               true,
+	{code: CodeStorage, msg: "could not read state"}:                                                                      true,
+	{code: CodeStorage, msg: "could not read the actor list"}:                                                             true,
+	{code: CodeStorage, msg: "could not read the owner login details"}:                                                    true,
+	{code: CodeStorage, msg: "could not save"}:                                                                            true,
+	{code: CodeStorage, msg: "could not save state"}:                                                                      true,
+	{code: CodeStorage, msg: "could not save the actor list"}:                                                             true,
+	{code: CodeStorage, msg: "could not save the session"}:                                                                true,
+	{code: CodeStorage, msg: "storage unavailable"}:                                                                       true,
+	{code: CodeStorage, msg: "store is not available"}:                                                                    true,
+	{code: CodeTimeout, msg: "caller gave up"}:                                                                            true,
+	{code: CodeTimeout, msg: "discovery stopped"}:                                                                         true,
+	{code: CodeTimeout, msg: "not enough time to switch identity"}:                                                        true,
+	{code: CodeTimeout, msg: "request timed out"}:                                                                         true,
+	{code: CodeTimeout, msg: "self report was canceled"}:                                                                  true,
+	{code: CodeTimeout, msg: "session about to expire"}:                                                                   true,
+	{code: CodeTimeout, msg: "shutting down"}:                                                                             true,
+	{code: CodeTimeout, msg: "the browser login timed out"}:                                                               true,
+	{code: CodeUpstream, msg: "ambiguous answer"}:                                                                         true,
+	{code: CodeUpstream, msg: "cannot generate correlation id"}:                                                           true,
+	{code: CodeUpstream, msg: "could not build the search body"}:                                                          true,
+	{code: CodeUpstream, msg: "could not check the session"}:                                                              true,
+	{code: CodeUpstream, msg: "could not read the current user"}:                                                          true,
+	{code: CodeUpstream, msg: "could not read the representatives"}:                                                       true,
+	{code: CodeUpstream, msg: "could not refresh the session"}:                                                            true,
+	{code: CodeUpstream, msg: "could not start a login"}:                                                                  true,
+	{code: CodeUpstream, msg: "current user has no code"}:                                                                 true,
+	{code: CodeUpstream, msg: "document too large"}:                                                                       true,
+	{code: CodeUpstream, msg: "identity changed during the call"}:                                                         true,
+	{code: CodeUpstream, msg: "identity check failed"}:                                                                    true,
+	{code: CodeUpstream, msg: "identity could not be verified"}:                                                           true,
+	{code: CodeUpstream, msg: "identity is not settled"}:                                                                  true,
+	{code: CodeUpstream, msg: "identity switch did not complete"}:                                                         true,
+	{code: CodeUpstream, msg: "identity switch rejected"}:                                                                 true,
+	{code: CodeUpstream, msg: "internal error"}:                                                                           true,
+	{code: CodeUpstream, msg: "invalid stored query"}:                                                                     true,
+	{code: CodeUpstream, msg: "item is not JSON"}:                                                                         true,
+	{code: CodeUpstream, msg: "item too large"}:                                                                           true,
+	{code: CodeUpstream, msg: "no response"}:                                                                              true,
+	{code: CodeUpstream, msg: "portal request failed"}:                                                                    true,
+	{code: CodeUpstream, msg: "portal session check failed"}:                                                              true,
+	{code: CodeUpstream, msg: "rate limited"}:                                                                             true,
+	{code: CodeUpstream, msg: "reported identity does not match the principal"}:                                           true,
+	{code: CodeUpstream, msg: "response headers too large"}:                                                               true,
+	{code: CodeUpstream, msg: "response too large"}:                                                                       true,
+	{code: CodeUpstream, msg: "result could not be encoded"}:                                                              true,
+	{code: CodeUpstream, msg: "result does not marshal"}:                                                                  true,
+	{code: CodeUpstream, msg: "result too large"}:                                                                         true,
+	{code: CodeUpstream, msg: "session has no expiry"}:                                                                    true,
+	{code: CodeUpstream, msg: "the data route answered an unexpected status"}:                                             true,
+	{code: CodeUpstream, msg: "the extend route answered an unexpected status"}:                                           true,
+	{code: CodeUpstream, msg: "the portal does not name the logged-in person"}:                                            true,
+	{code: CodeUpstream, msg: "the refresh did not extend the session"}:                                                   true,
+	{code: CodeUpstream, msg: "the rotation route answered an unexpected status"}:                                         true,
+	{code: CodeUpstream, msg: "time zone unavailable"}:                                                                    true,
+	{code: CodeUpstream, msg: "token info has no expiry"}:                                                                 true,
+	{code: CodeUpstream, msg: "unexpected redirect"}:                                                                      true,
+	{code: CodeUpstream, msg: "unreadable answer"}:                                                                        true,
+	{code: CodeUpstream, msg: "unreadable benefit"}:                                                                       true,
+	{code: CodeUpstream, msg: "unreadable current user"}:                                                                  true,
+	{code: CodeUpstream, msg: "unreadable documents"}:                                                                     true,
+	{code: CodeUpstream, msg: "unreadable driving licences"}:                                                              true,
+	{code: CodeUpstream, msg: "unreadable health certificates"}:                                                           true,
+	{code: CodeUpstream, msg: "unreadable insurance"}:                                                                     true,
+	{code: CodeUpstream, msg: "unreadable notary transactions"}:                                                           true,
+	{code: CodeUpstream, msg: "unreadable payout account"}:                                                                true,
+	{code: CodeUpstream, msg: "unreadable person"}:                                                                        true,
+	{code: CodeUpstream, msg: "unreadable properties"}:                                                                    true,
+	{code: CodeUpstream, msg: "unreadable registers"}:                                                                     true,
+	{code: CodeUpstream, msg: "unreadable representatives"}:                                                               true,
+	{code: CodeUpstream, msg: "unreadable response"}:                                                                      true,
+	{code: CodeUpstream, msg: "unreadable sick leave"}:                                                                    true,
+	{code: CodeUpstream, msg: "unreadable tax debt"}:                                                                      true,
+	{code: CodeUpstream, msg: "unreadable token info"}:                                                                    true,
+	{code: CodeUpstream, msg: "unreadable usages"}:                                                                        true,
+	{code: CodeUpstream, msg: "unreadable userinfo"}:                                                                      true,
+	{code: CodeUpstream, msg: "unreadable vehicles"}:                                                                      true,
+	{code: CodeUpstream, msg: "unreadable work ability"}:                                                                  true,
+	{code: CodeUpstream, msg: "unsupported content encoding"}:                                                             true,
+	{code: CodeUpstream, msg: "upstream failure"}:                                                                         true,
+	{code: CodeUpstream, msg: "userinfo has no expiry"}:                                                                   true,
+}
+
+// safeStatusPrefixes are the fixed phrases whose message is the phrase and a
+// three-digit HTTP status. Nothing else may follow them.
+var safeStatusPrefixes = map[string]Code{
+	"unexpected status ":        CodeUpstream,
+	"refresh answered ":         CodeUpstream,
+	"current user answered ":    CodeUpstream,
+	"representatives answered ": CodeUpstream,
+	"session check answered ":   CodeUpstream,
+	"switch answered ":          CodeUpstream,
+	"the data route answered ":  CodeUpstream,
+}
+
+// safeMessage reports whether code and msg form one of the explicitly mapped
+// safe messages or a known status phrase with a three-digit code.
+func safeMessage(code Code, msg string) bool {
+	if safeMessages[errorKey{code: code, msg: msg}] {
+		return true
+	}
+	for prefix, want := range safeStatusPrefixes {
+		if want != code || !strings.HasPrefix(msg, prefix) {
+			continue
+		}
+		rest := msg[len(prefix):]
+		if len(rest) == 3 && rest[0] >= '0' && rest[0] <= '9' &&
+			rest[1] >= '0' && rest[1] <= '9' && rest[2] >= '0' && rest[2] <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+// canonicalOwn turns one plugin or plugin-supplied *Error into a safe local
+// error: a known code keeps its value, a known safe message is returned as the
+// same value, and anything else becomes the code's fixed local message.
+func canonicalOwn(own *Error) *Error {
+	if own == nil {
+		return Errf(CodeUpstream, "%s", defaultMessages[CodeUpstream])
+	}
+	code := own.Code
+	if !knownCode(code) {
+		code = CodeUpstream
+	}
+	if code == CodeDeliveryUnknown {
+		return &Error{Code: CodeDeliveryUnknown, Msg: deliveryUnknownMessage}
+	}
+	if knownCode(own.Code) && safeMessage(code, own.Msg) {
+		return own
+	}
+	return Errf(code, "%s", defaultMessages[code])
+}
+
+// canonicalError maps an arbitrary plugin or library error to a fixed local
+// error. Our own errors with a known code and explicitly mapped message keep
+// their identity; everything else is replaced.
+func canonicalError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var own *Error
+	if errors.As(err, &own) && own != nil {
+		return canonicalOwn(own)
+	}
+	return Errf(CodeUpstream, "%s", defaultMessages[CodeUpstream])
 }

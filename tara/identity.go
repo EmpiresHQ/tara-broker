@@ -23,13 +23,25 @@ func (c *Core) ensureSubject(ctx context.Context, s *svc, sess *session, gen uin
 	case principal.ID == "":
 		return Actor{}, Errf(CodeBadRequest, "principal is required")
 	}
+	if _, _, err := identityStrategy(s.def); err != nil {
+		return Actor{}, err
+	}
 	p := principal.ID
 	if s.ident == nil {
 		// Without an identity interface the session can only be the principal.
 		if want != "" && want != p {
 			return Actor{}, Errf(CodeActorRefused, "this service has no other identities")
 		}
-		return principal, nil
+		// A self-only portal with an explicit current-person check must prove
+		// the canonical owner before every operation.
+		cur, err := c.verifySelf(ctx, s, sess, gen, principal)
+		if err != nil {
+			return Actor{}, err
+		}
+		if err := c.learnSubject(ctx, s, gen, p, cur); err != nil {
+			return Actor{}, err
+		}
+		return cur, nil
 	}
 	if want == "" {
 		want = p
@@ -80,6 +92,119 @@ func (c *Core) ensureSubject(ctx context.Context, s *svc, sess *session, gen uin
 	}
 
 	return c.actOnSwitch(ctx, s, sess, gen, principal, cur, want)
+}
+
+// selfActorMatches reports whether the current self actor the portal reported
+// is the same canonical owner as the pinned principal and still a plain
+// person in the SELF role. No name, local id or inferred relation counts.
+func selfActorMatches(service string, principal, current Actor) bool {
+	if principal.ID == "" || current.ID == "" {
+		return false
+	}
+	if principal.Kind != "" && principal.Kind != "person" {
+		return false
+	}
+	if principal.Relation != "" && principal.Relation != "SELF" {
+		return false
+	}
+	if current.Kind != "person" {
+		return false
+	}
+	if current.Relation != "" && current.Relation != "SELF" {
+		return false
+	}
+	return sameSelfID(service, principal.ID, current.ID)
+}
+
+// verifySelfActor calls a portal's VerifySelf once and checks the reported
+// actor against the pinned principal. It creates a scoped service-mode client
+// for the callback, contains a plugin panic and maps a plugin error to a fixed
+// local error. It does not touch the session or the generation.
+func verifySelfActor(ctx context.Context, def Service, sess *session, principal Actor) (Actor, bool, error) {
+	if def == nil {
+		return Actor{}, false, Errf(CodeBadRequest, "service is missing")
+	}
+	_, self, err := identityStrategy(def)
+	if err != nil {
+		return Actor{}, false, err
+	}
+	if self == nil {
+		return principal, false, nil
+	}
+	if ctx == nil {
+		return Actor{}, false, Errf(CodeBadRequest, "context is nil")
+	}
+	if sess == nil {
+		return Actor{}, false, Errf(CodeNotConnected, "session is missing")
+	}
+	if principal.ID == "" {
+		return Actor{}, false, Errf(CodeBadRequest, "principal is required")
+	}
+	cl, closeClient := newCallbackClient(ctx, sess, def)
+	actor, verr := func() (a Actor, e error) {
+		defer closeClient()
+		defer func() {
+			if r := recover(); r != nil {
+				a, e = Actor{}, Errf(CodeUpstream, "internal error")
+			}
+		}()
+		return self.VerifySelf(ctx, cl)
+	}()
+	report, hasReport, reportConflict := cl.takeSelf()
+	if reportConflict {
+		return Actor{}, true, selfConflictError()
+	}
+	if hasReport {
+		if herr := validateSelfReport(def.Name(), principal, report); herr != nil {
+			return Actor{}, true, herr
+		}
+	}
+	if verr != nil {
+		return Actor{}, false, identityErr(verr)
+	}
+	if !selfActorMatches(def.Name(), principal, actor) {
+		return Actor{}, true, Errf(CodeUpstream, "identity could not be verified")
+	}
+	return actor, false, nil
+}
+
+// quarantineSelf ends a session whose current person no longer matches the
+// pinned owner: the session row and memory are dropped, while the principal
+// and the cached actors stay. The caller gets the fixed verification refusal.
+func (c *Core) quarantineSelf(s *svc, sess *session, gen uint64, cause error) error {
+	name := s.def.Name()
+	if c.expire(s, gen, expiryCauseConfirmed) && c.opts.Logger != nil {
+		c.opts.Logger.Warn("portal session quarantined after identity mismatch", "service", name)
+	}
+	if cause == nil {
+		return Errf(CodeUpstream, "identity could not be verified")
+	}
+	return cause
+}
+
+// verifySelf verifies a live session's canonical owner through its optional
+// SelfVerifier. A mismatch quarantines the session before any data request.
+func (c *Core) verifySelf(ctx context.Context, s *svc, sess *session, gen uint64, principal Actor) (Actor, error) {
+	if s == nil || s.def == nil {
+		return Actor{}, Errf(CodeBadRequest, "service is missing")
+	}
+	actor, mismatch, err := verifySelfActor(ctx, s.def, sess, principal)
+	if err != nil {
+		if mismatch {
+			if !s.currentSession(sess, gen) {
+				return Actor{}, err
+			}
+			return Actor{}, c.quarantineSelf(s, sess, gen, err)
+		}
+		return Actor{}, err
+	}
+	if _, self, _ := identityStrategy(s.def); self == nil {
+		return actor, nil
+	}
+	if !s.currentSession(sess, gen) {
+		return Actor{}, Errf(CodeNotConnected, "session changed")
+	}
+	return actor, nil
 }
 
 // verifyActualActor is the final gate before data is requested on behalf of a
@@ -465,8 +590,9 @@ func identityErr(err error) error {
 	}
 	var own *Error
 	if errors.As(err, &own) && own != nil {
-		if own.Code == CodeTimeout || own.Code == CodeStorage || own.Code == CodeBlocked {
-			return err
+		if own.Code == CodeTimeout || own.Code == CodeStorage ||
+			own.Code == CodeBlocked || own.Code == CodeResourceDenied {
+			return canonicalOwn(own)
 		}
 	}
 	return Errf(CodeUpstream, "identity check failed")

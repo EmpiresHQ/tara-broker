@@ -23,6 +23,10 @@ func (c *Core) completePortalAttempt(ctx context.Context, s *svc, a *loginAttemp
 	if c == nil || s == nil || a == nil || jar == nil || ctx == nil {
 		return false, loginLogDetail{}
 	}
+	if _, _, ierr := identityStrategy(s.def); ierr != nil {
+		c.loginFail(s, a, loginMsgNotCompleted)
+		return false, loginLogDetail{}
+	}
 
 	// Only the service's own declared cookies, issued by the portal's exact
 	// origin, belong to the session it will carry: cookies TARA, GovSSO or a
@@ -61,6 +65,13 @@ func (c *Core) completePortalAttempt(ctx context.Context, s *svc, a *loginAttemp
 		return s.def.CompleteLogin(cctx, proved)
 	}()
 	report, hasReport, reportConflict := proved.takeSelf()
+	// A self-only portal with an explicit current-person check must prove the
+	// same canonical owner before its session may be published.
+	if err == nil && cctx.Err() == nil && principal.ID != "" {
+		if _, _, verr := verifySelfActor(cctx, s.def, sess, principal); verr != nil {
+			err = verr
+		}
+	}
 	// The proof scope ends with the callback; a proof that came back after the
 	// scope expired is late and not ours to believe.
 	expired := cctx.Err() != nil

@@ -375,6 +375,9 @@ func (c *Core) logRefreshFailure(service string, err error, retryIn time.Duratio
 	if err == nil {
 		err = Errf(CodeUpstream, "the refresh did not extend the session")
 	}
+	// The diagnostic carries only a known code and one of our fixed messages,
+	// never a plugin string or portal text.
+	err = shapeError(err)
 	code := CodeOf(err)
 	if code == "" {
 		code = CodeUpstream
