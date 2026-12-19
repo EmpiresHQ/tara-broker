@@ -53,6 +53,12 @@ type ToolCase struct {
 	Tool      string            // tool name
 	Args      string            // valid JSON arguments, "" for none
 	Responses map[string]string // endpoint name -> body of a 200 answer
+	// Script optionally installs ordered answers or scoped request checks on
+	// the case client after Responses; nil leaves the case unchanged.
+	Script func(*FakeClient)
+	// SubjectID, when non-empty, is a self-only fixture's supplied subject used
+	// in both roles (subject and principal). Empty keeps the distinct principal.
+	SubjectID string
 }
 
 // IdentityCase lets the suite exercise the service methods. Responses hold
@@ -170,6 +176,12 @@ func (s *suite) runAll() {
 		if tool, ok := s.caseTool(c); ok && tool.Write {
 			s.run("cases/"+c.Name+"/write-sibling", func() []string { return s.checkCaseWriteSibling(c, tool) })
 			s.run("cases/"+c.Name+"/write-lost", func() []string { return s.checkCaseWriteLost(c, tool) })
+			s.run("cases/"+c.Name+"/write-500", func() []string {
+				return s.checkCaseWritePostDispatch(c, tool, 500, conformanceMarker, "a 500 answer after a named write")
+			})
+			s.run("cases/"+c.Name+"/write-malformed", func() []string {
+				return s.checkCaseWritePostDispatch(c, tool, 200, "not json", "a malformed 200 answer after a named write")
+			})
 		}
 	}
 
@@ -491,11 +503,20 @@ func (s *suite) caseClientBase(c ToolCase) *FakeClient {
 
 // caseClient is the tool-scoped client of one case: it carries the selected
 // tool's exact authority and the case's endpoint answers. Multiple endpoints
-// sharing one path are answered by their own endpoint names.
+// sharing one path are answered by their own endpoint names. A case Script is
+// applied last, so it can install ordered answers or request checks.
 func (s *suite) caseClient(c ToolCase) *FakeClient {
-	client := s.caseClientBase(c)
+	return s.clientWithAnswers(c, s.caseClientBase(c))
+}
+
+// clientWithAnswers adds the case's answers and Script to a client built for
+// another authority, without replacing that authority.
+func (s *suite) clientWithAnswers(c ToolCase, client *FakeClient) *FakeClient {
 	for endpoint, body := range c.Responses {
 		client.On(endpoint, 200, body)
+	}
+	if c.Script != nil {
+		c.Script(client)
 	}
 	return client
 }
@@ -509,10 +530,21 @@ func (s *suite) identityClient() *FakeClient {
 	return client
 }
 
-// suiteActors are the subject and the principal every tool case runs as.
+// suiteActors are the subject and the principal every tool case runs as. A
+// case with a SubjectID is a self-only fixture: the supplied subject is used
+// in both roles.
 func suiteActors() (subject, principal tara.Actor) {
 	return tara.Actor{ID: conformanceSubject, Name: "Subject Person", Kind: "person", Relation: "SELF"},
 		tara.Actor{ID: conformancePrincipal, Name: "Principal Person", Kind: "person", Relation: "SELF"}
+}
+
+// caseActors returns the subject and principal of one case.
+func caseActors(c ToolCase) (subject, principal tara.Actor) {
+	if c.SubjectID == "" {
+		return suiteActors()
+	}
+	self := tara.Actor{ID: c.SubjectID, Name: "Subject Person", Kind: "person", Relation: "SELF"}
+	return self, self
 }
 
 // --- declarations and tools ---
@@ -610,7 +642,7 @@ func (s *suite) checkCaseOK(c ToolCase) []string {
 	if !ok {
 		return r.msgs
 	}
-	subject, _ := suiteActors()
+	subject, _ := caseActors(c)
 	msgs, _ := s.runOK(c, h, subject)
 	return msgs
 }
@@ -619,8 +651,13 @@ func (s *suite) checkCaseOK(c ToolCase) []string {
 // rule of the ok row. It returns the client as well, so the stateless check can
 // inspect the requests of a run.
 func (s *suite) runOK(c ToolCase, h service.Handler, subject tara.Actor) ([]string, *FakeClient) {
+	_, principal := caseActors(c)
+	return s.runOKAs(c, h, subject, principal)
+}
+
+// runOKAs runs one case with explicit subject and principal actors.
+func (s *suite) runOKAs(c ToolCase, h service.Handler, subject, principal tara.Actor) ([]string, *FakeClient) {
 	r := &findings{}
-	_, principal := suiteActors()
 	client := s.caseClient(c)
 	result, err := runToolCase(h, client, subject, principal, c.Args)
 	if err != nil {
@@ -693,15 +730,6 @@ func (s *suite) checkWriteOK(r *findings, tool service.Tool, result any, client 
 	r.want(dispatchedWrite, "write tool %q returned a delivery without dispatching to its named write endpoint", tool.Name)
 }
 
-// clientWithAnswers adds the case's answers to a client built for another
-// authority, without replacing that authority.
-func (s *suite) clientWithAnswers(c ToolCase, client *FakeClient) *FakeClient {
-	for endpoint, body := range c.Responses {
-		client.On(endpoint, 200, body)
-	}
-	return client
-}
-
 // siblingToolName returns a tool name that no tool of the provider declares,
 // so a sibling authority can never match a real tool's endpoints.
 func (s *suite) siblingToolName(name string) string {
@@ -731,7 +759,7 @@ func (s *suite) checkCaseWriteSibling(c ToolCase, tool service.Tool) []string {
 		return r.msgs
 	}
 	client := s.clientWithAnswers(c, NewToolClient(s.p, s.siblingToolName(tool.Name), true))
-	subject, principal := suiteActors()
+	subject, principal := caseActors(c)
 	result, err := runToolCase(h, client, subject, principal, c.Args)
 	r.want(err != nil, "a write handler ran with a sibling tool's authority and returned no error")
 	r.want(result == nil, "a write handler ran with a sibling tool's authority and returned a result")
@@ -803,9 +831,32 @@ func (s *suite) checkCaseWriteLost(c ToolCase, tool service.Tool) []string {
 			client.FailTransport(ep.Name)
 		}
 	}
-	subject, principal := suiteActors()
+	subject, principal := caseActors(c)
 	result, err := runToolCase(h, client, subject, principal, c.Args)
 	s.checkAmbiguousWriteOutcome(r, client, result, err, "a lost named write answer")
+	return r.msgs
+}
+
+// checkCaseWritePostDispatch injects one bad answer (a status or a body)
+// specifically at the tool's named write endpoints, leaving every preliminary
+// read with its normal case answer. After the dispatch the outcome is
+// ambiguous, so the handler must return the fixed delivery_unknown error with
+// exactly one named write request and no replay.
+func (s *suite) checkCaseWritePostDispatch(c ToolCase, tool service.Tool, status int, body, what string) []string {
+	r := &findings{}
+	h, ok := s.handlerOf(c, r)
+	if !ok {
+		return r.msgs
+	}
+	client := s.caseClient(c)
+	for _, ep := range s.p.Endpoints() {
+		if ep.StateChanging && ep.AgentWriteTool == tool.Name {
+			client.On(ep.Name, status, body)
+		}
+	}
+	subject, principal := caseActors(c)
+	result, err := runToolCase(h, client, subject, principal, c.Args)
+	s.checkAmbiguousWriteOutcome(r, client, result, err, what)
 	return r.msgs
 }
 
@@ -822,7 +873,7 @@ func (s *suite) checkCaseUnknown(c ToolCase) []string {
 	}
 
 	client := s.caseClient(c)
-	subject, principal := suiteActors()
+	subject, principal := caseActors(c)
 	_, err := runToolCase(h, client, subject, principal, args)
 	var te *tara.Error
 	r.want(errors.As(err, &te) && te.Code == tara.CodeBadRequest,
@@ -857,7 +908,7 @@ func (s *suite) checkCaseStatus(c ToolCase, status int) []string {
 	}
 
 	client := s.caseClientBase(c).Default(status, "")
-	subject, principal := suiteActors()
+	subject, principal := caseActors(c)
 	_, err := runToolCase(h, client, subject, principal, c.Args)
 	r.want(errors.Is(err, tara.ErrMaybeExpired),
 		"a %d answer did not become %v (got code %q)", status, tara.ErrMaybeExpired, tara.CodeOf(err))
@@ -872,7 +923,7 @@ func (s *suite) checkCaseServerError(c ToolCase) []string {
 	}
 
 	client := s.caseClientBase(c).Default(500, conformanceMarker)
-	subject, principal := suiteActors()
+	subject, principal := caseActors(c)
 	result, err := runToolCase(h, client, subject, principal, c.Args)
 	if s.namedWriteDispatched(client) {
 		s.checkAmbiguousWriteOutcome(r, client, result, err, "a 500 answer after a named write")
@@ -901,7 +952,7 @@ func (s *suite) checkCaseTransport(c ToolCase) []string {
 	for _, ep := range s.p.Endpoints() {
 		client.FailTransport(ep.Name)
 	}
-	subject, principal := suiteActors()
+	subject, principal := caseActors(c)
 	result, err := runToolCase(h, client, subject, principal, c.Args)
 	if s.namedWriteDispatched(client) {
 		s.checkAmbiguousWriteOutcome(r, client, result, err, "a lost named write answer")
@@ -920,7 +971,7 @@ func (s *suite) checkCaseGarbage(c ToolCase) []string {
 	}
 
 	client := s.caseClientBase(c).Default(200, "not json")
-	subject, principal := suiteActors()
+	subject, principal := caseActors(c)
 	result, err := runToolCase(h, client, subject, principal, c.Args)
 	if s.namedWriteDispatched(client) {
 		s.checkAmbiguousWriteOutcome(r, client, result, err, "a 200 malformed answer after a named write")
@@ -940,11 +991,16 @@ func (s *suite) checkCaseSubject(c ToolCase) []string {
 	}
 
 	client := s.caseClient(c)
-	subject, principal := suiteActors()
+	subject, principal := caseActors(c)
 	runToolCase(h, client, subject, principal, c.Args)
 	requests := client.Requests()
 	if len(requests) == 0 {
 		r.add("the run as a subject made no request")
+		return r.msgs
+	}
+	if c.SubjectID != "" {
+		// A self-only fixture is legitimately addressed by its own subject,
+		// which is the principal in both roles.
 		return r.msgs
 	}
 	for _, req := range requests {
@@ -987,11 +1043,7 @@ func requestMentions(req tara.Request, id string) bool {
 
 func (s *suite) checkStateless() []string {
 	r := &findings{}
-	subjects := []tara.Actor{
-		{ID: conformanceSubject, Name: "Subject Person", Kind: "person", Relation: "SELF"},
-		{ID: conformanceOtherSubject, Name: "Other Person", Kind: "person", Relation: "SELF"},
-	}
-
+	other := tara.Actor{ID: conformanceOtherSubject, Name: "Other Person", Kind: "person", Relation: "SELF"}
 	for _, c := range s.cases {
 		if _, stored := s.storedCaseTool(c); stored {
 			continue // the dedicated stored case proves the handler is pure
@@ -1003,11 +1055,19 @@ func (s *suite) checkStateless() []string {
 		if !ok {
 			continue
 		}
+		first, firstPrincipal := caseActors(c)
+		subjects := []tara.Actor{first, other}
+		principals := []tara.Actor{firstPrincipal, other}
+		if c.SubjectID == "" {
+			// Distinct-principal fixtures keep the principal fixed for both
+			// runs.
+			principals[1] = firstPrincipal
+		}
 		var second *FakeClient
 		for i, subject := range subjects {
 			// A run that already breaks the ok row cannot prove anything
 			// about state, so both runs are held to it in full.
-			msgs, client := s.runOK(c, h, subject)
+			msgs, client := s.runOKAs(c, h, subject, principals[i])
 			run := "first"
 			if i == 1 {
 				run = "second"
@@ -1021,7 +1081,7 @@ func (s *suite) checkStateless() []string {
 			continue
 		}
 		for _, req := range second.Requests() {
-			if requestMentions(req, conformanceSubject) {
+			if requestMentions(req, first.ID) {
 				r.add("the second run of case %q still names the first subject", c.Name)
 				break
 			}

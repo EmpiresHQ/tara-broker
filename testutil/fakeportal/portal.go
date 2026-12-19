@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -126,7 +127,8 @@ func New(t testing.TB) *Portal {
 // request to any other host fails instead of reaching a network.
 func (p *Portal) Transport() http.RoundTripper { return portalTransport{p} }
 
-// portalTransport serves a request by calling the handler for its host.
+// portalTransport serves a request by calling the handler for its exact
+// origin.
 type portalTransport struct {
 	p *Portal
 }
@@ -135,10 +137,15 @@ func (t portalTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r == nil || r.URL == nil {
 		return nil, errors.New("fakeportal: request without a URL")
 	}
-	// The host is decided before anything is used up, so that a fault cannot turn
-	// a host the fake does not serve into an answer.
-	handler, known := t.p.route(r.URL.Hostname())
-	// The request is recorded whether or not the fake serves its host, and the
+	// The exact origin is decided before anything is used up, so that a fault
+	// cannot turn an origin the fake does not serve into an answer.
+	origin, hasOrigin := requestOrigin(r.URL)
+	var handler http.HandlerFunc
+	known := false
+	if hasOrigin {
+		handler, known = t.p.route(origin)
+	}
+	// The request is recorded whether or not the fake serves its origin, and the
 	// faults that apply to it are reserved at the same moment: what a test
 	// registers after the request arrived belongs to later requests.
 	res := t.p.record(r, known)
@@ -146,7 +153,7 @@ func (t portalTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		defer r.Body.Close()
 	}
 	if !known {
-		return nil, fmt.Errorf("fakeportal: no route to host %q", r.URL.Hostname())
+		return nil, fmt.Errorf("fakeportal: no route to origin %q", origin)
 	}
 
 	if res.transport {
@@ -167,19 +174,33 @@ func (t portalTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-// route returns the handler of a host, and false for a host the fake does not
-// serve.
-func (p *Portal) route(host string) (http.HandlerFunc, bool) {
-	switch host {
-	case portalHost:
+// route returns the handler of an exact origin, and false for an origin the
+// fake does not serve.
+func (p *Portal) route(origin string) (http.HandlerFunc, bool) {
+	switch origin {
+	case canonicalOrigin(p.URL):
 		return p.servePortal, true
-	case taraHost:
+	case canonicalOrigin(p.TARAURL):
 		return p.serveTARA, true
-	case govssoHost:
+	case canonicalOrigin(p.GovSSOURL):
 		return p.serveGovSSO, true
 	default:
 		return nil, false
 	}
+}
+
+// canonicalOrigin returns the exact origin of raw, or raw unchanged when it is
+// not an http or https URL.
+func canonicalOrigin(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	origin, ok := originOfURL(u)
+	if !ok {
+		return raw
+	}
+	return origin
 }
 
 // record appends the request to the log. It happens before the request is
@@ -394,6 +415,7 @@ func (p *Portal) liveSession(r *http.Request) (portalSession, bool) {
 
 // servePortal routes a request on portal.test.
 func (p *Portal) servePortal(w http.ResponseWriter, r *http.Request) {
+	start, callback, landing := p.loginPaths()
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/sso/token-info":
 		p.serveTokenInfo(w, r)
@@ -405,14 +427,14 @@ func (p *Portal) servePortal(w http.ResponseWriter, r *http.Request) {
 		p.serveSwitch(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == "/api/auth/representatives":
 		p.serveRepresentatives(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == start:
+		p.serveLoginStart(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == callback:
+		p.serveLoginCallback(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == landing:
+		p.serveLoginLanding(w, r)
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/"):
 		p.serveData(w, r)
-	case r.Method == http.MethodGet && r.URL.Path == "/sso/login":
-		p.serveLoginStart(w, r)
-	case r.Method == http.MethodGet && r.URL.Path == "/sso/callback":
-		p.serveLoginCallback(w, r)
-	case r.Method == http.MethodGet && r.URL.Path == "/toolaud/et/":
-		p.serveLoginLanding(w, r)
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}

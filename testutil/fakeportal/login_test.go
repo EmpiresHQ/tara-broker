@@ -660,3 +660,136 @@ func TestFailLoginEmptyMessage(t *testing.T) {
 		t.Fatalf("the poll after the failed one reports %q, want PENDING", got)
 	}
 }
+
+// TestLoginRoutesConfigurable covers the test-specific login start, callback
+// and landing paths and the TARA accept callback override. The shared login
+// chain keeps serving its default routes when no custom routes are set.
+func TestLoginRoutesConfigurable(t *testing.T) {
+	p := newPortal(t)
+	p.AddPerson("P1", "Mari Maasikas")
+	p.LoginAs("P1")
+	p.SetLoginRoutes("/custom/start", "/custom/callback", "/custom/landing")
+	p.SetTARACallback(p.URL + "/custom/callback")
+
+	c := noRedirectBrowser(t, p)
+	status, _ := redirectOf(t, c, browserRequest(t, http.MethodGet, p.URL+"/sso/login", nil))
+	if status != http.StatusNotFound {
+		t.Fatalf("the replaced default login start answered %d, want 404", status)
+	}
+	status, location := redirectOf(t, c, browserRequest(t, http.MethodGet, p.URL+"/custom/start", nil))
+	if status != http.StatusFound {
+		t.Fatalf("the custom login start answered %d, want 302", status)
+	}
+	if !strings.HasPrefix(location, p.GovSSOURL+"/oauth2/auth?login_challenge=") {
+		t.Fatal("the custom login start did not redirect to GovSSO")
+	}
+
+	browser := loginBrowser(t, p)
+	final, status, body := browserSend(t, browser, browserRequest(t, http.MethodGet, p.URL+"/custom/start", nil))
+	if status != http.StatusOK {
+		t.Fatalf("the custom login chain ended with status %d, want 200", status)
+	}
+	if !strings.HasPrefix(final, p.TARAURL+"/auth/init") {
+		t.Fatal("the custom login chain did not end on TARA's login page")
+	}
+	m := csrfValueRe.FindStringSubmatch(body)
+	if m == nil {
+		t.Fatal("TARA's login page carries no CSRF token")
+	}
+	p.Confirm()
+
+	noFollow := &http.Client{
+		Transport: p.Transport(),
+		Jar:       browser.Jar,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	accept := browserRequest(t, http.MethodPost, p.TARAURL+"/auth/accept", url.Values{"_csrf": {m[1]}})
+	resp, err := noFollow.Do(accept)
+	if err != nil {
+		t.Fatalf("the accept request got no answer: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("the accept step answered %d, want 302", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Location"); !strings.HasPrefix(got, p.URL+"/custom/callback?code=") {
+		t.Fatalf("the accept step did not redirect to the configured TARA callback")
+	}
+
+	final, status, _ = browserSend(t, browser, browserRequest(t, http.MethodPost, p.TARAURL+"/auth/accept", url.Values{"_csrf": {m[1]}}))
+	if status != http.StatusOK {
+		t.Fatalf("the custom landing answered %d, want 200", status)
+	}
+	if final != p.URL+"/custom/landing" {
+		t.Fatalf("the chain ended at %q, want the configured landing path", final)
+	}
+	if p.LastSession() == "" {
+		t.Fatal("the configured login routes created no session")
+	}
+
+	// An empty TARA callback restores the shared GovSSO return chain.
+	p.SetTARACallback("")
+	browser2 := loginBrowser(t, p)
+	final, status, body = browserSend(t, browser2, browserRequest(t, http.MethodGet, p.URL+"/custom/start", nil))
+	if status != http.StatusOK {
+		t.Fatalf("the login chain answered %d, want 200", status)
+	}
+	m = csrfValueRe.FindStringSubmatch(body)
+	if m == nil {
+		t.Fatal("TARA's login page carries no CSRF token")
+	}
+	p.Confirm()
+	resp, err = (&http.Client{
+		Transport: p.Transport(),
+		Jar:       browser2.Jar,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}).Do(browserRequest(t, http.MethodPost, p.TARAURL+"/auth/accept", url.Values{"_csrf": {m[1]}}))
+	if err != nil {
+		t.Fatalf("the accept request got no answer: %v", err)
+	}
+	_ = resp.Body.Close()
+	if got := resp.Header.Get("Location"); !strings.HasPrefix(got, p.GovSSOURL+"/oauth2/callback?code=") {
+		t.Fatal("clearing the TARA callback did not restore the shared GovSSO return chain")
+	}
+	if final == "" {
+		t.Fatal("the login chain ended at no URL")
+	}
+}
+
+// TestLoginRoutesUnderAPI checks that configured login start, callback and
+// landing paths below /api/ win over the generic portal data handler.
+func TestLoginRoutesUnderAPI(t *testing.T) {
+	p := newPortal(t)
+	p.AddPerson("P1", "Mari Maasikas")
+	p.LoginAs("P1")
+	p.SetLoginRoutes("/api/start", "/api/callback", "/api/landing")
+	p.SetTARACallback(p.URL + "/api/callback")
+
+	browser := loginBrowser(t, p)
+	final, status, body := browserSend(t, browser, browserRequest(t, http.MethodGet, p.URL+"/api/start", nil))
+	if status != http.StatusOK {
+		t.Fatalf("the configured /api login chain ended with status %d, want 200", status)
+	}
+	if !strings.HasPrefix(final, p.TARAURL+"/auth/init") {
+		t.Fatal("the configured /api login chain did not end on TARA's login page")
+	}
+	m := csrfValueRe.FindStringSubmatch(body)
+	if m == nil {
+		t.Fatal("TARA's login page carries no CSRF token")
+	}
+	p.Confirm()
+	final, status, _ = browserSend(t, browser, browserRequest(t, http.MethodPost, p.TARAURL+"/auth/accept", url.Values{"_csrf": {m[1]}}))
+	if status != http.StatusOK {
+		t.Fatalf("the configured /api callback or landing answered %d, want 200", status)
+	}
+	if final != p.URL+"/api/landing" {
+		t.Fatalf("the chain ended at %q, want the configured /api landing path", final)
+	}
+	if p.LastSession() == "" {
+		t.Fatal("the configured /api login routes created no session")
+	}
+}

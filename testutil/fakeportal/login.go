@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 )
 
 const (
@@ -14,6 +15,10 @@ const (
 	loginSessionCookieName = "SESSION"
 	// govssoCookieName is the cookie GovSSO hands out before it hands over to TARA.
 	govssoCookieName = "__Host-AUTH"
+	// loginStartPath is where the portal login chain starts by default.
+	loginStartPath = "/sso/login"
+	// callbackPath is where the login chain returns to the portal by default.
+	callbackPath = "/sso/callback"
 	// landingPath is where the portal puts the user after a completed login.
 	landingPath = "/toolaud/et/"
 	// midControlCode is the Mobile-ID control code TARA shows and the phone's
@@ -38,6 +43,10 @@ type loginState struct {
 	last        string                   // LastSession: the session of the last login
 	attempts    map[string]*loginAttempt // TARA session cookie value -> attempt
 	codes       map[string]string        // accept code -> id of the person that confirmed
+	startPath   string                   // SetLoginRoutes: portal login start path
+	returnPath  string                   // SetLoginRoutes: portal callback path
+	landing     string                   // SetLoginRoutes: portal landing path
+	taraReturn  string                   // SetTARACallback: TARA accept redirect target
 }
 
 // loginAttempt is one login the fake is walking: what TARA's login page handed
@@ -133,6 +142,68 @@ func (p *Portal) LastSession() string {
 	defer p.mu.Unlock()
 	p.loginLocked()
 	return p.login.last
+}
+
+// SetLoginRoutes sets the portal paths of the shared login chain: the login
+// start, the return callback from TARA and the landing page after the session
+// cookie is set. An empty argument keeps the current value. A path that is not
+// absolute on the portal is ignored.
+func (p *Portal) SetLoginRoutes(start, callback, landing string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.loginLocked()
+	if validPortalPath(start) {
+		p.login.startPath = start
+	}
+	if validPortalPath(callback) {
+		p.login.returnPath = callback
+	}
+	if validPortalPath(landing) {
+		p.login.landing = landing
+	}
+}
+
+// validPortalPath reports whether path is an absolute path on the portal.
+func validPortalPath(path string) bool {
+	if path == "" || path[0] != '/' || strings.HasPrefix(path, "//") {
+		return false
+	}
+	return !strings.ContainsAny(path, "?#")
+}
+
+// SetTARACallback sets the exact URL the TARA accept step redirects to,
+// instead of the shared GovSSO callback chain. An empty value restores the
+// default. A value that is not an absolute URL is ignored.
+func (p *Portal) SetTARACallback(rawURL string) {
+	target := ""
+	if rawURL != "" {
+		u, err := url.Parse(rawURL)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			return
+		}
+		target = rawURL
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.loginLocked()
+	p.login.taraReturn = target
+}
+
+// loginPaths returns the portal-side login paths currently in force.
+func (p *Portal) loginPaths() (start, callback, landing string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	start, callback, landing = loginStartPath, callbackPath, landingPath
+	if p.login.startPath != "" {
+		start = p.login.startPath
+	}
+	if p.login.returnPath != "" {
+		callback = p.login.returnPath
+	}
+	if p.login.landing != "" {
+		landing = p.login.landing
+	}
+	return start, callback, landing
 }
 
 // SetLoginDetour makes GET /sso/login redirect to rawURL instead of to GovSSO.
@@ -424,7 +495,20 @@ func (p *Portal) serveAccept(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
-	redirect(w, p.GovSSOURL+"/oauth2/callback?code="+url.QueryEscape(code))
+	target := p.GovSSOURL + "/oauth2/callback?code=" + url.QueryEscape(code)
+	p.mu.Lock()
+	p.loginLocked()
+	if p.login.taraReturn != "" {
+		u, err := url.Parse(p.login.taraReturn)
+		if err == nil {
+			q := u.Query()
+			q.Set("code", code)
+			u.RawQuery = q.Encode()
+			target = u.String()
+		}
+	}
+	p.mu.Unlock()
+	redirect(w, target)
 }
 
 // serveGovSSO routes a request on govsso.test.
@@ -454,7 +538,8 @@ func (p *Portal) serveGovSSOAuth(w http.ResponseWriter, r *http.Request) {
 // serveGovSSOCallback answers GET /oauth2/callback: GovSSO hands the code on to
 // the portal it serves.
 func (p *Portal) serveGovSSOCallback(w http.ResponseWriter, r *http.Request) {
-	redirect(w, p.URL+"/sso/callback?code="+url.QueryEscape(r.URL.Query().Get("code")))
+	_, callback, _ := p.loginPaths()
+	redirect(w, p.URL+callback+"?code="+url.QueryEscape(r.URL.Query().Get("code")))
 }
 
 // serveLoginStart answers GET /sso/login: the portal starts the login at
@@ -502,7 +587,8 @@ func (p *Portal) serveLoginCallback(w http.ResponseWriter, r *http.Request) {
 	p.mu.Unlock()
 
 	loginCookie(w, sessionCookieName, value)
-	redirect(w, landingPath)
+	_, _, landing := p.loginPaths()
+	redirect(w, landing)
 }
 
 // serveLoginLanding answers GET /toolaud/et/, where the chain ends.

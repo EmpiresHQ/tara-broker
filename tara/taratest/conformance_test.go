@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1528,7 +1529,7 @@ func namedWriterTool() service.Tool {
 			return nil, err
 		}
 		if _, err := namedWriteStep(ctx, op.Client, "save", []byte(`{"mode":"save"}`)); err != nil {
-			return nil, err
+			return nil, tara.Errf(tara.CodeDeliveryUnknown, "delivery unknown, check the conversation before sending again")
 		}
 		return service.Delivery{
 			Status: "sent", MessageID: "SYN-MSG-1", ConversationID: "SYN-CONV-1",
@@ -1844,4 +1845,308 @@ func TestSelfVerifierConformance(t *testing.T) {
 	t.Run("dual strategy", func(t *testing.T) {
 		assertOnlyRow(t, dualProvider{tinyProvider{}}, goodIdentity())
 	})
+}
+
+// --- E20-T9a: scripted cases and self-only subjects ---
+
+// selfSubjectID is the synthetic self-only identity of the subject test.
+const selfSubjectID = "SELF-7d3e9a11"
+
+// selfSubjectData is the answer of a self-only portal: principal and current
+// subject are the same person.
+const selfSubjectData = `{"id":"R-1","expiresAt":"2026-01-01T13:00:00Z","principal":"` +
+	selfSubjectID + `","current":"` + selfSubjectID + `","actors":[` +
+	`{"id":"` + selfSubjectID + `","name":"Self Person","kind":"person","relation":"SELF"}]}`
+
+// selfSubjectProvider is a self-only provider whose tool refuses an operation
+// whose subject and principal are not the same person, and remembers the
+// identity pairs it saw.
+type selfSubjectProvider struct {
+	selfOnlyProvider
+	mu   sync.Mutex
+	seen [][2]string
+}
+
+func (p *selfSubjectProvider) Tools() []service.Tool {
+	tool := recordTool()
+	tool.Handler = func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		var in struct {
+			ID string `json:"id"`
+		}
+		if err := service.DecodeArgs(args, &in); err != nil {
+			return nil, err
+		}
+		if in.ID == "" {
+			return nil, tara.Errf(tara.CodeBadRequest, "id is required")
+		}
+		if op == nil || op.Subject.ID == "" || op.Subject.ID != op.Principal.ID {
+			return nil, tara.Errf(tara.CodeBadRequest, "subject and principal must both be the supplied self")
+		}
+		p.mu.Lock()
+		p.seen = append(p.seen, [2]string{op.Subject.ID, op.Principal.ID})
+		p.mu.Unlock()
+		doc, err := requestDoc(ctx, op.Client, nil)
+		if err != nil {
+			return nil, err
+		}
+		return recordResult(doc), nil
+	}
+	return []service.Tool{tool}
+}
+
+// TestToolCaseSubjectID checks the SubjectID fixture: a self-only portal case
+// is run with the supplied subject in both roles.
+func TestToolCaseSubjectID(t *testing.T) {
+	cases := []ToolCase{{
+		Name:      "self",
+		Tool:      "record",
+		Args:      `{"id":"R-1"}`,
+		Responses: map[string]string{"data": selfSubjectData},
+		SubjectID: selfSubjectID,
+	}}
+	identity := IdentityCase{
+		PrincipalID: selfSubjectID,
+		Responses: map[string]string{
+			"data":    selfSubjectData,
+			"refresh": tinyRefreshed,
+		},
+	}
+	provider := &selfSubjectProvider{}
+	failures, _ := runChecks(provider, cases, identity)
+	for _, f := range failures {
+		t.Errorf("the self-only subject case failed %q: %s", f.Subtest, f.Msg)
+	}
+	if len(failures) != 0 {
+		t.Fatalf("check() reported %d failure(s) for a self-only subject case, want 0", len(failures))
+	}
+	provider.mu.Lock()
+	seen := append([][2]string(nil), provider.seen...)
+	provider.mu.Unlock()
+	if len(seen) == 0 {
+		t.Fatal("the self-only handler never ran")
+	}
+	sawSupplied := false
+	for _, pair := range seen {
+		if pair[0] != pair[1] {
+			t.Fatal("a self-only fixture ran with a subject different from its principal")
+		}
+		if pair[0] == selfSubjectID {
+			sawSupplied = true
+		}
+	}
+	if !sawSupplied {
+		t.Fatal("the self-only fixture did not use the supplied SubjectID")
+	}
+
+	// Zero SubjectID keeps the previous distinct subject and principal.
+	failures, _ = runChecks(selfOnlyProvider{}, goodCases(), IdentityCase{
+		PrincipalID: conformancePrincipal,
+		Responses:   map[string]string{"data": tinyData, "refresh": tinyRefreshed},
+	})
+	if len(failures) != 0 {
+		t.Fatalf("check() reported %d failure(s) for a zero SubjectID case, want 0", len(failures))
+	}
+}
+
+// scriptedProvider reads the data endpoint twice and requires the two ordered
+// answers the case Script installs.
+type scriptedProvider struct{ tinyProvider }
+
+func (scriptedProvider) Tools() []service.Tool {
+	tool := recordTool()
+	tool.Handler = func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		var in struct {
+			ID string `json:"id"`
+		}
+		if err := service.DecodeArgs(args, &in); err != nil {
+			return nil, err
+		}
+		if in.ID == "" {
+			return nil, tara.Errf(tara.CodeBadRequest, "id is required")
+		}
+		ids := make([]string, 0, 2)
+		for i := 0; i < 2; i++ {
+			resp, err := op.Client.Do(ctx, tara.Request{Endpoint: "data"})
+			if err != nil {
+				return nil, err
+			}
+			doc, err := docFromResponse(resp)
+			if err != nil {
+				return nil, err
+			}
+			ids = append(ids, doc.ID)
+		}
+		if len(ids) != 2 || ids[0] != "R-1" || ids[1] != "R-2" {
+			return nil, tara.Errf(tara.CodeUpstream, "ordered answers were not delivered")
+		}
+		return map[string]any{"ids": ids}, nil
+	}
+	return []service.Tool{tool}
+}
+
+// TestToolCaseScript checks ordered answers installed by ToolCase.Script.
+func TestToolCaseScript(t *testing.T) {
+	cases := []ToolCase{{
+		Name: "scripted",
+		Tool: "record",
+		Args: `{"id":"R-1"}`,
+		Script: func(c *FakeClient) {
+			n := 0
+			c.OnFunc("data", func(tara.Request) (*tara.Response, error) {
+				n++
+				body := strings.Replace(tinyData, `"id":"R-1"`, `"id":"R-2"`, 1)
+				if n == 1 {
+					body = tinyData
+				}
+				return &tara.Response{
+					Status: http.StatusOK,
+					Header: http.Header{"Content-Type": []string{"application/json"}},
+					Body:   []byte(body),
+				}, nil
+			})
+		},
+	}}
+	failures, _ := runChecks(scriptedProvider{}, cases, goodIdentity())
+	for _, f := range failures {
+		t.Errorf("the scripted case failed %q: %s", f.Subtest, f.Msg)
+	}
+	if len(failures) != 0 {
+		t.Fatalf("check() reported %d failure(s) for a scripted case, want 0", len(failures))
+	}
+}
+
+// TestToolCaseScriptNamedWrite checks that a named write case can install its
+// ordered answers through Script while the write rows still apply.
+func TestToolCaseScriptNamedWrite(t *testing.T) {
+	cases := namedWriteCases()
+	cases[1].Responses = nil
+	cases[1].Script = func(c *FakeClient) {
+		c.On("context", http.StatusOK, `{"context":true}`)
+		c.On("fetch", http.StatusOK, `{"fetch":true}`)
+		c.On("save", http.StatusOK, `{"save":true}`)
+	}
+	failures, ran := runChecks(namedWriteProvider{}, cases, goodIdentity())
+	for _, f := range failures {
+		t.Errorf("the scripted write case failed %q: %s", f.Subtest, f.Msg)
+	}
+	if len(failures) != 0 {
+		t.Fatalf("check() reported %d failure(s) for a scripted write case, want 0", len(failures))
+	}
+	sawLost := false
+	for _, name := range ran {
+		if name == "cases/writer/write-lost" {
+			sawLost = true
+		}
+	}
+	if !sawLost {
+		t.Fatal("the scripted write case ran no write-lost row")
+	}
+}
+
+// preReadWriteProvider is a named write portal whose writer first reads an
+// ordinary agent-readable endpoint (not limited to the writer tool) and then
+// performs the named write. The sibling-authority run must reach the write
+// refusal, so the case Script has to answer the preliminary read there too.
+type preReadWriteProvider struct{ namedWriteProvider }
+
+func (preReadWriteProvider) Tools() []service.Tool {
+	tool := namedWriterToolWith(func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		var in struct{}
+		if err := service.DecodeArgs(args, &in); err != nil {
+			return nil, err
+		}
+		if _, err := namedWriteStep(ctx, op.Client, "data", nil); err != nil {
+			return nil, err
+		}
+		if _, err := namedWriteStep(ctx, op.Client, "fetch", []byte(`{"mode":"fetch"}`)); err != nil {
+			return nil, err
+		}
+		if _, err := namedWriteStep(ctx, op.Client, "save", []byte(`{"mode":"save"}`)); err != nil {
+			return nil, tara.Errf(tara.CodeDeliveryUnknown, "delivery unknown, check the conversation before sending again")
+		}
+		return service.Delivery{
+			Status: "sent", MessageID: "SYN-MSG-1", ConversationID: "SYN-CONV-1",
+			ActionID: "SYN-ACT-1", Operation: "save", Completion: "completed",
+		}, nil
+	})
+	return []service.Tool{recordTool(), tool}
+}
+
+// TestToolCaseScriptSiblingRead checks that Script answers the permitted
+// preliminary read on the sibling-authority client while keeping that client's
+// authority.
+func TestToolCaseScriptSiblingRead(t *testing.T) {
+	cases := namedWriteCases()
+	cases[1].Responses = nil
+	cases[1].Script = func(c *FakeClient) {
+		c.On("data", http.StatusOK, `{"data":true}`)
+		c.On("context", http.StatusOK, `{"context":true}`)
+		c.On("fetch", http.StatusOK, `{"fetch":true}`)
+		c.On("save", http.StatusOK, `{"save":true}`)
+	}
+	failures, _ := runChecks(preReadWriteProvider{}, cases, goodIdentity())
+	for _, f := range failures {
+		t.Errorf("the scripted sibling-read case failed %q: %s", f.Subtest, f.Msg)
+	}
+	if len(failures) != 0 {
+		t.Fatalf("check() reported %d failure(s) for the scripted sibling-read case, want 0", len(failures))
+	}
+}
+
+// TestWritePostDispatchAnswers checks that the named write rows inject a 500
+// and a malformed answer specifically at the named write after the
+// preliminary reads succeeded, and require delivery_unknown without replay.
+func TestWritePostDispatchAnswers(t *testing.T) {
+	failures, ran := runChecks(namedWriteProvider{}, namedWriteCases(), goodIdentity())
+	for _, f := range failures {
+		t.Errorf("the named write provider failed %q: %s", f.Subtest, f.Msg)
+	}
+	if len(failures) != 0 {
+		t.Fatalf("check() reported %d failure(s) for the named write provider, want 0", len(failures))
+	}
+	for _, want := range []string{
+		"cases/writer/write-500",
+		"cases/writer/write-malformed",
+		"cases/writer/write-lost",
+	} {
+		found := false
+		for _, name := range ran {
+			if name == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("the suite ran no %s row", want)
+		}
+	}
+
+	// A handler that maps a write answer failure to upstream instead of the
+	// fixed delivery_unknown must fail the post-dispatch rows.
+	failedRow := func(t *testing.T, handler func(context.Context, *tara.Op, json.RawMessage) (any, error), wantSubtest string) {
+		t.Helper()
+		fs, _ := runChecks(writeVariantProvider{handler: handler}, namedWriteCases(), goodIdentity())
+		for _, f := range fs {
+			if f.Subtest == wantSubtest {
+				return
+			}
+		}
+		t.Fatalf("the broken write handler did not fail %s", wantSubtest)
+	}
+	failedRow(t, func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		var in struct{}
+		if err := service.DecodeArgs(args, &in); err != nil {
+			return nil, err
+		}
+		if _, err := namedWriteStep(ctx, op.Client, "context", nil); err != nil {
+			return nil, err
+		}
+		if _, err := namedWriteStep(ctx, op.Client, "fetch", []byte(`{"mode":"fetch"}`)); err != nil {
+			return nil, err
+		}
+		if _, err := namedWriteStep(ctx, op.Client, "save", []byte(`{"mode":"save"}`)); err != nil {
+			return nil, err
+		}
+		return service.Delivery{Status: "sent", MessageID: "SYN-MSG-1"}, nil
+	}, "cases/writer/write-500")
 }
