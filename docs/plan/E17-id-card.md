@@ -221,3 +221,7 @@ Include `EstEIDThales.hpp` for the Estonian profile. Confirm the authentication 
 ## Additions (senior, 2026-12-19): E17-T3b scope amendment
 
 - **Scope amendment (E17-T3b rework).** Add `tara/identity.go` to E17-T3b's files, only for the one-line `quarantineSelf` expiry cause so an identity mismatch quarantines with its own cause and suspends card reconnect instead of making it eligible.
+
+## Additions (senior, 2026-12-20): E17-T3c scope for the atomic stop
+
+- The review found that an unconditional `SetCardState` after a failed automatic attempt can delete a newer owner session. Owner action must win (`TestOwnerWinsRace`), so add `store/sessions.go`, `store/sessions_test.go`, `tara/card.go`, `tara/card_test.go`, `tara/login.go`, `tara/login_test.go`, `tara/broker.go` and `tara/broker_test.go` to E17-T3c's files, only for a guarded suspension: apply the stop atomically for the exact automatic attempt and the pinned owner, and leave the state alone when a newer owner login or session exists. No other behaviour change in those files.
