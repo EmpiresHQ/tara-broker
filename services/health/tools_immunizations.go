@@ -56,7 +56,7 @@ func immunizationsTool() service.Tool {
 		Description: "Lists the vaccinations given to the person the call is made as, " +
 			"with the preparation, the date and the next dose, and the vaccinations the " +
 			"portal recommends for that person.",
-		InputSchema:  json.RawMessage(noArgumentsSchema),
+		InputSchema:  json.RawMessage(service.NoArguments),
 		OutputSchema: json.RawMessage(immunizationsOutputSchema),
 		Handler:      handleImmunizations,
 	}

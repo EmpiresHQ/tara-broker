@@ -11,12 +11,6 @@ import (
 )
 
 const (
-	// noArgumentsSchema is the input schema of a tool that takes no arguments.
-	noArgumentsSchema = `{
-		"type": "object",
-		"properties": {},
-		"additionalProperties": false
-	}`
 	whoamiSchema = `{
 		"type": "object",
 		"properties": {
@@ -74,8 +68,6 @@ const (
 		},
 		"required": ["confirmed", "fine"]
 	}`
-	// resultLimit keeps room below tara.ResultLimit for the router's envelope.
-	resultLimit = tara.ResultLimit - 2048
 	// fineEffect is the fixed label of the E11 acknowledgement exception: fine
 	// is the only read-grant tool that confirms receipt.
 	fineEffect = "acknowledges receipt"
@@ -100,26 +92,6 @@ const (
 // Tools returns the tools this plugin offers an agent, in a fixed order.
 func (s *Service) Tools() []service.Tool {
 	return []service.Tool{whoamiTool(), finesTool(), fineTool()}
-}
-
-// checkOp rejects an operation that cannot be carried out.
-func checkOp(op *tara.Op) error {
-	if op == nil || op.Client == nil {
-		return tara.Errf(tara.CodeBadRequest, "no operation")
-	}
-	return nil
-}
-
-// checkSize refuses a result that would not fit under the agent limit.
-func checkSize(v any) error {
-	encoded, err := json.Marshal(v)
-	if err != nil {
-		return errUnreadableAnswer
-	}
-	if len(encoded) > resultLimit {
-		return errResultTooLarge
-	}
-	return nil
 }
 
 // rawList keeps an empty list an empty JSON array and not null.
@@ -272,7 +244,7 @@ func fetchFines(ctx context.Context, c tara.Client) (*finesData, error) {
 			JurTrahvidGruppList    json.RawMessage `json:"jurTrahvidGruppList"`
 		} `json:"data"`
 	}
-	if err := decodeOne(resp.Body, &answer); err != nil || answer.Data == nil {
+	if err := service.DecodeOne(resp.Body, &answer); err != nil || answer.Data == nil {
 		return nil, errUnreadableAnswer
 	}
 	if answer.Data.ResponseValidationEnum == "" {
@@ -307,7 +279,7 @@ func whoamiTool() service.Tool {
 	return service.Tool{
 		Name:         "whoami",
 		Description:  whoamiDescription,
-		InputSchema:  json.RawMessage(noArgumentsSchema),
+		InputSchema:  json.RawMessage(service.NoArguments),
 		OutputSchema: json.RawMessage(whoamiSchema),
 		Handler:      handleWhoami,
 	}
@@ -319,7 +291,7 @@ func handleWhoami(ctx context.Context, op *tara.Op, args json.RawMessage) (any, 
 	if err := service.DecodeArgs(args, &in); err != nil {
 		return nil, err
 	}
-	if err := checkOp(op); err != nil {
+	if err := service.CheckOp(op); err != nil {
 		return nil, err
 	}
 	data, err := fetchFines(ctx, op.Client)
@@ -327,7 +299,7 @@ func handleWhoami(ctx context.Context, op *tara.Op, args json.RawMessage) (any, 
 		return nil, err
 	}
 	res := whoamiResult{PersonalCode: data.Person.Code, Name: data.Person.Name}
-	if err := checkSize(res); err != nil {
+	if err := service.CheckSize(res); err != nil {
 		return nil, err
 	}
 	// The person group of the fines answer is verified self evidence only when
@@ -376,7 +348,7 @@ func finesTool() service.Tool {
 	return service.Tool{
 		Name:         "fines",
 		Description:  finesDescription,
-		InputSchema:  json.RawMessage(noArgumentsSchema),
+		InputSchema:  json.RawMessage(service.NoArguments),
 		OutputSchema: json.RawMessage(finesSchema),
 		Handler:      handleFines,
 	}
@@ -388,7 +360,7 @@ func handleFines(ctx context.Context, op *tara.Op, args json.RawMessage) (any, e
 	if err := service.DecodeArgs(args, &in); err != nil {
 		return nil, err
 	}
-	if err := checkOp(op); err != nil {
+	if err := service.CheckOp(op); err != nil {
 		return nil, err
 	}
 	data, err := fetchFines(ctx, op.Client)
@@ -413,7 +385,7 @@ func handleFines(ctx context.Context, op *tara.Op, args json.RawMessage) (any, e
 			Fines:     rawList(g.Fines),
 		})
 	}
-	if err := checkSize(res); err != nil {
+	if err := service.CheckSize(res); err != nil {
 		return nil, err
 	}
 	return res, nil
@@ -473,7 +445,7 @@ func fineCall(ctx context.Context, c tara.Client, endpoint string, pathArgs map[
 		return nil, tara.Errf(tara.CodeUpstream, "unexpected status %d", resp.Status)
 	}
 	var envelope fineEnvelope
-	if err := decodeOne(resp.Body, &envelope); err != nil || envelope.Valid == nil {
+	if err := service.DecodeOne(resp.Body, &envelope); err != nil || envelope.Valid == nil {
 		return nil, errUnreadableAnswer
 	}
 	return &envelope, nil
@@ -506,7 +478,7 @@ func handleFine(ctx context.Context, op *tara.Op, args json.RawMessage) (any, er
 	if !validFineNumber(in.Number) {
 		return nil, tara.Errf(tara.CodeBadRequest, "invalid fine number")
 	}
-	if err := checkOp(op); err != nil {
+	if err := service.CheckOp(op); err != nil {
 		return nil, err
 	}
 	envelope, err := fineCall(ctx, op.Client, "fine", map[string]string{"nr": in.Number}, nil)
@@ -558,7 +530,7 @@ func fineAnswer(confirmed string, data json.RawMessage) (any, error) {
 		return nil, err
 	}
 	res := fineResult{Confirmed: confirmed, Fine: data}
-	if err := checkSize(res); err != nil {
+	if err := service.CheckSize(res); err != nil {
 		return nil, err
 	}
 	return res, nil

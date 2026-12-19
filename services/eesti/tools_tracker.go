@@ -175,7 +175,7 @@ func (s *Service) handleRegisters(ctx context.Context, op *tara.Op, args json.Ra
 	if err := service.DecodeArgs(args, &in); err != nil {
 		return nil, err
 	}
-	if err := checkOp(op); err != nil {
+	if err := service.CheckOp(op); err != nil {
 		return nil, err
 	}
 	if _, err := s.personUserinfo(ctx, op.Client); err != nil {
@@ -193,7 +193,7 @@ func (s *Service) handleRegisters(ctx context.Context, op *tara.Op, args json.Ra
 			Available: *ds.Available,
 		})
 	}
-	if err := checkSize(res); err != nil {
+	if err := service.CheckSize(res); err != nil {
 		return nil, err
 	}
 	return res, nil
@@ -385,7 +385,7 @@ func (s *Service) handleDataUse(ctx context.Context, op *tara.Op, args json.RawM
 	if err := service.DecodeArgs(args, &in); err != nil {
 		return nil, err
 	}
-	if err := checkOp(op); err != nil {
+	if err := service.CheckOp(op); err != nil {
 		return nil, err
 	}
 	if len(in.Registers) > maxRegisters {
@@ -480,7 +480,7 @@ func (s *Service) handleDataUse(ctx context.Context, op *tara.Op, args json.RawM
 		FailedRegisters:  answer.Failed,
 		PartialRegisters: answer.Partial,
 	}
-	if err := checkSize(res); err != nil {
+	if err := service.CheckSize(res); err != nil {
 		return nil, err
 	}
 	return res, nil

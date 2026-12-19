@@ -58,7 +58,7 @@ func TestImmunizations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("immunizations returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "immunizations", got, immunizationsWant)
+	taratest.RequireJSON(t, "immunizations", got, immunizationsWant)
 	requireImmunizationRequests(t, fc)
 }
 
@@ -75,9 +75,9 @@ func requireImmunizationRequests(t *testing.T, fc *taratest.FakeClient) {
 		if reqs[i].Endpoint != endpoint {
 			t.Errorf("immunizations request %d asked for %q, want %q", i, reqs[i].Endpoint, endpoint)
 		}
-		requireAccept(t, "immunizations "+endpoint, reqs[i], acceptAny)
+		taratest.RequireAccept(t, "immunizations "+endpoint, reqs[i], acceptAny)
 		requirePersonalCode(t, "immunizations "+endpoint, reqs[i], testSubject)
-		requireNoQuery(t, "immunizations "+endpoint, reqs[i])
+		taratest.RequireNoQuery(t, "immunizations "+endpoint, reqs[i])
 	}
 	if n := len(fc.Refused()); n != 0 {
 		t.Errorf("immunizations attempted %d refused request(s), want 0", n)
@@ -88,8 +88,8 @@ func requireImmunizationRequests(t *testing.T, fc *taratest.FakeClient) {
 // fixture, and the schemas the tool declares.
 func TestImmunizationsMatchesExpected(t *testing.T) {
 	fc := newToolClient(t)
-	fc.On("immunizations", 200, testdata(t, "immunizations.json"))
-	fc.On("immunization-recommendations", 200, testdata(t, "immunization-recommendations.json"))
+	fc.On("immunizations", 200, taratest.Testdata(t, "immunizations.json"))
+	fc.On("immunization-recommendations", 200, taratest.Testdata(t, "immunization-recommendations.json"))
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 	got, err := callTool(t, op, "immunizations", "")
@@ -101,15 +101,15 @@ func TestImmunizationsMatchesExpected(t *testing.T) {
 	}
 	// Neither side is printed on a mismatch: the fixture is a portal answer
 	// and never belongs in test output.
-	if !reflect.DeepEqual(decodeJSON(t, jsonText(t, got)),
-		decodeJSON(t, testdata(t, "expected/immunizations.json"))) {
+	if !reflect.DeepEqual(taratest.DecodeJSON(t, taratest.JSONText(t, got)),
+		taratest.DecodeJSON(t, taratest.Testdata(t, "expected/immunizations.json"))) {
 		t.Errorf("immunizations does not match testdata/expected/immunizations.json")
 	}
 
-	tool := toolNamed(t, "immunizations")
-	requireJSON(t, "the input schema of immunizations", tool.InputSchema,
+	tool := taratest.ToolNamed(t, newTestService(), "immunizations")
+	taratest.RequireJSON(t, "the input schema of immunizations", tool.InputSchema,
 		`{"type":"object","properties":{},"additionalProperties":false}`)
-	requireJSON(t, "the output schema of immunizations", tool.OutputSchema,
+	taratest.RequireJSON(t, "the output schema of immunizations", tool.OutputSchema,
 		`{"type":"object","properties":{"immunizations":{},`+
 			`"immunization-recommendations":{}},`+
 			`"required":["immunizations","immunization-recommendations"]}`)
@@ -123,8 +123,8 @@ func TestImmunizationsMatchesExpected(t *testing.T) {
 // lists, and every item of the answer is still there.
 func TestImmunizationsNotTheAnswer(t *testing.T) {
 	fc := newToolClient(t)
-	fc.On("immunizations", 200, testdata(t, "immunizations.json"))
-	fc.On("immunization-recommendations", 200, testdata(t, "immunization-recommendations.json"))
+	fc.On("immunizations", 200, taratest.Testdata(t, "immunizations.json"))
+	fc.On("immunization-recommendations", 200, taratest.Testdata(t, "immunization-recommendations.json"))
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 	got, err := callTool(t, op, "immunizations", "")
@@ -178,15 +178,15 @@ func TestImmunizationsResourceDenied(t *testing.T) {
 			}
 			denied := `{"error":"resource_denied"}`
 			if endpoint == "immunizations" {
-				requireJSON(t, "immunizations", got,
+				taratest.RequireJSON(t, "immunizations", got,
 					`{"immunizations":`+denied+`,"immunization-recommendations":[`+
 						recommendationWant+`]}`)
 			} else {
-				requireJSON(t, "immunizations", got,
+				taratest.RequireJSON(t, "immunizations", got,
 					`{"immunizations":[`+immunizationWant+`],"immunization-recommendations":`+
 						denied+`}`)
 			}
-			if strings.Contains(jsonText(t, got), "TOPSECRET") {
+			if strings.Contains(taratest.JSONText(t, got), "TOPSECRET") {
 				t.Errorf("immunizations result repeats the portal body")
 			}
 			if n := len(fc.Requests()); n != 2 {

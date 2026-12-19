@@ -4,14 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
-	"os"
-	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 
-	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 )
@@ -26,71 +21,10 @@ func newToolClient(t *testing.T) *taratest.FakeClient {
 	return taratest.NewToolClient(svc, "fine", false)
 }
 
-// testdata returns the contents of a file in services/fines/testdata.
-func testdata(t *testing.T, name string) string {
-	t.Helper()
-	data, err := os.ReadFile(filepath.Join("testdata", filepath.FromSlash(name)))
-	if err != nil {
-		t.Fatalf("cannot read testdata/%s", name)
-	}
-	return string(data)
-}
-
-// toolNamed returns the tool the plugin offers under name.
-func toolNamed(t *testing.T, name string) service.Tool {
-	t.Helper()
-	for _, tool := range newTestService().Tools() {
-		if tool.Name == name {
-			return tool
-		}
-	}
-	t.Fatalf("the plugin offers no tool named %q", name)
-	return service.Tool{}
-}
-
 // callTool runs the named tool of op.
 func callTool(t *testing.T, op *tara.Op, name, args string) (any, error) {
 	t.Helper()
-	return toolNamed(t, name).Handler(context.Background(), op, json.RawMessage(args))
-}
-
-// jsonText marshals v the way the wire sees it.
-func jsonText(t *testing.T, v any) string {
-	t.Helper()
-	encoded, err := json.Marshal(v)
-	if err != nil {
-		t.Fatalf("a test value does not marshal to JSON (%T)", err)
-	}
-	return string(encoded)
-}
-
-// decodeJSON decodes one JSON value without rounding numbers.
-func decodeJSON(t *testing.T, text string) any {
-	t.Helper()
-	dec := json.NewDecoder(strings.NewReader(text))
-	dec.UseNumber()
-	var value any
-	if err := dec.Decode(&value); err != nil {
-		t.Fatalf("a test value is not JSON")
-	}
-	var extra any
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		t.Fatalf("a test value is not exactly one JSON value")
-	}
-	return value
-}
-
-// requireJSON fails unless got decodes to the same value as want. Neither side
-// is printed: a result may carry a personal code.
-func requireJSON(t *testing.T, what string, got any, want string) {
-	t.Helper()
-	if got == nil {
-		t.Fatalf("%s = nil, want the expected JSON", what)
-	}
-	encoded := jsonText(t, got)
-	if !reflect.DeepEqual(decodeJSON(t, encoded), decodeJSON(t, want)) {
-		t.Errorf("%s does not match the expected JSON", what)
-	}
+	return taratest.ToolNamed(t, newTestService(), name).Handler(context.Background(), op, json.RawMessage(args))
 }
 
 // requireJSONText fails unless got marshals to exactly want, byte for byte.
@@ -100,7 +34,7 @@ func requireJSONText(t *testing.T, what string, got any, want string) {
 	if got == nil {
 		t.Fatalf("%s = nil, want the expected JSON", what)
 	}
-	if encoded := jsonText(t, got); encoded != want {
+	if encoded := taratest.JSONText(t, got); encoded != want {
 		t.Errorf("%s does not match the expected JSON byte for byte", what)
 	}
 }
@@ -109,8 +43,8 @@ func requireJSONText(t *testing.T, what string, got any, want string) {
 // used to assert exact keys without printing the values.
 func requireJSONObject(t *testing.T, what string, got any, wantKeys ...string) {
 	t.Helper()
-	encoded := jsonText(t, got)
-	value, ok := decodeJSON(t, encoded).(map[string]any)
+	encoded := taratest.JSONText(t, got)
+	value, ok := taratest.DecodeJSON(t, encoded).(map[string]any)
 	if !ok {
 		t.Fatalf("%s is not a JSON object", what)
 	}
@@ -126,7 +60,7 @@ func requireJSONObject(t *testing.T, what string, got any, wantKeys ...string) {
 
 func TestWhoami(t *testing.T) {
 	fc := newToolClient(t)
-	fc.On("fines", 200, testdata(t, "fines.empty.json"))
+	fc.On("fines", 200, taratest.Testdata(t, "fines.empty.json"))
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 	got, err := callTool(t, op, "whoami", "")
@@ -143,14 +77,14 @@ func TestWhoami(t *testing.T) {
 	if reqs[0].Endpoint != "fines" {
 		t.Errorf("whoami asked for %q, want %q", reqs[0].Endpoint, "fines")
 	}
-	requireAccept(t, "whoami", reqs[0], "application/json")
+	taratest.RequireAccept(t, "whoami", reqs[0], "application/json")
 	requireNoContentType(t, "whoami", reqs[0])
-	requireNoQuery(t, "whoami", reqs[0])
+	taratest.RequireNoQuery(t, "whoami", reqs[0])
 }
 
 func TestFinesEmpty(t *testing.T) {
 	fc := newToolClient(t)
-	fc.On("fines", 200, testdata(t, "fines.empty.json"))
+	fc.On("fines", 200, taratest.Testdata(t, "fines.empty.json"))
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 	got, err := callTool(t, op, "fines", "")
@@ -169,14 +103,14 @@ func TestFinesEmpty(t *testing.T) {
 	if reqs[0].Endpoint != "fines" {
 		t.Errorf("fines asked for %q, want %q", reqs[0].Endpoint, "fines")
 	}
-	requireAccept(t, "fines", reqs[0], "application/json")
+	taratest.RequireAccept(t, "fines", reqs[0], "application/json")
 	requireNoContentType(t, "fines", reqs[0])
-	requireNoQuery(t, "fines", reqs[0])
+	taratest.RequireNoQuery(t, "fines", reqs[0])
 }
 
 func TestFinesWithPersonAndCompany(t *testing.T) {
 	fc := newToolClient(t)
-	fc.On("fines", 200, testdata(t, "fines.json"))
+	fc.On("fines", 200, taratest.Testdata(t, "fines.json"))
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 	got, err := callTool(t, op, "fines", "")
@@ -256,7 +190,7 @@ func TestFineCall(t *testing.T) {
 		if got := reqs[0].PathArgs["nr"]; got != "1234567890" {
 			t.Errorf("fineCall path argument nr = %q, want %q", got, "1234567890")
 		}
-		requireAccept(t, "fineCall read", reqs[0], "application/json")
+		taratest.RequireAccept(t, "fineCall read", reqs[0], "application/json")
 		requireNoContentType(t, "fineCall read", reqs[0])
 		if len(reqs[0].Body) != 0 {
 			t.Errorf("fineCall read sent a request body, want none")
@@ -287,7 +221,7 @@ func TestFineCall(t *testing.T) {
 		if len(reqs[0].PathArgs) != 0 {
 			t.Errorf("fineCall PUT sent %d path argument(s), want none", len(reqs[0].PathArgs))
 		}
-		requireAccept(t, "fineCall PUT", reqs[0], "application/json")
+		taratest.RequireAccept(t, "fineCall PUT", reqs[0], "application/json")
 		if got := reqs[0].Header.Get("Content-Type"); got != "application/json" {
 			t.Errorf("fineCall PUT Content-Type = %q, want %q", got, "application/json")
 		}
@@ -407,7 +341,7 @@ func TestFineCall(t *testing.T) {
 
 func TestFineByNumber(t *testing.T) {
 	fc := newToolClient(t)
-	fc.On("fine", 200, testdata(t, "fine.json"))
+	fc.On("fine", 200, taratest.Testdata(t, "fine.json"))
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 	got, err := callTool(t, op, "fine", `{"number":"1234567890"}`)
@@ -436,7 +370,7 @@ func TestFineByNumber(t *testing.T) {
 	if got := req.PathArgs["nr"]; got != "1234567890" {
 		t.Errorf("fine path argument nr = %q, want %q", got, "1234567890")
 	}
-	requireAccept(t, "fine", req, "application/json")
+	taratest.RequireAccept(t, "fine", req, "application/json")
 	requireNoContentType(t, "fine", req)
 	if len(req.Body) != 0 {
 		t.Errorf("fine sent a request body, want none")
@@ -452,7 +386,7 @@ func TestFineByNumber(t *testing.T) {
 func confirmCase(t *testing.T, fixture, number, putEndpoint, wantConfirmed string, putBody string) {
 	t.Helper()
 	fc := newToolClient(t)
-	fc.On("fine", 200, testdata(t, fixture))
+	fc.On("fine", 200, taratest.Testdata(t, fixture))
 	fc.On(putEndpoint, 200, putBody)
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
@@ -480,7 +414,7 @@ func confirmCase(t *testing.T, fixture, number, putEndpoint, wantConfirmed strin
 	if got := string(put.Body); got != wantBody {
 		t.Errorf("PUT body = %q, want %q", got, wantBody)
 	}
-	requireAccept(t, "PUT "+putEndpoint, put, "application/json")
+	taratest.RequireAccept(t, "PUT "+putEndpoint, put, "application/json")
 	if got := put.Header.Get("Content-Type"); got != "application/json" {
 		t.Errorf("PUT %s Content-Type = %q, want %q", putEndpoint, got, "application/json")
 	}
@@ -592,7 +526,7 @@ func TestFineMalformedValidNoPut(t *testing.T) {
 
 	t.Run("malformed PUT answer", func(t *testing.T) {
 		fc := newToolClient(t)
-		fc.On("fine", 200, testdata(t, "fine.unopened.json"))
+		fc.On("fine", 200, taratest.Testdata(t, "fine.unopened.json"))
 		fc.On("received", 200, `{"data":{"trahviteateNr":"3234567890",`+
 			`"trahvStaatusEnum":"TASUMATA"}}`)
 
@@ -712,7 +646,7 @@ func TestFineBadNumber(t *testing.T) {
 	t.Run("forty characters is allowed", func(t *testing.T) {
 		number := strings.Repeat("1", 40)
 		fc := newToolClient(t)
-		fc.On("fine", 200, testdata(t, "fine.json"))
+		fc.On("fine", 200, taratest.Testdata(t, "fine.json"))
 		op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 		if _, err := callTool(t, op, "fine", `{"number":"`+number+`"}`); err != nil {
 			t.Fatalf("fine refused a 40-character number (code %q)", tara.CodeOf(err))
@@ -853,7 +787,7 @@ func TestFineUnknown(t *testing.T) {
 func TestWhoamiProjectionUnchanged(t *testing.T) {
 	fc := newToolClient(t)
 	rc := &reportClient{FakeClient: fc}
-	fc.On("fines", 200, testdata(t, "fines.json"))
+	fc.On("fines", 200, taratest.Testdata(t, "fines.json"))
 	owner := tara.Actor{
 		ID: testSubjectCode, Name: testSubjectName, Kind: "person", Relation: "SELF",
 	}
@@ -874,7 +808,7 @@ func TestWhoamiProjectionUnchanged(t *testing.T) {
 	if reqs[0].Endpoint != "fines" {
 		t.Errorf("whoami asked for %q, want %q", reqs[0].Endpoint, "fines")
 	}
-	requireAccept(t, "whoami", reqs[0], "application/json")
+	taratest.RequireAccept(t, "whoami", reqs[0], "application/json")
 	requireNoContentType(t, "whoami", reqs[0])
-	requireNoQuery(t, "whoami", reqs[0])
+	taratest.RequireNoQuery(t, "whoami", reqs[0])
 }

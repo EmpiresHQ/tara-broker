@@ -606,6 +606,25 @@ type Provider interface {
 // DecodeArgs decodes args into v and rejects unknown fields.
 // Empty or null args decode as an empty object.
 func DecodeArgs(args json.RawMessage, v any) error // returns *tara.Error with CodeBadRequest
+
+// CopyEndpoints returns a deep copy of a service's endpoint declarations,
+// including the query-argument lists.
+func CopyEndpoints(endpoints []tara.Endpoint) []tara.Endpoint
+// CheckOp refuses an operation without a client (CodeBadRequest "no operation")
+// or without a verified subject (CodeBadRequest "operation has no subject").
+func CheckOp(op *tara.Op) error
+// CheckSize refuses v when its JSON encoding exceeds ResultLimit-2048;
+// a marshal failure or an oversized value is CodeUpstream.
+func CheckSize(v any) error
+// DecodeOne decodes exactly one JSON value into v, keeping numbers exact.
+// Malformed or trailing data is CodeUpstream "unreadable answer".
+func DecodeOne(body []byte, v any) error
+// NoArguments is the closed input schema of a tool that takes no arguments.
+const NoArguments = `{
+	"type": "object",
+	"properties": {},
+	"additionalProperties": false
+}`
 ```
 
 ```go

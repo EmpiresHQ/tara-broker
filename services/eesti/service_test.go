@@ -3,8 +3,6 @@ package eesti
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -49,34 +47,6 @@ func newTestClient(t *testing.T) *taratest.FakeClient {
 	svc := newTestService()
 	requireDeclared(t, svc)
 	return taratest.NewFakeClient(svc, false)
-}
-
-// testdata returns the contents of a file in services/eesti/testdata.
-func testdata(t *testing.T, name string) string {
-	t.Helper()
-	data, err := os.ReadFile(filepath.Join("testdata", filepath.FromSlash(name)))
-	if err != nil {
-		t.Fatalf("cannot read testdata/%s", name)
-	}
-	return string(data)
-}
-
-// requireActor compares two actors without printing the identity itself.
-func requireActor(t *testing.T, what string, got, want tara.Actor) {
-	t.Helper()
-	if got.ID != want.ID {
-		t.Errorf("%s: unexpected identity", what)
-		return
-	}
-	if got.Name != want.Name {
-		t.Errorf("%s: unexpected name", what)
-	}
-	if got.Kind != want.Kind {
-		t.Errorf("%s: unexpected kind", what)
-	}
-	if got.Relation != want.Relation {
-		t.Errorf("%s: unexpected relation", what)
-	}
 }
 
 // wantLoginExpiry is the earlier expiry of testdata/userinfo.json:
@@ -176,13 +146,13 @@ func TestCompleteLogin(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fc := newTestClient(t)
-			fc.On("userinfo", 200, testdata(t, tc.fixture))
+			fc.On("userinfo", 200, taratest.Testdata(t, tc.fixture))
 
 			actor, expiresAt, err := newTestService().CompleteLogin(context.Background(), fc)
 			if err != nil {
 				t.Fatalf("CompleteLogin() returned an error (code %q)", tara.CodeOf(err))
 			}
-			requireActor(t, "CompleteLogin()", actor, tara.Actor{
+			taratest.RequireActor(t, "CompleteLogin()", actor, tara.Actor{
 				ID: testSubjectCode, Name: testSubjectName, Kind: "person", Relation: "SELF",
 			})
 			if !expiresAt.Equal(tc.want) {
@@ -263,7 +233,7 @@ func TestLivenessExpired(t *testing.T) {
 func TestRefreshExtendsThenReads(t *testing.T) {
 	fc := newTestClient(t)
 	fc.On("extend", 200, "")
-	fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+	fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 
 	expiresAt, err := newTestService().Refresh(context.Background(), fc)
 	if err != nil {
@@ -350,7 +320,7 @@ func TestPersonUserinfoStatusMapping(t *testing.T) {
 func TestActingAsCompanyRefused(t *testing.T) {
 	t.Run("business session is refused", func(t *testing.T) {
 		fc := newTestClient(t)
-		fc.On("userinfo", 200, testdata(t, "userinfo.company.json"))
+		fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.company.json"))
 
 		info, err := newTestService().personUserinfo(context.Background(), fc)
 		if err == nil {
@@ -379,7 +349,7 @@ func TestActingAsCompanyRefused(t *testing.T) {
 
 	t.Run("person session is accepted", func(t *testing.T) {
 		fc := newTestClient(t)
-		fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+		fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 
 		info, err := newTestService().personUserinfo(context.Background(), fc)
 		if err != nil {
@@ -418,7 +388,7 @@ func TestErrorsNeverCarryTheBody(t *testing.T) {
 	// an unused field, so that a wrongly accepted status cannot fail on parsing
 	// instead of on the status.
 	withMarkerUserinfo := strings.Replace(
-		testdata(t, "userinfo.json"), "synthetic-hash", testMarker, 1)
+		taratest.Testdata(t, "userinfo.json"), "synthetic-hash", testMarker, 1)
 	malformedCode := `{"personalCode":"` + testMarker + `","fullName":"` + testSubjectName +
 		`","loginExpireDate":1893456000000,"govsso":{"expiration":1893456300}}`
 
@@ -474,7 +444,7 @@ func TestErrorsNeverCarryTheBody(t *testing.T) {
 			name: "Refresh extend 500",
 			setup: func(fc *taratest.FakeClient) {
 				fc.On("extend", 500, withMarker)
-				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+				fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 			},
 			call: refresh,
 		},
@@ -482,7 +452,7 @@ func TestErrorsNeverCarryTheBody(t *testing.T) {
 			name: "Refresh extend 201",
 			setup: func(fc *taratest.FakeClient) {
 				fc.On("extend", 201, withMarker)
-				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+				fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 			},
 			call: refresh,
 		},

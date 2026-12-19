@@ -141,7 +141,7 @@ func handleRecord(ctx context.Context, op *tara.Op, args json.RawMessage) (any, 
 	if err := service.DecodeArgs(args, &in); err != nil {
 		return nil, err
 	}
-	if err := checkOp(op); err != nil {
+	if err := service.CheckOp(op); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(in.ID) == "" {
@@ -181,7 +181,7 @@ func handleRecord(ctx context.Context, op *tara.Op, args json.RawMessage) (any, 
 // Here a 400 means the portal did not recognise the id, which is the agent's
 // mistake rather than an upstream failure.
 func fetchWithAccept(ctx context.Context, op *tara.Op, endpoint string, pathArgs map[string]string, accept string, v any) error {
-	if err := checkOp(op); err != nil {
+	if err := service.CheckOp(op); err != nil {
 		return err
 	}
 	header := make(http.Header, 2)
@@ -197,5 +197,5 @@ func fetchWithAccept(ctx context.Context, op *tara.Op, endpoint string, pathArgs
 	if err != nil {
 		return err
 	}
-	return decodeOne(resp.Body, v)
+	return service.DecodeOne(resp.Body, v)
 }

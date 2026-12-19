@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/url"
 	"sort"
 	"time"
@@ -29,14 +28,6 @@ const (
 	// prescriptionRequestTypes are the prescriptions the tool reads: written
 	// and sold.
 	prescriptionRequestTypes = "SOLD,WRITTEN"
-	// noArgumentsSchema is the input schema of a tool that takes no arguments.
-	// It still declares an object with no properties, so that every key an
-	// agent sends is refused.
-	noArgumentsSchema = `{
-		"type": "object",
-		"properties": {},
-		"additionalProperties": false
-	}`
 )
 
 // Tools returns the tools this plugin offers an agent, in a fixed order.
@@ -62,32 +53,19 @@ func (s *Service) Tools() []service.Tool {
 	}
 }
 
-// checkOp rejects an operation that cannot be carried out. A tool needs an
-// agent-mode client and the verified subject it acts for: every request is
-// made for that subject, so there is nothing sensible to do without one.
-func checkOp(op *tara.Op) error {
-	if op == nil || op.Client == nil {
-		return tara.Errf(tara.CodeBadRequest, "no operation")
-	}
-	if op.Subject.ID == "" {
-		return tara.Errf(tara.CodeBadRequest, "operation has no subject")
-	}
-	return nil
-}
-
 // fetch GETs an endpoint as the operation's subject and decodes the JSON into v.
 func fetch(ctx context.Context, op *tara.Op, endpoint string, pathArgs map[string]string, q url.Values, v any) error {
 	body, err := fetchRaw(ctx, op, endpoint, pathArgs, q)
 	if err != nil {
 		return err
 	}
-	return decodeOne(body, v)
+	return service.DecodeOne(body, v)
 }
 
 // fetchRaw GETs an endpoint as the operation's subject and returns the
 // answer body without decoding it.
 func fetchRaw(ctx context.Context, op *tara.Op, endpoint string, pathArgs map[string]string, q url.Values) ([]byte, error) {
-	if err := checkOp(op); err != nil {
+	if err := service.CheckOp(op); err != nil {
 		return nil, err
 	}
 	return get(ctx, op.Client, endpoint, pathArgs, q, op.Subject.ID)
@@ -144,24 +122,6 @@ func hasDuplicateJSONKeys(body []byte) bool {
 			top.expectKey = true
 		}
 	}
-}
-
-// decodeOne decodes one JSON value from the portal into v and refuses a
-// malformed answer or data after it. UseNumber keeps every number as it was
-// written: an id above 2^53 must not be rounded into a different document. The
-// message is ours: the body is the portal's and is never repeated.
-func decodeOne(body []byte, v any) error {
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	if err := dec.Decode(v); err != nil {
-		return errUnreadableAnswer()
-	}
-	// The answer is one JSON value and nothing after it.
-	var extra any
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		return errUnreadableAnswer()
-	}
-	return nil
 }
 
 // answerShape is the JSON shape a call's answer must have.
@@ -314,7 +274,7 @@ func fetchResultRaw(ctx context.Context, op *tara.Op, endpoint string, q url.Val
 	}
 	ambiguous = hasDuplicateJSONKeys(body)
 	var answer map[string]any
-	if err := decodeOne(body, &answer); err != nil {
+	if err := service.DecodeOne(body, &answer); err != nil {
 		return nil, false, false, err
 	}
 	value, present = answer["result"]

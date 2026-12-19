@@ -5,12 +5,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/tara"
 )
 
@@ -57,12 +56,7 @@ func (s *Service) Origin() string { return s.origin }
 // Endpoints returns the declared requests of the plugin. The caller gets its
 // own copy, including the query-argument lists.
 func (s *Service) Endpoints() []tara.Endpoint {
-	out := make([]tara.Endpoint, len(endpoints))
-	for i, ep := range endpoints {
-		out[i] = ep
-		out[i].Query = append([]string(nil), ep.Query...)
-	}
-	return out
+	return service.CopyEndpoints(endpoints)
 }
 
 // LoginStart is the URL whose redirect chain ends on TARA's login page.
@@ -202,7 +196,7 @@ func parseUser(body []byte) (*userData, error) {
 		Valid *bool     `json:"valid"`
 		Data  *userData `json:"data"`
 	}
-	if err := decodeOne(body, &answer); err != nil || answer.Data == nil {
+	if err := service.DecodeOne(body, &answer); err != nil || answer.Data == nil {
 		return nil, errUnreadableAnswer
 	}
 	if answer.Valid != nil && !*answer.Valid {
@@ -234,8 +228,6 @@ var (
 	errNoResponse = tara.Errf(tara.CodeUpstream, "no response")
 	// errUnreadableAnswer is returned when an answer is not the expected JSON.
 	errUnreadableAnswer = tara.Errf(tara.CodeUpstream, "unreadable answer")
-	// errResultTooLarge is returned when a projected answer exceeds the limit.
-	errResultTooLarge = tara.Errf(tara.CodeUpstream, "result too large")
 )
 
 // errMaybeExpiredUpstream is the answer to the 500 the list endpoint sends for
@@ -270,19 +262,4 @@ func doJSON(ctx context.Context, c tara.Client, endpoint string, pathArgs map[st
 		return nil, errNoResponse
 	}
 	return resp, nil
-}
-
-// decodeOne decodes exactly one JSON value from body into v. Numbers keep the
-// digits they were written with when v asks for json.RawMessage or json.Number.
-func decodeOne(body []byte, v any) error {
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	if err := dec.Decode(v); err != nil {
-		return errUnreadableAnswer
-	}
-	var extra any
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		return errUnreadableAnswer
-	}
-	return nil
 }

@@ -36,7 +36,7 @@ func TestHistory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("history returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "history", got, `{"items":[{"theme":"RECEPTION",`+
+	taratest.RequireJSON(t, "history", got, `{"items":[{"theme":"RECEPTION",`+
 		`"record_id":"MS4zLjYuMS40LjEuMjgyODQuOC44OTM0LjYuNi4xXzIyNDAyODA2Lkc3MjQwLjM=",`+
 		`"record_kind":"epicrisis",`+
 		`"code":{"code":"6","displayName":"Visit"},"organizationName":"Clinic",`+
@@ -52,7 +52,7 @@ func TestHistory(t *testing.T) {
 	if req.Endpoint != "health-history" {
 		t.Errorf("history asked for %q, want %q", req.Endpoint, "health-history")
 	}
-	requireAccept(t, "history", req, acceptAny)
+	taratest.RequireAccept(t, "history", req, acceptAny)
 	requirePersonalCode(t, "history", req, testSubject)
 	if got, want := req.Query.Get("startFrom"), "2021-03-15"; got != want {
 		t.Errorf("history startFrom = %q, want %q", got, want)
@@ -88,7 +88,7 @@ func historyItems(t *testing.T, got any) []any {
 // arguments of record.
 func TestHistoryRecordArguments(t *testing.T) {
 	fc := newToolClient(t)
-	fc.On("health-history", 200, testdata(t, "health-history.json"))
+	fc.On("health-history", 200, taratest.Testdata(t, "health-history.json"))
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 	op.Now = historyNow
@@ -127,7 +127,7 @@ func TestHistoryRecordArguments(t *testing.T) {
 			t.Errorf("item %d record_kind = %q, want %q", i, gotKind, wantKinds[i])
 		}
 	}
-	description := toolNamed(t, "history").Description
+	description := taratest.ToolNamed(t, newTestService(), "history").Description
 	for _, name := range []string{"record_id", "record_kind", "record"} {
 		if !strings.Contains(description, name) {
 			t.Errorf("the description of history does not mention %q", name)
@@ -246,7 +246,7 @@ func TestHistoryOffset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("history returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "history", got, `{"items":[{"theme":"DIAGNOSTIC_REPORTS"}],`+
+	taratest.RequireJSON(t, "history", got, `{"items":[{"theme":"DIAGNOSTIC_REPORTS"}],`+
 		`"total":3,"offset":2,"complete":true}`)
 }
 
@@ -292,7 +292,7 @@ func TestHistoryWindow(t *testing.T) {
 			if err != nil {
 				t.Fatalf("history returned an error (code %q)", tara.CodeOf(err))
 			}
-			requireJSON(t, "history", got, `{"items":[],"total":0,"offset":0,"complete":true}`)
+			taratest.RequireJSON(t, "history", got, `{"items":[],"total":0,"offset":0,"complete":true}`)
 
 			reqs := fc.Requests()
 			if len(reqs) != 1 {
@@ -376,10 +376,10 @@ func TestHistoryUnknownArgument(t *testing.T) {
 // mismatch: the fixture is a portal answer and never belongs in test output.
 func requireHistoryExpected(t *testing.T, args string) {
 	t.Helper()
-	expected := testdata(t, "expected/history.json")
+	expected := taratest.Testdata(t, "expected/history.json")
 
 	fc := newToolClient(t)
-	fc.On("health-history", 200, testdata(t, "health-history.json"))
+	fc.On("health-history", 200, taratest.Testdata(t, "health-history.json"))
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 	op.Now = historyNow
@@ -390,7 +390,7 @@ func requireHistoryExpected(t *testing.T, args string) {
 	if got == nil {
 		t.Fatalf("history returned no result")
 	}
-	if !reflect.DeepEqual(decodeJSON(t, jsonText(t, got)), decodeJSON(t, expected)) {
+	if !reflect.DeepEqual(taratest.DecodeJSON(t, taratest.JSONText(t, got)), taratest.DecodeJSON(t, expected)) {
 		t.Error("history does not match testdata/expected/history.json")
 	}
 
@@ -402,7 +402,7 @@ func requireHistoryExpected(t *testing.T, args string) {
 	if req.Endpoint != "health-history" {
 		t.Errorf("history asked for %q, want %q", req.Endpoint, "health-history")
 	}
-	requireAccept(t, "history", req, acceptAny)
+	taratest.RequireAccept(t, "history", req, acceptAny)
 	requirePersonalCode(t, "history", req, testSubject)
 }
 
@@ -410,7 +410,7 @@ func requireHistoryExpected(t *testing.T, args string) {
 // fixture, and that the tool declares the list output schema.
 func TestHistoryMatchesExpected(t *testing.T) {
 	requireHistoryExpected(t, `{"months":60,"offset":0}`)
-	requireJSON(t, "the output schema of history", toolNamed(t, "history").OutputSchema, wantListSchema)
+	taratest.RequireJSON(t, "the output schema of history", taratest.ToolNamed(t, newTestService(), "history").OutputSchema, wantListSchema)
 }
 
 // TestHistoryNotTheAnswer checks that the result is the projection and not the
@@ -418,7 +418,7 @@ func TestHistoryMatchesExpected(t *testing.T) {
 // list still has one item per answer item.
 func TestHistoryNotTheAnswer(t *testing.T) {
 	fc := newToolClient(t)
-	fc.On("health-history", 200, testdata(t, "health-history.json"))
+	fc.On("health-history", 200, taratest.Testdata(t, "health-history.json"))
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 	op.Now = historyNow

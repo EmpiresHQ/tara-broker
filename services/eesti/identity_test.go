@@ -82,7 +82,7 @@ func TestEestiRegistryUserinfo(t *testing.T) {
 	t.Run("liveness reports the normalized owner", func(t *testing.T) {
 		fc := newTestClient(t)
 		rc := &reportClient{FakeClient: fc}
-		fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+		fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 
 		expiresAt, err := newTestService().Liveness(context.Background(), rc)
 		if err != nil {
@@ -103,7 +103,7 @@ func TestEestiRegistryUserinfo(t *testing.T) {
 		fc := newTestClient(t)
 		rc := &reportClient{FakeClient: fc}
 		fc.On("extend", 200, "")
-		fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+		fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 
 		expiresAt, err := newTestService().Refresh(context.Background(), rc)
 		if err != nil {
@@ -123,7 +123,7 @@ func TestEestiRegistryUserinfo(t *testing.T) {
 	t.Run("verified person tool reports the same owner", func(t *testing.T) {
 		fc := taratest.NewFakeClient(newTestService(), true)
 		rc := &reportClient{FakeClient: fc}
-		fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+		fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 		op := taratest.NewOp(fc, owner, owner)
 		op.Client = rc
 
@@ -148,7 +148,7 @@ func TestEestiRegistryUserinfo(t *testing.T) {
 	t.Run("company identity is ignored", func(t *testing.T) {
 		fc := newTestClient(t)
 		rc := &reportClient{FakeClient: fc}
-		fc.On("userinfo", 200, testdata(t, "userinfo.company.json"))
+		fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.company.json"))
 
 		expiresAt, err := newTestService().Liveness(context.Background(), rc)
 		if err != nil {
@@ -164,7 +164,7 @@ func TestEestiRegistryUserinfo(t *testing.T) {
 
 		tfc := taratest.NewFakeClient(newTestService(), true)
 		trc := &reportClient{FakeClient: tfc}
-		tfc.On("userinfo", 200, testdata(t, "userinfo.company.json"))
+		tfc.On("userinfo", 200, taratest.Testdata(t, "userinfo.company.json"))
 		op := taratest.NewOp(tfc, owner, owner)
 		op.Client = trc
 		if _, err := newTestService().handleWhoami(context.Background(), op, json.RawMessage(`{}`)); err == nil {

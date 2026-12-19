@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/authn"
-	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/tara"
+	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
 
@@ -111,10 +111,10 @@ func newFinesFake(t *testing.T) *finesFake {
 		arrived:   make(chan struct{}),
 		userMode:  "valid",
 		proofLag:  fakeFinesProofDelay,
-		finesBody: testdata(t, "fines.json"),
+		finesBody: taratest.Testdata(t, "fines.json"),
 		fineBody: map[string]string{
-			fakeFinesAckNumber:  testdata(t, "fine.unopened.json"),
-			fakeFinesListNumber: testdata(t, "fine.json"),
+			fakeFinesAckNumber:  taratest.Testdata(t, "fine.unopened.json"),
+			fakeFinesListNumber: taratest.Testdata(t, "fine.json"),
 		},
 	}
 	f.base = fakeportal.Transport(map[string]http.Handler{
@@ -1073,18 +1073,7 @@ func finesRunTool(t *testing.T, broker tara.Broker, svc *Service, tool, args str
 	if args == "" {
 		t.Fatal("finesRunTool needs an explicit argument object")
 	}
-	var chosen service.Tool
-	found := false
-	for _, candidate := range svc.Tools() {
-		if candidate.Name == tool {
-			chosen = candidate
-			found = true
-			break
-		}
-	}
-	if !found {
-		t.Fatalf("the plugin offers no tool named %q", tool)
-	}
+	chosen := taratest.ToolNamed(t, svc, tool)
 	ran := false
 	result, subject, err := broker.Run(context.Background(), svc.Name(), "", tara.RunHooks{ToolName: tool, Write: chosen.Write},
 		func(ctx context.Context, op *tara.Op) (any, error) {

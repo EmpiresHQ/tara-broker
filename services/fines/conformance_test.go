@@ -22,14 +22,14 @@ func conformanceCases(t *testing.T) []taratest.ToolCase {
 			Name: "whoami",
 			Tool: "whoami",
 			Responses: map[string]string{
-				"fines": testdata(t, "fines.empty.json"),
+				"fines": taratest.Testdata(t, "fines.empty.json"),
 			},
 		},
 		{
 			Name: "fines",
 			Tool: "fines",
 			Responses: map[string]string{
-				"fines": testdata(t, "fines.json"),
+				"fines": taratest.Testdata(t, "fines.json"),
 			},
 		},
 		{
@@ -37,7 +37,7 @@ func conformanceCases(t *testing.T) []taratest.ToolCase {
 			Tool: "fine",
 			Args: `{"number":"1234567890"}`,
 			Responses: map[string]string{
-				"fine": testdata(t, "fine.json"),
+				"fine": taratest.Testdata(t, "fine.json"),
 			},
 		},
 		{
@@ -45,7 +45,7 @@ func conformanceCases(t *testing.T) []taratest.ToolCase {
 			Tool: "fine",
 			Args: `{"number":"3234567890"}`,
 			Responses: map[string]string{
-				"fine": testdata(t, "fine.unopened.json"),
+				"fine": taratest.Testdata(t, "fine.unopened.json"),
 				"received": `{"valid":true,"msg":null,"data":{` +
 					`"trahviteateNr":"3234567890","trahvStaatusEnum":"TASUMATA"}}`,
 			},
@@ -58,7 +58,7 @@ func conformanceIdentity(t *testing.T) taratest.IdentityCase {
 	return taratest.IdentityCase{
 		PrincipalID: testSubjectCode,
 		Responses: map[string]string{
-			"user": testdata(t, "user.json"),
+			"user": taratest.Testdata(t, "user.json"),
 		},
 	}
 }
@@ -203,7 +203,7 @@ func finesPortalCase(t *testing.T) taratest.PortalCase {
 				if subject.ID != testSubjectCode {
 					t.Fatal("the acknowledgement call acted as a different subject")
 				}
-				requireJSON(t, "the acknowledgement result", result,
+				taratest.RequireJSON(t, "the acknowledgement result", result,
 					`{"confirmed":"received","fine":{"trahviteateNr":"`+fakeFinesAckNumber+
 						`","trahvStaatusEnum":"TASUMATA"}}`)
 				acks := f.acknowledgements()

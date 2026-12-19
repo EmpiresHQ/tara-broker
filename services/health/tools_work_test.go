@@ -74,7 +74,7 @@ func TestWork(t *testing.T) {
 	if err != nil {
 		t.Fatalf("work returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "work", got, workWant)
+	taratest.RequireJSON(t, "work", got, workWant)
 	requireWorkRequests(t, fc, workDefaultSince)
 }
 
@@ -91,14 +91,14 @@ func requireWorkRequests(t *testing.T, fc *taratest.FakeClient, since string) {
 	if reqs[0].Endpoint != "work-incapacity" {
 		t.Errorf("work request 0 asked for %q, want %q", reqs[0].Endpoint, "work-incapacity")
 	}
-	requireAccept(t, "work work-incapacity", reqs[0], acceptWorkIncapacityHeader)
+	taratest.RequireAccept(t, "work work-incapacity", reqs[0], acceptWorkIncapacityHeader)
 	requirePersonalCode(t, "work work-incapacity", reqs[0], testSubject)
-	requireNoQuery(t, "work work-incapacity", reqs[0])
+	taratest.RequireNoQuery(t, "work work-incapacity", reqs[0])
 
 	if reqs[1].Endpoint != "work-ability" {
 		t.Errorf("work request 1 asked for %q, want %q", reqs[1].Endpoint, "work-ability")
 	}
-	requireAccept(t, "work work-ability", reqs[1], acceptWorkAbilityHeader)
+	taratest.RequireAccept(t, "work work-ability", reqs[1], acceptWorkAbilityHeader)
 	requirePersonalCode(t, "work work-ability", reqs[1], testSubject)
 	if got := len(reqs[1].Query); got != 1 {
 		t.Errorf("work work-ability sent %d query parameter(s), want 1", got)
@@ -239,8 +239,8 @@ func TestWorkInvalidSince(t *testing.T) {
 // and the schemas the tool declares.
 func TestWorkMatchesExpected(t *testing.T) {
 	fc := newToolClient(t)
-	fc.On("work-incapacity", 200, testdata(t, "work-incapacity.json"))
-	fc.On("work-ability", 200, testdata(t, "work-ability.json"))
+	fc.On("work-incapacity", 200, taratest.Testdata(t, "work-incapacity.json"))
+	fc.On("work-ability", 200, taratest.Testdata(t, "work-ability.json"))
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 	got, err := callTool(t, op, "work", "")
@@ -252,16 +252,16 @@ func TestWorkMatchesExpected(t *testing.T) {
 	}
 	// Neither side is printed on a mismatch: the fixture is a portal answer
 	// and never belongs in test output.
-	if !reflect.DeepEqual(decodeJSON(t, jsonText(t, got)),
-		decodeJSON(t, testdata(t, "expected/work.json"))) {
+	if !reflect.DeepEqual(taratest.DecodeJSON(t, taratest.JSONText(t, got)),
+		taratest.DecodeJSON(t, taratest.Testdata(t, "expected/work.json"))) {
 		t.Errorf("work does not match testdata/expected/work.json")
 	}
 
-	tool := toolNamed(t, "work")
+	tool := taratest.ToolNamed(t, newTestService(), "work")
 	if tool.Description == "" {
 		t.Errorf("work has no description")
 	}
-	requireJSON(t, "the output schema of work", tool.OutputSchema,
+	taratest.RequireJSON(t, "the output schema of work", tool.OutputSchema,
 		`{"type":"object","properties":{"work-incapacity":{},"work-ability":{}},`+
 			`"required":["work-incapacity","work-ability"]}`)
 	var schema struct {
@@ -362,13 +362,13 @@ func TestWorkResourceDenied(t *testing.T) {
 			}
 			denied := `{"error":"resource_denied"}`
 			if endpoint == "work-incapacity" {
-				requireJSON(t, "work", got,
+				taratest.RequireJSON(t, "work", got,
 					`{"work-incapacity":`+denied+`,"work-ability":`+workAbilityWant+`}`)
 			} else {
-				requireJSON(t, "work", got,
+				taratest.RequireJSON(t, "work", got,
 					`{"work-incapacity":`+workIncapacityWant+`,"work-ability":`+denied+`}`)
 			}
-			if strings.Contains(jsonText(t, got), "TOPSECRET") {
+			if strings.Contains(taratest.JSONText(t, got), "TOPSECRET") {
 				t.Errorf("work result repeats the portal body")
 			}
 			if n := len(fc.Requests()); n != 2 {

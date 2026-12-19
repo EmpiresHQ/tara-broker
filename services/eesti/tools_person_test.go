@@ -80,22 +80,22 @@ func personOp(fc *taratest.FakeClient) *tara.Op {
 // personal-page endpoint.
 func personAllResponses(t *testing.T, fc *taratest.FakeClient) {
 	t.Helper()
-	fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+	fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 	for endpoint, fixture := range personFixtures {
-		fc.On(endpoint, 200, testdata(t, fixture))
+		fc.On(endpoint, 200, taratest.Testdata(t, fixture))
 	}
 }
 
 // healthInsuranceResponses configures the seven parts of health_insurance.
 func healthInsuranceResponses(t *testing.T, fc *taratest.FakeClient) {
 	t.Helper()
-	fc.On("insurance", 200, testdata(t, "insurance.json"))
-	fc.On("ehic", 200, testdata(t, "ehic.json"))
-	fc.On("dental", 200, testdata(t, "dental.json"))
-	fc.On("prosthetics", 200, testdata(t, "prosthetics.json"))
-	fc.On("payout_account", 200, testdata(t, "payout_account.json"))
-	fc.On("health_certificates", 200, testdata(t, "health_certificates.json"))
-	fc.On("work_ability", 200, testdata(t, "work_ability.json"))
+	fc.On("insurance", 200, taratest.Testdata(t, "insurance.json"))
+	fc.On("ehic", 200, taratest.Testdata(t, "ehic.json"))
+	fc.On("dental", 200, taratest.Testdata(t, "dental.json"))
+	fc.On("prosthetics", 200, taratest.Testdata(t, "prosthetics.json"))
+	fc.On("payout_account", 200, taratest.Testdata(t, "payout_account.json"))
+	fc.On("health_certificates", 200, taratest.Testdata(t, "health_certificates.json"))
+	fc.On("work_ability", 200, taratest.Testdata(t, "work_ability.json"))
 }
 
 // requirePersonRequests checks the sequence of endpoints and the headers every
@@ -109,7 +109,7 @@ func requirePersonRequests(t *testing.T, what string, reqs []tara.Request, want 
 		if reqs[i].Endpoint != name {
 			t.Errorf("%s request %d asked for %q, want %q", what, i, reqs[i].Endpoint, name)
 		}
-		requireAccept(t, what+" "+name, reqs[i], "application/json")
+		taratest.RequireAccept(t, what+" "+name, reqs[i], "application/json")
 		requireNoBody(t, what+" "+name, reqs[i])
 		if got := reqs[i].Header.Get("Accept-Language"); got != "" {
 			t.Errorf("%s %s sets Accept-Language = %q, want none", what, name, got)
@@ -120,14 +120,14 @@ func requirePersonRequests(t *testing.T, what string, reqs []tara.Request, want 
 func TestPersonProjection(t *testing.T) {
 	t.Run("all fields", func(t *testing.T) {
 		fc := newPersonToolClient(t)
-		fc.On("userinfo", 200, testdata(t, "userinfo.json"))
-		fc.On("person", 200, testdata(t, "person.json"))
+		fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
+		fc.On("person", 200, taratest.Testdata(t, "person.json"))
 
 		got, err := callTool(t, personOp(fc), "person", "")
 		if err != nil {
 			t.Fatalf("person returned an error (code %q)", tara.CodeOf(err))
 		}
-		requireJSON(t, "person", got,
+		taratest.RequireJSON(t, "person", got,
 			`{"first_name":"MARI","last_name":"MAASIKAS","personal_code":"EE48001010001",`+
 				`"address":"Synthetic 1, Tallinn","birth_date":"1980-01-01",`+
 				`"citizenship":"Estonian","email":"mari.maasikas@example.invalid",`+
@@ -136,8 +136,8 @@ func TestPersonProjection(t *testing.T) {
 
 		reqs := fc.Requests()
 		requirePersonRequests(t, "person", reqs, "userinfo", "person")
-		requireNoQuery(t, "person userinfo", reqs[0])
-		requireNoQuery(t, "person", reqs[1])
+		taratest.RequireNoQuery(t, "person userinfo", reqs[0])
+		taratest.RequireNoQuery(t, "person", reqs[1])
 		if n := len(fc.Refused()); n != 0 {
 			t.Errorf("person attempted %d refused request(s), want 0", n)
 		}
@@ -145,7 +145,7 @@ func TestPersonProjection(t *testing.T) {
 
 	t.Run("missing and null fields are left out", func(t *testing.T) {
 		fc := newPersonToolClient(t)
-		fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+		fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 		fc.On("person", 200,
 			`{"firstName":"MARI","lastName":null,"personalCode":"EE48001010001",`+
 				`"address":null,"email":""}`)
@@ -154,22 +154,22 @@ func TestPersonProjection(t *testing.T) {
 		if err != nil {
 			t.Fatalf("person returned an error (code %q)", tara.CodeOf(err))
 		}
-		requireJSON(t, "person", got,
+		taratest.RequireJSON(t, "person", got,
 			`{"first_name":"MARI","personal_code":"EE48001010001","email":""}`)
 	})
 }
 
 func TestDocumentsProjection(t *testing.T) {
 	fc := newPersonToolClient(t)
-	fc.On("userinfo", 200, testdata(t, "userinfo.json"))
-	fc.On("documents", 200, testdata(t, "documents.json"))
-	fc.On("licences", 200, testdata(t, "licences.json"))
+	fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
+	fc.On("documents", 200, taratest.Testdata(t, "documents.json"))
+	fc.On("licences", 200, taratest.Testdata(t, "licences.json"))
 
 	got, err := callTool(t, personOp(fc), "documents", "")
 	if err != nil {
 		t.Fatalf("documents returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "documents", got,
+	taratest.RequireJSON(t, "documents", got,
 		`{"documents":[`+
 			`{"type":"PASSPORT","type_text":"Eesti kodaniku pass","number":"KX0000000",`+
 			`"valid_to":"2026-03-01","status":"ACTIVE","status_text":"Kehtiv",`+
@@ -184,8 +184,8 @@ func TestDocumentsProjection(t *testing.T) {
 
 	reqs := fc.Requests()
 	requirePersonRequests(t, "documents", reqs, "userinfo", "documents", "licences")
-	requireNoQuery(t, "documents", reqs[1])
-	requireNoQuery(t, "licences", reqs[2])
+	taratest.RequireNoQuery(t, "documents", reqs[1])
+	taratest.RequireNoQuery(t, "licences", reqs[2])
 	if n := len(fc.Refused()); n != 0 {
 		t.Errorf("documents attempted %d refused request(s), want 0", n)
 	}
@@ -196,9 +196,9 @@ func TestDocumentsProjection(t *testing.T) {
 // checks a past date gives a negative number of days.
 func TestDocumentsExpiresInDays(t *testing.T) {
 	fc := newPersonToolClient(t)
-	fc.On("userinfo", 200, testdata(t, "userinfo.json"))
-	fc.On("documents", 200, testdata(t, "documents.json"))
-	fc.On("licences", 200, testdata(t, "licences.json"))
+	fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
+	fc.On("documents", 200, taratest.Testdata(t, "documents.json"))
+	fc.On("licences", 200, taratest.Testdata(t, "licences.json"))
 
 	got, err := callTool(t, personOp(fc), "documents", "")
 	if err != nil {
@@ -244,14 +244,14 @@ func TestDocumentsExpiresInDays(t *testing.T) {
 
 func TestVehiclesProjection(t *testing.T) {
 	fc := newPersonToolClient(t)
-	fc.On("userinfo", 200, testdata(t, "userinfo.json"))
-	fc.On("vehicles", 200, testdata(t, "vehicles.json"))
+	fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
+	fc.On("vehicles", 200, taratest.Testdata(t, "vehicles.json"))
 
 	got, err := callTool(t, personOp(fc), "vehicles", "")
 	if err != nil {
 		t.Fatalf("vehicles returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "vehicles", got,
+	taratest.RequireJSON(t, "vehicles", got,
 		`{"vehicles":[`+
 			`{"plate":"123ABC","brand":"Volvo","model":"V70","colour":"Blue","year":2005,`+
 			`"category":"M1","category_text":"Sõiduauto","body":"Wagon","engine":"Diesel",`+
@@ -266,7 +266,7 @@ func TestVehiclesProjection(t *testing.T) {
 
 	reqs := fc.Requests()
 	requirePersonRequests(t, "vehicles", reqs, "userinfo", "vehicles")
-	requireNoQuery(t, "vehicles userinfo", reqs[0])
+	taratest.RequireNoQuery(t, "vehicles userinfo", reqs[0])
 	if len(reqs[1].Query) != 1 || reqs[1].Query.Get("size") != "100" {
 		t.Errorf("vehicles sent query %v, want size=100", reqs[1].Query)
 	}
@@ -277,8 +277,8 @@ func TestVehiclesProjection(t *testing.T) {
 
 func TestVehiclesFlags(t *testing.T) {
 	fc := newPersonToolClient(t)
-	fc.On("userinfo", 200, testdata(t, "userinfo.json"))
-	fc.On("vehicles", 200, testdata(t, "vehicles.json"))
+	fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
+	fc.On("vehicles", 200, taratest.Testdata(t, "vehicles.json"))
 
 	got, err := callTool(t, personOp(fc), "vehicles", "")
 	if err != nil {
@@ -317,7 +317,7 @@ func TestVehiclesFlags(t *testing.T) {
 
 	t.Run("a missing flag is left out", func(t *testing.T) {
 		fc := newPersonToolClient(t)
-		fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+		fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 		fc.On("vehicles", 200, `[{"registryNumber":"123ABC"}]`)
 
 		got, err := callTool(t, personOp(fc), "vehicles", "")
@@ -347,21 +347,21 @@ func TestVehiclesFlags(t *testing.T) {
 
 func TestRealEstateProjection(t *testing.T) {
 	fc := newPersonToolClient(t)
-	fc.On("userinfo", 200, testdata(t, "userinfo.json"))
-	fc.On("properties", 200, testdata(t, "properties.json"))
+	fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
+	fc.On("properties", 200, taratest.Testdata(t, "properties.json"))
 
 	got, err := callTool(t, personOp(fc), "real_estate", "")
 	if err != nil {
 		t.Fatalf("real_estate returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "real_estate", got,
+	taratest.RequireJSON(t, "real_estate", got,
 		`{"properties":[{"number":1234567,`+
 			`"cadastres":[{"number":"12345:678:9012","address":"Synthetic 3, Pärnu"}],`+
 			`"link":"https://www.eesti.ee/synthetic/property/1234567"}]}`)
 
 	reqs := fc.Requests()
 	requirePersonRequests(t, "real_estate", reqs, "userinfo", "properties")
-	requireNoQuery(t, "real_estate userinfo", reqs[0])
+	taratest.RequireNoQuery(t, "real_estate userinfo", reqs[0])
 	if len(reqs[1].Query) != 1 || reqs[1].Query.Get("size") != "100" {
 		t.Errorf("real_estate sent query %v, want size=100", reqs[1].Query)
 	}
@@ -372,14 +372,14 @@ func TestRealEstateProjection(t *testing.T) {
 
 func TestHealthInsuranceProjection(t *testing.T) {
 	fc := newPersonToolClient(t)
-	fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+	fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 	healthInsuranceResponses(t, fc)
 
 	got, err := callTool(t, personOp(fc), "health_insurance", "")
 	if err != nil {
 		t.Fatalf("health_insurance returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "health_insurance", got,
+	taratest.RequireJSON(t, "health_insurance", got,
 		`{"insured":true,"insured_text":"Kindlustatud","family_doctor":"ARST AAREPERA",`+
 			`"family_doctor_code":"EE30001010099",`+
 			`"european_card":{"number":"EH0000001","status":"NOT_VALID","status_text":"Kehtetu",`+
@@ -401,7 +401,7 @@ func TestHealthInsuranceProjection(t *testing.T) {
 		"userinfo", "insurance", "ehic", "dental", "prosthetics", "payout_account",
 		"health_certificates", "work_ability")
 	for i := 1; i < len(reqs); i++ {
-		requireNoQuery(t, "health_insurance "+reqs[i].Endpoint, reqs[i])
+		taratest.RequireNoQuery(t, "health_insurance "+reqs[i].Endpoint, reqs[i])
 	}
 	if n := len(fc.Refused()); n != 0 {
 		t.Errorf("health_insurance attempted %d refused request(s), want 0", n)
@@ -429,7 +429,7 @@ func TestHealthInsurancePartFails(t *testing.T) {
 	for _, endpoint := range healthPartOrder {
 		t.Run(endpoint+" 502", func(t *testing.T) {
 			fc := newPersonToolClient(t)
-			fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+			fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 			healthInsuranceResponses(t, fc)
 			fc.On(endpoint, 502, `{"detail":"`+testMarker+`"}`)
 
@@ -475,7 +475,7 @@ func TestHealthInsurancePartFails(t *testing.T) {
 
 	t.Run("two parts are named in request order", func(t *testing.T) {
 		fc := newPersonToolClient(t)
-		fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+		fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 		healthInsuranceResponses(t, fc)
 		fc.On("insurance", 502, "")
 		fc.On("dental", 503, "")
@@ -517,7 +517,7 @@ func TestHealthInsuranceExpired(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fc := newPersonToolClient(t)
-			fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+			fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 			healthInsuranceResponses(t, fc)
 			fc.On(tc.endpoint, tc.status, `{"detail":"`+testMarker+`"}`)
 
@@ -553,7 +553,7 @@ func TestHealthInsuranceExpired(t *testing.T) {
 
 func TestHealthInsuranceUnreadablePart(t *testing.T) {
 	fc := newPersonToolClient(t)
-	fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+	fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 	healthInsuranceResponses(t, fc)
 	fc.On("ehic", 200, "not json "+testMarker)
 
@@ -578,23 +578,23 @@ func TestHealthInsuranceUnreadablePart(t *testing.T) {
 func TestNotaryProjection(t *testing.T) {
 	t.Run("empty array", func(t *testing.T) {
 		fc := newPersonToolClient(t)
-		fc.On("userinfo", 200, testdata(t, "userinfo.json"))
-		fc.On("notary", 200, testdata(t, "notary.json"))
+		fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
+		fc.On("notary", 200, taratest.Testdata(t, "notary.json"))
 
 		got, err := callTool(t, personOp(fc), "notary", "")
 		if err != nil {
 			t.Fatalf("notary returned an error (code %q)", tara.CodeOf(err))
 		}
-		requireJSON(t, "notary", got, `{"transactions":[]}`)
+		taratest.RequireJSON(t, "notary", got, `{"transactions":[]}`)
 		reqs := fc.Requests()
 		requirePersonRequests(t, "notary", reqs, "userinfo", "notary")
-		requireNoQuery(t, "notary userinfo", reqs[0])
-		requireNoQuery(t, "notary", reqs[1])
+		taratest.RequireNoQuery(t, "notary userinfo", reqs[0])
+		taratest.RequireNoQuery(t, "notary", reqs[1])
 	})
 
 	t.Run("values unchanged", func(t *testing.T) {
 		fc := newPersonToolClient(t)
-		fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+		fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 		fc.On("notary", 200,
 			`[{"transactionNumber":"T-1","notaryName":"Synthetic Notary","amount":12.5}]`)
 
@@ -602,7 +602,7 @@ func TestNotaryProjection(t *testing.T) {
 		if err != nil {
 			t.Fatalf("notary returned an error (code %q)", tara.CodeOf(err))
 		}
-		requireJSON(t, "notary", got,
+		taratest.RequireJSON(t, "notary", got,
 			`{"transactions":[{"transactionNumber":"T-1","notaryName":"Synthetic Notary",`+
 				`"amount":12.5}]}`)
 	})
@@ -610,18 +610,18 @@ func TestNotaryProjection(t *testing.T) {
 
 func TestSickLeaveProjection(t *testing.T) {
 	fc := newPersonToolClient(t)
-	fc.On("userinfo", 200, testdata(t, "userinfo.json"))
-	fc.On("sick_leave", 200, testdata(t, "sick_leave.json"))
+	fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
+	fc.On("sick_leave", 200, taratest.Testdata(t, "sick_leave.json"))
 
 	got, err := callTool(t, personOp(fc), "sick_leave", "")
 	if err != nil {
 		t.Fatalf("sick_leave returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "sick_leave", got, `{"certificates":[]}`)
+	taratest.RequireJSON(t, "sick_leave", got, `{"certificates":[]}`)
 
 	reqs := fc.Requests()
 	requirePersonRequests(t, "sick_leave", reqs, "userinfo", "sick_leave")
-	requireNoQuery(t, "sick_leave userinfo", reqs[0])
+	taratest.RequireNoQuery(t, "sick_leave userinfo", reqs[0])
 	if len(reqs[1].Query) != 3 {
 		t.Fatalf("sick_leave sent %d query parameter(s), want 3", len(reqs[1].Query))
 	}
@@ -637,7 +637,7 @@ func TestSickLeaveProjection(t *testing.T) {
 
 	t.Run("certificates are unchanged", func(t *testing.T) {
 		fc := newPersonToolClient(t)
-		fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+		fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 		fc.On("sick_leave", 200,
 			`[{"certificateNumber":"H-1","validFrom":"2025-03-01","validTo":"2025-03-10"}]`)
 
@@ -645,7 +645,7 @@ func TestSickLeaveProjection(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sick_leave returned an error (code %q)", tara.CodeOf(err))
 		}
-		requireJSON(t, "sick_leave", got,
+		taratest.RequireJSON(t, "sick_leave", got,
 			`{"certificates":[{"certificateNumber":"H-1","validFrom":"2025-03-01",`+
 				`"validTo":"2025-03-10"}]}`)
 	})
@@ -654,8 +654,8 @@ func TestSickLeaveProjection(t *testing.T) {
 func TestSickLeavePeriod(t *testing.T) {
 	t.Run("defaults to the last 365 days in Tallinn", func(t *testing.T) {
 		fc := newPersonToolClient(t)
-		fc.On("userinfo", 200, testdata(t, "userinfo.json"))
-		fc.On("sick_leave", 200, testdata(t, "sick_leave.json"))
+		fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
+		fc.On("sick_leave", 200, taratest.Testdata(t, "sick_leave.json"))
 
 		if _, err := callTool(t, personOp(fc), "sick_leave", ""); err != nil {
 			t.Fatalf("sick_leave returned an error (code %q)", tara.CodeOf(err))
@@ -678,8 +678,8 @@ func TestSickLeavePeriod(t *testing.T) {
 
 	t.Run("explicit period", func(t *testing.T) {
 		fc := newPersonToolClient(t)
-		fc.On("userinfo", 200, testdata(t, "userinfo.json"))
-		fc.On("sick_leave", 200, testdata(t, "sick_leave.json"))
+		fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
+		fc.On("sick_leave", 200, taratest.Testdata(t, "sick_leave.json"))
 
 		if _, err := callTool(t, personOp(fc), "sick_leave",
 			`{"from":"2025-12-01","to":"2025-12-31"}`); err != nil {
@@ -737,20 +737,20 @@ func TestSickLeavePeriod(t *testing.T) {
 
 func TestTaxDebtProjection(t *testing.T) {
 	fc := newPersonToolClient(t)
-	fc.On("userinfo", 200, testdata(t, "userinfo.json"))
-	fc.On("tax_debt", 200, testdata(t, "tax_debt.json"))
+	fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
+	fc.On("tax_debt", 200, taratest.Testdata(t, "tax_debt.json"))
 
 	got, err := callTool(t, personOp(fc), "tax_debt", `{"date":"2025-12-15"}`)
 	if err != nil {
 		t.Fatalf("tax_debt returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "tax_debt", got,
+	taratest.RequireJSON(t, "tax_debt", got,
 		`{"answer":{"code":"500","message":"Maksuvõlg puudub"},`+
 			`"query":{"code":"200","time":"2026-01-01T00:00:00"}}`)
 
 	reqs := fc.Requests()
 	requirePersonRequests(t, "tax_debt", reqs, "userinfo", "tax_debt")
-	requireNoQuery(t, "tax_debt userinfo", reqs[0])
+	taratest.RequireNoQuery(t, "tax_debt userinfo", reqs[0])
 	if len(reqs[1].Query) != 1 || reqs[1].Query.Get("date") != "2025-12-15" {
 		t.Errorf("tax_debt sent query %v, want date=2025-12-15", reqs[1].Query)
 	}
@@ -758,14 +758,14 @@ func TestTaxDebtProjection(t *testing.T) {
 
 func TestTaxDebtDefaultsToToday(t *testing.T) {
 	fc := newPersonToolClient(t)
-	fc.On("userinfo", 200, testdata(t, "userinfo.json"))
-	fc.On("tax_debt", 200, testdata(t, "tax_debt.json"))
+	fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
+	fc.On("tax_debt", 200, taratest.Testdata(t, "tax_debt.json"))
 
 	got, err := callTool(t, personOp(fc), "tax_debt", "")
 	if err != nil {
 		t.Fatalf("tax_debt returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "tax_debt", got,
+	taratest.RequireJSON(t, "tax_debt", got,
 		`{"answer":{"code":"500","message":"Maksuvõlg puudub"},`+
 			`"query":{"code":"200","time":"2026-01-01T00:00:00"}}`)
 
@@ -824,7 +824,7 @@ func TestPersonToolsRefuseCompanySession(t *testing.T) {
 	for _, name := range tools {
 		t.Run(name, func(t *testing.T) {
 			fc := newPersonToolClient(t)
-			fc.On("userinfo", 200, testdata(t, "userinfo.company.json"))
+			fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.company.json"))
 
 			got, err := callTool(t, personOp(fc), name, "")
 			if err == nil {

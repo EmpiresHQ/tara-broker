@@ -27,7 +27,7 @@ func requireMatchesExpectedFile(t *testing.T, what string, got any, name string)
 	if got == nil {
 		t.Fatalf("%s returned no result", what)
 	}
-	if !reflect.DeepEqual(decodeJSON(t, jsonText(t, got)), decodeJSON(t, testdata(t, name))) {
+	if !reflect.DeepEqual(taratest.DecodeJSON(t, taratest.JSONText(t, got)), taratest.DecodeJSON(t, taratest.Testdata(t, name))) {
 		t.Errorf("%s does not match testdata/%s", what, name)
 	}
 }
@@ -73,7 +73,7 @@ func containsKey(v any, key string) bool {
 // all services without a search term.
 func TestServicesAll(t *testing.T) {
 	fc := newToolClient(t)
-	on(t, fc, "digital-registry-services", 200, testdata(t, "digital-registry-services.json"))
+	on(t, fc, "digital-registry-services", 200, taratest.Testdata(t, "digital-registry-services.json"))
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 	got, err := callTool(t, op, "services", "")
@@ -90,7 +90,7 @@ func TestServicesAll(t *testing.T) {
 	if req.Endpoint != "digital-registry-services" {
 		t.Errorf("services asked for %q, want %q", req.Endpoint, "digital-registry-services")
 	}
-	requireAccept(t, "services", req, registryAcceptServices)
+	taratest.RequireAccept(t, "services", req, registryAcceptServices)
 	requirePersonalCode(t, "services", req, testSubject)
 	if len(req.Query) != 2 {
 		t.Errorf("services sent %d query parameter(s), want 2", len(req.Query))
@@ -107,7 +107,7 @@ func TestServicesAll(t *testing.T) {
 	if n := len(fc.Refused()); n != 0 {
 		t.Errorf("services attempted %d refused request(s), want 0", n)
 	}
-	requireJSON(t, "the output schema of services", toolNamed(t, "services").OutputSchema, wantListSchema)
+	taratest.RequireJSON(t, "the output schema of services", taratest.ToolNamed(t, newTestService(), "services").OutputSchema, wantListSchema)
 }
 
 // TestServicesQuery checks the search term of the services request: the portal
@@ -142,7 +142,7 @@ func TestServicesQuery(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fc := newToolClient(t)
-			on(t, fc, "digital-registry-services", 200, testdata(t, "digital-registry-services.json"))
+			on(t, fc, "digital-registry-services", 200, taratest.Testdata(t, "digital-registry-services.json"))
 
 			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 			if _, err := callTool(t, op, "services", tc.args); err != nil {
@@ -153,7 +153,7 @@ func TestServicesQuery(t *testing.T) {
 				t.Fatalf("services made %d request(s), want 1", len(reqs))
 			}
 			req := reqs[0]
-			requireAccept(t, "services", req, registryAcceptServices)
+			taratest.RequireAccept(t, "services", req, registryAcceptServices)
 			requirePersonalCode(t, "services", req, testSubject)
 			if len(req.Query) != 3 {
 				t.Errorf("services sent %d query parameter(s), want 3", len(req.Query))
@@ -215,7 +215,7 @@ func TestServicesQueryTooShort(t *testing.T) {
 // request that reads it.
 func TestProviders(t *testing.T) {
 	fc := newToolClient(t)
-	on(t, fc, "digital-registry-providers", 200, testdata(t, "digital-registry-providers.json"))
+	on(t, fc, "digital-registry-providers", 200, taratest.Testdata(t, "digital-registry-providers.json"))
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 	got, err := callTool(t, op, "providers", `{"service":"AOF001"}`)
@@ -232,7 +232,7 @@ func TestProviders(t *testing.T) {
 	if req.Endpoint != "digital-registry-providers" {
 		t.Errorf("providers asked for %q, want %q", req.Endpoint, "digital-registry-providers")
 	}
-	requireAccept(t, "providers", req, "*/*")
+	taratest.RequireAccept(t, "providers", req, "*/*")
 	requirePersonalCode(t, "providers", req, testSubject)
 	if len(req.Query) != 1 {
 		t.Errorf("providers sent %d query parameter(s), want 1", len(req.Query))
@@ -243,7 +243,7 @@ func TestProviders(t *testing.T) {
 	if n := len(fc.Refused()); n != 0 {
 		t.Errorf("providers attempted %d refused request(s), want 0", n)
 	}
-	requireJSON(t, "the output schema of providers", toolNamed(t, "providers").OutputSchema, wantListSchema)
+	taratest.RequireJSON(t, "the output schema of providers", taratest.ToolNamed(t, newTestService(), "providers").OutputSchema, wantListSchema)
 }
 
 // TestProvidersBadCode checks that a service code outside the allowed form is
@@ -298,7 +298,7 @@ func TestSlotsDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("slots returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "slots", got,
+	taratest.RequireJSON(t, "slots", got,
 		`{"items":[],"total":0,"page":1,"has_next":false,"result_type":"ORIGINAL_QUERY"}`)
 
 	declared := false
@@ -332,7 +332,7 @@ func TestSlotsDefaults(t *testing.T) {
 	if got := req.Header.Get(personalCodeHeader); got != "" {
 		t.Errorf("slots sent a personal-code header, want none")
 	}
-	requireAccept(t, "slots", req, registryAcceptSlots)
+	taratest.RequireAccept(t, "slots", req, registryAcceptSlots)
 	if got := req.Header.Get("Content-Type"); got != "application/json" {
 		t.Errorf("slots Content-Type = %q, want %q", got, "application/json")
 	}
@@ -353,7 +353,7 @@ func TestSlotsDefaults(t *testing.T) {
 	if n := len(fc.Refused()); n != 0 {
 		t.Errorf("slots attempted %d refused request(s), want 0", n)
 	}
-	requireJSON(t, "the output schema of slots", toolNamed(t, "slots").OutputSchema,
+	taratest.RequireJSON(t, "the output schema of slots", taratest.ToolNamed(t, newTestService(), "slots").OutputSchema,
 		`{"type":"object","properties":{"items":{"type":"array","items":{"type":"object"}},`+
 			`"total":{"type":"integer"},"page":{"type":"integer"},`+
 			`"has_next":{"type":"boolean"},"result_type":{"type":"string"}},`+
@@ -404,7 +404,7 @@ func TestSlotsAllArguments(t *testing.T) {
 			if got := reqs[0].Header.Get(personalCodeHeader); got != "" {
 				t.Errorf("slots sent a personal-code header, want none")
 			}
-			requireAccept(t, "slots", reqs[0], registryAcceptSlots)
+			taratest.RequireAccept(t, "slots", reqs[0], registryAcceptSlots)
 		})
 	}
 }
@@ -413,7 +413,7 @@ func TestSlotsAllArguments(t *testing.T) {
 // neither the slot id nor the practitioner id is returned.
 func TestSlotsProjection(t *testing.T) {
 	fc := newToolClient(t)
-	on(t, fc, "digital-registry-slots", 200, testdata(t, "digital-registry-slots.json"))
+	on(t, fc, "digital-registry-slots", 200, taratest.Testdata(t, "digital-registry-slots.json"))
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 	op.Now = time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
@@ -430,7 +430,7 @@ func TestSlotsProjection(t *testing.T) {
 // TestSlotsEmpty checks the empty slot search fixture.
 func TestSlotsEmpty(t *testing.T) {
 	fc := newToolClient(t)
-	on(t, fc, "digital-registry-slots", 200, testdata(t, "digital-registry-slots.empty.json"))
+	on(t, fc, "digital-registry-slots", 200, taratest.Testdata(t, "digital-registry-slots.empty.json"))
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 	op.Now = time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
@@ -438,7 +438,7 @@ func TestSlotsEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("slots returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "slots", got,
+	taratest.RequireJSON(t, "slots", got,
 		`{"items":[],"total":0,"page":1,"has_next":false,"result_type":"WITH_PAID"}`)
 }
 
@@ -641,7 +641,7 @@ func TestNoBookingEndpoints(t *testing.T) {
 func schemaHasProperty(t *testing.T, tool, property string) {
 	t.Helper()
 	var schema map[string]any
-	if err := json.Unmarshal(toolNamed(t, tool).InputSchema, &schema); err != nil {
+	if err := json.Unmarshal(taratest.ToolNamed(t, newTestService(), tool).InputSchema, &schema); err != nil {
 		t.Fatalf("the input schema of %s is not JSON", tool)
 	}
 	properties, ok := schema["properties"].(map[string]any)
@@ -671,7 +671,7 @@ func TestServicesPaging(t *testing.T) {
 	if err != nil {
 		t.Fatalf("services returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "the first page of services", got,
+	taratest.RequireJSON(t, "the first page of services", got,
 		`{"items":[{"code":"AAA001","name":"`+long+`"}],"total":2,"offset":0,`+
 			`"complete":false,"next_offset":1}`)
 
@@ -679,7 +679,7 @@ func TestServicesPaging(t *testing.T) {
 	if err != nil {
 		t.Fatalf("services returned an error (code %q) for offset 1", tara.CodeOf(err))
 	}
-	requireJSON(t, "the second page of services", rest,
+	taratest.RequireJSON(t, "the second page of services", rest,
 		`{"items":[{"code":"BBB002","name":"`+long+`"}],"total":2,"offset":1,"complete":true}`)
 
 	got, err = callTool(t, op, "services", `{"offset":-1}`)
@@ -721,14 +721,14 @@ func TestProvidersPaging(t *testing.T) {
 	if err != nil {
 		t.Fatalf("providers returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "the first page of providers", got,
+	taratest.RequireJSON(t, "the first page of providers", got,
 		`{"items":[`+first+`],"total":2,"offset":0,"complete":false,"next_offset":1}`)
 
 	rest, err := callTool(t, op, "providers", `{"service":"AOF001","offset":1}`)
 	if err != nil {
 		t.Fatalf("providers returned an error (code %q) for offset 1", tara.CodeOf(err))
 	}
-	requireJSON(t, "the second page of providers", rest,
+	taratest.RequireJSON(t, "the second page of providers", rest,
 		`{"items":[`+second+`],"total":2,"offset":1,"complete":true}`)
 }
 

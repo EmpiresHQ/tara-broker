@@ -81,7 +81,7 @@ func TestRecord(t *testing.T) {
 			if err != nil {
 				t.Fatalf("record returned an error (code %q)", tara.CodeOf(err))
 			}
-			requireJSON(t, "record", got, recordWants[tc.kind])
+			taratest.RequireJSON(t, "record", got, recordWants[tc.kind])
 
 			reqs := fc.Requests()
 			if len(reqs) != 1 {
@@ -97,9 +97,9 @@ func TestRecord(t *testing.T) {
 			if id, ok := req.PathArgs["id"]; !ok || id != recordID {
 				t.Errorf("record did not send the id argument unchanged as the id path argument")
 			}
-			requireAccept(t, "record "+tc.kind, req, tc.accept)
+			taratest.RequireAccept(t, "record "+tc.kind, req, tc.accept)
 			requirePersonalCode(t, "record", req, testSubject)
-			requireNoQuery(t, "record", req)
+			taratest.RequireNoQuery(t, "record", req)
 			if n := len(fc.Refused()); n != 0 {
 				t.Errorf("record made %d refused request(s), want 0", n)
 			}
@@ -112,7 +112,7 @@ func TestRecord(t *testing.T) {
 // right path argument and the Accept header of the kind.
 func TestRecordFromHistory(t *testing.T) {
 	hfc := newToolClient(t)
-	hfc.On("health-history", 200, testdata(t, "health-history.json"))
+	hfc.On("health-history", 200, taratest.Testdata(t, "health-history.json"))
 
 	hop := taratest.NewOp(hfc, testSubjectActor(), testPrincipalActor())
 	hop.Now = historyNow
@@ -168,7 +168,7 @@ func TestRecordFromHistory(t *testing.T) {
 		if len(req.PathArgs) != 1 || req.PathArgs["id"] != recordID {
 			t.Errorf("record did not pass the record_id of history item %d unchanged as the id path argument", i)
 		}
-		requireAccept(t, "record from history item", req, accept)
+		taratest.RequireAccept(t, "record from history item", req, accept)
 		requirePersonalCode(t, "record from history item", req, testSubject)
 		if n := len(fc.Refused()); n != 0 {
 			t.Errorf("record made %d refused request(s), want 0", n)
@@ -277,7 +277,7 @@ func TestRecordIdPassedUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("record returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "record", got, `{"comments":[]}`)
+	taratest.RequireJSON(t, "record", got, `{"comments":[]}`)
 
 	reqs := fc.Requests()
 	if len(reqs) != 1 {
@@ -390,7 +390,7 @@ func TestRecordMatchesExpected(t *testing.T) {
 	for _, tc := range recordCases {
 		t.Run(tc.kind, func(t *testing.T) {
 			fc := newToolClient(t)
-			fc.On("health-history-item", 200, testdata(t, tc.fixture))
+			fc.On("health-history-item", 200, taratest.Testdata(t, tc.fixture))
 
 			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 			got, err := callTool(t, op, "record", recordArguments(tc.kind))
@@ -400,11 +400,11 @@ func TestRecordMatchesExpected(t *testing.T) {
 			if got == nil {
 				t.Fatalf("record returned no result")
 			}
-			if !reflect.DeepEqual(decodeJSON(t, jsonText(t, got)),
-				decodeJSON(t, testdata(t, "expected/"+tc.expected))) {
+			if !reflect.DeepEqual(taratest.DecodeJSON(t, taratest.JSONText(t, got)),
+				taratest.DecodeJSON(t, taratest.Testdata(t, "expected/"+tc.expected))) {
 				t.Errorf("record %s does not match testdata/expected/%s", tc.kind, tc.expected)
 			}
-			requireJSON(t, "the output schema of record", toolNamed(t, "record").OutputSchema,
+			taratest.RequireJSON(t, "the output schema of record", taratest.ToolNamed(t, newTestService(), "record").OutputSchema,
 				`{"type": "object"}`)
 		})
 	}
@@ -422,7 +422,7 @@ func TestRecordSchema(t *testing.T) {
 			Description string `json:"description"`
 		} `json:"properties"`
 	}
-	if err := json.Unmarshal(toolNamed(t, "record").InputSchema, &schema); err != nil {
+	if err := json.Unmarshal(taratest.ToolNamed(t, newTestService(), "record").InputSchema, &schema); err != nil {
 		t.Fatalf("the input schema of record is not a JSON object")
 	}
 	if got := schema.Properties["id"].Description; got != idDescription {

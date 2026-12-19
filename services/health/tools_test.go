@@ -266,8 +266,8 @@ func newLoggedIntegrationCore(t *testing.T, logger *slog.Logger) (*tara.Core, *f
 func TestRefusalDeadSessionNotConnected(t *testing.T) {
 	c, p, svc := newIntegrationCore(t)
 	completeIntegrationLogin(t, c, p)
-	p.SetData("/api/settings/practitioner", integrationPrincipalID, testdata(t, "practitioner.json"))
-	p.SetData("/api/settings/contact-details", integrationPrincipalID, testdata(t, "contact-details.json"))
+	p.SetData("/api/settings/practitioner", integrationPrincipalID, taratest.Testdata(t, "practitioner.json"))
+	p.SetData("/api/settings/contact-details", integrationPrincipalID, taratest.Testdata(t, "contact-details.json"))
 	p.FailAlways(http.MethodGet, "/api/settings/european-health-insurance-card",
 		http.StatusUnauthorized, "TOPSECRET")
 	p.FailAlways(http.MethodGet, "/sso/token-info", http.StatusUnauthorized, "")
@@ -307,8 +307,8 @@ func TestRefusalLiveSessionPartDenied(t *testing.T) {
 		actors, err := c.Actors(integrationService)
 		return err == nil && len(actors) == 2
 	})
-	p.SetData("/api/settings/practitioner", integrationChildID, testdata(t, "practitioner.json"))
-	p.SetData("/api/settings/contact-details", integrationChildID, testdata(t, "contact-details.json"))
+	p.SetData("/api/settings/practitioner", integrationChildID, taratest.Testdata(t, "practitioner.json"))
+	p.SetData("/api/settings/contact-details", integrationChildID, taratest.Testdata(t, "contact-details.json"))
 	p.FailAlways(http.MethodGet, "/api/settings/european-health-insurance-card",
 		http.StatusForbidden, "TOPSECRET")
 	p.ResetRequests()
@@ -328,15 +328,15 @@ func TestRefusalLiveSessionPartDenied(t *testing.T) {
 	if result == nil {
 		t.Fatalf("profile as a child returned no result")
 	}
-	want, ok := decodeJSON(t, testdata(t, "expected/profile.json")).(map[string]any)
+	want, ok := taratest.DecodeJSON(t, taratest.Testdata(t, "expected/profile.json")).(map[string]any)
 	if !ok {
 		t.Fatalf("the expected profile fixture is not an object")
 	}
-	want["ehic"] = decodeJSON(t, `{"error":"resource_denied"}`)
-	if !reflect.DeepEqual(decodeJSON(t, jsonText(t, result)), want) {
+	want["ehic"] = taratest.DecodeJSON(t, `{"error":"resource_denied"}`)
+	if !reflect.DeepEqual(taratest.DecodeJSON(t, taratest.JSONText(t, result)), want) {
 		t.Errorf("profile as a child does not match the expected projection with ehic refused")
 	}
-	if strings.Contains(jsonText(t, result), "TOPSECRET") {
+	if strings.Contains(taratest.JSONText(t, result), "TOPSECRET") {
 		t.Errorf("profile result repeats the portal body")
 	}
 	if got := requestCount(p, http.MethodGet, "/sso/token-info"); got != 1 {
@@ -349,7 +349,7 @@ func TestRefusalLiveSessionPartDenied(t *testing.T) {
 func TestRefusalCheckedOnce(t *testing.T) {
 	c, p, svc := newIntegrationCore(t)
 	completeIntegrationLogin(t, c, p)
-	p.SetData("/api/settings/contact-details", integrationPrincipalID, testdata(t, "contact-details.json"))
+	p.SetData("/api/settings/contact-details", integrationPrincipalID, taratest.Testdata(t, "contact-details.json"))
 	p.FailAlways(http.MethodGet, "/api/settings/practitioner", http.StatusForbidden, "TOPSECRET")
 	p.FailAlways(http.MethodGet, "/api/settings/european-health-insurance-card",
 		http.StatusForbidden, "TOPSECRET")
@@ -366,13 +366,13 @@ func TestRefusalCheckedOnce(t *testing.T) {
 	if result == nil {
 		t.Fatalf("profile with two refused parts returned no result")
 	}
-	want, ok := decodeJSON(t, testdata(t, "expected/profile.json")).(map[string]any)
+	want, ok := taratest.DecodeJSON(t, taratest.Testdata(t, "expected/profile.json")).(map[string]any)
 	if !ok {
 		t.Fatalf("the expected profile fixture is not an object")
 	}
-	want["practitioner"] = decodeJSON(t, `{"error":"resource_denied"}`)
-	want["ehic"] = decodeJSON(t, `{"error":"resource_denied"}`)
-	if !reflect.DeepEqual(decodeJSON(t, jsonText(t, result)), want) {
+	want["practitioner"] = taratest.DecodeJSON(t, `{"error":"resource_denied"}`)
+	want["ehic"] = taratest.DecodeJSON(t, `{"error":"resource_denied"}`)
+	if !reflect.DeepEqual(taratest.DecodeJSON(t, taratest.JSONText(t, result)), want) {
 		t.Errorf("profile with two refused parts does not match the expected projection")
 	}
 	if got := requestCount(p, http.MethodGet, "/sso/token-info"); got != 1 {
@@ -390,8 +390,8 @@ func TestRefusalLogsToleratedPart(t *testing.T) {
 		actors, err := c.Actors(integrationService)
 		return err == nil && len(actors) == 2
 	})
-	p.SetData("/api/settings/practitioner", integrationChildID, testdata(t, "practitioner.json"))
-	p.SetData("/api/settings/contact-details", integrationChildID, testdata(t, "contact-details.json"))
+	p.SetData("/api/settings/practitioner", integrationChildID, taratest.Testdata(t, "practitioner.json"))
+	p.SetData("/api/settings/contact-details", integrationChildID, taratest.Testdata(t, "contact-details.json"))
 	p.FailAlways(http.MethodGet, "/api/settings/european-health-insurance-card",
 		http.StatusForbidden, "TOPSECRET")
 	p.ResetRequests()
@@ -406,12 +406,12 @@ func TestRefusalLogsToleratedPart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("profile as a child returned an error (code %q)", tara.CodeOf(err))
 	}
-	want, ok := decodeJSON(t, testdata(t, "expected/profile.json")).(map[string]any)
+	want, ok := taratest.DecodeJSON(t, taratest.Testdata(t, "expected/profile.json")).(map[string]any)
 	if !ok {
 		t.Fatalf("the expected profile fixture is not an object")
 	}
-	want["ehic"] = decodeJSON(t, `{"error":"resource_denied"}`)
-	if !reflect.DeepEqual(decodeJSON(t, jsonText(t, result)), want) {
+	want["ehic"] = taratest.DecodeJSON(t, `{"error":"resource_denied"}`)
+	if !reflect.DeepEqual(taratest.DecodeJSON(t, taratest.JSONText(t, result)), want) {
 		t.Errorf("profile as a child does not match the expected projection with ehic refused")
 	}
 
@@ -461,7 +461,7 @@ func TestToolRefusalPerPart(t *testing.T) {
 		if !ok {
 			t.Fatal("profile did not return an object")
 		}
-		if !reflect.DeepEqual(output["practitioner"], decodeJSON(t, `{"error":"resource_denied"}`)) {
+		if !reflect.DeepEqual(output["practitioner"], taratest.DecodeJSON(t, `{"error":"resource_denied"}`)) {
 			t.Error("profile practitioner is not the resource_denied placeholder")
 		}
 		if rec.refusals != 0 {
@@ -474,7 +474,7 @@ func TestToolRefusalPerPart(t *testing.T) {
 
 	t.Run("profile sibling denied", func(t *testing.T) {
 		fc := newToolClient(t)
-		fc.On("practitioner", http.StatusOK, testdata(t, "practitioner.json"))
+		fc.On("practitioner", http.StatusOK, taratest.Testdata(t, "practitioner.json"))
 		fc.On("contact-details", http.StatusOK, contactDetailsBody)
 		fc.On("ehic", http.StatusNotFound, "TOPSECRET")
 		rec := &careRecorder{Client: fc}
@@ -488,7 +488,7 @@ func TestToolRefusalPerPart(t *testing.T) {
 		if !ok {
 			t.Fatal("profile did not return an object")
 		}
-		if !reflect.DeepEqual(output["ehic"], decodeJSON(t, `{"error":"resource_denied"}`)) {
+		if !reflect.DeepEqual(output["ehic"], taratest.DecodeJSON(t, `{"error":"resource_denied"}`)) {
 			t.Error("profile ehic is not the resource_denied placeholder")
 		}
 		if rec.refusals != 0 {
@@ -515,7 +515,7 @@ func TestToolRefusalPerPart(t *testing.T) {
 		if !ok {
 			t.Fatal("overview did not return an object")
 		}
-		if !reflect.DeepEqual(output["practitioner"], decodeJSON(t, `{"error":"resource_denied"}`)) {
+		if !reflect.DeepEqual(output["practitioner"], taratest.DecodeJSON(t, `{"error":"resource_denied"}`)) {
 			t.Error("overview practitioner is not the resource_denied placeholder")
 		}
 		if rec.refusals != 0 {
@@ -542,7 +542,7 @@ func TestToolRefusalPerPart(t *testing.T) {
 		if !ok {
 			t.Fatal("overview did not return an object")
 		}
-		if !reflect.DeepEqual(output["dental-benefit"], decodeJSON(t, `{"error":"resource_denied"}`)) {
+		if !reflect.DeepEqual(output["dental-benefit"], taratest.DecodeJSON(t, `{"error":"resource_denied"}`)) {
 			t.Error("overview dental-benefit is not the resource_denied placeholder")
 		}
 		if rec.refusals != 0 {

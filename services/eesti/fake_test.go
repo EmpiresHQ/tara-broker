@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/authn"
-	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/tara"
+	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
 
@@ -902,18 +902,7 @@ func eestiRunTool(t *testing.T, broker tara.Broker, svc *Service, tool, args str
 	if args == "" {
 		t.Fatal("eestiRunTool needs an explicit argument object")
 	}
-	var chosen service.Tool
-	found := false
-	for _, candidate := range svc.Tools() {
-		if candidate.Name == tool {
-			chosen = candidate
-			found = true
-			break
-		}
-	}
-	if !found {
-		t.Fatalf("the plugin offers no tool named %q", tool)
-	}
+	chosen := taratest.ToolNamed(t, svc, tool)
 	ran := false
 	result, subject, err := broker.Run(context.Background(), svc.Name(), "",
 		tara.RunHooks{ToolName: tool, Write: chosen.Write},

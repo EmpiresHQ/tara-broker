@@ -211,7 +211,7 @@ func handleServices(ctx context.Context, op *tara.Op, args json.RawMessage) (any
 	if err := service.DecodeArgs(args, &in); err != nil {
 		return nil, err
 	}
-	if err := checkOp(op); err != nil {
+	if err := service.CheckOp(op); err != nil {
 		return nil, err
 	}
 	q := url.Values{
@@ -264,7 +264,7 @@ func handleProviders(ctx context.Context, op *tara.Op, args json.RawMessage) (an
 	if err := service.DecodeArgs(args, &in); err != nil {
 		return nil, err
 	}
-	if err := checkOp(op); err != nil {
+	if err := service.CheckOp(op); err != nil {
 		return nil, err
 	}
 	if !registryServiceCode.MatchString(in.Service) {
@@ -379,7 +379,7 @@ func handleSlots(ctx context.Context, op *tara.Op, args json.RawMessage) (any, e
 	if err := service.DecodeArgs(args, &in); err != nil {
 		return nil, err
 	}
-	if err := checkOp(op); err != nil {
+	if err := service.CheckOp(op); err != nil {
 		return nil, err
 	}
 	if !registryServiceCode.MatchString(in.Service) {
@@ -572,7 +572,7 @@ func postSlots(ctx context.Context, op *tara.Op, body []byte) (*slotsResponse, e
 		return nil, err
 	}
 	var answer slotsResponse
-	if err := decodeOne(resp.Body, &answer); err != nil {
+	if err := service.DecodeOne(resp.Body, &answer); err != nil {
 		return nil, err
 	}
 	return &answer, nil

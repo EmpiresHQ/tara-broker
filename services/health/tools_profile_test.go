@@ -81,7 +81,7 @@ func TestProfile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("profile returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "profile", got, profileWant)
+	taratest.RequireJSON(t, "profile", got, profileWant)
 
 	want := []struct {
 		endpoint string
@@ -99,9 +99,9 @@ func TestProfile(t *testing.T) {
 		if reqs[i].Endpoint != call.endpoint {
 			t.Errorf("profile request %d asked for %q, want %q", i, reqs[i].Endpoint, call.endpoint)
 		}
-		requireAccept(t, "profile "+call.endpoint, reqs[i], call.accept)
+		taratest.RequireAccept(t, "profile "+call.endpoint, reqs[i], call.accept)
 		requirePersonalCode(t, "profile "+call.endpoint, reqs[i], testSubject)
-		requireNoQuery(t, "profile "+call.endpoint, reqs[i])
+		taratest.RequireNoQuery(t, "profile "+call.endpoint, reqs[i])
 	}
 	if n := len(fc.Refused()); n != 0 {
 		t.Errorf("profile attempted %d refused request(s), want 0", n)
@@ -112,9 +112,9 @@ func TestProfile(t *testing.T) {
 // fixtures and the schemas the tool declares.
 func TestProfileMatchesExpected(t *testing.T) {
 	fc := newToolClient(t)
-	fc.On("practitioner", 200, testdata(t, "practitioner.json"))
-	fc.On("contact-details", 200, testdata(t, "contact-details.json"))
-	fc.On("ehic", 200, testdata(t, "ehic.json"))
+	fc.On("practitioner", 200, taratest.Testdata(t, "practitioner.json"))
+	fc.On("contact-details", 200, taratest.Testdata(t, "contact-details.json"))
+	fc.On("ehic", 200, taratest.Testdata(t, "ehic.json"))
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 	got, err := callTool(t, op, "profile", "")
@@ -126,15 +126,15 @@ func TestProfileMatchesExpected(t *testing.T) {
 	}
 	// Neither side is printed on a mismatch: the fixture is a portal answer
 	// and never belongs in test output.
-	if !reflect.DeepEqual(decodeJSON(t, jsonText(t, got)),
-		decodeJSON(t, testdata(t, "expected/profile.json"))) {
+	if !reflect.DeepEqual(taratest.DecodeJSON(t, taratest.JSONText(t, got)),
+		taratest.DecodeJSON(t, taratest.Testdata(t, "expected/profile.json"))) {
 		t.Errorf("profile does not match testdata/expected/profile.json")
 	}
 
-	tool := toolNamed(t, "profile")
-	requireJSON(t, "the input schema of profile", tool.InputSchema,
+	tool := taratest.ToolNamed(t, newTestService(), "profile")
+	taratest.RequireJSON(t, "the input schema of profile", tool.InputSchema,
 		`{"type":"object","properties":{},"additionalProperties":false}`)
-	requireJSON(t, "the output schema of profile", tool.OutputSchema, `{
+	taratest.RequireJSON(t, "the output schema of profile", tool.OutputSchema, `{
   "type": "object",
   "properties": {
     "practitioner": {
@@ -285,8 +285,8 @@ func TestProfileResourceDenied(t *testing.T) {
 			if err != nil {
 				t.Fatalf("profile returned an error (code %q) for a 404", tara.CodeOf(err))
 			}
-			requireJSON(t, "profile", got, tc.want)
-			if strings.Contains(jsonText(t, got), "TOPSECRET") {
+			taratest.RequireJSON(t, "profile", got, tc.want)
+			if strings.Contains(taratest.JSONText(t, got), "TOPSECRET") {
 				t.Errorf("profile result repeats the portal body")
 			}
 			if n := len(fc.Requests()); n != 3 {
@@ -393,7 +393,7 @@ func TestProfileReportsWithoutExtraGET(t *testing.T) {
 	if err != nil {
 		t.Fatalf("profile returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "profile", got, profileWant)
+	taratest.RequireJSON(t, "profile", got, profileWant)
 
 	reqs := fc.Requests()
 	wantEndpoints := []string{"practitioner", "contact-details", "ehic"}
@@ -425,9 +425,9 @@ func TestProfileReportsWithoutExtraGET(t *testing.T) {
 func TestProfileHasPracticeCodes(t *testing.T) {
 	c, p, svc := newIntegrationCore(t)
 	completeIntegrationLogin(t, c, p)
-	p.SetData("/api/settings/practitioner", integrationPrincipalID, testdata(t, "practitioner.json"))
-	p.SetData("/api/settings/contact-details", integrationPrincipalID, testdata(t, "contact-details.json"))
-	p.SetData("/api/settings/european-health-insurance-card", integrationPrincipalID, testdata(t, "ehic.json"))
+	p.SetData("/api/settings/practitioner", integrationPrincipalID, taratest.Testdata(t, "practitioner.json"))
+	p.SetData("/api/settings/contact-details", integrationPrincipalID, taratest.Testdata(t, "contact-details.json"))
+	p.SetData("/api/settings/european-health-insurance-card", integrationPrincipalID, taratest.Testdata(t, "ehic.json"))
 
 	profile := integrationTool(t, svc, "profile")
 	result, _, err := c.Run(context.Background(), integrationService, "", tara.RunHooks{},
@@ -440,8 +440,8 @@ func TestProfileHasPracticeCodes(t *testing.T) {
 	if result == nil {
 		t.Fatalf("profile returned no result")
 	}
-	if !reflect.DeepEqual(decodeJSON(t, jsonText(t, result)),
-		decodeJSON(t, testdata(t, "expected/profile.json"))) {
+	if !reflect.DeepEqual(taratest.DecodeJSON(t, taratest.JSONText(t, result)),
+		taratest.DecodeJSON(t, taratest.Testdata(t, "expected/profile.json"))) {
 		t.Errorf("profile does not match testdata/expected/profile.json")
 	}
 

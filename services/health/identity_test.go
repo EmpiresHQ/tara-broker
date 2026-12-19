@@ -7,6 +7,7 @@ import (
 
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
+	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
 
@@ -31,7 +32,7 @@ func TestHealthRegistryActors(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CompleteLogin() error code %q, want nil", tara.CodeOf(err))
 		}
-		requireActor(t, "CompleteLogin()", principal, tara.Actor{
+		taratest.RequireActor(t, "CompleteLogin()", principal, tara.Actor{
 			ID: testPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF",
 		})
 		if want := time.Unix(1766000000, 0); !expiresAt.Equal(want) {
@@ -57,7 +58,7 @@ func TestHealthRegistryActors(t *testing.T) {
 			t.Fatalf("Current() error code %q, want nil", tara.CodeOf(err))
 		}
 		want := tara.Actor{ID: testPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF"}
-		requireActor(t, "Current()", got, want)
+		taratest.RequireActor(t, "Current()", got, want)
 		if reqs := fc.Requests(); len(reqs) != 1 || reqs[0].Endpoint != "current-user" {
 			t.Errorf("Current() made %d request(s), want one current-user request", len(reqs))
 		}
@@ -85,7 +86,7 @@ func TestHealthRegistryActors(t *testing.T) {
 			t.Fatalf("ListActors() returned %d actors, want %d", len(got), len(want))
 		}
 		for i := range want {
-			requireActor(t, "ListActors()", got[i], want[i])
+			taratest.RequireActor(t, "ListActors()", got[i], want[i])
 		}
 		reqs := fc.Requests()
 		if len(reqs) != 2 {
@@ -137,14 +138,14 @@ func TestHealthRegistryActors(t *testing.T) {
 			if err != nil {
 				t.Fatalf("initial Current() error code %q, want nil", tara.CodeOf(err))
 			}
-			requireActor(t, "initial Current()", first, tara.Actor{
+			taratest.RequireActor(t, "initial Current()", first, tara.Actor{
 				ID: testPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF",
 			})
 			second, err := svc.Current(context.Background(), fc)
 			if err != nil {
 				t.Fatalf("switch read-back Current() error code %q, want nil", tara.CodeOf(err))
 			}
-			requireActor(t, "switch read-back Current()", second, tara.Actor{
+			taratest.RequireActor(t, "switch read-back Current()", second, tara.Actor{
 				ID: testChild, Name: "Jaan Tamm", Kind: "person", Relation: tc.wantRelation,
 			})
 			if calls != 2 {

@@ -2,6 +2,8 @@ package health
 
 import (
 	"testing"
+
+	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 )
 
 // pickInput is the value TestPick narrows. It is written by the test: no
@@ -24,9 +26,9 @@ const pickInput = `{
 }`
 
 func TestPick(t *testing.T) {
-	value := decodeJSON(t, pickInput)
+	value := taratest.DecodeJSON(t, pickInput)
 	// The value before any pick, to check that pick leaves it alone.
-	before := jsonText(t, value)
+	before := taratest.JSONText(t, value)
 
 	cases := []struct {
 		name  string
@@ -87,28 +89,28 @@ func TestPick(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			requireJSON(t, "pick", pick(value, tc.paths...), tc.want)
+			taratest.RequireJSON(t, "pick", pick(value, tc.paths...), tc.want)
 		})
 	}
 
 	t.Run("paths apply to every element of a top-level array", func(t *testing.T) {
-		list := decodeJSON(t, `[{"a":1,"b":2},{"a":3,"c":4}]`)
-		requireJSON(t, "pick", pick(list, "a"), `[{"a":1},{"a":3}]`)
+		list := taratest.DecodeJSON(t, `[{"a":1,"b":2},{"a":3,"c":4}]`)
+		taratest.RequireJSON(t, "pick", pick(list, "a"), `[{"a":1},{"a":3}]`)
 	})
 
 	t.Run("no paths keeps nothing", func(t *testing.T) {
-		requireJSON(t, "pick", pick(value), `{}`)
+		taratest.RequireJSON(t, "pick", pick(value), `{}`)
 	})
 
 	t.Run("the input is not modified", func(t *testing.T) {
-		if after := jsonText(t, value); after != before {
+		if after := taratest.JSONText(t, value); after != before {
 			t.Errorf("pick changed its input")
 		}
 	})
 
 	t.Run("the result shares nothing with the input", func(t *testing.T) {
-		input := decodeJSON(t, pickInput)
-		before := jsonText(t, input)
+		input := taratest.DecodeJSON(t, pickInput)
+		before := taratest.JSONText(t, input)
 
 		// An object that a path keeps whole is copied, not shared.
 		object, ok := pick(input, "whole").(map[string]any)
@@ -135,7 +137,7 @@ func TestPick(t *testing.T) {
 		ingredients[0].(map[string]any)["name"] = "changed"
 		ingredients[0].(map[string]any)["amount"].(map[string]any)["value"] = "changed"
 
-		if after := jsonText(t, input); after != before {
+		if after := taratest.JSONText(t, input); after != before {
 			t.Errorf("the result of pick shares a map or a slice with its input")
 		}
 	})

@@ -45,7 +45,7 @@ func dentalTool() service.Tool {
 		Description: "Lists the teeth and the dental visits of the person the call is made as: " +
 			"what was found or done on each tooth, with the material, and when and by whom " +
 			"the person was seen.",
-		InputSchema:  json.RawMessage(noArgumentsSchema),
+		InputSchema:  json.RawMessage(service.NoArguments),
 		OutputSchema: json.RawMessage(dentalOutputSchema),
 		Handler:      handleDental,
 	}

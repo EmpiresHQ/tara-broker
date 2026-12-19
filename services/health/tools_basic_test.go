@@ -3,17 +3,12 @@ package health
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 )
@@ -39,18 +34,6 @@ func testPrincipalActor() tara.Actor {
 	return tara.Actor{ID: testPrincipal, Name: "Principal Person", Kind: "person", Relation: "SELF"}
 }
 
-// toolNamed returns the tool the plugin offers under name.
-func toolNamed(t *testing.T, name string) service.Tool {
-	t.Helper()
-	for _, tool := range newTestService().Tools() {
-		if tool.Name == name {
-			return tool
-		}
-	}
-	t.Fatalf("the plugin offers no tool named %q", name)
-	return service.Tool{}
-}
-
 // newToolClient is the agent-mode fake the core hands a tool handler.
 func newToolClient(t *testing.T) *taratest.FakeClient {
 	t.Helper()
@@ -61,47 +44,7 @@ func newToolClient(t *testing.T) *taratest.FakeClient {
 // panicking on a nil handler.
 func callTool(t *testing.T, op *tara.Op, name, args string) (any, error) {
 	t.Helper()
-	return toolNamed(t, name).Handler(context.Background(), op, json.RawMessage(args))
-}
-
-// jsonText marshals v the way the wire sees it and fails when it cannot.
-func jsonText(t *testing.T, v any) string {
-	t.Helper()
-	encoded, err := json.Marshal(v)
-	if err != nil {
-		t.Fatalf("a test value does not marshal to JSON (%T)", err)
-	}
-	return string(encoded)
-}
-
-// decodeJSON decodes one JSON value without rounding numbers, so that a test
-// can tell 9007199254740993 from 9007199254740992.
-func decodeJSON(t *testing.T, text string) any {
-	t.Helper()
-	dec := json.NewDecoder(strings.NewReader(text))
-	dec.UseNumber()
-	var value any
-	if err := dec.Decode(&value); err != nil {
-		t.Fatalf("a test value is not JSON")
-	}
-	// One value and nothing after it.
-	var extra any
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		t.Fatalf("a test value is not exactly one JSON value")
-	}
-	return value
-}
-
-// requireJSON fails unless got marshals to the JSON want describes. Both sides
-// are written by the tests; no portal answer is printed.
-func requireJSON(t *testing.T, what string, got any, want string) {
-	t.Helper()
-	if got == nil {
-		t.Fatalf("%s = nil, want %s", what, want)
-	}
-	if !reflect.DeepEqual(decodeJSON(t, jsonText(t, got)), decodeJSON(t, want)) {
-		t.Errorf("%s = %s, want %s", what, jsonText(t, got), want)
-	}
+	return taratest.ToolNamed(t, newTestService(), name).Handler(context.Background(), op, json.RawMessage(args))
 }
 
 // requirePersonalCode fails unless req carries exactly the code of the person
@@ -111,22 +54,6 @@ func requirePersonalCode(t *testing.T, what string, req tara.Request, want strin
 	t.Helper()
 	if got := req.Header.Get(personalCodeHeader); got != want {
 		t.Errorf("%s did not carry the code of the person the call is made for", what)
-	}
-}
-
-// requireAccept fails unless req was sent with the Accept header want.
-func requireAccept(t *testing.T, what string, req tara.Request, want string) {
-	t.Helper()
-	if got := req.Header.Get("Accept"); got != want {
-		t.Errorf("%s Accept = %q, want %q", what, got, want)
-	}
-}
-
-// requireNoQuery fails unless req was sent without query parameters.
-func requireNoQuery(t *testing.T, what string, req tara.Request) {
-	t.Helper()
-	if len(req.Query) != 0 {
-		t.Errorf("%s sent %d query parameter(s), want none", what, len(req.Query))
 	}
 }
 
@@ -178,7 +105,7 @@ func TestWhoami(t *testing.T) {
 		if err != nil {
 			t.Fatalf("whoami returned an error (code %q)", tara.CodeOf(err))
 		}
-		requireJSON(t, "whoami", got, `{"id":"`+testSubject+`","name":"`+testSubjectName+
+		taratest.RequireJSON(t, "whoami", got, `{"id":"`+testSubject+`","name":"`+testSubjectName+
 			`","relation":"SELF","permissions":["READ_HEALTH_DATA"],"roles":["PATIENT"]}`)
 
 		reqs := fc.Requests()
@@ -188,9 +115,9 @@ func TestWhoami(t *testing.T) {
 		if reqs[0].Endpoint != "current-user" {
 			t.Errorf("whoami asked for %q, want %q", reqs[0].Endpoint, "current-user")
 		}
-		requireAccept(t, "whoami", reqs[0], "*/*")
+		taratest.RequireAccept(t, "whoami", reqs[0], "*/*")
 		requirePersonalCode(t, "whoami", reqs[0], testSubject)
-		requireNoQuery(t, "whoami", reqs[0])
+		taratest.RequireNoQuery(t, "whoami", reqs[0])
 	})
 
 	t.Run("without permissions and roles", func(t *testing.T) {
@@ -204,7 +131,7 @@ func TestWhoami(t *testing.T) {
 			t.Fatalf("whoami returned an error (code %q)", tara.CodeOf(err))
 		}
 		// A field the answer does not hold is left out, not set to null.
-		requireJSON(t, "whoami", got, `{"id":"`+testSubject+`","name":"`+testSubjectName+
+		taratest.RequireJSON(t, "whoami", got, `{"id":"`+testSubject+`","name":"`+testSubjectName+
 			`","relation":"SELF"}`)
 	})
 
@@ -219,7 +146,7 @@ func TestWhoami(t *testing.T) {
 			t.Fatalf("whoami returned an error (code %q)", tara.CodeOf(err))
 		}
 		// A field the answer does hold is copied as it is, null included.
-		requireJSON(t, "whoami", got, `{"id":"`+testSubject+`","name":"`+testSubjectName+
+		taratest.RequireJSON(t, "whoami", got, `{"id":"`+testSubject+`","name":"`+testSubjectName+
 			`","relation":"SELF","permissions":null,"roles":null}`)
 	})
 
@@ -260,7 +187,7 @@ func TestAppointments(t *testing.T) {
 	if err != nil {
 		t.Fatalf("appointments returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "appointments", got,
+	taratest.RequireJSON(t, "appointments", got,
 		`{"appointments":[{"id":"appointment-1","time":"2026-04-01T09:00:00"}],`+
 			`"digital-registry-appointments":[{"time":"2026-04-01T09:00:00",`+
 			`"practitioner":"MARI MAASIKAS","place":"Clinic",`+
@@ -274,14 +201,14 @@ func TestAppointments(t *testing.T) {
 	if reqs[0].Endpoint != "appointments" {
 		t.Errorf("appointments asked for %q, want %q", reqs[0].Endpoint, "appointments")
 	}
-	requireAccept(t, "appointments", reqs[0], "*/*")
+	taratest.RequireAccept(t, "appointments", reqs[0], "*/*")
 	requirePersonalCode(t, "appointments", reqs[0], testSubject)
-	requireNoQuery(t, "appointments", reqs[0])
+	taratest.RequireNoQuery(t, "appointments", reqs[0])
 	if reqs[1].Endpoint != "digital-registry-appointments" {
 		t.Errorf("appointments asked for %q, want %q", reqs[1].Endpoint,
 			"digital-registry-appointments")
 	}
-	requireAccept(t, "appointments digital-registry", reqs[1], registryAcceptAppointments)
+	taratest.RequireAccept(t, "appointments digital-registry", reqs[1], registryAcceptAppointments)
 	requirePersonalCode(t, "appointments digital-registry", reqs[1], testSubject)
 }
 
@@ -300,7 +227,7 @@ func TestLargeNumbersPreserved(t *testing.T) {
 	if err != nil {
 		t.Fatalf("appointments returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "appointments", got,
+	taratest.RequireJSON(t, "appointments", got,
 		`{"appointments":[{"id":`+id+`}],"digital-registry-appointments":[]}`)
 }
 
@@ -317,7 +244,7 @@ func TestReferrals(t *testing.T) {
 	if err != nil {
 		t.Fatalf("referrals returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "referrals", got, `{"items":[{"idRoot":"1.2.3","idExtension":"777",`+
+	taratest.RequireJSON(t, "referrals", got, `{"items":[{"idRoot":"1.2.3","idExtension":"777",`+
 		`"displayName":"Cardiology","validFrom":"2026-01-05","validUntil":"2026-07-05"}],`+
 		`"total":1,"offset":0,"complete":true}`)
 
@@ -328,9 +255,9 @@ func TestReferrals(t *testing.T) {
 	if reqs[0].Endpoint != "referrals" {
 		t.Errorf("referrals asked for %q, want %q", reqs[0].Endpoint, "referrals")
 	}
-	requireAccept(t, "referrals", reqs[0], "*/*")
+	taratest.RequireAccept(t, "referrals", reqs[0], "*/*")
 	requirePersonalCode(t, "referrals", reqs[0], testSubject)
-	requireNoQuery(t, "referrals", reqs[0])
+	taratest.RequireNoQuery(t, "referrals", reqs[0])
 }
 
 func TestPrescriptions(t *testing.T) {
@@ -347,7 +274,7 @@ func TestPrescriptions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prescriptions returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "prescriptions", got, `{"items":[{"prescriptionMeta":{"id":"7197170168",`+
+	taratest.RequireJSON(t, "prescriptions", got, `{"items":[{"prescriptionMeta":{"id":"7197170168",`+
 		`"status":"SOLD"},"treatment":{"diagnosis":"R45.2","usageInfo":{"type":"L"}},`+
 		`"medicine":{"price":2.29,"currency":"EUR"}}],"total":1,"offset":0,"complete":true}`)
 
@@ -359,7 +286,7 @@ func TestPrescriptions(t *testing.T) {
 	if req.Endpoint != "prescriptions" {
 		t.Errorf("prescriptions asked for %q, want %q", req.Endpoint, "prescriptions")
 	}
-	requireAccept(t, "prescriptions", req, acceptPrescriptions)
+	taratest.RequireAccept(t, "prescriptions", req, acceptPrescriptions)
 	requirePersonalCode(t, "prescriptions", req, testSubject)
 	if got, want := req.Query.Get("startDate"), "2025-03-15"; got != want {
 		t.Errorf("prescriptions startDate = %q, want %q", got, want)
@@ -498,7 +425,7 @@ func TestToolUsesSubjectNotPrincipal(t *testing.T) {
 			if tc.tool == "whoami" {
 				// The answer names another person; the tool reports the
 				// subject the core verified.
-				requireJSON(t, "whoami", got, `{"id":"`+testSubject+`","name":"`+testSubjectName+
+				taratest.RequireJSON(t, "whoami", got, `{"id":"`+testSubject+`","name":"`+testSubjectName+
 					`","relation":"SELF"}`)
 			}
 
@@ -525,7 +452,7 @@ func TestListResultPaging(t *testing.T) {
 		map[string]any{"id": "item-5", "name": strings.Repeat("e", 40)},
 	}
 	// max is the exact size of a window of two items, so a third cannot fit.
-	firstWant := jsonText(t, map[string]any{
+	firstWant := taratest.JSONText(t, map[string]any{
 		"items":       []any{items[0], items[1]},
 		"total":       5,
 		"offset":      0,
@@ -538,13 +465,13 @@ func TestListResultPaging(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listResult(items, 0) returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "the first window", first, firstWant)
-	if size := len(jsonText(t, first)); size > max {
+	taratest.RequireJSON(t, "the first window", first, firstWant)
+	if size := len(taratest.JSONText(t, first)); size > max {
 		t.Errorf("the first window is %d bytes, want at most %d", size, max)
 	}
 
 	// The offset the envelope names returns the rest, two items at a time.
-	secondWant := jsonText(t, map[string]any{
+	secondWant := taratest.JSONText(t, map[string]any{
 		"items":       []any{items[2], items[3]},
 		"total":       5,
 		"offset":      2,
@@ -555,9 +482,9 @@ func TestListResultPaging(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listResult(items, 2) returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "the second window", second, secondWant)
+	taratest.RequireJSON(t, "the second window", second, secondWant)
 
-	thirdWant := jsonText(t, map[string]any{
+	thirdWant := taratest.JSONText(t, map[string]any{
 		"items":    []any{items[4]},
 		"total":    5,
 		"offset":   4,
@@ -567,7 +494,7 @@ func TestListResultPaging(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listResult(items, 4) returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "the last window", third, thirdWant)
+	taratest.RequireJSON(t, "the last window", third, thirdWant)
 }
 
 func TestListResultBadOffset(t *testing.T) {
@@ -604,7 +531,7 @@ func TestListResultBadOffset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listResult(items, %d) returned an error (code %q)", len(items), tara.CodeOf(err))
 	}
-	requireJSON(t, "the empty tail", got, `{"items":[],"total":3,"offset":3,"complete":true}`)
+	taratest.RequireJSON(t, "the empty tail", got, `{"items":[],"total":3,"offset":3,"complete":true}`)
 }
 
 func TestListResultSingleItemTooLarge(t *testing.T) {
@@ -628,25 +555,15 @@ func TestListResultSingleItemTooLarge(t *testing.T) {
 // plugin's own copy cannot pass unnoticed.
 const wantListSchema = `{"type": "object", "properties": {"items": {"type": "array", "items": {"type": "object"}}, "total": {"type": "integer"}, "offset": {"type": "integer"}, "complete": {"type": "boolean"}, "next_offset": {"type": "integer"}}, "required": ["items", "total", "offset", "complete"]}`
 
-// testdata returns the contents of a file in services/health/testdata.
-func testdata(t *testing.T, name string) string {
-	t.Helper()
-	data, err := os.ReadFile(filepath.Join("testdata", filepath.FromSlash(name)))
-	if err != nil {
-		t.Fatalf("cannot read testdata/%s", name)
-	}
-	return string(data)
-}
-
 // requireMatchesExpected runs the named list tool on its fixture and compares
 // the envelope with the expected file of E4-S1. Neither side is printed on a
 // mismatch: the fixture is a portal answer and never belongs in test output.
 func requireMatchesExpected(t *testing.T, tool, fixture, args string) {
 	t.Helper()
-	expected := testdata(t, "expected/"+tool+".json")
+	expected := taratest.Testdata(t, "expected/"+tool+".json")
 
 	fc := newToolClient(t)
-	fc.On(tool, 200, testdata(t, fixture))
+	fc.On(tool, 200, taratest.Testdata(t, fixture))
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 	// A fixed now keeps the prescriptions window out of the comparison.
@@ -658,16 +575,16 @@ func requireMatchesExpected(t *testing.T, tool, fixture, args string) {
 	if got == nil {
 		t.Fatalf("%s returned no result", tool)
 	}
-	if !reflect.DeepEqual(decodeJSON(t, jsonText(t, got)), decodeJSON(t, expected)) {
+	if !reflect.DeepEqual(taratest.DecodeJSON(t, taratest.JSONText(t, got)), taratest.DecodeJSON(t, expected)) {
 		t.Errorf("%s does not match testdata/expected/%s.json", tool, tool)
 	}
-	requireJSON(t, "the output schema of "+tool, toolNamed(t, tool).OutputSchema, wantListSchema)
+	taratest.RequireJSON(t, "the output schema of "+tool, taratest.ToolNamed(t, newTestService(), tool).OutputSchema, wantListSchema)
 }
 
 func TestAppointmentsMatchesExpected(t *testing.T) {
 	fc := newToolClient(t)
-	fc.On("appointments", 200, testdata(t, "appointments.json"))
-	on(t, fc, "digital-registry-appointments", 200, testdata(t, "digital-registry-appointments.json"))
+	fc.On("appointments", 200, taratest.Testdata(t, "appointments.json"))
+	on(t, fc, "digital-registry-appointments", 200, taratest.Testdata(t, "digital-registry-appointments.json"))
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 	op.Now = time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
@@ -676,7 +593,7 @@ func TestAppointmentsMatchesExpected(t *testing.T) {
 		t.Fatalf("appointments returned an error (code %q)", tara.CodeOf(err))
 	}
 	requireMatchesExpectedFile(t, "appointments", got, "expected/appointments.json")
-	requireJSON(t, "the output schema of appointments", toolNamed(t, "appointments").OutputSchema,
+	taratest.RequireJSON(t, "the output schema of appointments", taratest.ToolNamed(t, newTestService(), "appointments").OutputSchema,
 		`{"type":"object","properties":{"appointments":{},"digital-registry-appointments":{}},`+
 			`"required":["appointments","digital-registry-appointments"]}`)
 }
@@ -708,9 +625,9 @@ func TestAppointmentsBoth(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fc := newToolClient(t)
-			fc.On("appointments", 200, testdata(t, "appointments.json"))
+			fc.On("appointments", 200, taratest.Testdata(t, "appointments.json"))
 			on(t, fc, "digital-registry-appointments", 200,
-				testdata(t, "digital-registry-appointments.json"))
+				taratest.Testdata(t, "digital-registry-appointments.json"))
 
 			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 			op.Now = fixed
@@ -728,15 +645,15 @@ func TestAppointmentsBoth(t *testing.T) {
 				t.Errorf("appointments request 0 asked for %q, want %q", reqs[0].Endpoint,
 					"appointments")
 			}
-			requireAccept(t, "appointments", reqs[0], "*/*")
+			taratest.RequireAccept(t, "appointments", reqs[0], "*/*")
 			requirePersonalCode(t, "appointments", reqs[0], testSubject)
-			requireNoQuery(t, "appointments", reqs[0])
+			taratest.RequireNoQuery(t, "appointments", reqs[0])
 
 			if reqs[1].Endpoint != "digital-registry-appointments" {
 				t.Errorf("appointments request 1 asked for %q, want %q", reqs[1].Endpoint,
 					"digital-registry-appointments")
 			}
-			requireAccept(t, "appointments digital-registry", reqs[1], registryAcceptAppointments)
+			taratest.RequireAccept(t, "appointments digital-registry", reqs[1], registryAcceptAppointments)
 			requirePersonalCode(t, "appointments digital-registry", reqs[1], testSubject)
 			if len(reqs[1].Query) != 2 {
 				t.Errorf("digital-registry-appointments sent %d query parameter(s), want 2",
@@ -848,9 +765,9 @@ func TestAppointmentsKeepsOtherPart(t *testing.T) {
 			c, p, svc := newIntegrationCore(t)
 			completeIntegrationLogin(t, c, p)
 			p.SetData("/api/appointments", integrationPrincipalID,
-				testdata(t, "appointments.json"))
+				taratest.Testdata(t, "appointments.json"))
 			p.SetData("/api/digital-registry/appointments", integrationPrincipalID,
-				testdata(t, "digital-registry-appointments.json"))
+				taratest.Testdata(t, "digital-registry-appointments.json"))
 			p.FailAlways(http.MethodGet, tc.refusedPath, http.StatusForbidden, "TOPSECRET")
 			p.ResetRequests()
 
@@ -869,16 +786,16 @@ func TestAppointmentsKeepsOtherPart(t *testing.T) {
 			if result == nil {
 				t.Fatalf("appointments with one refused part returned no result")
 			}
-			want, ok := decodeJSON(t, testdata(t, "expected/appointments.json")).(map[string]any)
+			want, ok := taratest.DecodeJSON(t, taratest.Testdata(t, "expected/appointments.json")).(map[string]any)
 			if !ok {
 				t.Fatalf("the expected appointments fixture is not an object")
 			}
-			want[tc.refusedKey] = decodeJSON(t, `{"error":"resource_denied"}`)
-			if !reflect.DeepEqual(decodeJSON(t, jsonText(t, result)), want) {
+			want[tc.refusedKey] = taratest.DecodeJSON(t, `{"error":"resource_denied"}`)
+			if !reflect.DeepEqual(taratest.DecodeJSON(t, taratest.JSONText(t, result)), want) {
 				t.Errorf("appointments with %s refused did not keep the other part exactly",
 					tc.refusedKey)
 			}
-			if strings.Contains(jsonText(t, result), "TOPSECRET") {
+			if strings.Contains(taratest.JSONText(t, result), "TOPSECRET") {
 				t.Errorf("appointments result repeats the refused portal body")
 			}
 			for _, path := range []string{"/api/appointments", "/api/digital-registry/appointments"} {

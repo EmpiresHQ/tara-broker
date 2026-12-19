@@ -91,7 +91,7 @@ func TestOnlyFineMayConfirm(t *testing.T) {
 		fx := fx
 		t.Run("read grant of fine confirms "+fx.endpoint, func(t *testing.T) {
 			fc := taratest.NewToolClient(svc, "fine", false)
-			fc.On("fine", 200, testdata(t, fx.fixture))
+			fc.On("fine", 200, taratest.Testdata(t, fx.fixture))
 			fc.On(fx.endpoint, 200, fx.answer)
 
 			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
@@ -116,7 +116,7 @@ func TestOnlyFineMayConfirm(t *testing.T) {
 			denied := denied
 			t.Run(denied+" cannot confirm "+fx.endpoint, func(t *testing.T) {
 				fc := taratest.NewToolClient(svc, denied, false)
-				fc.On("fine", 200, testdata(t, fx.fixture))
+				fc.On("fine", 200, taratest.Testdata(t, fx.fixture))
 				fc.On(fx.endpoint, 200, fx.answer)
 
 				op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())

@@ -12,6 +12,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
+	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
 
@@ -191,13 +192,7 @@ func completeLoginAs(t *testing.T, c *tara.Core, p *fakeportal.Portal, person st
 // integrationTool returns the named tool of svc, failing when it is missing.
 func integrationTool(t *testing.T, svc *Service, name string) service.Tool {
 	t.Helper()
-	for _, tool := range svc.Tools() {
-		if tool.Name == name {
-			return tool
-		}
-	}
-	t.Fatalf("the plugin offers no tool named %q", name)
-	return service.Tool{}
+	return taratest.ToolNamed(t, svc, name)
 }
 
 // integrationResult decodes a whoami result without rounding or losing fields,
@@ -476,12 +471,12 @@ func newDailyCareIntegrationCore(t *testing.T) (*tara.Core, *fakeportal.Portal, 
 	p.SetTTL(dailyCareSyntheticTTL)
 	p.SetData("/api/settings/practitioner", integrationRegistryPrincipalID, dailyCarePractitionerBody)
 	p.SetData("/api/settings/practitioner", integrationRegistryChildID, dailyCarePractitionerBody)
-	p.SetData("/api/benefits/dental-benefit", integrationRegistryPrincipalID, testdata(t, "dental-benefit.json"))
-	p.SetData("/api/appointments", integrationRegistryPrincipalID, testdata(t, "appointments.json"))
-	p.SetData("/api/referrals", integrationRegistryPrincipalID, testdata(t, "referrals.json"))
-	p.SetData("/api/prescriptions", integrationRegistryPrincipalID, testdata(t, "prescriptions.json"))
-	p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, testdata(t, "contact-details.json"))
-	p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, testdata(t, "ehic.json"))
+	p.SetData("/api/benefits/dental-benefit", integrationRegistryPrincipalID, taratest.Testdata(t, "dental-benefit.json"))
+	p.SetData("/api/appointments", integrationRegistryPrincipalID, taratest.Testdata(t, "appointments.json"))
+	p.SetData("/api/referrals", integrationRegistryPrincipalID, taratest.Testdata(t, "referrals.json"))
+	p.SetData("/api/prescriptions", integrationRegistryPrincipalID, taratest.Testdata(t, "prescriptions.json"))
+	p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, taratest.Testdata(t, "contact-details.json"))
+	p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, taratest.Testdata(t, "ehic.json"))
 
 	st, err := store.Open(filepath.Join(t.TempDir(), "state"))
 	if err != nil {

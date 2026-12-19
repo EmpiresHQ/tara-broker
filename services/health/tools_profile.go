@@ -81,7 +81,7 @@ func profileTool() service.Tool {
 		Name: "profile",
 		Description: "Reports the profile of the person the call is made as: the family doctor and " +
 			"the practice, the contact details, and the European health insurance card.",
-		InputSchema:  json.RawMessage(noArgumentsSchema),
+		InputSchema:  json.RawMessage(service.NoArguments),
 		OutputSchema: json.RawMessage(profileOutputSchema),
 		Handler:      handleProfile,
 	}

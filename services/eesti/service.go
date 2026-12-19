@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/tara"
 )
 
@@ -47,12 +48,7 @@ func (s *Service) Origin() string { return s.origin }
 // Endpoints returns the declared requests of the plugin. The caller gets its
 // own copy of every endpoint, including the query-argument lists.
 func (s *Service) Endpoints() []tara.Endpoint {
-	out := make([]tara.Endpoint, len(endpoints))
-	for i, ep := range endpoints {
-		out[i] = ep
-		out[i].Query = append([]string(nil), ep.Query...)
-	}
-	return out
+	return service.CopyEndpoints(endpoints)
 }
 
 // LoginStart is the URL whose redirect chain ends on TARA's login page.

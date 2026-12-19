@@ -183,7 +183,7 @@ func TestOverview(t *testing.T) {
 	if got == nil {
 		t.Fatalf("overview returned no result")
 	}
-	if !reflect.DeepEqual(decodeJSON(t, jsonText(t, got)), decodeJSON(t, overviewWant)) {
+	if !reflect.DeepEqual(taratest.DecodeJSON(t, taratest.JSONText(t, got)), taratest.DecodeJSON(t, overviewWant)) {
 		t.Errorf("overview result does not match the expected projection")
 	}
 
@@ -196,10 +196,10 @@ func TestOverview(t *testing.T) {
 		if req.Endpoint != endpoint {
 			t.Errorf("overview request %d asked for %q, want %q", i, req.Endpoint, endpoint)
 		}
-		requireAccept(t, "overview "+endpoint, req, overviewAccept(endpoint))
+		taratest.RequireAccept(t, "overview "+endpoint, req, overviewAccept(endpoint))
 		requirePersonalCode(t, "overview "+endpoint, req, testSubject)
 		if endpoint != "prescriptions" {
-			requireNoQuery(t, "overview "+endpoint, req)
+			taratest.RequireNoQuery(t, "overview "+endpoint, req)
 			continue
 		}
 		if got, want := req.Query.Get("startDate"), "2025-03-15"; got != want {
@@ -224,12 +224,12 @@ func TestOverview(t *testing.T) {
 // fixtures and the schemas the tool declares.
 func TestOverviewMatchesExpected(t *testing.T) {
 	fc := newToolClient(t)
-	fc.On("current-user", 200, testdata(t, "current-user.json"))
-	fc.On("practitioner", 200, testdata(t, "practitioner.json"))
-	fc.On("dental-benefit", 200, testdata(t, "dental-benefit.json"))
-	fc.On("appointments", 200, testdata(t, "appointments.json"))
-	fc.On("referrals", 200, testdata(t, "referrals.json"))
-	fc.On("prescriptions", 200, testdata(t, "prescriptions.json"))
+	fc.On("current-user", 200, taratest.Testdata(t, "current-user.json"))
+	fc.On("practitioner", 200, taratest.Testdata(t, "practitioner.json"))
+	fc.On("dental-benefit", 200, taratest.Testdata(t, "dental-benefit.json"))
+	fc.On("appointments", 200, taratest.Testdata(t, "appointments.json"))
+	fc.On("referrals", 200, taratest.Testdata(t, "referrals.json"))
+	fc.On("prescriptions", 200, taratest.Testdata(t, "prescriptions.json"))
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 	got, err := callTool(t, op, "overview", "")
@@ -241,15 +241,15 @@ func TestOverviewMatchesExpected(t *testing.T) {
 	}
 	// Neither side is printed on a mismatch: the fixture is a portal answer
 	// and never belongs in test output.
-	if !reflect.DeepEqual(decodeJSON(t, jsonText(t, got)),
-		decodeJSON(t, testdata(t, "expected/overview.json"))) {
+	if !reflect.DeepEqual(taratest.DecodeJSON(t, taratest.JSONText(t, got)),
+		taratest.DecodeJSON(t, taratest.Testdata(t, "expected/overview.json"))) {
 		t.Errorf("overview does not match testdata/expected/overview.json")
 	}
 
-	tool := toolNamed(t, "overview")
-	requireJSON(t, "the input schema of overview", tool.InputSchema,
+	tool := taratest.ToolNamed(t, newTestService(), "overview")
+	taratest.RequireJSON(t, "the input schema of overview", tool.InputSchema,
 		`{"type":"object","properties":{},"additionalProperties":false}`)
-	requireJSON(t, "the output schema of overview", tool.OutputSchema, `{
+	taratest.RequireJSON(t, "the output schema of overview", tool.OutputSchema, `{
   "type": "object",
   "properties": {
     "current-user": {},
@@ -402,19 +402,19 @@ func TestOverviewResourceDenied(t *testing.T) {
 			}
 			for _, endpoint := range overviewEndpoints {
 				if endpoint == failing {
-					want := decodeJSON(t, `{"error":"resource_denied"}`)
+					want := taratest.DecodeJSON(t, `{"error":"resource_denied"}`)
 					if !reflect.DeepEqual(result[endpoint], want) {
 						t.Errorf("overview %s is not the resource_denied placeholder for a 404", endpoint)
 					}
 					continue
 				}
-				want := decodeJSON(t, overviewProjectedValue(endpoint))
+				want := taratest.DecodeJSON(t, overviewProjectedValue(endpoint))
 				if !reflect.DeepEqual(result[endpoint], want) {
 					t.Errorf("overview %s does not hold its projection when %s answered 404",
 						endpoint, failing)
 				}
 			}
-			if strings.Contains(jsonText(t, got), "TOPSECRET") {
+			if strings.Contains(taratest.JSONText(t, got), "TOPSECRET") {
 				t.Errorf("overview result repeats the portal body")
 			}
 			if n := len(fc.Requests()); n != len(overviewEndpoints) {
@@ -501,7 +501,7 @@ func TestOverviewReportsOnce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("overview returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "overview", got, overviewWant)
+	taratest.RequireJSON(t, "overview", got, overviewWant)
 
 	reqs := fc.Requests()
 	if len(reqs) != len(overviewEndpoints) {
@@ -536,11 +536,11 @@ func TestOverviewHasPlatform(t *testing.T) {
 		actors, err := c.Actors(integrationService)
 		return err == nil && len(actors) == 2
 	})
-	p.SetData("/api/settings/practitioner", integrationChildID, testdata(t, "practitioner.json"))
-	p.SetData("/api/benefits/dental-benefit", integrationChildID, testdata(t, "dental-benefit.json"))
-	p.SetData("/api/appointments", integrationChildID, testdata(t, "appointments.json"))
-	p.SetData("/api/referrals", integrationChildID, testdata(t, "referrals.json"))
-	p.SetData("/api/prescriptions", integrationChildID, testdata(t, "prescriptions.json"))
+	p.SetData("/api/settings/practitioner", integrationChildID, taratest.Testdata(t, "practitioner.json"))
+	p.SetData("/api/benefits/dental-benefit", integrationChildID, taratest.Testdata(t, "dental-benefit.json"))
+	p.SetData("/api/appointments", integrationChildID, taratest.Testdata(t, "appointments.json"))
+	p.SetData("/api/referrals", integrationChildID, taratest.Testdata(t, "referrals.json"))
+	p.SetData("/api/prescriptions", integrationChildID, taratest.Testdata(t, "prescriptions.json"))
 
 	overview := integrationTool(t, svc, "overview")
 	result, subject, err := c.Run(context.Background(), integrationService, integrationChildID,
@@ -571,7 +571,7 @@ func TestOverviewHasPlatform(t *testing.T) {
 		`"organizationRegCode":"92402380",` +
 		`"platform":{"code":"WA139","name":"Lorem ipsum",` +
 		`"url":"min.qbbvnqms76.jp"}}`
-	if !reflect.DeepEqual(practitioner, decodeJSON(t, wantPractice)) {
+	if !reflect.DeepEqual(practitioner, taratest.DecodeJSON(t, wantPractice)) {
 		t.Errorf("overview practitioner does not match the practice projection")
 	}
 }

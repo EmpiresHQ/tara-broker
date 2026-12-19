@@ -62,24 +62,6 @@ func requireNoPersonalCode(t *testing.T, what string, req tara.Request) {
 	}
 }
 
-// requireActor compares two actors. The identity itself is never printed.
-func requireActor(t *testing.T, what string, got, want tara.Actor) {
-	t.Helper()
-	if got.ID != want.ID {
-		t.Errorf("%s: unexpected identity", what)
-		return
-	}
-	if got.Name != want.Name {
-		t.Errorf("%s: unexpected name", what)
-	}
-	if got.Kind != want.Kind {
-		t.Errorf("%s: unexpected kind", what)
-	}
-	if got.Relation != want.Relation {
-		t.Errorf("%s: unexpected relation", what)
-	}
-}
-
 // switchResultText names a SwitchResult, so that a failure is readable.
 func switchResultText(r tara.SwitchResult) string {
 	switch r {
@@ -416,7 +398,7 @@ func TestCurrentSendsNoPersonalCode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Current() error = %v, want nil", err)
 	}
-	requireActor(t, "Current()", got, tara.Actor{
+	taratest.RequireActor(t, "Current()", got, tara.Actor{
 		ID: testPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF",
 	})
 
@@ -596,7 +578,7 @@ func TestListActors(t *testing.T) {
 			t.Fatalf("ListActors() returned %d actors, want %d", len(got), len(want))
 		}
 		for i := range want {
-			requireActor(t, "ListActors()", got[i], want[i])
+			taratest.RequireActor(t, "ListActors()", got[i], want[i])
 		}
 
 		reqs := fc.Requests()
@@ -631,7 +613,7 @@ func TestListActors(t *testing.T) {
 		}
 		// E4-T2 step 9: the principal is the first actor and its relation is SELF,
 		// whatever the portal's current-user answer leaves out.
-		requireActor(t, "ListActors()", got[0], tara.Actor{
+		taratest.RequireActor(t, "ListActors()", got[0], tara.Actor{
 			ID: testPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF",
 		})
 	})
@@ -742,7 +724,7 @@ func TestCompleteLogin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompleteLogin() error = %v, want nil", err)
 	}
-	requireActor(t, "CompleteLogin()", principal, tara.Actor{
+	taratest.RequireActor(t, "CompleteLogin()", principal, tara.Actor{
 		ID: testPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF",
 	})
 	if want := time.Unix(1766000000, 0); !expiresAt.Equal(want) {

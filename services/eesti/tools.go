@@ -9,12 +9,6 @@ import (
 )
 
 const (
-	// noArgumentsSchema is the input schema of a tool that takes no arguments.
-	noArgumentsSchema = `{
-		"type": "object",
-		"properties": {},
-		"additionalProperties": false
-	}`
 	whoamiSchema = `{
 		"type": "object",
 		"properties": {
@@ -23,8 +17,6 @@ const (
 		},
 		"required": ["personal_code", "name"]
 	}`
-	// resultLimit keeps room below tara.ResultLimit for the router's envelope.
-	resultLimit = tara.ResultLimit - 2048
 )
 
 // The tool descriptions. Every tool of this plugin only reads.
@@ -45,8 +37,6 @@ var (
 	// errUnreadableUsages is returned when the usages answer is not the
 	// expected JSON.
 	errUnreadableUsages = tara.Errf(tara.CodeUpstream, "unreadable usages")
-	// errResultTooLarge is returned when a projected answer exceeds the limit.
-	errResultTooLarge = tara.Errf(tara.CodeUpstream, "result too large")
 	// errTimeZone is returned when the Europe/Tallinn zone cannot be loaded.
 	errTimeZone = tara.Errf(tara.CodeUpstream, "time zone unavailable")
 	// errCorrelationID is returned when no random correlation id can be made.
@@ -59,14 +49,14 @@ func (s *Service) Tools() []service.Tool {
 		{
 			Name:         "whoami",
 			Description:  whoamiDescription,
-			InputSchema:  json.RawMessage(noArgumentsSchema),
+			InputSchema:  json.RawMessage(service.NoArguments),
 			OutputSchema: json.RawMessage(whoamiSchema),
 			Handler:      s.handleWhoami,
 		},
 		{
 			Name:         "registers",
 			Description:  registersDescription,
-			InputSchema:  json.RawMessage(noArgumentsSchema),
+			InputSchema:  json.RawMessage(service.NoArguments),
 			OutputSchema: json.RawMessage(registersSchema),
 			Handler:      s.handleRegisters,
 		},
@@ -78,26 +68,6 @@ func (s *Service) Tools() []service.Tool {
 			Handler:      s.handleDataUse,
 		},
 	}, s.personTools()...)
-}
-
-// checkOp rejects an operation that cannot be carried out.
-func checkOp(op *tara.Op) error {
-	if op == nil || op.Client == nil {
-		return tara.Errf(tara.CodeBadRequest, "no operation")
-	}
-	return nil
-}
-
-// checkSize refuses a result that would not fit under the agent limit.
-func checkSize(v any) error {
-	encoded, err := json.Marshal(v)
-	if err != nil {
-		return tara.Errf(tara.CodeUpstream, "result does not marshal")
-	}
-	if len(encoded) > resultLimit {
-		return errResultTooLarge
-	}
-	return nil
 }
 
 // whoamiResult is the answer of the whoami tool.
@@ -112,7 +82,7 @@ func (s *Service) handleWhoami(ctx context.Context, op *tara.Op, args json.RawMe
 	if err := service.DecodeArgs(args, &in); err != nil {
 		return nil, err
 	}
-	if err := checkOp(op); err != nil {
+	if err := service.CheckOp(op); err != nil {
 		return nil, err
 	}
 	info, err := s.personUserinfo(ctx, op.Client)
@@ -123,7 +93,7 @@ func (s *Service) handleWhoami(ctx context.Context, op *tara.Op, args json.RawMe
 		PersonalCode: info.PersonalCode[len("EE"):],
 		Name:         info.FullName,
 	}
-	if err := checkSize(res); err != nil {
+	if err := service.CheckSize(res); err != nil {
 		return nil, err
 	}
 	return res, nil

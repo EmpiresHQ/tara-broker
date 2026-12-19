@@ -253,42 +253,42 @@ func (s *Service) personTools() []service.Tool {
 		{
 			Name:         "person",
 			Description:  personDescription,
-			InputSchema:  json.RawMessage(noArgumentsSchema),
+			InputSchema:  json.RawMessage(service.NoArguments),
 			OutputSchema: json.RawMessage(personOutputSchema),
 			Handler:      s.noArguments(s.handlePerson),
 		},
 		{
 			Name:         "documents",
 			Description:  documentsDescription,
-			InputSchema:  json.RawMessage(noArgumentsSchema),
+			InputSchema:  json.RawMessage(service.NoArguments),
 			OutputSchema: json.RawMessage(documentsOutputSchema),
 			Handler:      s.noArguments(s.handleDocuments),
 		},
 		{
 			Name:         "vehicles",
 			Description:  vehiclesDescription,
-			InputSchema:  json.RawMessage(noArgumentsSchema),
+			InputSchema:  json.RawMessage(service.NoArguments),
 			OutputSchema: json.RawMessage(vehiclesOutputSchema),
 			Handler:      s.noArguments(s.handleVehicles),
 		},
 		{
 			Name:         "real_estate",
 			Description:  realEstateDescription,
-			InputSchema:  json.RawMessage(noArgumentsSchema),
+			InputSchema:  json.RawMessage(service.NoArguments),
 			OutputSchema: json.RawMessage(realEstateOutputSchema),
 			Handler:      s.noArguments(s.handleRealEstate),
 		},
 		{
 			Name:         "health_insurance",
 			Description:  healthInsuranceDescription,
-			InputSchema:  json.RawMessage(noArgumentsSchema),
+			InputSchema:  json.RawMessage(service.NoArguments),
 			OutputSchema: json.RawMessage(healthInsuranceOutputSchema),
 			Handler:      s.noArguments(s.handleHealthInsurance),
 		},
 		{
 			Name:         "notary",
 			Description:  notaryDescription,
-			InputSchema:  json.RawMessage(noArgumentsSchema),
+			InputSchema:  json.RawMessage(service.NoArguments),
 			OutputSchema: json.RawMessage(notaryOutputSchema),
 			Handler:      s.noArguments(s.handleNotary),
 		},
@@ -318,7 +318,7 @@ func (s *Service) noArguments(handler func(context.Context, *tara.Op) (any, erro
 		if err := service.DecodeArgs(args, &in); err != nil {
 			return nil, err
 		}
-		if err := checkOp(op); err != nil {
+		if err := service.CheckOp(op); err != nil {
 			return nil, err
 		}
 		if _, err := s.personUserinfo(ctx, op.Client); err != nil {
@@ -528,7 +528,7 @@ func (s *Service) handlePerson(ctx context.Context, op *tara.Op) (any, error) {
 		}
 		out["children"] = projected
 	}
-	if err := checkSize(out); err != nil {
+	if err := service.CheckSize(out); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -590,7 +590,7 @@ func (s *Service) handleDocuments(ctx context.Context, op *tara.Op) (any, error)
 		"documents":        documents,
 		"driving_licences": licences,
 	}
-	if err := checkSize(out); err != nil {
+	if err := service.CheckSize(out); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -646,7 +646,7 @@ func (s *Service) handleVehicles(ctx context.Context, op *tara.Op) (any, error) 
 		return nil, err
 	}
 	out := map[string]any{"vehicles": vehicles}
-	if err := checkSize(out); err != nil {
+	if err := service.CheckSize(out); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -687,7 +687,7 @@ func (s *Service) handleRealEstate(ctx context.Context, op *tara.Op) (any, error
 		return nil, err
 	}
 	out := map[string]any{"properties": properties}
-	if err := checkSize(out); err != nil {
+	if err := service.CheckSize(out); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -870,7 +870,7 @@ func (s *Service) handleHealthInsurance(ctx context.Context, op *tara.Op) (any, 
 	}
 
 	out["unavailable"] = unavailable
-	if err := checkSize(out); err != nil {
+	if err := service.CheckSize(out); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -887,7 +887,7 @@ func (s *Service) handleNotary(ctx context.Context, op *tara.Op) (any, error) {
 		return nil, err
 	}
 	out := map[string]any{"transactions": transactions}
-	if err := checkSize(out); err != nil {
+	if err := service.CheckSize(out); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -907,7 +907,7 @@ func (s *Service) handleSickLeave(ctx context.Context, op *tara.Op, args json.Ra
 	if err := service.DecodeArgs(args, &in); err != nil {
 		return nil, err
 	}
-	if err := checkOp(op); err != nil {
+	if err := service.CheckOp(op); err != nil {
 		return nil, err
 	}
 	from, to, err := parsePeriod(in.From, in.To, defaultSickLeaveDays, opNow(op))
@@ -931,7 +931,7 @@ func (s *Service) handleSickLeave(ctx context.Context, op *tara.Op, args json.Ra
 		return nil, err
 	}
 	out := map[string]any{"certificates": certificates}
-	if err := checkSize(out); err != nil {
+	if err := service.CheckSize(out); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -948,7 +948,7 @@ func (s *Service) handleTaxDebt(ctx context.Context, op *tara.Op, args json.RawM
 	if err := service.DecodeArgs(args, &in); err != nil {
 		return nil, err
 	}
-	if err := checkOp(op); err != nil {
+	if err := service.CheckOp(op); err != nil {
 		return nil, err
 	}
 	today, err := tallinnToday(opNow(op))
@@ -995,7 +995,7 @@ func (s *Service) handleTaxDebt(ctx context.Context, op *tara.Op, args json.RawM
 		copyField(query, paring, "millal", "time")
 		out["query"] = query
 	}
-	if err := checkSize(out); err != nil {
+	if err := service.CheckSize(out); err != nil {
 		return nil, err
 	}
 	return out, nil

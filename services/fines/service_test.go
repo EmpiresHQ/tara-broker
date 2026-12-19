@@ -60,40 +60,6 @@ func testPrincipalActor() tara.Actor {
 	return tara.Actor{ID: "TEST-PRINCIPAL", Name: "Principal Person", Kind: "person", Relation: "SELF"}
 }
 
-// requireActor compares two actors without printing the identity itself.
-func requireActor(t *testing.T, what string, got, want tara.Actor) {
-	t.Helper()
-	if got.ID != want.ID {
-		t.Errorf("%s: unexpected identity", what)
-		return
-	}
-	if got.Name != want.Name {
-		t.Errorf("%s: unexpected name", what)
-	}
-	if got.Kind != want.Kind {
-		t.Errorf("%s: unexpected kind", what)
-	}
-	if got.Relation != want.Relation {
-		t.Errorf("%s: unexpected relation", what)
-	}
-}
-
-// requireAccept fails unless req was sent with the Accept header want.
-func requireAccept(t *testing.T, what string, req tara.Request, want string) {
-	t.Helper()
-	if got := req.Header.Get("Accept"); got != want {
-		t.Errorf("%s Accept = %q, want %q", what, got, want)
-	}
-}
-
-// requireNoQuery fails unless req was sent without query parameters.
-func requireNoQuery(t *testing.T, what string, req tara.Request) {
-	t.Helper()
-	if len(req.Query) != 0 {
-		t.Errorf("%s sent %d query parameter(s), want none", what, len(req.Query))
-	}
-}
-
 // requireNoContentType fails unless req carries no Content-Type.
 func requireNoContentType(t *testing.T, what string, req tara.Request) {
 	t.Helper()
@@ -189,13 +155,13 @@ func TestOnlyDeclaredEndpoints(t *testing.T) {
 
 func TestCompleteLogin(t *testing.T) {
 	fc := newTestClient(t)
-	fc.On("user", 200, testdata(t, "user.json"))
+	fc.On("user", 200, taratest.Testdata(t, "user.json"))
 
 	actor, expiresAt, err := newTestService().CompleteLogin(context.Background(), fc)
 	if err != nil {
 		t.Fatalf("CompleteLogin() returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireActor(t, "CompleteLogin()", actor, tara.Actor{
+	taratest.RequireActor(t, "CompleteLogin()", actor, tara.Actor{
 		ID: testSubjectCode, Name: testSubjectName, Kind: "person", Relation: "SELF",
 	})
 	if !expiresAt.IsZero() {
@@ -210,9 +176,9 @@ func TestCompleteLogin(t *testing.T) {
 	if req.Endpoint != "user" {
 		t.Errorf("CompleteLogin() asked for %q, want %q", req.Endpoint, "user")
 	}
-	requireAccept(t, "CompleteLogin", req, "application/json")
+	taratest.RequireAccept(t, "CompleteLogin", req, "application/json")
 	requireNoContentType(t, "CompleteLogin", req)
-	requireNoQuery(t, "CompleteLogin", req)
+	taratest.RequireNoQuery(t, "CompleteLogin", req)
 	if len(req.Body) != 0 {
 		t.Errorf("CompleteLogin() sent a request body, want none")
 	}
@@ -224,12 +190,12 @@ func TestCompleteLoginAnonymous(t *testing.T) {
 		status int
 		body   string
 	}{
-		{name: "anonymous user answer", status: 200, body: testdata(t, "user.anonymous.json")},
+		{name: "anonymous user answer", status: 200, body: taratest.Testdata(t, "user.anonymous.json")},
 		{name: "empty personal code", status: 200,
 			body: `{"valid":true,"msg":null,"data":{"personalCode":"","name":null}}`},
 		{name: "not json", status: 200, body: "not json " + testMarker},
 		{name: "server error with marker", status: 500, body: `{"detail":"` + testMarker + `"}`},
-		{name: "201 created is not a login", status: 201, body: testdata(t, "user.json")},
+		{name: "201 created is not a login", status: 201, body: taratest.Testdata(t, "user.json")},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -261,7 +227,7 @@ func TestLivenessExpired(t *testing.T) {
 		status int
 		body   string
 	}{
-		{name: "anonymous user answer", status: 200, body: testdata(t, "user.anonymous.json")},
+		{name: "anonymous user answer", status: 200, body: taratest.Testdata(t, "user.anonymous.json")},
 		{name: "empty personal code", status: 200,
 			body: `{"valid":true,"msg":null,"data":{"personalCode":"","name":null}}`},
 		{name: "401", status: 401, body: ""},
@@ -321,7 +287,7 @@ func TestLivenessAliveAndRefresh(t *testing.T) {
 	for _, method := range []string{"Liveness", "Refresh"} {
 		t.Run(method, func(t *testing.T) {
 			fc := newTestClient(t)
-			fc.On("user", 200, testdata(t, "user.json"))
+			fc.On("user", 200, taratest.Testdata(t, "user.json"))
 
 			var expiresAt time.Time
 			var err error
@@ -344,7 +310,7 @@ func TestLivenessAliveAndRefresh(t *testing.T) {
 			if reqs[0].Endpoint != "user" {
 				t.Errorf("%s() asked for %q, want %q", method, reqs[0].Endpoint, "user")
 			}
-			requireAccept(t, method, reqs[0], "application/json")
+			taratest.RequireAccept(t, method, reqs[0], "application/json")
 		})
 	}
 }
@@ -422,13 +388,13 @@ func TestFinesRegistryUser(t *testing.T) {
 		t.Run("CompleteLogin", func(t *testing.T) {
 			fc := newTestClient(t)
 			rc := &reportClient{FakeClient: fc}
-			fc.On("user", 200, testdata(t, "user.json"))
+			fc.On("user", 200, taratest.Testdata(t, "user.json"))
 
 			actor, expiresAt, err := newTestService().CompleteLogin(context.Background(), rc)
 			if err != nil {
 				t.Fatalf("CompleteLogin() error code %q, want nil", tara.CodeOf(err))
 			}
-			requireActor(t, "CompleteLogin()", actor, owner)
+			taratest.RequireActor(t, "CompleteLogin()", actor, owner)
 			if !expiresAt.IsZero() {
 				t.Errorf("CompleteLogin() returned a non-zero expiry")
 			}
@@ -442,7 +408,7 @@ func TestFinesRegistryUser(t *testing.T) {
 			t.Run(method, func(t *testing.T) {
 				fc := newTestClient(t)
 				rc := &reportClient{FakeClient: fc}
-				fc.On("user", 200, testdata(t, "user.json"))
+				fc.On("user", 200, taratest.Testdata(t, "user.json"))
 
 				var expiresAt time.Time
 				var err error
@@ -471,7 +437,7 @@ func TestFinesRegistryUser(t *testing.T) {
 		t.Run("CompleteLogin", func(t *testing.T) {
 			fc := newTestClient(t)
 			rc := &reportClient{FakeClient: fc}
-			fc.On("user", 200, testdata(t, "user.anonymous.json"))
+			fc.On("user", 200, taratest.Testdata(t, "user.anonymous.json"))
 
 			if _, _, err := newTestService().CompleteLogin(context.Background(), rc); tara.CodeOf(err) != tara.CodeUpstream {
 				t.Fatalf("CompleteLogin() error code = %q, want %q", tara.CodeOf(err), tara.CodeUpstream)
@@ -485,7 +451,7 @@ func TestFinesRegistryUser(t *testing.T) {
 			t.Run(method, func(t *testing.T) {
 				fc := newTestClient(t)
 				rc := &reportClient{FakeClient: fc}
-				fc.On("user", 200, testdata(t, "user.anonymous.json"))
+				fc.On("user", 200, taratest.Testdata(t, "user.anonymous.json"))
 
 				svc := newTestService()
 				var err error
@@ -648,7 +614,7 @@ func TestFinesRegistryUser(t *testing.T) {
 	t.Run("whoami person that does not match is not reported", func(t *testing.T) {
 		fc := newToolClient(t)
 		rc := &reportClient{FakeClient: fc}
-		fc.On("fines", 200, testdata(t, "fines.json"))
+		fc.On("fines", 200, taratest.Testdata(t, "fines.json"))
 		op := taratest.NewOp(fc, testPrincipalActor(), testPrincipalActor())
 		op.Client = rc
 		got, err := callTool(t, op, "whoami", "")

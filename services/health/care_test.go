@@ -254,7 +254,7 @@ func newChildCareEnv(t *testing.T) *childCareEnv {
 // reads every HF1 field, normalizes the platform host and drops contacts.
 func TestPractitionerObservation(t *testing.T) {
 	t.Run("all HF1 fields and dropped contacts", func(t *testing.T) {
-		answer, ok := decodeJSON(t, testdata(t, "practitioner.json")).(map[string]any)
+		answer, ok := taratest.DecodeJSON(t, taratest.Testdata(t, "practitioner.json")).(map[string]any)
 		if !ok {
 			t.Fatalf("the practitioner fixture is not an object")
 		}
@@ -279,9 +279,9 @@ func TestPractitionerObservation(t *testing.T) {
 		requireCareFields(t, "decoded practitioner", got, want)
 
 		fc := newToolClient(t)
-		fc.On("practitioner", 200, testdata(t, "practitioner.json"))
-		fc.On("contact-details", 200, testdata(t, "contact-details.json"))
-		fc.On("ehic", 200, testdata(t, "ehic.json"))
+		fc.On("practitioner", 200, taratest.Testdata(t, "practitioner.json"))
+		fc.On("contact-details", 200, taratest.Testdata(t, "contact-details.json"))
+		fc.On("ehic", 200, taratest.Testdata(t, "ehic.json"))
 		rec := &careRecorder{Client: fc}
 		op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 		op.Client = rec
@@ -304,7 +304,7 @@ func TestPractitionerObservation(t *testing.T) {
 	})
 
 	t.Run("missing optional platform is unknown", func(t *testing.T) {
-		result := decodeJSON(t, `{"practitionerCode":"G1","practitionerName":"Doctor One",`+
+		result := taratest.DecodeJSON(t, `{"practitionerCode":"G1","practitionerName":"Doctor One",`+
 			`"practitionerListName":"List One","organizationName":"Clinic One",`+
 			`"organizationRegCode":"00123456","contacts":[{"phone":"123"}]}`)
 		got, ok := decodePractitioner(result)
@@ -321,7 +321,7 @@ func TestPractitionerObservation(t *testing.T) {
 	})
 
 	t.Run("platform url is normalized to its host", func(t *testing.T) {
-		result := decodeJSON(t, `{"practitionerCode":"G1","practitionerName":"Doctor One",`+
+		result := taratest.DecodeJSON(t, `{"practitionerCode":"G1","practitionerName":"Doctor One",`+
 			`"practitionerListName":"List One","organizationName":"Clinic One",`+
 			`"organizationRegCode":"00123456","platform":{"code":"PC1","name":"Platform One",`+
 			`"url":"https://Care.Example:443/info?x=1#frag"}}`)
@@ -350,7 +350,7 @@ func TestChildPractitionerBothTools(t *testing.T) {
 	t.Run("profile child with denied ehic", func(t *testing.T) {
 		env := newChildCareEnv(t)
 		env.p.SetData("/api/settings/practitioner", integrationRegistryChildID, careChildPractitionerBody)
-		env.p.SetData("/api/settings/contact-details", integrationRegistryChildID, testdata(t, "contact-details.json"))
+		env.p.SetData("/api/settings/contact-details", integrationRegistryChildID, taratest.Testdata(t, "contact-details.json"))
 		env.p.FailAlways(http.MethodGet, "/api/settings/european-health-insurance-card", http.StatusForbidden, "TOPSECRET")
 		env.p.ResetRequests()
 
@@ -368,7 +368,7 @@ func TestChildPractitionerBothTools(t *testing.T) {
 		}
 		want := `{"practitioner":` + careChildPractitionerProfileWant +
 			`,"contact-details":` + contactDetailsWant + `,"ehic":{"error":"resource_denied"}}`
-		requireJSON(t, "profile as the child with ehic denied", result, want)
+		taratest.RequireJSON(t, "profile as the child with ehic denied", result, want)
 		if got := requestCount(env.p, http.MethodGet, "/api/settings/practitioner"); got != 1 {
 			t.Errorf("profile as the child made %d practitioner GET(s), want 1", got)
 		}
@@ -401,7 +401,7 @@ func TestChildPractitionerBothTools(t *testing.T) {
 		}
 		want := `{"practitioner":` + careChildPractitionerProfileWant +
 			`,"contact-details":{"error":"resource_denied"},"ehic":` + ehicWant + `}`
-		requireJSON(t, "profile as the child with contact-details denied", result, want)
+		taratest.RequireJSON(t, "profile as the child with contact-details denied", result, want)
 		if got := requestCount(env.p, http.MethodGet, "/api/settings/practitioner"); got != 1 {
 			t.Errorf("profile as the child made %d practitioner GET(s), want 1", got)
 		}
@@ -416,10 +416,10 @@ func TestChildPractitionerBothTools(t *testing.T) {
 	t.Run("overview child with denied sibling", func(t *testing.T) {
 		env := newChildCareEnv(t)
 		env.p.SetData("/api/settings/practitioner", integrationRegistryChildID, careChildPractitionerBody)
-		env.p.SetData("/api/benefits/dental-benefit", integrationRegistryChildID, testdata(t, "dental-benefit.json"))
-		env.p.SetData("/api/appointments", integrationRegistryChildID, testdata(t, "appointments.json"))
-		env.p.SetData("/api/referrals", integrationRegistryChildID, testdata(t, "referrals.json"))
-		env.p.SetData("/api/prescriptions", integrationRegistryChildID, testdata(t, "prescriptions.json"))
+		env.p.SetData("/api/benefits/dental-benefit", integrationRegistryChildID, taratest.Testdata(t, "dental-benefit.json"))
+		env.p.SetData("/api/appointments", integrationRegistryChildID, taratest.Testdata(t, "appointments.json"))
+		env.p.SetData("/api/referrals", integrationRegistryChildID, taratest.Testdata(t, "referrals.json"))
+		env.p.SetData("/api/prescriptions", integrationRegistryChildID, taratest.Testdata(t, "prescriptions.json"))
 		env.p.FailAlways(http.MethodGet, "/api/benefits/dental-benefit", http.StatusForbidden, "TOPSECRET")
 		env.p.ResetRequests()
 
@@ -439,10 +439,10 @@ func TestChildPractitionerBothTools(t *testing.T) {
 		if !ok {
 			t.Fatalf("overview did not return an object")
 		}
-		if !reflect.DeepEqual(output["practitioner"], decodeJSON(t, careChildPractitionerOverviewWant)) {
+		if !reflect.DeepEqual(output["practitioner"], taratest.DecodeJSON(t, careChildPractitionerOverviewWant)) {
 			t.Errorf("overview practitioner does not match the expected projection")
 		}
-		if !reflect.DeepEqual(output["dental-benefit"], decodeJSON(t, `{"error":"resource_denied"}`)) {
+		if !reflect.DeepEqual(output["dental-benefit"], taratest.DecodeJSON(t, `{"error":"resource_denied"}`)) {
 			t.Errorf("overview dental-benefit is not the resource_denied placeholder")
 		}
 		if got := requestCount(env.p, http.MethodGet, "/api/settings/practitioner"); got != 1 {
@@ -689,7 +689,7 @@ func TestMalformedPractitionerNoChange(t *testing.T) {
 		if !ok {
 			t.Fatalf("profile with a denied practitioner did not return an object")
 		}
-		if !reflect.DeepEqual(output["practitioner"], decodeJSON(t, `{"error":"resource_denied"}`)) {
+		if !reflect.DeepEqual(output["practitioner"], taratest.DecodeJSON(t, `{"error":"resource_denied"}`)) {
 			t.Errorf("profile practitioner is not the resource_denied placeholder")
 		}
 		if len(rec.reports) != 0 {
@@ -700,8 +700,8 @@ func TestMalformedPractitionerNoChange(t *testing.T) {
 	t.Run("stored assignment unchanged by malformed practitioner", func(t *testing.T) {
 		env := newChildCareEnv(t)
 		env.p.SetData("/api/settings/practitioner", integrationRegistryPrincipalID, careChildPractitionerBody)
-		env.p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, testdata(t, "contact-details.json"))
-		env.p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, testdata(t, "ehic.json"))
+		env.p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, taratest.Testdata(t, "contact-details.json"))
+		env.p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, taratest.Testdata(t, "ehic.json"))
 		env.p.ResetRequests()
 
 		profile := integrationTool(t, env.svc, "profile")
@@ -731,8 +731,8 @@ func TestMalformedPractitionerNoChange(t *testing.T) {
 	t.Run("stored assignment unchanged by denial", func(t *testing.T) {
 		env := newChildCareEnv(t)
 		env.p.SetData("/api/settings/practitioner", integrationRegistryPrincipalID, careChildPractitionerBody)
-		env.p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, testdata(t, "contact-details.json"))
-		env.p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, testdata(t, "ehic.json"))
+		env.p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, taratest.Testdata(t, "contact-details.json"))
+		env.p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, taratest.Testdata(t, "ehic.json"))
 		env.p.ResetRequests()
 
 		profile := integrationTool(t, env.svc, "profile")
@@ -761,7 +761,7 @@ func TestMalformedPractitionerNoChange(t *testing.T) {
 	t.Run("stored assignment unchanged by ambiguous practitioner", func(t *testing.T) {
 		env := newChildCareEnv(t)
 		env.p.SetData("/api/settings/practitioner", integrationRegistryPrincipalID, careChildPractitionerBody)
-		env.p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, testdata(t, "contact-details.json"))
+		env.p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, taratest.Testdata(t, "contact-details.json"))
 		env.p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, ehicBody)
 		env.p.ResetRequests()
 
@@ -1021,8 +1021,8 @@ func TestOnlyPractitionerDenied(t *testing.T) {
 		env := newRefusalHealthEnv(t, false)
 		env.login(t)
 		env.p.FailAlways(http.MethodGet, "/api/settings/practitioner", http.StatusForbidden, "TOPSECRET")
-		env.p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, testdata(t, "contact-details.json"))
-		env.p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, testdata(t, "ehic.json"))
+		env.p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, taratest.Testdata(t, "contact-details.json"))
+		env.p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, taratest.Testdata(t, "ehic.json"))
 		env.p.ResetRequests()
 		at := env.p.Clock.Now().Unix()
 
@@ -1034,7 +1034,7 @@ func TestOnlyPractitionerDenied(t *testing.T) {
 		if !ok {
 			t.Fatal("profile did not return an object")
 		}
-		if !reflect.DeepEqual(output["practitioner"], decodeJSON(t, resourceDeniedWant)) {
+		if !reflect.DeepEqual(output["practitioner"], taratest.DecodeJSON(t, resourceDeniedWant)) {
 			t.Error("profile practitioner is not the resource_denied placeholder")
 		}
 		if got := requestCount(env.p, http.MethodGet, "/api/settings/practitioner"); got != 1 {
@@ -1059,10 +1059,10 @@ func TestOnlyPractitionerDenied(t *testing.T) {
 		env := newRefusalHealthEnv(t, false)
 		env.login(t)
 		env.p.FailAlways(http.MethodGet, "/api/settings/practitioner", http.StatusForbidden, "TOPSECRET")
-		env.p.SetData("/api/benefits/dental-benefit", integrationRegistryPrincipalID, testdata(t, "dental-benefit.json"))
-		env.p.SetData("/api/appointments", integrationRegistryPrincipalID, testdata(t, "appointments.json"))
-		env.p.SetData("/api/referrals", integrationRegistryPrincipalID, testdata(t, "referrals.json"))
-		env.p.SetData("/api/prescriptions", integrationRegistryPrincipalID, testdata(t, "prescriptions.json"))
+		env.p.SetData("/api/benefits/dental-benefit", integrationRegistryPrincipalID, taratest.Testdata(t, "dental-benefit.json"))
+		env.p.SetData("/api/appointments", integrationRegistryPrincipalID, taratest.Testdata(t, "appointments.json"))
+		env.p.SetData("/api/referrals", integrationRegistryPrincipalID, taratest.Testdata(t, "referrals.json"))
+		env.p.SetData("/api/prescriptions", integrationRegistryPrincipalID, taratest.Testdata(t, "prescriptions.json"))
 		env.p.ResetRequests()
 		at := env.p.Clock.Now().Unix()
 
@@ -1074,7 +1074,7 @@ func TestOnlyPractitionerDenied(t *testing.T) {
 		if !ok {
 			t.Fatal("overview did not return an object")
 		}
-		if !reflect.DeepEqual(output["practitioner"], decodeJSON(t, resourceDeniedWant)) {
+		if !reflect.DeepEqual(output["practitioner"], taratest.DecodeJSON(t, resourceDeniedWant)) {
 			t.Error("overview practitioner is not the resource_denied placeholder")
 		}
 		if got := requestCount(env.p, http.MethodGet, "/api/settings/practitioner"); got != 1 {
@@ -1123,8 +1123,8 @@ func TestSiblingDeniedStillReportsGP(t *testing.T) {
 		env := newRefusalHealthEnv(t, false)
 		env.login(t)
 		env.p.FailAlways(http.MethodGet, "/api/settings/practitioner", http.StatusForbidden, "TOPSECRET")
-		env.p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, testdata(t, "contact-details.json"))
-		env.p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, testdata(t, "ehic.json"))
+		env.p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, taratest.Testdata(t, "contact-details.json"))
+		env.p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, taratest.Testdata(t, "ehic.json"))
 		env.p.ResetRequests()
 		at := env.p.Clock.Now().Unix()
 		if _, err := runHealthToolAs(t, env, "profile", ""); err != nil {
@@ -1141,7 +1141,7 @@ func TestSiblingDeniedStillReportsGP(t *testing.T) {
 		env := newRefusalHealthEnv(t, false)
 		env.login(t)
 		env.p.SetData("/api/settings/practitioner", integrationRegistryPrincipalID, careChildPractitionerBody)
-		env.p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, testdata(t, "contact-details.json"))
+		env.p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, taratest.Testdata(t, "contact-details.json"))
 		env.p.FailAlways(http.MethodGet, "/api/settings/european-health-insurance-card", http.StatusForbidden, "TOPSECRET")
 		env.p.ResetRequests()
 		at := env.p.Clock.Now().Unix()
@@ -1154,7 +1154,7 @@ func TestSiblingDeniedStillReportsGP(t *testing.T) {
 		if !ok {
 			t.Fatal("profile did not return an object")
 		}
-		if !reflect.DeepEqual(output["ehic"], decodeJSON(t, `{"error":"resource_denied"}`)) {
+		if !reflect.DeepEqual(output["ehic"], taratest.DecodeJSON(t, `{"error":"resource_denied"}`)) {
 			t.Error("profile ehic is not the resource_denied placeholder")
 		}
 		requireCarePractitionerProjection(t, "profile with a denied sibling", output, careChildExpected())
@@ -1169,10 +1169,10 @@ func TestSiblingDeniedStillReportsGP(t *testing.T) {
 		env := newRefusalHealthEnv(t, false)
 		env.login(t)
 		env.p.SetData("/api/settings/practitioner", integrationRegistryPrincipalID, careChildPractitionerBody)
-		env.p.SetData("/api/benefits/dental-benefit", integrationRegistryPrincipalID, testdata(t, "dental-benefit.json"))
-		env.p.SetData("/api/appointments", integrationRegistryPrincipalID, testdata(t, "appointments.json"))
-		env.p.SetData("/api/referrals", integrationRegistryPrincipalID, testdata(t, "referrals.json"))
-		env.p.SetData("/api/prescriptions", integrationRegistryPrincipalID, testdata(t, "prescriptions.json"))
+		env.p.SetData("/api/benefits/dental-benefit", integrationRegistryPrincipalID, taratest.Testdata(t, "dental-benefit.json"))
+		env.p.SetData("/api/appointments", integrationRegistryPrincipalID, taratest.Testdata(t, "appointments.json"))
+		env.p.SetData("/api/referrals", integrationRegistryPrincipalID, taratest.Testdata(t, "referrals.json"))
+		env.p.SetData("/api/prescriptions", integrationRegistryPrincipalID, taratest.Testdata(t, "prescriptions.json"))
 		env.p.FailAlways(http.MethodGet, "/api/benefits/dental-benefit", http.StatusForbidden, "TOPSECRET")
 		env.p.ResetRequests()
 		at := env.p.Clock.Now().Unix()
@@ -1185,7 +1185,7 @@ func TestSiblingDeniedStillReportsGP(t *testing.T) {
 		if !ok {
 			t.Fatal("overview did not return an object")
 		}
-		if !reflect.DeepEqual(output["dental-benefit"], decodeJSON(t, `{"error":"resource_denied"}`)) {
+		if !reflect.DeepEqual(output["dental-benefit"], taratest.DecodeJSON(t, `{"error":"resource_denied"}`)) {
 			t.Error("overview dental-benefit is not the resource_denied placeholder")
 		}
 		requireCarePractitionerProjection(t, "overview with a denied sibling", output, careChildExpected())
@@ -1205,8 +1205,8 @@ func TestNoFallbackOnExpiry(t *testing.T) {
 		env := newRefusalHealthEnv(t, false)
 		env.login(t)
 		env.p.FailAlways(http.MethodGet, "/api/settings/practitioner", http.StatusForbidden, "TOPSECRET")
-		env.p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, testdata(t, "contact-details.json"))
-		env.p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, testdata(t, "ehic.json"))
+		env.p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, taratest.Testdata(t, "contact-details.json"))
+		env.p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, taratest.Testdata(t, "ehic.json"))
 		env.p.ResetRequests()
 		if _, err := runHealthToolAs(t, env, "profile", ""); err != nil {
 			t.Fatalf("control profile returned an error (code %q)", tara.CodeOf(err))
@@ -1220,8 +1220,8 @@ func TestNoFallbackOnExpiry(t *testing.T) {
 		env := newRefusalHealthEnv(t, false)
 		env.login(t)
 		env.p.FailAlways(http.MethodGet, "/api/settings/practitioner", http.StatusNotFound, "TOPSECRET")
-		env.p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, testdata(t, "contact-details.json"))
-		env.p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, testdata(t, "ehic.json"))
+		env.p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, taratest.Testdata(t, "contact-details.json"))
+		env.p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, taratest.Testdata(t, "ehic.json"))
 		env.p.ResetRequests()
 		result, err := runHealthToolAs(t, env, "profile", "")
 		if err != nil {
@@ -1231,7 +1231,7 @@ func TestNoFallbackOnExpiry(t *testing.T) {
 		if !ok {
 			t.Fatal("profile did not return an object")
 		}
-		if !reflect.DeepEqual(output["practitioner"], decodeJSON(t, `{"error":"resource_denied"}`)) {
+		if !reflect.DeepEqual(output["practitioner"], taratest.DecodeJSON(t, `{"error":"resource_denied"}`)) {
 			t.Error("profile practitioner is not the resource_denied placeholder")
 		}
 		if got := requestCount(env.p, http.MethodGet, "/sso/token-info"); got != 0 {
@@ -1337,8 +1337,8 @@ func TestNoFallbackOnExpiry(t *testing.T) {
 			`{"result":{"practitionerCode":"G1","organizationName":"Clinic One",`+
 				`"practitionerName":"Doctor One","practitionerListName":"List One",`+
 				`"organizationRegCode":"00123456","practitionerCode":"G2"}}`)
-		env.p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, testdata(t, "contact-details.json"))
-		env.p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, testdata(t, "ehic.json"))
+		env.p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, taratest.Testdata(t, "contact-details.json"))
+		env.p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, taratest.Testdata(t, "ehic.json"))
 		env.p.ResetRequests()
 		if _, err := runHealthToolAs(t, env, "profile", ""); err != nil {
 			t.Fatalf("profile with an ambiguous practitioner returned an error (code %q)", tara.CodeOf(err))
@@ -1356,8 +1356,8 @@ func TestNoFallbackOnExpiry(t *testing.T) {
 		env.login(t)
 		env.p.SetData("/api/settings/practitioner", integrationRegistryPrincipalID,
 			`{"result":{"practitionerCode":null,"organizationRegCode":"12345678"}}`)
-		env.p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, testdata(t, "contact-details.json"))
-		env.p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, testdata(t, "ehic.json"))
+		env.p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, taratest.Testdata(t, "contact-details.json"))
+		env.p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, taratest.Testdata(t, "ehic.json"))
 		env.p.ResetRequests()
 		if _, err := runHealthToolAs(t, env, "profile", ""); err != nil {
 			t.Fatalf("profile with a malformed practitioner returned an error (code %q)", tara.CodeOf(err))

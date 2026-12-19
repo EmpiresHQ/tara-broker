@@ -57,7 +57,7 @@ func TestDental(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dental returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "dental", got, dentalWant)
+	taratest.RequireJSON(t, "dental", got, dentalWant)
 
 	want := []struct {
 		endpoint string
@@ -74,9 +74,9 @@ func TestDental(t *testing.T) {
 		if reqs[i].Endpoint != call.endpoint {
 			t.Errorf("dental request %d asked for %q, want %q", i, reqs[i].Endpoint, call.endpoint)
 		}
-		requireAccept(t, "dental "+call.endpoint, reqs[i], call.accept)
+		taratest.RequireAccept(t, "dental "+call.endpoint, reqs[i], call.accept)
 		requirePersonalCode(t, "dental "+call.endpoint, reqs[i], testSubject)
-		requireNoQuery(t, "dental "+call.endpoint, reqs[i])
+		taratest.RequireNoQuery(t, "dental "+call.endpoint, reqs[i])
 	}
 	if n := len(fc.Refused()); n != 0 {
 		t.Errorf("dental attempted %d refused request(s), want 0", n)
@@ -87,8 +87,8 @@ func TestDental(t *testing.T) {
 // and the schemas the tool declares.
 func TestDentalMatchesExpected(t *testing.T) {
 	fc := newToolClient(t)
-	fc.On("dental", 200, testdata(t, "dental.json"))
-	fc.On("dental-visits", 200, testdata(t, "dental-visits.json"))
+	fc.On("dental", 200, taratest.Testdata(t, "dental.json"))
+	fc.On("dental-visits", 200, taratest.Testdata(t, "dental-visits.json"))
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 	got, err := callTool(t, op, "dental", "")
@@ -100,15 +100,15 @@ func TestDentalMatchesExpected(t *testing.T) {
 	}
 	// Neither side is printed on a mismatch: the fixture is a portal answer
 	// and never belongs in test output.
-	if !reflect.DeepEqual(decodeJSON(t, jsonText(t, got)),
-		decodeJSON(t, testdata(t, "expected/dental.json"))) {
+	if !reflect.DeepEqual(taratest.DecodeJSON(t, taratest.JSONText(t, got)),
+		taratest.DecodeJSON(t, taratest.Testdata(t, "expected/dental.json"))) {
 		t.Errorf("dental does not match testdata/expected/dental.json")
 	}
 
-	tool := toolNamed(t, "dental")
-	requireJSON(t, "the input schema of dental", tool.InputSchema,
+	tool := taratest.ToolNamed(t, newTestService(), "dental")
+	taratest.RequireJSON(t, "the input schema of dental", tool.InputSchema,
 		`{"type":"object","properties":{},"additionalProperties":false}`)
-	requireJSON(t, "the output schema of dental", tool.OutputSchema,
+	taratest.RequireJSON(t, "the output schema of dental", tool.OutputSchema,
 		`{"type":"object","properties":{"dental":{},"dental-visits":{}},`+
 			`"required":["dental","dental-visits"]}`)
 	if tool.Description == "" {
@@ -177,13 +177,13 @@ func TestDentalResourceDenied(t *testing.T) {
 			}
 			denied := `{"error":"resource_denied"}`
 			if endpoint == "dental" {
-				requireJSON(t, "dental", got,
+				taratest.RequireJSON(t, "dental", got,
 					`{"dental":`+denied+`,"dental-visits":[`+dentalVisitWant+`]}`)
 			} else {
-				requireJSON(t, "dental", got,
+				taratest.RequireJSON(t, "dental", got,
 					`{"dental":[`+dentalToothWant+`],"dental-visits":`+denied+`}`)
 			}
-			if strings.Contains(jsonText(t, got), "TOPSECRET") {
+			if strings.Contains(taratest.JSONText(t, got), "TOPSECRET") {
 				t.Errorf("dental result repeats the portal body")
 			}
 			if n := len(fc.Requests()); n != 2 {

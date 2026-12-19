@@ -230,7 +230,7 @@ func handleWhoami(ctx context.Context, op *tara.Op, args json.RawMessage) (any, 
 	if err := service.DecodeArgs(args, &in); err != nil {
 		return nil, err
 	}
-	if err := checkOp(op); err != nil {
+	if err := service.CheckOp(op); err != nil {
 		return nil, err
 	}
 
@@ -273,7 +273,7 @@ func handleAppointments(ctx context.Context, op *tara.Op, args json.RawMessage) 
 	if err := service.DecodeArgs(args, &in); err != nil {
 		return nil, err
 	}
-	if err := checkOp(op); err != nil {
+	if err := service.CheckOp(op); err != nil {
 		return nil, err
 	}
 	back := defaultAppointmentsBack
@@ -332,7 +332,7 @@ func handlePrescriptions(ctx context.Context, op *tara.Op, args json.RawMessage)
 	if err := service.DecodeArgs(args, &in); err != nil {
 		return nil, err
 	}
-	if err := checkOp(op); err != nil {
+	if err := service.CheckOp(op); err != nil {
 		return nil, err
 	}
 

@@ -93,7 +93,7 @@ func TestCertificatesCards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("certificates returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "certificates", got, quicklinksWant)
+	taratest.RequireJSON(t, "certificates", got, quicklinksWant)
 
 	reqs := fc.Requests()
 	if len(reqs) != 1 {
@@ -105,9 +105,9 @@ func TestCertificatesCards(t *testing.T) {
 	if n := len(reqs[0].PathArgs); n != 0 {
 		t.Errorf("certificates sent %d path argument(s), want 0", n)
 	}
-	requireAccept(t, "certificates", reqs[0], "*/*")
+	taratest.RequireAccept(t, "certificates", reqs[0], "*/*")
 	requirePersonalCode(t, "certificates", reqs[0], testSubject)
-	requireNoQuery(t, "certificates", reqs[0])
+	taratest.RequireNoQuery(t, "certificates", reqs[0])
 	if n := len(fc.Refused()); n != 0 {
 		t.Errorf("certificates made %d refused request(s), want 0", n)
 	}
@@ -125,7 +125,7 @@ func TestCertificateDocument(t *testing.T) {
 	if err != nil {
 		t.Fatalf("certificates returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "certificates", got, certificateWant)
+	taratest.RequireJSON(t, "certificates", got, certificateWant)
 
 	reqs := fc.Requests()
 	if len(reqs) != 1 {
@@ -140,10 +140,10 @@ func TestCertificateDocument(t *testing.T) {
 	if id, ok := reqs[0].PathArgs["id"]; !ok || id != certificateID {
 		t.Errorf("certificates did not send the id argument unchanged as the id path argument")
 	}
-	requireAccept(t, "certificates", reqs[0],
+	taratest.RequireAccept(t, "certificates", reqs[0],
 		"application/vnd.health-portal.health-certificate.details+json;version=1.0;charset=utf-8")
 	requirePersonalCode(t, "certificates", reqs[0], testSubject)
-	requireNoQuery(t, "certificates", reqs[0])
+	taratest.RequireNoQuery(t, "certificates", reqs[0])
 	if n := len(fc.Refused()); n != 0 {
 		t.Errorf("certificates made %d refused request(s), want 0", n)
 	}
@@ -246,7 +246,7 @@ func TestCertificateIdPassedUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("certificates returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "certificates", got, `{"certificate":{"status":"COMPLETED"}}`)
+	taratest.RequireJSON(t, "certificates", got, `{"certificate":{"status":"COMPLETED"}}`)
 
 	reqs := fc.Requests()
 	if len(reqs) != 1 {
@@ -264,7 +264,7 @@ func TestCertificateIdPassedUnchanged(t *testing.T) {
 // against the fixture, and the schemas the tool declares.
 func TestCertificatesMatchesExpected(t *testing.T) {
 	fc := newToolClient(t)
-	fc.On("quicklinks", 200, testdata(t, "quicklinks.json"))
+	fc.On("quicklinks", 200, taratest.Testdata(t, "quicklinks.json"))
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 	got, err := callTool(t, op, "certificates", "")
@@ -276,13 +276,13 @@ func TestCertificatesMatchesExpected(t *testing.T) {
 	}
 	// Neither side is printed on a mismatch: the fixture is a portal answer
 	// and never belongs in test output.
-	if !reflect.DeepEqual(decodeJSON(t, jsonText(t, got)),
-		decodeJSON(t, testdata(t, "expected/certificates.json"))) {
+	if !reflect.DeepEqual(taratest.DecodeJSON(t, taratest.JSONText(t, got)),
+		taratest.DecodeJSON(t, taratest.Testdata(t, "expected/certificates.json"))) {
 		t.Errorf("certificates does not match testdata/expected/certificates.json")
 	}
 
-	tool := toolNamed(t, "certificates")
-	requireJSON(t, "the output schema of certificates", tool.OutputSchema, `{"type":"object"}`)
+	tool := taratest.ToolNamed(t, newTestService(), "certificates")
+	taratest.RequireJSON(t, "the output schema of certificates", tool.OutputSchema, `{"type":"object"}`)
 	if tool.Description == "" {
 		t.Errorf("certificates has no description")
 	}
@@ -324,7 +324,7 @@ func TestCertificatesMatchesExpected(t *testing.T) {
 // document against the fixture and the expected file it wrote.
 func TestCertificateMatchesExpected(t *testing.T) {
 	fc := newToolClient(t)
-	fc.On("health-certificate", 200, testdata(t, "health-certificate.json"))
+	fc.On("health-certificate", 200, taratest.Testdata(t, "health-certificate.json"))
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
 	got, err := callTool(t, op, "certificates", `{"id":"`+certificateID+`"}`)
@@ -334,12 +334,12 @@ func TestCertificateMatchesExpected(t *testing.T) {
 	if got == nil {
 		t.Fatalf("certificates returned no result")
 	}
-	if !reflect.DeepEqual(decodeJSON(t, jsonText(t, got)),
-		decodeJSON(t, testdata(t, "expected/certificates.id.json"))) {
+	if !reflect.DeepEqual(taratest.DecodeJSON(t, taratest.JSONText(t, got)),
+		taratest.DecodeJSON(t, taratest.Testdata(t, "expected/certificates.id.json"))) {
 		t.Errorf("certificates does not match testdata/expected/certificates.id.json")
 	}
-	requireJSON(t, "the output schema of certificates",
-		toolNamed(t, "certificates").OutputSchema, `{"type":"object"}`)
+	taratest.RequireJSON(t, "the output schema of certificates",
+		taratest.ToolNamed(t, newTestService(), "certificates").OutputSchema, `{"type":"object"}`)
 }
 
 // TestCertificatesArguments checks that every argument the tool cannot honour

@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/tara"
 )
 
@@ -142,7 +143,7 @@ func errAmbiguousAnswer() error {
 // the practitioner endpoint and refuses a malformed, incomplete or ambiguous
 // answer.
 func (s *Service) ReadCare(ctx context.Context, op *tara.Op) (tara.CareData, error) {
-	if err := checkOp(op); err != nil {
+	if err := service.CheckOp(op); err != nil {
 		return tara.CareData{}, err
 	}
 	value, present, ambiguous, err := fetchResultRaw(ctx, op, "practitioner", nil)

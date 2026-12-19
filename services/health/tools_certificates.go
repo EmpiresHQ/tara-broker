@@ -148,7 +148,7 @@ func handleCertificates(ctx context.Context, op *tara.Op, args json.RawMessage) 
 	if err := service.DecodeArgs(args, &in); err != nil {
 		return nil, err
 	}
-	if err := checkOp(op); err != nil {
+	if err := service.CheckOp(op); err != nil {
 		return nil, err
 	}
 	if in.ID == nil {

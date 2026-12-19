@@ -98,7 +98,7 @@ func handleWork(ctx context.Context, op *tara.Op, args json.RawMessage) (any, er
 	if err := service.DecodeArgs(args, &in); err != nil {
 		return nil, err
 	}
-	if err := checkOp(op); err != nil {
+	if err := service.CheckOp(op); err != nil {
 		return nil, err
 	}
 	since := defaultSince

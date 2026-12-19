@@ -90,7 +90,7 @@ func overviewTool() service.Tool {
 		Description: "Summarises the health record of the person the call is made as: the current user, " +
 			"the family doctor, the dental benefit, the appointments, the referrals and the " +
 			"prescriptions of the last 12 months.",
-		InputSchema:  json.RawMessage(noArgumentsSchema),
+		InputSchema:  json.RawMessage(service.NoArguments),
 		OutputSchema: json.RawMessage(overviewOutputSchema),
 		Handler:      handleOverview,
 	}
@@ -105,7 +105,7 @@ func handleOverview(ctx context.Context, op *tara.Op, args json.RawMessage) (any
 	if err := service.DecodeArgs(args, &in); err != nil {
 		return nil, err
 	}
-	if err := checkOp(op); err != nil {
+	if err := service.CheckOp(op); err != nil {
 		return nil, err
 	}
 

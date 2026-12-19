@@ -30,22 +30,22 @@ func trackerOp(fc *taratest.FakeClient, now time.Time) *tara.Op {
 // call reads.
 func defaultTrackerResponses(t *testing.T, fc *taratest.FakeClient) {
 	t.Helper()
-	fc.On("userinfo", 200, testdata(t, "userinfo.json"))
-	fc.On("data_systems", 200, testdata(t, "data_systems.json"))
-	fc.On("usages", 200, testdata(t, "usages.json"))
+	fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
+	fc.On("data_systems", 200, taratest.Testdata(t, "data_systems.json"))
+	fc.On("usages", 200, taratest.Testdata(t, "usages.json"))
 }
 
 func TestRegisters(t *testing.T) {
 	fc := newToolClient(t)
-	fc.On("userinfo", 200, testdata(t, "userinfo.json"))
-	fc.On("data_systems", 200, testdata(t, "data_systems.json"))
+	fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
+	fc.On("data_systems", 200, taratest.Testdata(t, "data_systems.json"))
 
 	op := trackerOp(fc, testDefaultNow)
 	got, err := callTool(t, op, "registers", "")
 	if err != nil {
 		t.Fatalf("registers returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "registers", got,
+	taratest.RequireJSON(t, "registers", got,
 		`{"registers":[`+
 			`{"code":"rr","name":"Population Register","available":true},`+
 			`{"code":"liiklusregister","name":"Traffic Register","available":true},`+
@@ -64,8 +64,8 @@ func TestRegisters(t *testing.T) {
 		t.Errorf("registers request 1 asked for %q, want %q", reqs[1].Endpoint, "data_systems")
 	}
 	for i, req := range reqs {
-		requireAccept(t, "registers request "+strconv.Itoa(i), req, "application/json")
-		requireNoQuery(t, "registers request "+strconv.Itoa(i), req)
+		taratest.RequireAccept(t, "registers request "+strconv.Itoa(i), req, "application/json")
+		taratest.RequireNoQuery(t, "registers request "+strconv.Itoa(i), req)
 		requireNoBody(t, "registers request "+strconv.Itoa(i), req)
 	}
 }
@@ -79,7 +79,7 @@ func TestDataUseDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("data_use returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "data_use", got,
+	taratest.RequireJSON(t, "data_use", got,
 		`{"items":[`+
 			`{"time":"2026-01-01T00:05:00","receiver":"Maksu- ja Tolliamet","register":"emta",`+
 			`"register_name":"Tax and Customs Board","action":"Inspect"},`+
@@ -101,7 +101,7 @@ func TestDataUseDefaults(t *testing.T) {
 		if reqs[i].Endpoint != want {
 			t.Errorf("data_use request %d asked for %q, want %q", i, reqs[i].Endpoint, want)
 		}
-		requireAccept(t, "data_use "+want, reqs[i], "application/json")
+		taratest.RequireAccept(t, "data_use "+want, reqs[i], "application/json")
 		requireNoBody(t, "data_use "+want, reqs[i])
 	}
 	if len(reqs[1].Query) != 0 {
@@ -119,8 +119,8 @@ func TestDataUseDefaults(t *testing.T) {
 
 func TestDataUsePeriodAndLimit(t *testing.T) {
 	fc := newToolClient(t)
-	fc.On("userinfo", 200, testdata(t, "userinfo.json"))
-	fc.On("usages", 200, testdata(t, "usages.selected.json"))
+	fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
+	fc.On("usages", 200, taratest.Testdata(t, "usages.selected.json"))
 
 	op := trackerOp(fc, testDefaultNow)
 	got, err := callTool(t, op, "data_use",
@@ -128,7 +128,7 @@ func TestDataUsePeriodAndLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("data_use returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "data_use", got,
+	taratest.RequireJSON(t, "data_use", got,
 		`{"items":[`+
 			`{"time":"2026-01-31T12:00:00","receiver":"Politsei- ja Piirivalveamet","register":"rr",`+
 			`"register_name":"","action":"View"},`+
@@ -197,15 +197,15 @@ func TestDataUseExcludeReceiver(t *testing.T) {
 				strconv.Itoa(tc.wantTotal) +
 				`,"failed_registers":["kinnistusraamat"],` +
 				`"partial_registers":["liiklusregister"]}`
-			requireJSON(t, "data_use", got, want)
+			taratest.RequireJSON(t, "data_use", got, want)
 		})
 	}
 }
 
 func TestDataUseGivenRegisters(t *testing.T) {
 	fc := newToolClient(t)
-	fc.On("userinfo", 200, testdata(t, "userinfo.json"))
-	fc.On("usages", 200, testdata(t, "usages.selected.json"))
+	fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
+	fc.On("usages", 200, taratest.Testdata(t, "usages.selected.json"))
 
 	op := trackerOp(fc, testDefaultNow)
 	got, err := callTool(t, op, "data_use",
@@ -213,7 +213,7 @@ func TestDataUseGivenRegisters(t *testing.T) {
 	if err != nil {
 		t.Fatalf("data_use returned an error (code %q)", tara.CodeOf(err))
 	}
-	requireJSON(t, "data_use", got,
+	taratest.RequireJSON(t, "data_use", got,
 		`{"items":[`+
 			`{"time":"2026-01-31T12:00:00","receiver":"Politsei- ja Piirivalveamet","register":"rr",`+
 			`"register_name":"","action":"View"},`+
@@ -304,8 +304,8 @@ func TestDataUseBadArguments(t *testing.T) {
 
 	t.Run("forty registers are allowed", func(t *testing.T) {
 		fc := newToolClient(t)
-		fc.On("userinfo", 200, testdata(t, "userinfo.json"))
-		fc.On("usages", 200, testdata(t, "usages.selected.json"))
+		fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
+		fc.On("usages", 200, taratest.Testdata(t, "usages.selected.json"))
 
 		args := mustJSON(t, map[string]any{
 			"registers": regs40,
@@ -365,8 +365,8 @@ func TestDataUseFailedRegisters(t *testing.T) {
 
 	t.Run("empty lists are arrays", func(t *testing.T) {
 		fc := newToolClient(t)
-		fc.On("userinfo", 200, testdata(t, "userinfo.json"))
-		fc.On("usages", 200, testdata(t, "usages.selected.json"))
+		fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
+		fc.On("usages", 200, taratest.Testdata(t, "usages.selected.json"))
 
 		op := trackerOp(fc, testDefaultNow)
 		got, err := callTool(t, op, "data_use",
@@ -374,7 +374,7 @@ func TestDataUseFailedRegisters(t *testing.T) {
 		if err != nil {
 			t.Fatalf("data_use returned an error (code %q)", tara.CodeOf(err))
 		}
-		requireJSON(t, "data_use", got,
+		taratest.RequireJSON(t, "data_use", got,
 			`{"items":[],"total":0,"failed_registers":[],"partial_registers":[]}`)
 	})
 }
@@ -384,7 +384,7 @@ func TestDataUseFailedRegisters(t *testing.T) {
 // answer is not lost.
 func TestDataUseNullReceiver(t *testing.T) {
 	fc := newToolClient(t)
-	fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+	fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 	fc.On("usages", 200,
 		`{"findUsageResponses":[`+
 			`{"logTime":"2026-06-01T10:00:00","receiver":null,"infoSystemCode":"rr","action":"View"},`+
@@ -434,7 +434,7 @@ func TestDataUseExpired(t *testing.T) {
 		{
 			name: "data_systems 401 is maybe expired",
 			setup: func(fc *taratest.FakeClient) {
-				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+				fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 				fc.On("data_systems", 401, `{"detail":"`+testMarker+`"}`)
 			},
 			wantMaybe:  true,
@@ -443,7 +443,7 @@ func TestDataUseExpired(t *testing.T) {
 		{
 			name: "data_systems 403 is maybe expired",
 			setup: func(fc *taratest.FakeClient) {
-				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+				fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 				fc.On("data_systems", 403, `{"detail":"`+testMarker+`"}`)
 			},
 			wantMaybe:  true,
@@ -452,7 +452,7 @@ func TestDataUseExpired(t *testing.T) {
 		{
 			name: "data_systems 400 is upstream",
 			setup: func(fc *taratest.FakeClient) {
-				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+				fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 				fc.On("data_systems", 400, `{"detail":"`+testMarker+`"}`)
 			},
 			wantEvents: 2,
@@ -460,7 +460,7 @@ func TestDataUseExpired(t *testing.T) {
 		{
 			name: "data_systems 500 is upstream",
 			setup: func(fc *taratest.FakeClient) {
-				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+				fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 				fc.On("data_systems", 500, `{"detail":"`+testMarker+`"}`)
 			},
 			wantEvents: 2,
@@ -468,7 +468,7 @@ func TestDataUseExpired(t *testing.T) {
 		{
 			name: "usages 401 is maybe expired",
 			setup: func(fc *taratest.FakeClient) {
-				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+				fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 				fc.On("usages", 401, `{"detail":"`+testMarker+`"}`)
 			},
 			wantMaybe:  true,
@@ -477,7 +477,7 @@ func TestDataUseExpired(t *testing.T) {
 		{
 			name: "usages 403 is maybe expired",
 			setup: func(fc *taratest.FakeClient) {
-				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+				fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 				fc.On("usages", 403, `{"detail":"`+testMarker+`"}`)
 			},
 			wantMaybe:  true,
@@ -486,7 +486,7 @@ func TestDataUseExpired(t *testing.T) {
 		{
 			name: "usages 400 is upstream",
 			setup: func(fc *taratest.FakeClient) {
-				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+				fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 				fc.On("usages", 400, `{"detail":"`+testMarker+`"}`)
 			},
 			wantEvents: 2,
@@ -494,7 +494,7 @@ func TestDataUseExpired(t *testing.T) {
 		{
 			name: "usages 500 is upstream",
 			setup: func(fc *taratest.FakeClient) {
-				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+				fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 				fc.On("usages", 500, `{"detail":"`+testMarker+`"}`)
 			},
 			wantEvents: 2,
@@ -578,7 +578,7 @@ func TestCorrelationIdIsAUUIDAndFresh(t *testing.T) {
 			if got := req.Header.Get("Accept-Language"); got != "" {
 				t.Errorf("%s request sets Accept-Language = %q, want none", req.Endpoint, got)
 			}
-			requireAccept(t, req.Endpoint, req, "application/json")
+			taratest.RequireAccept(t, req.Endpoint, req, "application/json")
 		case "userinfo":
 			if got := req.Header.Get("X-Correlation-Id"); got != "" {
 				t.Errorf("userinfo request carries an X-Correlation-Id, want none")
@@ -607,7 +607,7 @@ func TestTrackerUnreadableAnswer(t *testing.T) {
 		{
 			name: "data_systems is not json",
 			setup: func(fc *taratest.FakeClient) {
-				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+				fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 				fc.On("data_systems", 200, testMarker)
 			},
 			wantEvents: 2,
@@ -615,7 +615,7 @@ func TestTrackerUnreadableAnswer(t *testing.T) {
 		{
 			name: "data_systems is an object",
 			setup: func(fc *taratest.FakeClient) {
-				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+				fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 				fc.On("data_systems", 200, `{"key":"rr"}`)
 			},
 			wantEvents: 2,
@@ -623,7 +623,7 @@ func TestTrackerUnreadableAnswer(t *testing.T) {
 		{
 			name: "data_systems register without key",
 			setup: func(fc *taratest.FakeClient) {
-				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+				fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 				fc.On("data_systems", 200, `[{"enValue":"`+testMarker+`","available":true}]`)
 			},
 			wantEvents: 2,
@@ -631,7 +631,7 @@ func TestTrackerUnreadableAnswer(t *testing.T) {
 		{
 			name: "data_systems register without available",
 			setup: func(fc *taratest.FakeClient) {
-				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+				fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 				fc.On("data_systems", 200, `[{"key":"rr","enValue":"`+testMarker+`"}]`)
 			},
 			wantEvents: 2,
@@ -639,7 +639,7 @@ func TestTrackerUnreadableAnswer(t *testing.T) {
 		{
 			name: "data_systems register with null available",
 			setup: func(fc *taratest.FakeClient) {
-				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+				fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 				fc.On("data_systems", 200,
 					`[{"key":"rr","enValue":"`+testMarker+`","available":null}]`)
 			},
@@ -649,7 +649,7 @@ func TestTrackerUnreadableAnswer(t *testing.T) {
 			name: "usages is not json",
 			args: usagesArgs,
 			setup: func(fc *taratest.FakeClient) {
-				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+				fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 				fc.On("usages", 200, testMarker)
 			},
 			wantEvents: 2,
@@ -658,7 +658,7 @@ func TestTrackerUnreadableAnswer(t *testing.T) {
 			name: "usages has no rows array",
 			args: usagesArgs,
 			setup: func(fc *taratest.FakeClient) {
-				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+				fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 				fc.On("usages", 200, `{"failedResponseDataSystems":[]}`)
 			},
 			wantEvents: 2,
@@ -667,7 +667,7 @@ func TestTrackerUnreadableAnswer(t *testing.T) {
 			name: "usages row has a bad log time",
 			args: usagesArgs,
 			setup: func(fc *taratest.FakeClient) {
-				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+				fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 				fc.On("usages", 200,
 					`{"findUsageResponses":[{"logTime":"`+testMarker+`",`+
 						`"receiver":"Agency","infoSystemCode":"rr","action":"View"}],`+
@@ -679,7 +679,7 @@ func TestTrackerUnreadableAnswer(t *testing.T) {
 			name: "usages has no failed list",
 			args: usagesArgs,
 			setup: func(fc *taratest.FakeClient) {
-				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+				fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 				fc.On("usages", 200,
 					`{"findUsageResponses":[],"partiallyLoadedSystems":[]}`)
 			},
@@ -689,7 +689,7 @@ func TestTrackerUnreadableAnswer(t *testing.T) {
 			name: "usages has no partial list",
 			args: usagesArgs,
 			setup: func(fc *taratest.FakeClient) {
-				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+				fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 				fc.On("usages", 200,
 					`{"findUsageResponses":[],"failedResponseDataSystems":[]}`)
 			},
@@ -699,7 +699,7 @@ func TestTrackerUnreadableAnswer(t *testing.T) {
 			name: "usages has a null failed list",
 			args: usagesArgs,
 			setup: func(fc *taratest.FakeClient) {
-				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+				fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 				fc.On("usages", 200,
 					`{"findUsageResponses":[],"failedResponseDataSystems":null,`+
 						`"partiallyLoadedSystems":[]}`)
@@ -710,7 +710,7 @@ func TestTrackerUnreadableAnswer(t *testing.T) {
 			name: "usages row is timestamp only",
 			args: usagesArgs,
 			setup: func(fc *taratest.FakeClient) {
-				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+				fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 				fc.On("usages", 200,
 					`{"findUsageResponses":[{"logTime":"2026-01-05T10:00:00"}],`+
 						`"failedResponseDataSystems":[],"partiallyLoadedSystems":[]}`)
@@ -721,7 +721,7 @@ func TestTrackerUnreadableAnswer(t *testing.T) {
 			name: "usages row has no register",
 			args: usagesArgs,
 			setup: func(fc *taratest.FakeClient) {
-				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+				fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 				fc.On("usages", 200,
 					`{"findUsageResponses":[{"logTime":"2026-01-05T10:00:00",`+
 						`"receiver":"Agency","action":"View"}],`+
@@ -733,7 +733,7 @@ func TestTrackerUnreadableAnswer(t *testing.T) {
 			name: "usages row has no action",
 			args: usagesArgs,
 			setup: func(fc *taratest.FakeClient) {
-				fc.On("userinfo", 200, testdata(t, "userinfo.json"))
+				fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
 				fc.On("usages", 200,
 					`{"findUsageResponses":[{"logTime":"2026-01-05T10:00:00",`+
 						`"receiver":"Agency","infoSystemCode":"rr"}],`+

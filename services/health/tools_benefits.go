@@ -48,7 +48,7 @@ func benefitsTool() service.Tool {
 		Description: "Reports the dental benefits and the blood type of the person the call " +
 			"is made as: whether dental care is insured, how much of the benefit is left, " +
 			"the prosthesis benefit if there is one, and the blood type.",
-		InputSchema:  json.RawMessage(noArgumentsSchema),
+		InputSchema:  json.RawMessage(service.NoArguments),
 		OutputSchema: json.RawMessage(benefitsOutputSchema),
 		Handler:      handleBenefits,
 	}
