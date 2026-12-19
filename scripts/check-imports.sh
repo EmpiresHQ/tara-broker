@@ -193,6 +193,11 @@ for f in $(go_files . src); do
 	*) module_imports "$f" | grep -qx 'authn/authntest' &&
 		complain "$f: a non-test file outside authn/authntest/ may not import authn/authntest" ;;
 	esac
+	case $f in
+	testutil/writecheck/*) ;;
+	*) module_imports "$f" | grep -qx 'testutil/writecheck' &&
+		complain "$f: a non-test file may not import testutil/writecheck" ;;
+	esac
 done
 
 # Section 2: only the clock and the two test helpers may read real time or
