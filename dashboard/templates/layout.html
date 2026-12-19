@@ -36,8 +36,9 @@
 {{define "rule-list"}}{{if .}}<ul class="grants rules">
 {{range ruleGroups .}}<li class="rule-group" data-rule-group="{{.Key}}">{{if gt (len .Rules) 1}}<span class="rule-group-label">{{.Label}}</span>{{end}}{{range .Rules}}<div class="rule"><span class="rule-label">{{.Label}}</span> <span class="rule-scope">{{.Scope}}</span> <span class="svc{{if .Write}} write{{end}}">{{.Service}}{{with .Relation}} <span class="svc-rel">{{relation .}}</span>{{end}}{{if and .Tools (not .AllTools)}}: {{range $i, $tool := .Tools}}{{if $i}}, {{end}}{{$tool.Name}} ({{if $tool.Write}}write{{else}}read{{end}}){{end}}{{else}}{{if .Write}} · write{{end}}{{end}}</span>{{if .Active}} <span class="rule-state active">Active ({{.ActiveMatches}})</span>{{else}} <span class="rule-state dormant">Dormant: {{.DormantReason}}</span>{{end}}</div>{{end}}</li>
 {{end}}</ul>{{end}}{{end}}
+{{define "catalog-icon"}}{{if eq .Icon "cross"}}<svg class="service-icon" aria-hidden="true" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><path d="M9 3h6v6h6v6h-6v6H9v-6H3V9h6Z"/></svg>{{else if eq .Icon "car"}}<svg class="service-icon" aria-hidden="true" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><path d="M3 13l2-5h14l2 5v5h-3m-12 0H3v-5m4 5a2 2 0 1 0 4 0 2 2 0 1 0-4 0m8 0a2 2 0 1 0 4 0 2 2 0 1 0-4 0"/></svg>{{else if eq .Icon "flag"}}<svg class="service-icon" aria-hidden="true" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><path d="M6 21V4m0 0h11l-2 4 2 4H6"/></svg>{{else}}<span class="icon-text" aria-hidden="true">{{.IconText}}</span>{{end}}{{end}}
 {{define "grant-form"}}<input type="hidden" name="shown" value="{{.Digest}}">
-{{template "rule-list" .Rules}}
+{{if .Rules}}<details class="token-access"><summary>Saved rules ({{len .Rules}})</summary>{{template "rule-list" .Rules}}</details>{{end}}
 {{if .Unavailable}}<fieldset class="unavailable-rules">
 <legend>Unavailable rules</legend>
 {{range .Unavailable}}<label class="remove-rule"><input type="checkbox" name="remove" value="{{.Value}}">Remove <span class="rule-label">{{.Label}}</span> <span class="rule-scope">{{.Scope}}</span> <span class="svc{{if .Write}} write{{end}}">{{.Service}}{{if and .Tools (not .AllTools)}}: {{range $i, $tool := .Tools}}{{if $i}}, {{end}}{{$tool.Name}} ({{if $tool.Write}}write{{else}}read{{end}}){{end}}{{else}}{{if .Write}} · write{{end}}{{end}}</span></label>
@@ -46,10 +47,20 @@
 <legend>Verified owner for new rules</legend>
 {{range .OwnerChoices}}<label class="owner-choice"><input type="radio" name="owner" value="{{.PersonID}}"><span>{{.Label}}</span></label>
 {{end}}</fieldset>{{end}}
-{{range .Services}}<fieldset class="grant-service">
-<legend>{{.Title}} <code>{{.Name}}</code>{{if .Disabled}} <span class="meta">disabled</span>{{end}}</legend>
+{{if .Catalog}}<div class="grant-filter" hidden>
+<label for="grant-search">Services</label>
+<p class="meta">Check a service for read access for the owner and all represented people. Expand it to customize access.</p>
+<input id="grant-search" type="search" placeholder="Search services" autocomplete="off">
+<p class="meta" role="status" hidden>No matching services.</p>
+</div>
+<div class="grant-catalog">
+{{range .Catalog}}<div class="grant-category" data-grant-category="{{.Key}}">
+<h3>{{.Label}}</h3>
+{{range .Services}}<div class="grant-service" data-search="{{.Title}} {{.Name}}">
+<details class="grant-options">
+<summary>{{template "catalog-icon" .}}<span class="service-name">{{.Title}} <code>{{.Name}}</code>{{if .Disabled}} <span class="meta">disabled</span>{{end}}</span></summary>
 <div class="pick-list">
-{{range .Choices}}<div class="pick{{if .Saved}} saved{{end}}" data-grant-pick>
+{{range .Choices}}<div class="pick{{if .Saved}} saved{{end}}" data-grant-pick data-selector="{{.Selector}}">
 <label class="pick-who"><input type="checkbox" name="grant" value="{{.Value}}"{{if .Saved}} checked{{end}}><span class="who">{{.Label}}</span><span class="scope">{{.Scope}}</span></label>
 <label class="pick-write"><input type="checkbox" name="write" value="{{.Value}}"{{if and .Write .AllTools}} checked{{end}}{{if not .Saved}} disabled{{end}}>write</label>
 {{if .Saved}}{{if .Active}}<span class="rule-state active">Active ({{.ActiveMatches}})</span>{{else}}<span class="rule-state dormant">Dormant: {{.DormantReason}}</span>{{end}}{{end}}
@@ -57,7 +68,7 @@
 <summary>{{.ToolSummary}}</summary>
 <label class="pick-alltools"><input type="checkbox" name="alltools" value="{{.Value}}"{{if .AllTools}} checked{{end}}{{if not .Saved}} disabled{{end}}>All tools</label>
 {{range .Tools}}<div class="pick-tool">
-<code>{{.Name}}</code><span class="meta">{{.Description}}</span>
+<code>{{.Name}}</code>{{if .Effect}}<span class="effect">{{.Effect}}</span>{{end}}<span class="meta">{{.Description}}</span>
 <label class="pick-use"><input type="checkbox" name="tool" value="{{.Value}}"{{if .Checked}} checked{{end}}{{if not $choice.Saved}} disabled{{end}}>Use</label>
 {{if .Write}}<label class="pick-toolwrite"><input type="checkbox" name="toolwrite" value="{{.Value}}"{{if .WriteChecked}} checked{{end}}{{if not $choice.Saved}} disabled{{end}}>write</label>{{end}}
 </div>
@@ -66,5 +77,9 @@
 </div>{{end}}
 </div>
 {{end}}</div>
-</fieldset>
+</details>
+<label class="grant-everyone" hidden title="Read access for everyone"><input type="checkbox" aria-label="Read access for everyone on {{.Title}}"></label>
+</div>
+{{end}}</div>
+{{end}}</div>
 {{end}}{{end}}

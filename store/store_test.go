@@ -123,8 +123,8 @@ func TestMigrateV1ToV2(t *testing.T) {
 	}
 	defer s.Close()
 
-	if v := metaValue(t, s, "schema_version"); v != "6" {
-		t.Errorf("schema_version is %q after the migration, want \"6\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "7" {
+		t.Errorf("schema_version is %q after the migration, want \"7\"", v)
 	}
 	got, err := s.GrantsOf(tokenID)
 	if err != nil {
@@ -193,8 +193,8 @@ func TestMigrateV2ToV3(t *testing.T) {
 	}
 	defer s.Close()
 
-	if v := metaValue(t, s, "schema_version"); v != "6" {
-		t.Errorf("schema_version is %q after the migration, want \"6\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "7" {
+		t.Errorf("schema_version is %q after the migration, want \"7\"", v)
 	}
 	got, err := s.GrantsOf(tokenID)
 	if err != nil {
@@ -257,8 +257,8 @@ func TestMigrateV1ToV3InOneOpen(t *testing.T) {
 	}
 	defer s.Close()
 
-	if v := metaValue(t, s, "schema_version"); v != "6" {
-		t.Errorf("schema_version is %q after one Open, want \"6\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "7" {
+		t.Errorf("schema_version is %q after one Open, want \"7\"", v)
 	}
 	if n := tableCount(t, s, "grant_tools"); n != 1 {
 		t.Errorf("table \"grant_tools\" exists %d times after the migration, want 1", n)
@@ -328,18 +328,18 @@ func TestMigrateNegativeVersionAsZero(t *testing.T) {
 	}
 	defer s.Close()
 
-	if v := metaValue(t, s, "schema_version"); v != "6" {
-		t.Errorf("schema_version is %q after the migration, want \"6\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "7" {
+		t.Errorf("schema_version is %q after the migration, want \"7\"", v)
 	}
 	if n := tableCount(t, s, "grant_tools"); n != 1 {
 		t.Errorf("table \"grant_tools\" exists %d times after the migration, want 1", n)
 	}
 }
 
-func TestOpenNewDatabaseIsV6(t *testing.T) {
+func TestOpenNewDatabaseIsV7(t *testing.T) {
 	s := openTest(t)
-	if v := metaValue(t, s, "schema_version"); v != "6" {
-		t.Errorf("schema_version of a new database is %q, want \"6\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "7" {
+		t.Errorf("schema_version of a new database is %q, want \"7\"", v)
 	}
 	if n := tableCount(t, s, "grant_tools"); n != 1 {
 		t.Errorf("table \"grant_tools\" exists %d times in a new database, want 1", n)
@@ -365,7 +365,7 @@ func TestOpenRefusesNewerSchema(t *testing.T) {
 	if _, err := raw.Exec(`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
 		t.Fatalf("creating meta: %v", err)
 	}
-	if _, err := raw.Exec(`INSERT INTO meta(key, value) VALUES('schema_version', '7')`); err != nil {
+	if _, err := raw.Exec(`INSERT INTO meta(key, value) VALUES('schema_version', '8')`); err != nil {
 		t.Fatalf("writing schema_version: %v", err)
 	}
 	if err := raw.Close(); err != nil {
@@ -374,9 +374,9 @@ func TestOpenRefusesNewerSchema(t *testing.T) {
 
 	_, err = Open(dir)
 	if err == nil {
-		t.Fatal("Open accepted a database at schema version 7")
+		t.Fatal("Open accepted a database at schema version 8")
 	}
-	const want = "database is newer than this binary (schema version 7)"
+	const want = "database is newer than this binary (schema version 8)"
 	if err.Error() != want {
 		t.Errorf("Open returned %q, want %q", err, want)
 	}
@@ -411,8 +411,8 @@ func TestReopenAfterClose(t *testing.T) {
 	}
 	defer s2.Close()
 
-	if v := metaValue(t, s2, "schema_version"); v != "6" {
-		t.Errorf("schema_version is %q after a reopen, want \"6\"", v)
+	if v := metaValue(t, s2, "schema_version"); v != "7" {
+		t.Errorf("schema_version is %q after a reopen, want \"7\"", v)
 	}
 }
 

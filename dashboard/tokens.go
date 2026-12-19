@@ -136,6 +136,21 @@ type tokenView struct {
 	MayLogin bool
 }
 
+// Count configured grants, including dormant rules. A symbolic rule may
+// cover several people, so it is not a count of individual identities.
+func (v tokenView) GrantCount() int { return len(v.Rules) + len(v.Grants) }
+
+func (v tokenView) ServiceCount() int {
+	services := make(map[string]bool)
+	for _, g := range v.Grants {
+		services[g.Service] = true
+	}
+	for _, r := range v.Rules {
+		services[r.Service] = true
+	}
+	return len(services)
+}
+
 // grantView is one grant as the page shows it: "service: actor name
 // (relation), read" or "..., read and write". A limited grant names its tools
 // after the service. The actor is named when the broker knows it and shown by
