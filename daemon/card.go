@@ -109,6 +109,122 @@ type cardSigner struct {
 
 	susMu  sync.Mutex
 	sticky bool // marker creation itself failed; stay suspended until restart
+
+	// The outcomes of completed Sign calls, read by the background card loop
+	// to tell a durable stop from a transient portal failure.
+	outMu    sync.Mutex
+	outSeq   int64
+	outcomes []cardSignOutcome
+}
+
+// The fixed outcome kinds the card loop reads from the signer. The stop
+// codes themselves are the fixed helper codes stored by name.
+const (
+	cardOutcomeOK             = "ok"
+	cardOutcomeRetry          = "retry"
+	cardOutcomeCancelled      = "cancelled"
+	cardOutcomeAmbiguousProof = "ambiguous_proof"
+)
+
+type cardSignOutcome struct {
+	seq     int64
+	attempt tara.CardAttempt
+	kind    string
+}
+
+// classifyCardSignOutcome maps one signer error to a fixed outcome kind.
+// Helper failures that leave the card suspended or ambiguous are stops; clean
+// hardware-absent and busy conditions remain retries.
+func classifyCardSignOutcome(err error) string {
+	if err == nil {
+		return cardOutcomeOK
+	}
+	var helper *cardHelperFailure
+	if errors.As(err, &helper) {
+		switch helper.code {
+		case "wrong_pin", "locked_by_us", "pin_tries_low", "pin_file", "unsupported_card":
+			return helper.code
+		case "no_reader", "no_card", "card_busy":
+			return cardOutcomeRetry
+		default:
+			return cardOutcomeAmbiguousProof
+		}
+	}
+	switch {
+	case errors.Is(err, errCardAmbiguous), errors.Is(err, errCardTimeout):
+		return cardOutcomeAmbiguousProof
+	case errors.Is(err, errCardSuspended):
+		return "locked_by_us"
+	case errors.Is(err, errCardCancelled):
+		return cardOutcomeCancelled
+	default:
+		return cardOutcomeRetry
+	}
+}
+
+func (s *cardSigner) recordCardOutcome(ctx context.Context, kind string) {
+	if s == nil || ctx == nil {
+		return
+	}
+	attempt, ok := tara.CardAttemptFromContext(ctx)
+	if !ok || attempt.Source != tara.AutomaticCard || attempt.Service == "" || attempt.AttemptID == "" {
+		return
+	}
+	s.outMu.Lock()
+	s.outSeq++
+	s.outcomes = append(s.outcomes, cardSignOutcome{seq: s.outSeq, attempt: attempt, kind: kind})
+	if len(s.outcomes) > 32 {
+		s.outcomes = append([]cardSignOutcome(nil), s.outcomes[len(s.outcomes)-32:]...)
+	}
+	s.outMu.Unlock()
+}
+
+// outcomeFor returns the fixed signer outcome recorded for exactly this
+// automatic attempt of this service.
+func (s *cardSigner) outcomeFor(service, attemptID string) (string, bool) {
+	if s == nil || service == "" || attemptID == "" {
+		return "", false
+	}
+	s.outMu.Lock()
+	defer s.outMu.Unlock()
+	for i := len(s.outcomes) - 1; i >= 0; i-- {
+		o := s.outcomes[i]
+		if o.attempt.Service == service && o.attempt.AttemptID == attemptID {
+			return o.kind, true
+		}
+	}
+	return "", false
+}
+
+// locked reports a durable lock marker or a suspending signer failure.
+func (s *cardSigner) locked() bool {
+	if s == nil {
+		return true
+	}
+	s.susMu.Lock()
+	sticky := s.sticky
+	s.susMu.Unlock()
+	if sticky {
+		return true
+	}
+	_, err := os.Lstat(s.lockFile)
+	if err == nil {
+		return true
+	}
+	return !errors.Is(err, os.ErrNotExist)
+}
+
+// busy reports that another card operation holds the shared OS guard.
+func (s *cardSigner) busy() bool {
+	if s == nil {
+		return true
+	}
+	release, err := acquireCardGuard(s.guardFile)
+	if err != nil {
+		return true
+	}
+	_ = release()
+	return false
 }
 
 // cardHelperBeside returns the default helper path beside the executable.
@@ -194,7 +310,7 @@ func validateCardServices(names []string, providers []service.Provider, policies
 // signer. Unknown service names are an error; a missing or incompatible helper
 // hides card login without breaking the rest of the daemon.
 func cardOptionsFor(services []string, helper, stateDir string, providers []service.Provider,
-	policies map[string]tara.Policy, executable func() (string, error), logger *slog.Logger) (tara.CardSigner, []string, error) {
+	policies map[string]tara.Policy, executable func() (string, error), logger *slog.Logger) (*cardSigner, []string, error) {
 	if len(services) == 0 {
 		return nil, nil, nil
 	}
@@ -297,10 +413,13 @@ func probeCardHelper(ctx context.Context, helper string) (int, error) {
 
 // Sign runs one issuer-bound card proof through the single serialized helper
 // path. Waiting for a busy card is cancelable.
-func (s *cardSigner) Sign(ctx context.Context, origin, nonce string) ([]byte, []byte, error) {
+func (s *cardSigner) Sign(ctx context.Context, origin, nonce string) (cert []byte, sig []byte, err error) {
 	if s == nil {
 		return nil, nil, errCardHelperUnavailable
 	}
+	defer func() {
+		s.recordCardOutcome(ctx, classifyCardSignOutcome(err))
+	}()
 	if ctx == nil {
 		return nil, nil, errCardInvalidInput
 	}

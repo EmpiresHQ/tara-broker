@@ -987,19 +987,21 @@ func TestDashboardOfferMatrix(t *testing.T) {
 	}
 	fx := newServicesFixtureOver(t, broker, base)
 
-	// No saved details: only QR is a button; the stored pushes link to setup.
+	// No saved details: QR and the owner-only local card are buttons; the
+	// stored pushes link to setup.
 	page := fx.loginPage(t)
-	if got := methodValues(page); len(got) != 1 || got[0] != string(tara.LoginSmartIDQR) {
-		t.Fatal("the page does not offer exactly the QR method without saved details")
+	if got := methodValues(page); len(got) != 2 || got[0] != string(tara.LoginSmartIDQR) ||
+		got[1] != string(tara.LoginIDCard) {
+		t.Fatal("the page does not offer exactly QR and the ID card method without saved details")
 	}
-	for _, want := range []string{"Smart-ID (code)", "Mobile-ID", `href="/login-details"`} {
+	for _, want := range []string{"Smart-ID (code)", "Mobile-ID", "Logs in by ID card", `href="/login-details"`} {
 		if !strings.Contains(page, want) {
 			t.Errorf("the page without saved details does not contain %q", want)
 		}
 	}
 	for _, notWant := range []string{
-		`value="smartid-code"`, `value="mobile-id"`, `value="id-card"`,
-		"ID card", "Dokobit", `name="phone"`, `name="id_code"`,
+		`value="smartid-code"`, `value="mobile-id"`, "card-plain",
+		"Dokobit", `name="phone"`, `name="id_code"`,
 	} {
 		if strings.Contains(page, notWant) {
 			t.Errorf("the page without saved details contains %q", notWant)
@@ -1013,8 +1015,18 @@ func TestDashboardOfferMatrix(t *testing.T) {
 	saveLoginContact(t, fx, testIDCode, "")
 	page = fx.loginPage(t)
 	got := methodValues(page)
-	if len(got) != 2 || got[0] != string(tara.LoginSmartIDQR) || got[1] != string(tara.LoginSmartIDCode) {
-		t.Fatal("the page with only a code does not offer QR and classic push")
+	wantEarly := []string{
+		string(tara.LoginSmartIDQR),
+		string(tara.LoginSmartIDCode),
+		string(tara.LoginIDCard),
+	}
+	if len(got) != len(wantEarly) {
+		t.Fatalf("the page with only a code offers %d form(s), want %d", len(got), len(wantEarly))
+	}
+	for i := range wantEarly {
+		if got[i] != wantEarly[i] {
+			t.Errorf("offer form %d has method %q, want %q", i, got[i], wantEarly[i])
+		}
 	}
 	if !strings.Contains(page, "Mobile-ID") || !strings.Contains(page, `class="offer setup"`) {
 		t.Error("the page with only a code does not link Mobile-ID to setup")
@@ -1023,7 +1035,7 @@ func TestDashboardOfferMatrix(t *testing.T) {
 		t.Error("the page shows the saved personal code")
 	}
 
-	// Code and phone: all three supported methods are push buttons.
+	// Code and phone: all four supported methods are buttons.
 	saveLoginContact(t, fx, testIDCode, testPhone)
 	page = fx.loginPage(t)
 	got = methodValues(page)
@@ -1031,6 +1043,7 @@ func TestDashboardOfferMatrix(t *testing.T) {
 		string(tara.LoginSmartIDQR),
 		string(tara.LoginSmartIDCode),
 		string(tara.LoginMobileID),
+		string(tara.LoginIDCard),
 	}
 	if len(got) != len(want) {
 		t.Fatalf("the page with full saved details offers %d form(s), want %d", len(got), len(want))
@@ -1043,7 +1056,7 @@ func TestDashboardOfferMatrix(t *testing.T) {
 	if strings.Contains(page, `class="offer setup"`) {
 		t.Error("the page with full saved details still shows a setup link")
 	}
-	for _, notWant := range []string{`value="id-card"`, "ID card", "Dokobit", `name="phone"`, `name="id_code"`} {
+	for _, notWant := range []string{"card-plain", "Dokobit", `name="phone"`, `name="id_code"`} {
 		if strings.Contains(page, notWant) {
 			t.Errorf("the page with full saved details contains %q", notWant)
 		}

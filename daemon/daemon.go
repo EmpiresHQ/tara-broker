@@ -267,6 +267,20 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 		return err
 	}
 	cleanup = append(cleanup, core.Close)
+	var cards *cardLoop
+	if cardSigner != nil && len(cardServices) > 0 {
+		cards, err = newCardLoop(cardLoopOptions{
+			broker:   core,
+			store:    st,
+			clock:    d.clock,
+			logger:   logger,
+			services: cardServices,
+			card:     cardSigner,
+		})
+		if err != nil {
+			return err
+		}
+	}
 
 	liveHosts := cfg.ExtraHosts
 	if len(liveHosts) > 0 && strings.TrimSpace(liveHosts[0]) == "" {
@@ -431,6 +445,9 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	// daemon is documented in, and it reports a store that is gone for good,
 	// which stops the daemon with that error.
 	hk := startHousekeeping(st, d.clock)
+	if cards != nil {
+		cards.start()
+	}
 	if up != nil {
 		up.start()
 	}
@@ -450,6 +467,11 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	// The control socket's streams end now, before the servers are asked to
 	// stop: a pending events stream would otherwise hold the shutdown open.
 	cancelControl()
+	// The card scanner stops admitting attempts and joins before the core and
+	// the store shut down; an attempt it had running is cancelled by the core.
+	if cards != nil {
+		cards.stop()
+	}
 
 	// The core stops admitting operations first and waits for the ones that run,
 	// at the same time as the servers wait for the handlers that are waiting for

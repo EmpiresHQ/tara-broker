@@ -680,3 +680,165 @@ func TestCardAdapterReadOutsideServiceLock(t *testing.T) {
 		t.Fatal("a card adapter method was called while the service mutex was held")
 	}
 }
+
+// attemptRecordingSigner records the attempt context the core attaches to one
+// card proof, then delegates to the synthetic card signer.
+type attemptRecordingSigner struct {
+	inner CardSigner
+	mu    sync.Mutex
+	got   CardAttempt
+	found bool
+	calls int
+}
+
+func (s *attemptRecordingSigner) Sign(ctx context.Context, origin, nonce string) ([]byte, []byte, error) {
+	attempt, ok := CardAttemptFromContext(ctx)
+	s.mu.Lock()
+	s.got = attempt
+	s.found = ok
+	s.calls++
+	s.mu.Unlock()
+	return s.inner.Sign(ctx, origin, nonce)
+}
+
+func (s *attemptRecordingSigner) recorded() (CardAttempt, bool, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.got, s.found, s.calls
+}
+
+// TestCardSignerContextAttempt covers the exact attempt identity the core
+// passes to its card signer so an observer can associate an outcome with that
+// one attempt.
+func TestCardSignerContextAttempt(t *testing.T) {
+	p, base := cardPortal(t)
+	rec := &attemptRecordingSigner{inner: base}
+	c, _ := newCardCore(t, p, func(o *Options) {
+		o.Card = rec
+		o.CardServices = []string{runService}
+	})
+	enableCardService(t, c)
+
+	id, err := c.BeginLogin(runService, LoginOptions{Method: LoginIDCard})
+	if err != nil || id == "" {
+		t.Fatal("a local-card login could not begin")
+	}
+	fakeportal.Eventually(t, func() bool { return loginIsOver(loginOf(c).State) })
+	attempt, ok, calls := rec.recorded()
+	if calls != 1 {
+		t.Fatalf("the signer was called %d time(s), want 1", calls)
+	}
+	if !ok {
+		t.Fatal("the signer context did not carry the card attempt")
+	}
+	if attempt.Service != runService || attempt.AttemptID != id || attempt.Source != Owner {
+		t.Fatal("the signer context does not name the exact service, attempt and source")
+	}
+}
+
+// stopBlockingSigner blocks one card proof until released, so a test can call
+// the guarded stop while the automatic attempt is still in flight.
+type stopBlockingSigner struct {
+	inner   *testCardSigner
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *stopBlockingSigner) Sign(ctx context.Context, origin, nonce string) ([]byte, []byte, error) {
+	s.once.Do(func() { close(s.started) })
+	<-s.release
+	return s.inner.Sign(ctx, origin, nonce)
+}
+
+// TestGuardAutomaticCardStop covers the guarded card suspension: it applies
+// only for the exact automatic attempt and its pinned owner, and leaves the
+// state alone when a newer owner login or session exists.
+func TestGuardAutomaticCardStop(t *testing.T) {
+	t.Run("exact automatic attempt and owner suspend", func(t *testing.T) {
+		p, base := cardPortal(t)
+		signer := &stopBlockingSigner{
+			inner:   base,
+			started: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(signer.release) }) }
+		c, st := newCardCore(t, p, func(o *Options) {
+			o.Card = signer
+			o.CardServices = []string{runService}
+		})
+		t.Cleanup(release)
+		enableCardService(t, c)
+		enrollCardOwner(t, c, p, st)
+		expireForTest(t, c, testSvc(t, c), expiryCauseConfirmed)
+		expectCardState(t, "after the expiry", cardStateOf(t, st, runService),
+			registryOwnerCode, "eligible", "")
+
+		id, err := c.BeginLogin(runService, LoginOptions{Source: AutomaticCard})
+		if err != nil || id == "" {
+			t.Fatal("an eligible automatic card login could not begin")
+		}
+		select {
+		case <-signer.started:
+		case <-time.After(1500 * time.Millisecond):
+			t.Fatal("the automatic card login did not reach the signer")
+		}
+
+		applied, err := c.GuardAutomaticCardStop(runService, "wrong-attempt", "pin_file")
+		if err != nil || applied {
+			t.Fatal("the guarded stop applied to a different attempt id")
+		}
+		expectCardState(t, "after a wrong attempt id", cardStateOf(t, st, runService),
+			registryOwnerCode, "eligible", "")
+
+		applied, err = c.GuardAutomaticCardStop(runService, id, "pin_file")
+		if err != nil || !applied {
+			t.Fatal("the guarded stop did not suspend the exact automatic attempt")
+		}
+		expectCardState(t, "after the guarded stop", cardStateOf(t, st, runService),
+			registryOwnerCode, "suspended", "pin_file")
+
+		release()
+		fakeportal.Eventually(t, func() bool { return loginIsOver(loginOf(c).State) })
+		expectCardState(t, "after the stopped attempt ended", cardStateOf(t, st, runService),
+			registryOwnerCode, "suspended", "pin_file")
+		if _, ok := storedRow(t, st); ok {
+			t.Fatal("the stopped automatic attempt published a session")
+		}
+	})
+
+	t.Run("newer session is left alone", func(t *testing.T) {
+		p, base := cardPortal(t)
+		c, st := newCardCore(t, p, func(o *Options) {
+			o.Card = base
+			o.CardServices = []string{runService}
+		})
+		enableCardService(t, c)
+		enrollCardOwner(t, c, p, st)
+		expireForTest(t, c, testSvc(t, c), expiryCauseConfirmed)
+		expectCardState(t, "after the expiry", cardStateOf(t, st, runService),
+			registryOwnerCode, "eligible", "")
+
+		id, err := c.BeginLogin(runService, LoginOptions{Source: AutomaticCard})
+		if err != nil || id == "" {
+			t.Fatal("an eligible automatic card login could not begin")
+		}
+		fakeportal.Eventually(t, func() bool { return loginIsOver(loginOf(c).State) })
+		expectCardState(t, "after the automatic reconnect", cardStateOf(t, st, runService),
+			registryOwnerCode, "enrolled", "")
+		if _, ok := storedRow(t, st); !ok {
+			t.Fatal("the automatic reconnect stored no session")
+		}
+
+		applied, err := c.GuardAutomaticCardStop(runService, id, "pin_file")
+		if err != nil || applied {
+			t.Fatal("the guarded stop suspended a newer session")
+		}
+		expectCardState(t, "after the stale stop", cardStateOf(t, st, runService),
+			registryOwnerCode, "enrolled", "")
+		if _, ok := storedRow(t, st); !ok {
+			t.Fatal("the guarded stop deleted the newer session")
+		}
+	})
+}

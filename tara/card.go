@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"strings"
 
 	"github.com/EmpiresHQ/tara-broker/authn"
 )
@@ -21,6 +22,46 @@ var (
 	errLoginRuntimeCard     = errors.New("login runtime: the card proof failed")
 	errLoginRuntimeCardUsed = errors.New("login runtime: the card proof was already requested")
 )
+
+// GuardAutomaticCardStop suspends the stored card state for one exact automatic
+// card attempt and its pinned owner. The attempt must still be the service's
+// own automatic attempt of the current generation; a newer owner login or
+// session leaves the stored state alone.
+func (c *Core) GuardAutomaticCardStop(service, attemptID, stop string) (bool, error) {
+	if c == nil || c.opts.Store == nil {
+		return false, Errf(CodeStorage, "could not save the card stop")
+	}
+	if service == "" || strings.TrimSpace(service) != service || attemptID == "" {
+		return false, Errf(CodeBadRequest, "invalid card stop")
+	}
+	if !validCardTerminalStop(stop) {
+		return false, Errf(CodeBadRequest, "invalid card stop")
+	}
+	s, ok := c.svcs[service]
+	if !ok || s == nil {
+		return false, Errf(CodeBadRequest, "unknown service")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing || s.login == nil || s.login.id != attemptID || s.login.gen != s.gen ||
+		s.login.view.Source != AutomaticCard || s.login.pin == nil ||
+		s.login.pin.principalID == "" {
+		return false, nil
+	}
+	applied, err := c.opts.Store.GuardCardStop(service, s.login.pin.principalID, stop)
+	if err != nil {
+		return false, Errf(CodeStorage, "could not save the card stop")
+	}
+	return applied, nil
+}
+
+func validCardTerminalStop(stop string) bool {
+	switch stop {
+	case "wrong_pin", "locked_by_us", "pin_tries_low", "pin_file", "unsupported_card", "ambiguous_proof":
+		return true
+	}
+	return false
+}
 
 // localCardAttempt reports whether the selected offer and source may ask the
 // local card helper for one proof.

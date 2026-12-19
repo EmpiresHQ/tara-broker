@@ -135,6 +135,15 @@ type serviceView struct {
 	// shows it as Expired and offers Connect, not as connected.
 	Expired bool
 
+	// CardMethod is true when the service offers an owner-only local ID card
+	// login. CardEligible is true when automatic card reconnect is eligible.
+	CardMethod   bool
+	CardEligible bool
+	// CardStopText and CardStopHint describe a durable card suspension and the
+	// owner's unlock or set-pin instruction. Both are empty when not stopped.
+	CardStopText string
+	CardStopHint string
+
 	PrincipalName string
 	ExpiresAt     string
 	ExpiryBasis   string
@@ -777,6 +786,11 @@ func newServiceView(st tara.Status, now time.Time) serviceView {
 	if st.Principal != nil {
 		v.PrincipalName = st.Principal.Name
 	}
+	v.CardMethod = hasLocalCardOffer(st.Offers)
+	v.CardEligible = st.CardEligible
+	if st.CardStop != "" {
+		v.CardStopText, v.CardStopHint = cardStopWarning(st.CardStop)
+	}
 	if st.State == tara.StateConnected {
 		switch {
 		case !st.ExpiresAt.After(now):
@@ -822,6 +836,46 @@ func actorViews(service string, actors []tara.KnownActor, people map[string]stor
 		})
 	}
 	return views
+}
+
+// cardStopWarning maps a stored card suspension stop to the fixed reason and
+// the owner's unlock or set-pin instruction. Unknown values become a generic
+// sentence and are never echoed.
+func cardStopWarning(stop string) (text, hint string) {
+	switch stop {
+	case "locked_by_us":
+		return "the card is locked by an earlier attempt", "Run tara-brokerd card unlock, then log in by ID card."
+	case "ambiguous_proof":
+		return "the card helper did not give a clear answer", "Check the card reader, then run tara-brokerd card unlock."
+	case "pin_file":
+		return "the PIN1 file is missing or invalid", "Run tara-brokerd card set-pin, then log in by ID card."
+	case "wrong_pin":
+		return "the PIN1 was wrong", "Run tara-brokerd card set-pin and tara-brokerd card unlock, then log in by ID card."
+	case "pin_tries_low":
+		return "the PIN1 retry counter is not three", "Check the card's PIN1 retry counter, then run tara-brokerd card unlock."
+	case "unsupported_card":
+		return "the card is not supported", "Use a supported ID card, then run tara-brokerd card unlock."
+	case "no_reader":
+		return "no card reader was found", "Connect the card reader, then run tara-brokerd card unlock."
+	case "no_card":
+		return "no card is in the reader", "Insert the supported ID card, then run tara-brokerd card unlock."
+	case "card_busy":
+		return "the card is busy", "Wait for the other card operation, then run tara-brokerd card unlock."
+	case "card_removed":
+		return "the card was removed", "Insert the ID card again, then run tara-brokerd card unlock."
+	case "bad_request":
+		return "the card helper refused the request", "Check the card helper, then run tara-brokerd card unlock."
+	case "internal":
+		return "the card helper failed", "Check the card helper, then run tara-brokerd card unlock."
+	case "cancelled":
+		return "the login was cancelled", "Log in by ID card from this page to reconnect."
+	case "owner_changed":
+		return "the portal owner changed", "Log in by ID card as the owner to reconnect."
+	case "unreadable":
+		return "the stored session was unreadable", "Log in by ID card from this page to reconnect."
+	default:
+		return "the card login is unavailable", "Log in by ID card from this page to reconnect."
+	}
 }
 
 // stateText is the state in words, as the page shows it.

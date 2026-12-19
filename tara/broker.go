@@ -2,6 +2,7 @@ package tara
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"time"
@@ -127,6 +128,45 @@ const (
 // helper adapter; a provider never receives the signer itself.
 type CardSigner interface {
 	Sign(context.Context, string, string) (cert, sig []byte, err error)
+}
+
+// CardAttempt identifies the login attempt that asks its signer for one card
+// proof. The core attaches it to the signer context so an observer can
+// associate a proof outcome with exactly that attempt.
+type CardAttempt struct {
+	Service   string
+	AttemptID string
+	Source    LoginSource
+}
+
+type cardAttemptContextKey struct{}
+
+// CardAttemptFromContext returns the card attempt carried by a signer context.
+func CardAttemptFromContext(ctx context.Context) (CardAttempt, bool) {
+	if ctx == nil {
+		return CardAttempt{}, false
+	}
+	attempt, ok := ctx.Value(cardAttemptContextKey{}).(CardAttempt)
+	return attempt, ok
+}
+
+// attemptCardSigner attaches the exact login attempt to a signer context before
+// delegating to the configured signer. It is the only signer wrapper the core
+// creates per attempt.
+type attemptCardSigner struct {
+	inner   CardSigner
+	attempt CardAttempt
+}
+
+func (s attemptCardSigner) Sign(ctx context.Context, origin, nonce string) ([]byte, []byte, error) {
+	if s.inner == nil {
+		return nil, nil, errors.New("no card signer")
+	}
+	if ctx == nil {
+		return s.inner.Sign(nil, origin, nonce)
+	}
+	tagged := context.WithValue(ctx, cardAttemptContextKey{}, s.attempt)
+	return s.inner.Sign(tagged, origin, nonce)
 }
 
 // LoginSource says who started a login attempt. Owner is the zero value.

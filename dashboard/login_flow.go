@@ -46,6 +46,8 @@ const (
 	smartIDCodeOfferLabel = "Smart-ID (code)"
 	smartIDQROfferLabel   = "Smart-ID (QR code)"
 	mobileIDOfferLabel    = "Mobile-ID"
+	cardOfferLabel        = "Logs in by ID card"
+	idCardHint            = "Confirm the login with your ID card and PIN1"
 
 	// qrFailedText is what an attempt ends with when its picture cannot be
 	// rendered. A pending answer with an empty picture would leave the owner
@@ -103,6 +105,14 @@ type serviceLoginPage struct {
 	// before the owner was sent back here. It is the broker's own text, written
 	// by us, and never a portal body.
 	Error string
+	// CardEligible is true when automatic ID card reconnect is eligible.
+	CardEligible bool
+	// CardMethod is true when the owner-only ID card method is offered.
+	CardMethod bool
+	// CardStopText and CardStopHint show a durable card suspension and the
+	// unlock or set-pin instruction. Both are empty when not stopped.
+	CardStopText string
+	CardStopHint string
 }
 
 // getServiceLogin shows the connect page of one service: the forms built from
@@ -310,9 +320,26 @@ func isSmartIDQR(offer authn.Offer) bool {
 		(offer.Surface == authn.SurfaceQRLink || offer.Surface == authn.SurfaceQRPNG)
 }
 
+// isLocalCardOffer reports the one well-formed owner-only ID card offer.
+func isLocalCardOffer(offer authn.Offer) bool {
+	return offer.LocalCard && offer.Method == authn.MethodIDCard &&
+		offer.Input == authn.InputNone && offer.Surface == authn.SurfaceNone
+}
+
+// hasLocalCardOffer reports whether any offer is the well-formed local card.
+func hasLocalCardOffer(offers []authn.Offer) bool {
+	for _, offer := range offers {
+		if isLocalCardOffer(offer) {
+			return true
+		}
+	}
+	return false
+}
+
 // loginOffers maps a service's effective offers to the ones this page can
-// render: QR links and stored pushes through saved details. Card, browser-only
-// and malformed offers stay hidden, and no offer ever renders a contact input.
+// render: QR links, stored pushes through saved details and the owner-only ID
+// card method. Browser-only and malformed offers stay hidden, and no offer
+// ever renders a contact input.
 func (d *Dashboard) loginOffers(st tara.Status) []loginOfferView {
 	contact := store.OwnerContact{}
 	if d.store != nil {
@@ -322,6 +349,14 @@ func (d *Dashboard) loginOffers(st tara.Status) []loginOfferView {
 	}
 	var out []loginOfferView
 	for _, offer := range st.Offers {
+		if isLocalCardOffer(offer) {
+			out = append(out, loginOfferView{
+				Binding: offer.Binding,
+				Method:  string(offer.Method),
+				Label:   cardOfferLabel,
+			})
+			continue
+		}
 		if offer.LocalCard {
 			continue
 		}
@@ -432,7 +467,18 @@ func remainingMS(until, now time.Time) int64 {
 // two states of an attempt in flight show the progress area: a finished,
 // failed or expired attempt means the owner may start another one.
 func newServiceLoginPage(st tara.Status, view tara.LoginView, now time.Time, offers []loginOfferView) serviceLoginPage {
-	p := serviceLoginPage{Name: st.Service, Title: st.Title, Offers: offers}
+	p := serviceLoginPage{
+		Name: st.Service, Title: st.Title, Offers: offers,
+		CardEligible: st.CardEligible,
+	}
+	for _, offer := range offers {
+		if offer.Method == string(tara.LoginIDCard) {
+			p.CardMethod = true
+		}
+	}
+	if st.CardStop != "" {
+		p.CardStopText, p.CardStopHint = cardStopWarning(st.CardStop)
+	}
 	if view.State == loginStateFailed {
 		// The attempt ended while the progress page was polling. The owner gets
 		// the forms again and the reason above them; a failure nobody can read
@@ -465,6 +511,8 @@ func newServiceLoginPage(st tara.Status, view tara.LoginView, now time.Time, off
 			p.ControlCode = view.ControlCode
 		}
 		p.ShowControlCode = true
+	case tara.LoginIDCard:
+		p.Hint = idCardHint
 	default:
 		p.Hint = smartIDHint
 		p.ShowQR = true

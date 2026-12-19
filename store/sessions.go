@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // ErrCorrupt is returned when a stored row exists but cannot be decoded.
@@ -169,6 +170,68 @@ func (s *Store) SetCardState(service string, state CardState) error {
 		}
 		return nil
 	})
+}
+
+// GuardCardStop suspends a still-eligible card owner only when the stored state
+// is still eligible for that exact owner and no newer session exists. A newer
+// owner login or session leaves the state untouched and reports false.
+func (s *Store) GuardCardStop(service, owner, stop string) (bool, error) {
+	if service == "" || strings.TrimSpace(service) != service {
+		return false, userError(errors.New("card stop has no valid service"))
+	}
+	if owner == "" {
+		return false, userError(errors.New("card stop has no owner"))
+	}
+	if stop == "" || !validCardStop(stop) {
+		return false, userError(errors.New("card stop is invalid"))
+	}
+	if _, ok := canonicalPersonCode(service, owner); !ok {
+		return false, userError(errors.New("card owner is invalid"))
+	}
+	changed := false
+	err := s.write(func(tx *sql.Tx) error {
+		var enabled int64
+		var storedOwner, state, cardStop string
+		err := tx.QueryRow(
+			`SELECT enabled, card_owner, card_state, card_stop FROM services WHERE name = ?`, service).
+			Scan(&enabled, &storedOwner, &state, &cardStop)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if enabled == 0 || state != cardStateEligible || cardStop != "" ||
+			storedOwner == "" || storedOwner != owner {
+			return nil
+		}
+		var sessions int64
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM sessions WHERE service = ?`, service).Scan(&sessions); err != nil {
+			return err
+		}
+		if sessions != 0 {
+			return nil
+		}
+		res, err := tx.Exec(
+			`UPDATE services SET card_state = ?, card_stop = ?
+			 WHERE name = ? AND card_owner = ? AND card_state = ? AND card_stop = ''`,
+			cardStateSuspended, stop, service, owner, cardStateEligible)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 1 {
+			changed = true
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return changed, nil
 }
 
 // applyOwnerCardTx records the card enrollment transitions of an owner login

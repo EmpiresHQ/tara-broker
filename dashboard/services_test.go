@@ -9,9 +9,11 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
@@ -2048,4 +2050,129 @@ func TestExpiryBasis(t *testing.T) {
 			}
 		}
 	})
+}
+
+// cardStatusBroker serves one fixed status (including its local-card offer)
+// and records the BeginLogin selectors the dashboard sends for it.
+type cardStatusBroker struct {
+	*taratest.FakeBroker
+	status tara.Status
+
+	mu     sync.Mutex
+	begins []tara.LoginOptions
+}
+
+func (b *cardStatusBroker) Status(service string) (tara.Status, error) {
+	if service == b.status.Service {
+		return b.status, nil
+	}
+	return b.FakeBroker.Status(service)
+}
+
+func (b *cardStatusBroker) Statuses() []tara.Status {
+	return []tara.Status{b.status}
+}
+
+func (b *cardStatusBroker) BeginLogin(service string, opt tara.LoginOptions) (string, error) {
+	b.mu.Lock()
+	b.begins = append(b.begins, opt)
+	b.mu.Unlock()
+	if service != b.status.Service {
+		return "", tara.Errf(tara.CodeBadRequest, "unknown service")
+	}
+	return "card-attempt", nil
+}
+
+func (b *cardStatusBroker) recordedBegins() []tara.LoginOptions {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]tara.LoginOptions(nil), b.begins...)
+}
+
+// TestCardWarning covers E17-T3c: both the services page and the connect page
+// show the ID card method, eligibility, owner-only method and a stopped-card
+// warning with the unlock or set-pin instruction.
+func TestCardWarning(t *testing.T) {
+	offers := append(loginOffers(), authn.Offer{
+		Binding: "card", Provider: "direct",
+		Method: authn.MethodIDCard, Input: authn.InputNone, Surface: authn.SurfaceNone,
+		LocalCard: true,
+	})
+	cases := []struct {
+		name string
+		stop string
+		want string
+	}{
+		{"locked", "locked_by_us", "tara-brokerd card unlock"},
+		{"ambiguous proof", "ambiguous_proof", "tara-brokerd card unlock"},
+		{"pin file", "pin_file", "tara-brokerd card set-pin"},
+		{"wrong pin", "wrong_pin", "tara-brokerd card set-pin"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := taratest.NewFakeBroker(loginService())
+			broker := &cardStatusBroker{
+				FakeBroker: base,
+				status: tara.Status{
+					Service: "health", Title: "Terviseportaal",
+					State: tara.StateNotConnected, Reason: "expired",
+					CardEligible: true, CardStop: tc.stop, Offers: offers,
+				},
+			}
+			fx := newServicesFixtureOver(t, broker, base)
+
+			servicesPage := fx.getServicesPage(t)
+			for _, want := range []string{
+				"Logs in by ID card",
+				"ID card reconnect is eligible",
+				"ID card login is stopped",
+				tc.want,
+			} {
+				if !strings.Contains(servicesPage, want) {
+					t.Errorf("the services page does not contain %q", want)
+				}
+			}
+
+			loginPage := fx.loginPage(t)
+			for _, want := range []string{
+				"Logs in by ID card",
+				"ID card reconnect is eligible",
+				"Only the owner can start an ID card login from this page.",
+				"ID card login is stopped",
+				tc.want,
+			} {
+				if !strings.Contains(loginPage, want) {
+					t.Errorf("the connect page does not contain %q", want)
+				}
+			}
+			methods := methodValues(loginPage)
+			hasCard := false
+			for _, m := range methods {
+				if m == string(tara.LoginIDCard) {
+					hasCard = true
+				}
+			}
+			if !hasCard {
+				t.Error("the connect page does not offer the owner-only ID card form")
+			}
+
+			csrf := fx.csrfToken(t)
+			rec := fx.send(t, http.MethodPost, "/services/health/login", url.Values{
+				"csrf":    {csrf},
+				"binding": {"card"},
+				"method":  {string(tara.LoginIDCard)},
+			})
+			if rec.Code != http.StatusSeeOther {
+				t.Fatalf("POST the ID card login: status %d, want 303", rec.Code)
+			}
+			begins := broker.recordedBegins()
+			if len(begins) != 1 {
+				t.Fatalf("the dashboard sent %d BeginLogin call(s), want 1", len(begins))
+			}
+			want := tara.LoginOptions{Binding: "card", Method: tara.LoginIDCard}
+			if begins[0] != want {
+				t.Error("the ID card login form did not start an owner-source ID card attempt")
+			}
+		})
+	}
 }

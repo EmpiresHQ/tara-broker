@@ -1158,3 +1158,121 @@ func TestAgentSaveStorageFailureClearsHealthy(t *testing.T) {
 		t.Fatal("an unexpected owner contact read error left the store healthy")
 	}
 }
+
+// TestGuardCardStop covers the guarded card suspension used by the background
+// card loop: it suspends only a still-eligible owner with no newer session, and
+// leaves a newer owner login or session untouched.
+func TestGuardCardStop(t *testing.T) {
+	sessFor := func() Session {
+		return Session{
+			Service:     "health",
+			UserAgent:   "test agent",
+			Cookies:     testCookies(),
+			ExpiresAt:   2000000000,
+			RefreshedAt: 100,
+			CreatedAt:   100,
+			LoginPerson: true,
+			EnrollCard:  true,
+		}
+	}
+	enroll := func(t *testing.T, s *Store, owner string) {
+		t.Helper()
+		if err := s.SetServiceEnabled("health", true, nil); err != nil {
+			t.Fatalf("SetServiceEnabled: %v", err)
+		}
+		if err := s.SaveLogin(Principal{ID: owner, Name: "Mari Maasikas"}, sessFor()); err != nil {
+			t.Fatalf("SaveLogin: %v", err)
+		}
+	}
+	expireEligible := func(t *testing.T, s *Store, owner string) {
+		t.Helper()
+		if err := s.SetCardState("health", CardState{Owner: owner, State: "eligible", Stop: ""}); err != nil {
+			t.Fatalf("SetCardState: %v", err)
+		}
+	}
+
+	t.Run("eligible owner with no session is suspended", func(t *testing.T) {
+		s := openTest(t)
+		enroll(t, s, identityOwnerCode)
+		expireEligible(t, s, identityOwnerCode)
+		applied, err := s.GuardCardStop("health", identityOwnerCode, "pin_file")
+		if err != nil {
+			t.Fatalf("GuardCardStop: %v", err)
+		}
+		if !applied {
+			t.Fatal("GuardCardStop did not suspend the eligible owner")
+		}
+		got, err := s.CardState("health")
+		if err != nil {
+			t.Fatalf("CardState: %v", err)
+		}
+		if got.State != "suspended" || got.Stop != "pin_file" || got.Owner != identityOwnerCode {
+			t.Fatal("GuardCardStop did not store the fixed suspended stop state")
+		}
+		if _, err := s.LoadSession("health"); !errors.Is(err, ErrNotFound) {
+			t.Fatal("GuardCardStop left a session row for the suspended service")
+		}
+	})
+
+	t.Run("newer owner session is left alone", func(t *testing.T) {
+		s := openTest(t)
+		enroll(t, s, identityOwnerCode)
+		applied, err := s.GuardCardStop("health", identityOwnerCode, "pin_file")
+		if err != nil {
+			t.Fatalf("GuardCardStop: %v", err)
+		}
+		if applied {
+			t.Fatal("GuardCardStop suspended a newer owner session")
+		}
+		got, err := s.CardState("health")
+		if err != nil {
+			t.Fatalf("CardState: %v", err)
+		}
+		if got.State != "enrolled" || got.Stop != "" || got.Owner != identityOwnerCode {
+			t.Fatal("GuardCardStop changed the newer owner's enrolled card state")
+		}
+		if _, err := s.LoadSession("health"); err != nil {
+			t.Fatal("GuardCardStop deleted the newer owner session")
+		}
+	})
+
+	t.Run("different owner is left alone", func(t *testing.T) {
+		s := openTest(t)
+		enroll(t, s, identityOwnerCode)
+		expireEligible(t, s, identityOwnerCode)
+		applied, err := s.GuardCardStop("health", identityOtherCode, "pin_file")
+		if err != nil {
+			t.Fatalf("GuardCardStop: %v", err)
+		}
+		if applied {
+			t.Fatal("GuardCardStop suspended an eligible state of a different owner")
+		}
+		got, err := s.CardState("health")
+		if err != nil {
+			t.Fatalf("CardState: %v", err)
+		}
+		if got.State != "eligible" || got.Stop != "" || got.Owner != identityOwnerCode {
+			t.Fatal("GuardCardStop changed another owner's eligible card state")
+		}
+	})
+
+	t.Run("validates arguments", func(t *testing.T) {
+		s := openTest(t)
+		enroll(t, s, identityOwnerCode)
+		expireEligible(t, s, identityOwnerCode)
+		for _, tc := range []struct {
+			service, owner, stop string
+		}{
+			{"", identityOwnerCode, "pin_file"},
+			{"health", "", "pin_file"},
+			{"health", identityOwnerCode, ""},
+			{"health", identityOwnerCode, "not-a-code"},
+			{"health", "not-a-code", "pin_file"},
+		} {
+			applied, err := s.GuardCardStop(tc.service, tc.owner, tc.stop)
+			if err == nil || applied {
+				t.Fatal("GuardCardStop accepted an invalid argument")
+			}
+		}
+	})
+}

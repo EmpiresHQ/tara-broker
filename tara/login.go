@@ -320,6 +320,17 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 			providerRoutes = cardProviderRoutes(providerRoutes, snap.origin, snap.routes)
 		}
 	}
+	var attemptCard CardSigner
+	if c.opts.Card != nil {
+		attemptCard = attemptCardSigner{
+			inner: c.opts.Card,
+			attempt: CardAttempt{
+				Service:   serviceName,
+				AttemptID: id,
+				Source:    opt.Source,
+			},
+		}
+	}
 	rt, err := newLoginRuntime(ctx, loginRuntimeConfig{
 		Clock:            c.clock,
 		Logger:           c.opts.Logger,
@@ -337,7 +348,7 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 		Show: func(p authn.Prompt) error {
 			return c.applyLoginPrompt(s, a, p)
 		},
-		Card:        c.opts.Card,
+		Card:        attemptCard,
 		CardOrigin:  strings.TrimSuffix(c.opts.TARABase, "/"),
 		CardAllowed: localCardAttempt(offer, opt.Source),
 		BeforeCard: func(ctx context.Context) error {

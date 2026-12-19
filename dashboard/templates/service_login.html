@@ -2,7 +2,10 @@
 {{define "content"}}
 <section class="panel">
 <h1>Connect {{.Data.Title}} <code>{{.Data.Name}}</code></h1>
-{{if .Data.Progress}}<p class="state">Login in progress</p>
+{{if .Data.CardStopHint}}<p class="warning card-warning">ID card login is stopped: {{.Data.CardStopText}}. {{.Data.CardStopHint}}</p>
+{{end}}{{if .Data.CardEligible}}<p class="card-eligible">ID card reconnect is eligible</p>
+{{end}}{{if .Data.CardMethod}}<p class="meta card-owner-only">Only the owner can start an ID card login from this page.</p>
+{{end}}{{if .Data.Progress}}<p class="state">Login in progress</p>
 <div class="progress" data-status-url="{{.Data.StatusURL}}" data-attempt-id="{{.Data.AttemptID}}" data-frame-remaining-ms="{{.Data.FrameRemainingMS}}" data-deadline-remaining-ms="{{.Data.DeadlineRemainingMS}}">
 <p class="hint">{{.Data.Hint}}</p>
 {{if .Data.ShowQR}}<p><img class="qr" alt="Login QR code" width="320" height="320"></p>

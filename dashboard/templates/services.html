@@ -54,6 +54,9 @@
 {{end}}{{end}}</div>
 <div class="service-details" id="details-{{.Name}}" hidden>
 {{if .ReasonText}}<p class="meta">{{.StateText}}: {{.ReasonText}}</p>{{end}}
+{{if .CardMethod}}<p class="card-method">Logs in by ID card</p>{{end}}
+{{if .CardEligible}}<p class="card-eligible">ID card reconnect is eligible</p>{{end}}
+{{if .CardStopHint}}<p class="warning card-warning">ID card login is stopped: {{.CardStopText}}. {{.CardStopHint}}</p>{{end}}
 {{if .Connected}}<dl class="details">
 <dt>Identity</dt><dd>{{.PrincipalName}}</dd>
 <dt>Valid until</dt><dd>{{.ExpiresAt}}{{if .ExpiryBasisText}} <span class="{{if .ExpiryBasisWarning}}stale{{else}}meta{{end}}">{{.ExpiryBasisText}}</span>{{end}}</dd>
