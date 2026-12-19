@@ -1,0 +1,95 @@
+{
+  "_note": "Synthetic. Shapes from HANDOFF-perearst24 and E22 Additions. Cookie attributes (Path, Domain, Secure, HttpOnly, SameSite) and the finish response body are unknown and deliberately absent. Field-descriptor inner shapes in the Dokobit form config are invented.",
+  "mint": {
+    "request": {"method": "POST", "url": "https://www.perearst24.ee/api/dokobit-session", "body": null},
+    "response": {
+      "status": 200,
+      "cookies": [{"name": "CERTIFIC_SESSION_ID", "value": "synthetic-preauth-1"}],
+      "body": {"sessionToken": "synthetic-session-token-1"}
+    }
+  },
+  "mint_second": {
+    "request": {"method": "POST", "url": "https://www.perearst24.ee/api/dokobit-session", "body": null},
+    "response": {
+      "status": 200,
+      "cookies": [{"name": "CERTIFIC_SESSION_ID", "value": "synthetic-preauth-2"}],
+      "body": {"sessionToken": "synthetic-session-token-2"}
+    }
+  },
+  "dokobit_form_config": {
+    "request": {"method": "GET", "url": "https://id.dokobit.com/auth/synthetic-session-token-1?locale=et&version=2", "headers": {"X-Requested-With": "XMLHttpRequest"}},
+    "response": {
+      "status": 200,
+      "html": "<div id=\"dokobit-identity-config\" data-supported-methods=\"[&quot;mobile&quot;,&quot;smartid&quot;,&quot;smartcard&quot;]\" data-smart-id-form=\"{&quot;fields&quot;:{&quot;codeSmartid&quot;:{},&quot;countrySmartid&quot;:{&quot;value&quot;:&quot;ee&quot;}},&quot;method&quot;:&quot;POST&quot;,&quot;action&quot;:&quot;/api/authentication/synthetic-session-token-1/smartid&quot;}\" data-smart-id-status-url=\"/api/authentication/synthetic-session-token-1/smartid/status\" data-mobile-form=\"{&quot;fields&quot;:{&quot;phoneMobileid&quot;:{},&quot;codeMobileid&quot;:{},&quot;phonePrefixMobileid&quot;:{&quot;choice&quot;:&quot;ee&quot;}},&quot;method&quot;:&quot;POST&quot;,&quot;action&quot;:&quot;/api/authentication/synthetic-session-token-1/mobile&quot;}\" data-mobile-status-url=\"/api/authentication/synthetic-session-token-1/mobile/status\" data-smart-id-qr=\"\" data-status-complete-url=\"/api/authentication/synthetic-session-token-1/complete\"></div>"
+    }
+  },
+  "dokobit_form_config_foreign_action": {
+    "_expect": "action not a same-origin relative path with the minted token: refuse, no POST",
+    "html": "<div id=\"dokobit-identity-config\" data-supported-methods=\"[&quot;smartid&quot;]\" data-smart-id-form=\"{&quot;fields&quot;:{&quot;codeSmartid&quot;:{},&quot;countrySmartid&quot;:{&quot;value&quot;:&quot;ee&quot;}},&quot;method&quot;:&quot;POST&quot;,&quot;action&quot;:&quot;https://evil.example/api/authentication/synthetic-session-token-1/smartid&quot;}\" data-smart-id-status-url=\"/api/authentication/synthetic-session-token-1/smartid/status\" data-smart-id-qr=\"\"></div>"
+  },
+  "smartid_start": {
+    "request": {
+      "method": "POST",
+      "url": "https://id.dokobit.com/api/authentication/synthetic-session-token-1/smartid",
+      "headers": {"X-Requested-With": "XMLHttpRequest", "Content-Type": "application/x-www-form-urlencoded"},
+      "form": "codeSmartid=60001019906&countrySmartid=ee"
+    },
+    "response": {"status": 200, "body": {"status": "ok", "control_code": "0042"}}
+  },
+  "status_waiting": {"request": {"method": "GET", "url": "https://id.dokobit.com/api/authentication/synthetic-session-token-1/smartid/status"}, "response": {"status": 200, "body": {"status": "waiting"}}},
+  "status_ok": {"request": {"method": "GET", "url": "https://id.dokobit.com/api/authentication/synthetic-session-token-1/smartid/status"}, "response": {"status": 200, "body": {"status": "ok", "secretToken": "synthetic-secret-token-1"}}},
+  "status_error": {"_expect": "rejected; never surface message", "request": {"method": "GET", "url": "https://id.dokobit.com/api/authentication/synthetic-session-token-1/smartid/status"}, "response": {"status": 200, "body": {"status": "error", "message": "SYNTHETIC-PORTAL-TEXT-MARKER"}}},
+  "status_post": {"request": {"method": "POST", "url": "https://id.dokobit.com/api/authentication/synthetic-session-token-1/smartid/status"}, "response": {"status": 405}},
+  "finish": {
+    "request": {
+      "method": "POST",
+      "url": "https://www.perearst24.ee/api/login/dokobit",
+      "cookies": [{"name": "CERTIFIC_SESSION_ID", "value": "synthetic-preauth-1"}],
+      "body": {"dokobitReturnToken": "synthetic-secret-token-1", "locale": "et"}
+    },
+    "response": {
+      "status": 200,
+      "cookies": [
+        {"name": "CERTIFIC_SESSION_ID", "value": "synthetic-session-1"},
+        {"name": "x-auth", "value": "synthetic-xauth-1"}
+      ]
+    },
+    "then": "config.json self; personalCode must equal the code sent at smartid_start"
+  },
+  "finish_with_session_token": {
+    "_expect": "measured: portal answers 500; broker must never send it",
+    "request": {"method": "POST", "url": "https://www.perearst24.ee/api/login/dokobit", "body": {"dokobitReturnToken": "synthetic-session-token-1", "locale": "et"}},
+    "response": {"status": 500}
+  },
+  "swapped_token": {
+    "_expect": "local refusal before any request: token from attempt 2 offered on the jar of attempt 1 (portal behaviour unknown)",
+    "jar": [{"name": "CERTIFIC_SESSION_ID", "value": "synthetic-preauth-1"}],
+    "attemptSessionToken": "synthetic-session-token-1",
+    "offeredToken": "synthetic-secret-token-2",
+    "offeredForSessionToken": "synthetic-session-token-2"
+  },
+  "replay": {
+    "_expect": "local refusal: synthetic-secret-token-1 already finished once",
+    "offeredToken": "synthetic-secret-token-1"
+  },
+  "fresh_jar": {
+    "_expect": "local refusal: finish only on the minting jar (portal behaviour unknown)",
+    "jar": [],
+    "offeredToken": "synthetic-secret-token-1"
+  },
+  "wrong_origin": {
+    "_expect": "widget bridge: message from a non-approved origin is ignored; portal response from another brand host gets no cookies",
+    "bridgeMessage": {"origin": "https://evil.example", "challenge": "synthetic-challenge-1", "returnToken": "synthetic-secret-token-1"},
+    "portalRequestHost": "https://www.emo24.ee"
+  },
+  "wrong_state": {
+    "_expect": "redirect variant is unavailable; any return with a state other than the one sent is refused",
+    "redirectMint": {"request": {"method": "POST", "url": "https://www.perearst24.ee/api/dokobit-session/redirect", "body": {"state": "synthetic-state-1"}}, "response": {"status": 200, "body": {"url": "https://id.dokobit.com/synthetic-redirect-path"}}},
+    "return": "/login/dokobit/redirect?session_token=synthetic-session-token-1&state=synthetic-state-2"
+  },
+  "widget_callback": {
+    "_note": "callback argument shape unknown; this wrapper message is the broker's own synthetic bridge format",
+    "bridgeMessage": {"origin": "https://widget.example.invalid", "challenge": "synthetic-challenge-1", "returnToken": "synthetic-secret-token-1"}
+  },
+  "expired_list": {"request": {"method": "GET", "url": "https://www.perearst24.ee/api/prm/patient/e-contacts"}, "response": {"status": 401}}
+}

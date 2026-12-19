@@ -1,0 +1,303 @@
+# e-Perearstikeskus provider: frozen patient contract (E21-T1)
+
+Plugin `eperearstikeskus`, category `health/providers`, default disabled. Production
+origin `https://eperearstikeskus.ee`, backend prefix `/egp_core` on every REST path.
+Self-only. This file is the contract the E21 CODER rows build against; it is not a
+user guide yet.
+
+Sources (all owner-run, 2026-12-16/17, no daemon traffic):
+
+- `HANDOFF` = `HANDOFF-eperearstikeskus.md` (owner handoff, wire shapes from the bundle
+  plus live reads);
+- `RECON` = `RECON-eperearstikeskus.md` (bundle recon plus one Smart-ID QR login);
+- `EVID` = sanitized captures `evidence/eperearstikeskus/{context.anonymous,context.self,
+  fetch.anonymous,fetch.empty_ok,fetch.unscoped_rejected,classificators.MESSAGE}.json`.
+  In EVID every number is a placeholder and every identifier string is replaced, so
+  EVID proves key sets, JSON types, nulls, booleans and enum words, never equality of
+  values.
+
+Labels below: **measured** (live, in RECON/HANDOFF/EVID), **code** (read from the
+site's JavaScript, not seen live), **unknown** (no evidence; the dependent row is
+blocked). Fixtures in `testdata/` are synthetic; their values prove nothing.
+
+## Transport
+
+- Headers `Content-Type: application/json`, `Accept: application/json`,
+  `Origin: https://eperearstikeskus.ee`. No CSRF header needed (measured).
+- Cookies: `JSESSIONID`, path `/egp_core`, session cookie (measured). `AWSALB`,
+  `AWSALBCORS` load-balancer cookies, optional (measured present). Secure, HttpOnly,
+  SameSite and the AWS cookies' path and expiry: **unknown** (O2).
+- One private jar per login attempt; the session is bound by the jar. The context body
+  echoes `jSessionId`, `sessionId` and `authSessionId` (EVID): secrets, never logged,
+  stored or returned.
+
+## Login
+
+### Smart-ID QR (direct, measured: owner login 2026-12-16)
+
+| Step | Request | Response |
+| --- | --- | --- |
+| init | `POST /egp_core/rest/authenticate/smart-id/qr/init` `{"application":"PATIENT","uiModule":"DESKTOP"}` | `smartIdAuthenticateData{status:"OUTSTANDING_TRANSACTION", qrCodeDataUri:"data:image/png;base64,…", qrRefreshIntervalMs:1000, statusPollIntervalMs:3000, sessionId}` |
+| refresh | `POST …/smart-id/qr/refresh`, same body as init (RECON) | new `qrCodeDataUri` |
+| status | `POST …/smart-id/qr/status` | `status` becomes `USER_AUTHENTICATED` |
+
+- Cadence: a new frame every 1000 ms; a frame older than one second is refused by the
+  phone, so show only the newest. Status every 3000 ms. Both intervals come from the
+  init response; treat other values as malformed until seen.
+- The QR is a server-rendered PNG, not a link the broker renders.
+- Terminal failures: `acknowledgment.responseCode` other than `ACC`, with codes
+  `USER_REFUSED`, `SESSION_TIMEOUT`, `SMART_006` (RECON). A non-ACC acknowledgment wins
+  over a success-looking payload.
+- **Unknown (O1):** the status request body; whether `sessionId` is ever sent back
+  (refresh works with the init body, so the jar carries the session); where the failure
+  code sits (`qr.json` assumes `acknowledgmentDetailList[].messageCode`, by analogy with
+  the measured fetch REJ envelope); whether a top-level `acknowledgment` wraps the auth
+  responses at all (assumed in `qr.json`).
+- Web2app (`…/smart-id/web2app/init|status`), Google and passkeys: out of scope; Google
+  and WebAuthn are switched off on the web (RECON).
+
+### Mobile-ID (code only, never tried)
+
+`POST /egp_core/rest/authenticate/mob-id/` `{number, personalCode, application:"PATIENT",
+uiModule:"DESKTOP", mode:"INIT"}`, then the same with `mode:"STATUS"` →
+`mobileAuthenticateData`. Field names inside `mobileAuthenticateData`, the control code
+field and the terminal states: **unknown** (O6).
+
+### ID card (code only, never tried)
+
+`/egp_core/rest/authenticate/id-card/challenge` then `/auth`, Web eID style. Method,
+bodies, nonce, origin binding: **unknown** (O7).
+
+### Session lifetime
+
+- Front-end config: `sessionLength` 14400, `idleLength` 300, `messageFetchFrequency` 60
+  (RECON). These are UI timers, not a measured server cap.
+- Measured: login 12:06 on 2026-12-16, one `get-session-context` per minute kept it alive
+  past 13:08 on 2026-12-17 (about 25 h, no hard cap seen).
+- **Unknown:** the idle lifetime with no requests, and whether an expired session's
+  context matches the anonymous one (O9). E21 keeps `Passive` with the local 4 min
+  estimate (T3a); a keepalive or `Probe` policy needs O9 and is outside E21.
+- `/logout` ends the session (HANDOFF).
+
+## Session context and role matrix
+
+`GET /egp_core/rest/get-session-context/` returns HTTP 200 for anonymous and
+authenticated callers alike (measured). Key set (EVID, both cases): `activeRegister,
+application, authSessionId, authenticationType, databaseTraceSessionFinal, employee,
+enableRestrictUnderageUsers, googleAuthenticateData, gp, hasPaidService, isAuthorizedUser,
+isUnderage, jSessionId, language, partnership, patientInstitution, patientRole,
+personalCode, principal, register, representedInstitution, representerPerson, sessionId,
+termsOutput, uImodule`.
+
+- **Anonymous (measured):** `isAuthorizedUser` is **`null`**, not `false`, with
+  `principal`, `representerPerson`, `gp`, `register`, `termsOutput`, `personalCode`
+  null. RECON's "`isAuthorizedUser:false`" is superseded by EVID. Rule: only `true` is
+  alive; `null` or `false` is not authenticated (expired); a missing key or a non-boolean
+  non-null value is malformed. T3a's `TestAnonymous200` must use `null`.
+- **Self (measured):** `isAuthorizedUser:true`, `application:"PATIENT"`,
+  `uImodule:"DESKTOP"`, `authenticationType:"EE_SMART_ID"`, `patientRole:"EXTERNAL"`,
+  `isUnderage:false`, `representedInstitution`, `patientInstitution`, `employee` null.
+  `principal` and `representerPerson` have identical key sets (`id, personalCode,
+  firstName, lastName, birthDate, genderCodeId, hasInsurance, insurance,
+  patientRegisterList[], …`); the owner states they are the same person (HANDOFF: no role
+  switching, `principal == representerPerson`). IDs are JSON numbers.
+- **Self proof (frozen):** require `isAuthorizedUser === true` and
+  `personalCode == principal.personalCode == representerPerson.personalCode ==` the
+  verified subject, and `principal.id == representerPerson.id`, and
+  `representedInstitution == null`. `principal.id` is the only person ID used in filters.
+  Never compare against `gp.person.*`. `patientRole` meaning is unknown; record, do not
+  gate on it. `patientRegisterList[]` is not used.
+- **Representative / child:** never observed; the portal has no person switch (HANDOFF).
+  Any context where the self proof fails, including `representerPerson` differing from
+  `principal`, is refused with no data call. Ward messaging (`personWard`,
+  `personWardId`) is out of scope. Children are reached only through "message to another
+  doctor" below.
+- **Terms:** `termsOutput{termsAccepted, acceptedTermsValid, validTermsId, …}`. The SPA
+  makes no data calls until `termsAccepted` is `true` (code); the owner's is `true`
+  (measured). A not-accepted context was never seen: `context.json` `terms_missing` is
+  synthetic. `termsOutput` null on an authenticated context is treated as not accepted.
+  Never call `/rest/general-request/accept-terms`.
+- **Doctor fields (measured keys):** `gp{id, employeeCode, profession, speciality,
+  person{id, firstName, lastName, personalCode, …}}`, `register{id, code, valid,
+  validFrom, …}`. `doctor` projects gp ID, names, profession, speciality, register ID and
+  code; never `gp.person.personalCode` or `employeeCode`. Whether `register.code` is an
+  8-digit organizationRegCode and whether `employeeCode` matches Health's
+  `practitionerCode`: **unknown** (O8). Their value formats are not in EVID.
+
+## Error envelopes
+
+| Case | HTTP | Body | Meaning |
+| --- | --- | --- | --- |
+| context, anonymous | 200 | context with `isAuthorizedUser:null` | not authenticated |
+| general-request, no session | 403 | non-JSON (measured) | not authenticated |
+| fetch accepted | 200 | `acknowledgment{responseCode:"ACC", acknowledgmentDetailList:null}`, `mode:"OK"` | success |
+| fetch unscoped | 200 | `responseCode:"REJ"`, `acknowledgmentDetailList[{message, messageCode, personalCode, responseCode}]`, `mode:"FETCH"` | refusal (measured) |
+| ERR | 200 | `responseCode:"ERR"` | refusal (code) |
+
+- Success needs HTTP 2xx **and** `acknowledgment.responseCode == "ACC"`. Missing or other
+  values on a read are malformed; on a mutation, unknown delivery.
+- `acknowledgmentDetailList[].message` is portal text: never returned, logged or audited.
+- Responses echo the request `filter` with server-added keys (`fieldName`, `tableName`,
+  `high`, `low`, `isNull`, `joinTableKeys`, `nullsLast`, `exclude*`, `include`). Ignore
+  the echo; validate only `acknowledgment`, `items`, `pagination`.
+
+## Code tables
+
+`POST /egp_core/rest/fetch-all-classificators/` with `["MESSAGE_TYPE","MESSAGE_DIRECTION",
+"MESSAGE_STATUS"]` → `[{systemCode, classificatorCodes[{id, code, name, type,
+classificatorSystemId, insertTime}]}]` (measured shape; IDs are numbers).
+
+- Codes (HANDOFF): `MESSAGE_TYPE` QUESTION, LICENSE, PRESCRIPTION, MESSAGE, REGISTRATION,
+  SICK_LEAVE, QUICK_QUESTION, FORWARD, OVERWEIGHT; `MESSAGE_DIRECTION` PATIENT_HCP,
+  HCP_PATIENT, SYSTEM_HCP, SYSTEM_PATIENT, HCP_STANDBY, HCP_HCP; `MESSAGE_STATUS` NEW,
+  IN_PROGRESS, COMPLETED. EVID holds a sample of the first two systems only.
+- Load per operation from the current session, map by exact `code` string within the
+  exact `systemCode`; require unique codes and IDs per system; never hardcode an ID or
+  use `name` (localized). `fetch.json` has two sessions with different IDs.
+
+## FETCH canonical form
+
+`POST /egp_core/rest/general-request/`:
+
+```
+{"mode":"FETCH","application":"PATIENT",
+ "filter":{"type":"filter",
+   "element":[F("Message.directionCodeId",[<dir id>]),
+              {"type":"and","element":[F(<person field>,["<principal.id>"]), …]},
+              {"type":"sort","name":"Message.insertTime","order":"desc"}],
+   "includeRelation":["masterMessage","attachmentList","sentByPerson","sentToPerson","typeCode","insertedBy"]},
+ "pagination":{"limit":L,"offset":O}}
+F(name, v) = {"type":"field","name":name,"value":v,"partial":null}   // values are strings
+```
+
+| Read | direction | `and` group |
+| --- | --- | --- |
+| inbound | HCP_PATIENT | `Message.sentToPersonId` |
+| outbound | PATIENT_HCP | `Message.sentByPersonId` |
+| inbox | HCP_PATIENT | `sentToPersonId`, `Message.threadTop=["true"]`, `Message.statusCodeId=[IN_PROGRESS]` |
+| detail | — | `[F("Message.id",[id]), sort]`, same relations |
+
+- Evidence: the measured ACC capture is a benign probe with exactly this nesting (one
+  field, then an `and` group holding one field), no sort and no relations; it returned
+  0 items. The full form with sort and the six relations is the site's (code, HANDOFF
+  says ACC). A sort-only filter got REJ (measured). If production rejects the full form,
+  that is a safe refusal; the T2 fake accepts only this form.
+- No other mode, application, relation or field is ever sent. No DELETE.
+
+## Messages (all fields **code**; the owner had 0 messages)
+
+Fields the site reads: `id, subject, content, insertTime, messageSendTime,
+directionCodeId, statusCodeId, typeCode.code, sentByPersonId, sentToPersonId,
+sentByPerson{firstName,lastName}, masterMessageId, masterMessage, threadTop,
+threadClosed, archived, registerId, crossCommunicationStatus, orderedServiceId,
+attachmentsExist, attachmentList[], prescriptionStatusId, requiredTestId`.
+
+- **Assumed in fixtures, unverified (O3):** IDs are JSON numbers (true for context and
+  classificator IDs); times use `YYYY-MM-DDThh:mm:ss.sss+0000` (only the placeholder
+  format in EVID); `typeCodeId` present; `threadTop` marks the newest message of a thread;
+  shapes of `sentToPerson`, `masterMessage`, `insertedBy` relation objects.
+- Attachment item fields: **unknown** (O11). Return `attachmentsExist` only, no names.
+- Threads: a reply's `masterMessageId` is the root's ID; the root has none (code). Group
+  by root; never return embedded relation objects or relation personal codes.
+- Order: the server sorts each stream by `insertTime desc`; merge both streams, tie-break
+  by ID descending; a tie on the latest message of one thread refuses reply.
+- Status (code): inbound IN_PROGRESS is unread/open (the site's inbox filter);
+  COMPLETED is what mark-as-read and reply-completion set; NEW semantics unknown. Return
+  the code word, never the numeric ID.
+- Special workflows (refuse reply): `requiredTestId` or `prescriptionStatusId` non-null,
+  `threadClosed` or `archived` true, or a root type other than QUESTION or MESSAGE. The
+  type allowlist is a SENIOR choice, widened only by T9 evidence: where the site keeps
+  `requiresAsthmaTest` and which field marks a paid service are unknown (code names
+  them, no field seen). `orderedServiceId` keeps the plan's T6a routing rules; the
+  context's `hasPaidService` was `null` for the owner.
+
+## Pagination
+
+Response `pagination{count, limit, offset, totalCount, useCount}`; on the measured ACC
+and REJ captures `count` and `totalCount` were `null` and `useCount` `false`. So the
+portal gives no total by default. **Unknown (O4):** whether `useCount:true` yields a
+total, the server's maximum `limit`, and whether a page shorter than `limit` always means
+the end. Fixtures assume a short or empty page ends the stream (`thread.json`, limit 2).
+
+## Writes (code; never exercised live)
+
+New question, reply plus `SAVE_PARTIAL` completion, and cross-thread reply are as in
+`docs/plan/E21-eperearstikeskus.md` and HANDOFF "Sending". Success is ACC plus
+`items[0].id`. Mark-as-read is never exposed. The owner makes the first live send (T9).
+
+## Message to another doctor (owner path for the children)
+
+- `GET /egp_core/rest/get-padi-institutions/` → `[{type:"institution", id, name}]`; public,
+  no login; POST gives 403 (measured). Branches are separate institutions.
+- `GET /egp_core/rest/general-request/institutions/{id}/employees` →
+  `[{employeeId, firstName, lastName, profession, registerId, institutionId}]` (measured
+  for two branches).
+- Send: SAVE `{type:"message", typeCodeId:<QUESTION>, subject, content, attachmentList:[],
+  sentToPersonId:<employeeId>, registerId:<employee.registerId>,
+  crossCommunicationStatus:true}`; content at most 3000 characters (code). Subject is
+  `"<et text of crossCommunication.other> - <title>"`; the Estonian text was not read
+  (O10). No `isPremium` or `firstDoctorMessageInsertTime`.
+- Cross replies: root `masterMessageId`, `crossCommunicationStatus:true`, target
+  `registerId`, `sentToPersonId` omitted without `orderedServiceId`, no completion of the
+  previous message (code). Cross rows come back in the ordinary two fetches.
+- Whether a doctor outside the patient's list may refuse: unknown; report the receipt
+  only.
+
+## Platform scope
+
+- Only the active patient platform of the login. `/rest/switch-patient-platform/` exists
+  (one login, several family-doctor platforms of the same person); never called.
+- The empty lists may mean "no conversations" or "conversations on another platform"
+  (O5). Report empty ACC as empty on this platform only.
+- Claims for T3c: host `eperearstikeskus.ee` only. `Codes` and `PracticeRegCodes` stay
+  empty.
+
+## Perekliinik (advisory only)
+
+The owner found "Perekliinik OÜ" at Pelgulinna and Kiili in the public institutions list
+(HANDOFF, plan Additions). A name with two branches identifies no patient, registration
+or route. No organizationRegCode has been independently verified, so none is claimed
+(O8).
+
+## Status per method and tool
+
+| Item | Status | Evidence / gate |
+| --- | --- | --- |
+| Smart-ID QR login | evidenced, status body open | owner login; O1 |
+| Mobile-ID login | blocked | O6 → T7 |
+| ID card login | blocked | O7 → T8a, T8b |
+| `doctor` | evidenced (context keys) | EVID self; needs T3a login |
+| `conversations` (list) | empty ACC evidenced; items synthetic-only | O3 |
+| `conversation` (thread) | synthetic-only; completeness blocked | O3, O4 |
+| `send_question` | synthetic-only (live send owner only) | T9 |
+| `reply` | synthetic-only; blocked behind thread completeness | O4 via T4b; T9 |
+| `institutions`, `doctors` | evidenced (live reads) | — |
+| `message_other_doctor` | synthetic-only; subject blocked | O10 |
+
+## Open items
+
+| ID | Missing fact | Gates |
+| --- | --- | --- |
+| O1 | QR status request body, `sessionId` use, failure-code location, auth `acknowledgment` wrapper | T2 (QR handlers), T3a |
+| O2 | Cookie flags and AWS cookie paths/expiry | T3c (measured cookie policy) |
+| O3 | Real message item shape (types, time format, `threadTop`, relations) | T9; T4a/T4b stay synthetic until then |
+| O4 | Pagination totals, max limit, end-of-stream rule | T4b completeness claim, hence T6a, T6b |
+| O5 | Conversations on another platform? | T9 only |
+| O6 | Mobile-ID response and control-code fields | T7 |
+| O7 | Native ID card challenge/auth | T8a, T8b |
+| O8 | `register.code`/`employeeCode` vs Health IDs; Perekliinik organizationRegCode | T3d live matching; T3c PracticeRegCodes (stay empty) |
+| O9 | Idle lifetime without requests; expired context shape | no E21 row (future keepalive policy) |
+| O10 | Estonian `crossCommunication.other` subject text | T-x2 |
+| O11 | Attachment item fields | attachment names in T4b (omitted until then) |
+
+O1 needs one sanitized capture during the owner's next QR login; O10 one read of the
+public bundle's et translation. Neither sends a message.
+
+## Fixtures (`testdata/`, synthetic)
+
+`qr.json` (init, refresh, pending, authenticated, refused, timeout, failure);
+`context.json` (anonymous with null flag, self, representative, terms_missing,
+malformed_missing_flag); `fetch.json` (two classificator sessions, four canonical
+requests, anonymous 403, accepted empty, rejected unscoped); `thread.json` (inbound 3
+pages and outbound 2 pages at limit 2, one detail, expected grouping incl. a refused
+special workflow).

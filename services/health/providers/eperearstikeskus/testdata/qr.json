@@ -1,0 +1,76 @@
+{
+  "_synthetic": "All values invented. Shapes per README section Login; fields marked assumed there are not measured.",
+  "init": {
+    "request": {"path": "/egp_core/rest/authenticate/smart-id/qr/init", "body": {"application": "PATIENT", "uiModule": "DESKTOP"}},
+    "http_status": 200,
+    "body": {
+      "acknowledgment": {"acknowledgmentDetailList": null, "responseCode": "ACC"},
+      "smartIdAuthenticateData": {
+        "status": "OUTSTANDING_TRANSACTION",
+        "qrCodeDataUri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==",
+        "qrRefreshIntervalMs": 1000,
+        "statusPollIntervalMs": 3000,
+        "sessionId": "test-qr-session-0001"
+      }
+    }
+  },
+  "refresh": {
+    "request": {"path": "/egp_core/rest/authenticate/smart-id/qr/refresh", "body": {"application": "PATIENT", "uiModule": "DESKTOP"}},
+    "http_status": 200,
+    "body": {
+      "acknowledgment": {"acknowledgmentDetailList": null, "responseCode": "ACC"},
+      "smartIdAuthenticateData": {
+        "status": "OUTSTANDING_TRANSACTION",
+        "qrCodeDataUri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==",
+        "qrRefreshIntervalMs": 1000,
+        "statusPollIntervalMs": 3000,
+        "sessionId": "test-qr-session-0001"
+      }
+    }
+  },
+  "status_pending": {
+    "request": {"path": "/egp_core/rest/authenticate/smart-id/qr/status", "body": "UNKNOWN: see README open item O1"},
+    "http_status": 200,
+    "body": {
+      "acknowledgment": {"acknowledgmentDetailList": null, "responseCode": "ACC"},
+      "smartIdAuthenticateData": {"status": "OUTSTANDING_TRANSACTION", "sessionId": "test-qr-session-0001"}
+    }
+  },
+  "status_authenticated": {
+    "http_status": 200,
+    "body": {
+      "acknowledgment": {"acknowledgmentDetailList": null, "responseCode": "ACC"},
+      "smartIdAuthenticateData": {"status": "USER_AUTHENTICATED", "sessionId": "test-qr-session-0001"}
+    }
+  },
+  "status_refused": {
+    "http_status": 200,
+    "body": {
+      "acknowledgment": {
+        "acknowledgmentDetailList": [{"message": "Synthetic refusal text.", "messageCode": "USER_REFUSED", "personalCode": null, "responseCode": "REJ"}],
+        "responseCode": "REJ"
+      },
+      "smartIdAuthenticateData": null
+    }
+  },
+  "status_timeout": {
+    "http_status": 200,
+    "body": {
+      "acknowledgment": {
+        "acknowledgmentDetailList": [{"message": "Synthetic timeout text.", "messageCode": "SESSION_TIMEOUT", "personalCode": null, "responseCode": "ERR"}],
+        "responseCode": "ERR"
+      },
+      "smartIdAuthenticateData": null
+    }
+  },
+  "status_failure": {
+    "http_status": 200,
+    "body": {
+      "acknowledgment": {
+        "acknowledgmentDetailList": [{"message": "Synthetic failure text.", "messageCode": "SMART_006", "personalCode": null, "responseCode": "ERR"}],
+        "responseCode": "ERR"
+      },
+      "smartIdAuthenticateData": null
+    }
+  }
+}

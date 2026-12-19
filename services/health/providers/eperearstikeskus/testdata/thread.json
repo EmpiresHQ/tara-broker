@@ -1,0 +1,498 @@
+{
+ "_synthetic": "All values invented; message item shape comes from the site's code, never from a live message (the owner had none). Code IDs are fetch.json classificators_session_a; principal.id 500001; doctor person id 500101. threadTop on the newest message of a thread is an ASSUMPTION.",
+ "page_limit": 2,
+ "inbound_pages": [
+  {
+   "request_pagination": {
+    "limit": 2,
+    "offset": 0
+   },
+   "http_status": 200,
+   "body": {
+    "acknowledgment": {
+     "acknowledgmentDetailList": null,
+     "responseCode": "ACC"
+    },
+    "items": [
+     {
+      "type": "message",
+      "id": 910020,
+      "subject": "Synthetic subject C",
+      "content": "Synthetic special workflow text.",
+      "insertTime": "2026-03-10T09:00:00.000+0000",
+      "messageSendTime": "2026-03-10T09:00:00.000+0000",
+      "directionCodeId": 111,
+      "statusCodeId": 118,
+      "typeCodeId": 103,
+      "typeCode": {
+       "type": "classificatorCode",
+       "id": 103,
+       "code": "PRESCRIPTION"
+      },
+      "sentByPersonId": 500101,
+      "sentToPersonId": 500001,
+      "sentByPerson": {
+       "type": "person",
+       "id": 500101,
+       "firstName": "Test",
+       "lastName": "Doctor"
+      },
+      "sentToPerson": {
+       "type": "person",
+       "id": 500001,
+       "firstName": "Test",
+       "lastName": "Patient"
+      },
+      "masterMessageId": null,
+      "masterMessage": null,
+      "threadTop": true,
+      "threadClosed": true,
+      "archived": false,
+      "registerId": 700001,
+      "crossCommunicationStatus": false,
+      "orderedServiceId": null,
+      "attachmentsExist": false,
+      "attachmentList": [],
+      "prescriptionStatusId": 760001,
+      "requiredTestId": 770001,
+      "insertedBy": null
+     },
+     {
+      "type": "message",
+      "id": 910004,
+      "subject": "Synthetic subject A",
+      "content": "Synthetic answer text four.",
+      "insertTime": "2026-03-05T09:00:00.000+0000",
+      "messageSendTime": "2026-03-05T09:00:00.000+0000",
+      "directionCodeId": 111,
+      "statusCodeId": 117,
+      "typeCodeId": 101,
+      "typeCode": {
+       "type": "classificatorCode",
+       "id": 101,
+       "code": "QUESTION"
+      },
+      "sentByPersonId": 500101,
+      "sentToPersonId": 500001,
+      "sentByPerson": {
+       "type": "person",
+       "id": 500101,
+       "firstName": "Test",
+       "lastName": "Doctor"
+      },
+      "sentToPerson": {
+       "type": "person",
+       "id": 500001,
+       "firstName": "Test",
+       "lastName": "Patient"
+      },
+      "masterMessageId": 910001,
+      "masterMessage": {
+       "type": "message",
+       "id": 910001,
+       "subject": "Synthetic subject A"
+      },
+      "threadTop": true,
+      "threadClosed": false,
+      "archived": false,
+      "registerId": 700001,
+      "crossCommunicationStatus": false,
+      "orderedServiceId": null,
+      "attachmentsExist": false,
+      "attachmentList": [],
+      "prescriptionStatusId": null,
+      "requiredTestId": null,
+      "insertedBy": null
+     }
+    ],
+    "mode": "OK",
+    "pagination": {
+     "count": null,
+     "limit": 2,
+     "offset": 0,
+     "totalCount": null,
+     "useCount": false
+    }
+   }
+  },
+  {
+   "request_pagination": {
+    "limit": 2,
+    "offset": 2
+   },
+   "http_status": 200,
+   "body": {
+    "acknowledgment": {
+     "acknowledgmentDetailList": null,
+     "responseCode": "ACC"
+    },
+    "items": [
+     {
+      "type": "message",
+      "id": 910010,
+      "subject": "Synthetic subject B",
+      "content": "Synthetic doctor notice text.",
+      "insertTime": "2026-03-04T09:00:00.000+0000",
+      "messageSendTime": "2026-03-04T09:00:00.000+0000",
+      "directionCodeId": 111,
+      "statusCodeId": 117,
+      "typeCodeId": 104,
+      "typeCode": {
+       "type": "classificatorCode",
+       "id": 104,
+       "code": "MESSAGE"
+      },
+      "sentByPersonId": 500101,
+      "sentToPersonId": 500001,
+      "sentByPerson": {
+       "type": "person",
+       "id": 500101,
+       "firstName": "Test",
+       "lastName": "Doctor"
+      },
+      "sentToPerson": {
+       "type": "person",
+       "id": 500001,
+       "firstName": "Test",
+       "lastName": "Patient"
+      },
+      "masterMessageId": null,
+      "masterMessage": null,
+      "threadTop": true,
+      "threadClosed": false,
+      "archived": false,
+      "registerId": 700001,
+      "crossCommunicationStatus": false,
+      "orderedServiceId": null,
+      "attachmentsExist": false,
+      "attachmentList": [],
+      "prescriptionStatusId": null,
+      "requiredTestId": null,
+      "insertedBy": null
+     },
+     {
+      "type": "message",
+      "id": 910002,
+      "subject": "Synthetic subject A",
+      "content": "Synthetic answer text two.",
+      "insertTime": "2026-03-02T09:00:00.000+0000",
+      "messageSendTime": "2026-03-02T09:00:00.000+0000",
+      "directionCodeId": 111,
+      "statusCodeId": 118,
+      "typeCodeId": 101,
+      "typeCode": {
+       "type": "classificatorCode",
+       "id": 101,
+       "code": "QUESTION"
+      },
+      "sentByPersonId": 500101,
+      "sentToPersonId": 500001,
+      "sentByPerson": {
+       "type": "person",
+       "id": 500101,
+       "firstName": "Test",
+       "lastName": "Doctor"
+      },
+      "sentToPerson": {
+       "type": "person",
+       "id": 500001,
+       "firstName": "Test",
+       "lastName": "Patient"
+      },
+      "masterMessageId": 910001,
+      "masterMessage": {
+       "type": "message",
+       "id": 910001,
+       "subject": "Synthetic subject A"
+      },
+      "threadTop": false,
+      "threadClosed": false,
+      "archived": false,
+      "registerId": 700001,
+      "crossCommunicationStatus": false,
+      "orderedServiceId": null,
+      "attachmentsExist": false,
+      "attachmentList": [],
+      "prescriptionStatusId": null,
+      "requiredTestId": null,
+      "insertedBy": null
+     }
+    ],
+    "mode": "OK",
+    "pagination": {
+     "count": null,
+     "limit": 2,
+     "offset": 2,
+     "totalCount": null,
+     "useCount": false
+    }
+   }
+  },
+  {
+   "request_pagination": {
+    "limit": 2,
+    "offset": 4
+   },
+   "http_status": 200,
+   "body": {
+    "acknowledgment": {
+     "acknowledgmentDetailList": null,
+     "responseCode": "ACC"
+    },
+    "items": [],
+    "mode": "OK",
+    "pagination": {
+     "count": null,
+     "limit": 2,
+     "offset": 4,
+     "totalCount": null,
+     "useCount": false
+    }
+   }
+  }
+ ],
+ "outbound_pages": [
+  {
+   "request_pagination": {
+    "limit": 2,
+    "offset": 0
+   },
+   "http_status": 200,
+   "body": {
+    "acknowledgment": {
+     "acknowledgmentDetailList": null,
+     "responseCode": "ACC"
+    },
+    "items": [
+     {
+      "type": "message",
+      "id": 910003,
+      "subject": "Synthetic subject A",
+      "content": "Synthetic follow-up text three.",
+      "insertTime": "2026-03-03T09:00:00.000+0000",
+      "messageSendTime": "2026-03-03T09:00:00.000+0000",
+      "directionCodeId": 110,
+      "statusCodeId": 116,
+      "typeCodeId": 101,
+      "typeCode": {
+       "type": "classificatorCode",
+       "id": 101,
+       "code": "QUESTION"
+      },
+      "sentByPersonId": 500001,
+      "sentToPersonId": 500101,
+      "sentByPerson": {
+       "type": "person",
+       "id": 500001,
+       "firstName": "Test",
+       "lastName": "Patient"
+      },
+      "sentToPerson": {
+       "type": "person",
+       "id": 500101,
+       "firstName": "Test",
+       "lastName": "Doctor"
+      },
+      "masterMessageId": 910001,
+      "masterMessage": {
+       "type": "message",
+       "id": 910001,
+       "subject": "Synthetic subject A"
+      },
+      "threadTop": false,
+      "threadClosed": false,
+      "archived": false,
+      "registerId": 700001,
+      "crossCommunicationStatus": false,
+      "orderedServiceId": null,
+      "attachmentsExist": false,
+      "attachmentList": [],
+      "prescriptionStatusId": null,
+      "requiredTestId": null,
+      "insertedBy": null
+     },
+     {
+      "type": "message",
+      "id": 910001,
+      "subject": "Synthetic subject A",
+      "content": "Synthetic question text one.",
+      "insertTime": "2026-03-01T09:00:00.000+0000",
+      "messageSendTime": "2026-03-01T09:00:00.000+0000",
+      "directionCodeId": 110,
+      "statusCodeId": 118,
+      "typeCodeId": 101,
+      "typeCode": {
+       "type": "classificatorCode",
+       "id": 101,
+       "code": "QUESTION"
+      },
+      "sentByPersonId": 500001,
+      "sentToPersonId": 500101,
+      "sentByPerson": {
+       "type": "person",
+       "id": 500001,
+       "firstName": "Test",
+       "lastName": "Patient"
+      },
+      "sentToPerson": {
+       "type": "person",
+       "id": 500101,
+       "firstName": "Test",
+       "lastName": "Doctor"
+      },
+      "masterMessageId": null,
+      "masterMessage": null,
+      "threadTop": false,
+      "threadClosed": false,
+      "archived": false,
+      "registerId": 700001,
+      "crossCommunicationStatus": false,
+      "orderedServiceId": null,
+      "attachmentsExist": false,
+      "attachmentList": [],
+      "prescriptionStatusId": null,
+      "requiredTestId": null,
+      "insertedBy": null
+     }
+    ],
+    "mode": "OK",
+    "pagination": {
+     "count": null,
+     "limit": 2,
+     "offset": 0,
+     "totalCount": null,
+     "useCount": false
+    }
+   }
+  },
+  {
+   "request_pagination": {
+    "limit": 2,
+    "offset": 2
+   },
+   "http_status": 200,
+   "body": {
+    "acknowledgment": {
+     "acknowledgmentDetailList": null,
+     "responseCode": "ACC"
+    },
+    "items": [],
+    "mode": "OK",
+    "pagination": {
+     "count": null,
+     "limit": 2,
+     "offset": 2,
+     "totalCount": null,
+     "useCount": false
+    }
+   }
+  }
+ ],
+ "detail_910004": {
+  "request_pagination": {
+   "limit": 1,
+   "offset": 0
+  },
+  "http_status": 200,
+  "body": {
+   "acknowledgment": {
+    "acknowledgmentDetailList": null,
+    "responseCode": "ACC"
+   },
+   "items": [
+    {
+     "type": "message",
+     "id": 910004,
+     "subject": "Synthetic subject A",
+     "content": "Synthetic answer text four.",
+     "insertTime": "2026-03-05T09:00:00.000+0000",
+     "messageSendTime": "2026-03-05T09:00:00.000+0000",
+     "directionCodeId": 111,
+     "statusCodeId": 117,
+     "typeCodeId": 101,
+     "typeCode": {
+      "type": "classificatorCode",
+      "id": 101,
+      "code": "QUESTION"
+     },
+     "sentByPersonId": 500101,
+     "sentToPersonId": 500001,
+     "sentByPerson": {
+      "type": "person",
+      "id": 500101,
+      "firstName": "Test",
+      "lastName": "Doctor"
+     },
+     "sentToPerson": {
+      "type": "person",
+      "id": 500001,
+      "firstName": "Test",
+      "lastName": "Patient"
+     },
+     "masterMessageId": 910001,
+     "masterMessage": {
+      "type": "message",
+      "id": 910001,
+      "subject": "Synthetic subject A"
+     },
+     "threadTop": true,
+     "threadClosed": false,
+     "archived": false,
+     "registerId": 700001,
+     "crossCommunicationStatus": false,
+     "orderedServiceId": null,
+     "attachmentsExist": false,
+     "attachmentList": [],
+     "prescriptionStatusId": null,
+     "requiredTestId": null,
+     "insertedBy": null
+    }
+   ],
+   "mode": "OK",
+   "pagination": {
+    "count": null,
+    "limit": 1,
+    "offset": 0,
+    "totalCount": null,
+    "useCount": false
+   }
+  }
+ },
+ "expected": {
+  "threads": [
+   {
+    "root": 910001,
+    "members_chronological": [
+     910001,
+     910002,
+     910003,
+     910004
+    ],
+    "latest": 910004,
+    "reply_eligible": true
+   },
+   {
+    "root": 910010,
+    "members_chronological": [
+     910010
+    ],
+    "latest": 910010,
+    "reply_eligible": true
+   },
+   {
+    "root": 910020,
+    "members_chronological": [
+     910020
+    ],
+    "latest": 910020,
+    "reply_eligible": false,
+    "refusal": "special workflow (PRESCRIPTION type, prescriptionStatusId, requiredTestId) and threadClosed"
+   }
+  ],
+  "list_order_newest_first": [
+   910020,
+   910001,
+   910010
+  ]
+ }
+}

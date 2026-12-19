@@ -354,3 +354,9 @@ These changes override the matching rows. Use E19 Additions and contracts §§4,
 **Do not** add a request, switch platform, mark a GP change, disable a grant, start login or send a message.
 
 - Session lifetime (measured 2026-12-16): about 10 h from login even with a read every minute (12:25 → 401 at 22:24). Set the perearst24 policy Renew MaxAge to 10h with a margin, so the daemon re-logs in before the cap.
+
+## Additions (senior, 2026-12-18): E22-T1 frozen; decisions that unblock E22-T6
+
+The contract is `services/health/providers/perearst24/README.md` and `providers/dokobit/README.md`, with fixtures in `services/health/providers/perearst24/testdata/`. Only headless classic Smart-ID is proven; the README's open items gate the rows they name.
+- E22-T6's fake accepts a mint with no body or with `{}` (the plan says both; the binding row decides what the client sends). It rotates `CERTIFIC_SESSION_ID` at finish, the stricter case, so the client must take the cookie from the finish answer.
+- E22-T6's fake models write outcomes from `writes.json` `fake_outcomes` only; real delivery responses stay open until E22-T9.

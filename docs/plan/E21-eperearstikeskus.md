@@ -318,3 +318,10 @@ The owner's children are registered at a practice other than the owner's. e-Pere
 - `TestNoPremiumFields` (the body carries no premium/paid fields);
 - `TestCrossReplyNoCompletePrevious`;
 - `TestDoctorsStrictInput`.
+
+## Additions (senior, 2026-12-18): E21-T1 frozen; corrections from the sanitized captures
+
+The contract is `services/health/providers/eperearstikeskus/README.md` with fixtures in its `testdata/`. Where it and this plan differ, the README wins:
+- An anonymous context answers HTTP 200 with `isAuthorizedUser: null`, not `false`. Only `true` means logged in; `null` or `false` means not logged in; a missing key is malformed. `TestAnonymous200` (T3a) and `TestFakeSessionTimeout` (T2) assert this rule, not "explicit false".
+- A data request without a session gets HTTP 403 with a non-JSON body, not an HTTP 200 envelope. Accepted reads echo the filter with `mode:"OK"`; `totalCount` may be `null`.
+- **E21-T2 and E21-T3a are blocked on README open item O1** (the QR status request body). The owner captures it, sanitized, on the next QR login. No coder row assumes its shape before then.
