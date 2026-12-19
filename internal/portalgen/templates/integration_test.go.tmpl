@@ -1,0 +1,51 @@
+package {{.ID}}
+
+import (
+	"testing"
+	"time"
+
+	"{{.ModulePath}}/authn"
+	"{{.ModulePath}}/tara"
+	"{{.ModulePath}}/tara/taratest"
+)
+
+// TestPortalLifecycle runs the {{.ID}} portal on the shared offline lifecycle
+// harness. TODO: keep this test; fill in the fake and the lifecycle case until
+// it passes without a network.
+func TestPortalLifecycle(t *testing.T) {
+	taratest.CheckPortal(t, portalCase)
+}
+
+// portalCase builds one {{.ID}} lifecycle fixture on the offline fake. No
+// failure message prints a personal code, cookie value or whole struct.
+func portalCase(t *testing.T) taratest.PortalCase {
+	t.Helper()
+	f := new{{.ID}}Fake(t)
+	svc := New(Options{Origin: f.origin})
+	return taratest.PortalCase{
+		Plugin: svc,
+		Options: tara.Options{
+			Clock:     f.clock,
+			Transport: f.Transport(),
+		},
+		Login: func(t *testing.T, broker tara.Broker, offer authn.Offer) {
+			t.Helper()
+			t.Fatal("TODO: drive one advertised login offer through the fake portal")
+		},
+		Call: func(t *testing.T, broker tara.Broker) {
+			t.Helper()
+			t.Fatal("TODO: make one verified call through the example tool")
+		},
+		Advance: func(t *testing.T, d time.Duration) {
+			t.Helper()
+			if d < 0 {
+				t.Fatal("the lifecycle advanced the injected clock backwards")
+			}
+			f.clock.Advance(d)
+		},
+		Check: func(t *testing.T, label string, broker tara.Broker) {
+			t.Helper()
+			t.Fatal("TODO: assert the verified identity and state for each lifecycle label")
+		},
+	}
+}

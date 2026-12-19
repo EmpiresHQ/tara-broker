@@ -1,0 +1,53 @@
+package {{.ID}}
+
+import (
+	"context"
+	"encoding/json"
+
+	"{{.ModulePath}}/service"
+	"{{.ModulePath}}/tara"
+)
+
+// exampleSchema is the closed output schema of the example tool.
+const exampleSchema = `{
+	"type": "object",
+	"properties": {
+		"value": {"type": "string"}
+	},
+	"required": ["value"],
+	"additionalProperties": false
+}`
+
+// Tools returns the tools the portal offers an agent, in a fixed order. TODO:
+// replace the inert example tool with the measured tools of this portal, one
+// closed input schema and one handler at a time.
+func (s *Service) Tools() []service.Tool {
+	example := service.Tool{
+		Name:         "example",
+		Description:  "TODO: one or two sentences for the agent; replace or delete the example tool.",
+		InputSchema:  json.RawMessage(service.NoArguments),
+		OutputSchema: json.RawMessage(exampleSchema),
+		Handler:      s.handleExample,
+	}
+	return []service.Tool{example}
+}
+
+// exampleResult is the answer of the example tool. TODO: replace or delete it
+// with the measured results of the real tools.
+type exampleResult struct {
+	Value string `json:"value"`
+}
+
+// handleExample is the inert example handler. Every handler starts with
+// service.DecodeArgs and service.CheckOp and never repeats a portal body in an
+// error. TODO: implement it, or delete the tool and this handler.
+func (s *Service) handleExample(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+	var in struct{}
+	if err := service.DecodeArgs(args, &in); err != nil {
+		return nil, err
+	}
+	if err := service.CheckOp(op); err != nil {
+		return nil, err
+	}
+	return nil, tara.Errf(tara.CodeBadRequest, "TODO: the example tool is not implemented")
+}

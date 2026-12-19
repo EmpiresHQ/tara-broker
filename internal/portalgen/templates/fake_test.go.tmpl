@@ -1,0 +1,35 @@
+package {{.ID}}
+
+import (
+	"net/http"
+	"testing"
+	"time"
+
+	"{{.ModulePath}}/testutil/fakeportal"
+)
+
+// {{.ID}}Fake scripts the synthetic {{.ID}} portal on its exact origin with the
+// injected clock. TODO: replace the stub with the measured routes and answers
+// of the portal. Serve only synthetic fixtures from sanitized evidence, never
+// a real host or a real person's data, and never print a cookie or a personal
+// code in a failure message.
+type {{.ID}}Fake struct {
+	origin string
+	clock  *fakeportal.FakeClock
+	base   http.RoundTripper
+}
+
+// new{{.ID}}Fake builds the offline fixture. TODO: wire the exact-origin
+// handlers with fakeportal.Transport and delete the failure below.
+func new{{.ID}}Fake(t *testing.T) *{{.ID}}Fake {
+	t.Helper()
+	t.Fatal("portal {{.ID}}: implement the offline fake, then fill in the lifecycle case")
+	return &{{.ID}}Fake{
+		origin: "https://example.invalid",
+		clock:  fakeportal.NewFakeClock(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)),
+	}
+}
+
+// Transport returns the fail-closed exact-origin transport of the fixture. An
+// origin the fake does not declare is refused; there is no fallback.
+func (f *{{.ID}}Fake) Transport() http.RoundTripper { return f.base }

@@ -1,0 +1,92 @@
+// Package {{.ID}} is the {{.ID}} portal plugin, scaffolded by internal/portalgen
+// new with login flow {{.Flow}}. Every TODO below is inert until the measured
+// evidence is filled in. The folder carries portal.pending, so the catalog does
+// not register it yet: complete README.md, implement the portal and its tests,
+// remove portal.pending and run:
+//
+//	go run ./internal/portalgen generate
+package {{.ID}}
+
+import (
+	"context"
+	"time"
+
+	"{{.ModulePath}}/service"
+	"{{.ModulePath}}/tara"
+)
+
+// measuredOrigin is the one origin this portal may contact. TODO: replace it
+// with the measured HTTPS origin and record the evidence in README.md.
+const measuredOrigin = "https://example.invalid"
+
+// Plugin builds the portal as a catalog plugin. The concrete service declared
+// with New is itself the service.Plugin, with no wrapper, so every optional
+// method it implements survives registration.
+func Plugin() service.Plugin { return New(Options{}) }
+
+// Options configures one portal instance. Tests set Origin to their local
+// fixture; production leaves it empty and uses measuredOrigin.
+type Options struct {
+	Origin string
+}
+
+// Service is the {{.ID}} portal plugin. It holds no mutable state between
+// calls: the core supplies the client, the clock and the verified identity.
+type Service struct {
+	origin string
+}
+
+// New builds the portal for the origin in opt.
+func New(opt Options) *Service {
+	origin := opt.Origin
+	if origin == "" {
+		origin = measuredOrigin
+	}
+	return &Service{origin: origin}
+}
+
+// Name is the stable service name the catalog and grants use.
+func (s *Service) Name() string { return "{{.ID}}" }
+
+// Title is the human name shown in the dashboard. TODO: replace the title.
+func (s *Service) Title() string { return "TODO: {{.ID}} portal title" }
+
+// Origin is the exact origin every request of this portal is sent to.
+func (s *Service) Origin() string { return s.origin }
+
+// endpoints is every request this plugin will ever make. TODO: declare the
+// measured endpoints with their exact path, query arguments, readability and
+// effects. An undeclared endpoint cannot be called.
+var endpoints = []tara.Endpoint{}
+
+// Endpoints returns a copy of the endpoint table.
+func (s *Service) Endpoints() []tara.Endpoint { return service.CopyEndpoints(endpoints) }
+
+// Manifest is the catalog entry. TODO: declare the measured login binding for
+// the {{.Flow}} flow, the measured session policy and the exact cookie rules
+// from evidence. A portal without measured maintenance evidence stays on
+// tara.Passive.
+func (s *Service) Manifest() service.Manifest {
+	return service.Manifest{
+		Category: "", // TODO: category, for example health/providers
+		Icon:     "", // TODO: embedded glyph key
+		Order:    0,  // TODO: display order
+		Policy: tara.Policy{
+			Session: tara.SessionPolicy{Mode: tara.Passive},
+		},
+	}
+}
+
+// CompleteLogin proves the session after the selected binding finalizes and
+// reports who logged in and until when the session is valid. TODO: implement
+// the measured proof; never infer an identity from a name or a local id.
+func (s *Service) CompleteLogin(ctx context.Context, c tara.Client) (tara.Actor, time.Time, error) {
+	return tara.Actor{}, time.Time{}, tara.Errf(tara.CodeUpstream, "TODO: complete the login proof")
+}
+
+// Liveness reports the current expiry, or tara.ErrExpired when the portal's
+// own session check says the session is dead. TODO: implement the measured
+// check.
+func (s *Service) Liveness(ctx context.Context, c tara.Client) (time.Time, error) {
+	return time.Time{}, tara.Errf(tara.CodeUpstream, "TODO: check the session")
+}

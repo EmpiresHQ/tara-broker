@@ -1,0 +1,45 @@
+# {{.ID}} portal plugin
+
+**TODO: one sentence about what an agent reads or does with this portal, and
+for whom.**
+
+This folder was scaffolded with `portalgen new -dir {{.Dir}} -id {{.ID}} -flow {{.Flow}}`.
+It carries `portal.pending`, so the catalog does not register it yet.
+
+## Evidence (fill in before removing the marker)
+
+Record measured, sanitized evidence here; a guess or live traffic is not
+evidence.
+
+- **Approved origin:** TODO: the exact HTTPS origin; any extra login hosts.
+- **Login flow:** {{.Flow}} — TODO: the measured binding, methods and proofs.
+- **Identity evidence:** TODO: what proves the logged-in person, and how the
+  subject is verified before data (self-only or representation).
+- **Time bounds:** TODO: the measured session lifetime, refresh or probe
+  interval and any provider cap; no guess may authorize maintenance.
+- **Side effects:** TODO: none, or every state-changing endpoint and the tool
+  that may reach it.
+- **Limits:** TODO: the measured page sizes, result caps and timeouts.
+- **Unsupported features:** TODO: what this portal must never touch.
+
+## Tools
+
+The scaffold ships one closed example tool in [tools.go](tools.go). TODO:
+replace or delete it with the measured tools.
+
+## Tests
+
+- `TestConformance` in `conformance_test.go` runs `taratest.CheckProvider` over
+  every tool; it stays red until the cases and fixtures are filled in.
+- `TestPortalLifecycle` in `integration_test.go` runs `taratest.CheckPortal`
+  against the offline fake in `fake_test.go`; it stays red until the fake is
+  real.
+- Commit only synthetic fixtures made from sanitized evidence, and never print
+  a personal code, cookie or token in a failure message.
+
+## Finishing
+
+1. Fill in the evidence above and implement the portal, tools and tests.
+2. Remove `portal.pending`.
+3. Run `go run ./internal/portalgen generate`, review the resulting
+   `catalog/providers_gen.go`, and run the repository gate.

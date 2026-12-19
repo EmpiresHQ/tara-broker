@@ -1,0 +1,31 @@
+package {{.ID}}
+
+import (
+	"testing"
+
+	"{{.ModulePath}}/tara/taratest"
+)
+
+// TestConformance runs the suite every service plugin must pass. TODO: fill in
+// one Taratest.ToolCase per tool and the identity case, then delete the failure
+// in conformanceCases.
+func TestConformance(t *testing.T) {
+	taratest.CheckProvider(t, New(Options{}), conformanceCases(t), conformanceIdentity(t))
+}
+
+// conformanceCases has one case per tool. Every task that adds a tool adds its
+// case here.
+func conformanceCases(t *testing.T) []taratest.ToolCase {
+	t.Helper()
+	t.Fatal("portal {{.ID}}: fill in conformance cases for every tool and delete this line")
+	return nil
+}
+
+// conformanceIdentity is the session the suite runs the service methods on.
+func conformanceIdentity(t *testing.T) taratest.IdentityCase {
+	t.Helper()
+	return taratest.IdentityCase{
+		PrincipalID: "TODO",
+		Responses:   map[string]string{},
+	}
+}
