@@ -380,3 +380,10 @@ Senior row added 2026-12-19 (answers the E20-T12a question; option 1). It does t
 **Accept:** `GOPROXY=off go test -race -count=1 ./service/... ./tara/... ./services/... && sh scripts/check-imports.sh`
 
 **Do not** change any portal's requests, responses or tool output, or touch `internal/portalgen/`.
+
+## Additions (senior, 2026-12-19): E20-T12b proves kit runs from test results, not lint
+
+Three review rounds found new control-flow tricks (an early `return` before the kit call) that pass lint. Lint cannot prove a call runs, and the row says not to claim it isolates hostile Go, so the evidence comes from `go test -json`:
+- Add `tara/taratest/portal.go` to E20-T12b's files, only so `CheckPortal` runs its lifecycle phases as fixed-named subtests (like `CheckProvider` already does), with no change to what each phase checks.
+- `checkKitResults` requires, per active plugin, a `pass` for every fixed kit subtest of `TestConformance` and `TestPortalLifecycle` (from `CheckProvider` and `CheckPortal`), not only the top-level test. A top-level pass with a missing or skipped kit subtest fails. Add the early-return regression case to `TestSkippedKitFails`.
+- Lint keeps requiring that both tests exist and call the kit; it does not need control-flow analysis.
