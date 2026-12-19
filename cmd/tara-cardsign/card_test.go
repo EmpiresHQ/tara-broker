@@ -388,6 +388,7 @@ func TestBadInput(t *testing.T) {
 		{"long nonce", `{"origin":"https://tara.ria.ee","nonce":"` + long + `"}` + "\n"},
 		{"short multibyte nonce", `{"origin":"https://tara.ria.ee","nonce":"` + strings.Repeat("\u00e9", 22) + `"}` + "\n"},
 		{"unsupported version", `{"version":2,"origin":"https://tara.ria.ee","nonce":"` + testNonce() + `"}` + "\n"},
+		{"invalid utf8 nonce", `{"origin":"https://tara.ria.ee","nonce":"` + strings.Repeat("\xff", 44) + `"}` + "\n"},
 		{"unknown field", `{"origin":"https://tara.ria.ee","nonce":"` + testNonce() + `","extra":"x"}` + "\n"},
 		{"empty input", ""},
 	}

@@ -166,6 +166,9 @@ func readRequestLine(r io.Reader) ([]byte, error) {
 }
 
 func parseRequestLine(line []byte) (signRequest, error) {
+	if !utf8.Valid(line) {
+		return signRequest{}, fail(codeBadRequest)
+	}
 	req := signRequest{Version: 1}
 	dec := json.NewDecoder(bytes.NewReader(line))
 	tok, err := dec.Token()
