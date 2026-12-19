@@ -13,6 +13,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/EmpiresHQ/tara-broker/service"
+	"github.com/EmpiresHQ/tara-broker/services/fines"
 	"github.com/EmpiresHQ/tara-broker/services/health"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
@@ -1281,4 +1282,70 @@ func TestCareStoredDiscovery(t *testing.T) {
 			t.Errorf("ListTools omitted %d of the three meta-tools", len(want))
 		}
 	})
+}
+
+// TestEffectVisible: describe_service carries the fixed effect label of the one
+// tool that has it, omits the field on ordinary read tools, and the output
+// schema names the field. The real fines plugin supplies the declarations.
+func TestEffectVisible(t *testing.T) {
+	broker := taratest.NewFakeBroker(taratest.FakeService{
+		Name:      "fines",
+		Title:     "Hoiatustrahvid",
+		State:     tara.StateConnected,
+		Principal: &tara.Actor{ID: metaPrincipal, Name: "Mari", Kind: "person", Relation: "SELF"},
+	})
+	f := newMetaFixtureWith(t, broker, []service.Provider{fines.Plugin()}, []store.Grant{
+		{Service: "fines", PrincipalID: metaPrincipal, ActorID: metaPrincipal},
+	})
+
+	res := f.call(toolDescribeService, map[string]any{"service": "fines"})
+	if res.IsError {
+		t.Fatalf("describe_service answered an error: %s", resultText(t, res))
+	}
+	var out struct {
+		Tools []struct {
+			Name        string  `json:"name"`
+			Description string  `json:"description"`
+			Access      string  `json:"access"`
+			Effect      *string `json:"effect"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal([]byte(resultText(t, res)), &out); err != nil {
+		t.Fatalf("describe_service answered something that is not JSON: %v", err)
+	}
+	if len(out.Tools) != 3 {
+		t.Fatalf("describe_service answered %d tools, want 3", len(out.Tools))
+	}
+	seen := make(map[string]bool, len(out.Tools))
+	for _, tool := range out.Tools {
+		if seen[tool.Name] {
+			t.Errorf("describe_service returned tool %q twice", tool.Name)
+		}
+		seen[tool.Name] = true
+		if tool.Access != "read" {
+			t.Errorf("tool %q access = %q, want %q", tool.Name, tool.Access, "read")
+		}
+		if tool.Name == "fine" {
+			if tool.Effect == nil {
+				t.Fatal("describe_service omits the effect of the fine tool")
+			}
+			if *tool.Effect != "acknowledges receipt" {
+				t.Errorf("fine effect = %q, want %q", *tool.Effect, "acknowledges receipt")
+			}
+			if !strings.Contains(tool.Description, "confirms to the police") {
+				t.Error("fine description no longer explains the confirmation")
+			}
+			continue
+		}
+		if tool.Effect != nil {
+			t.Errorf("tool %q carries an effect, want none", tool.Name)
+		}
+	}
+	for _, name := range []string{"whoami", "fines", "fine"} {
+		if !seen[name] {
+			t.Errorf("describe_service omitted tool %q", name)
+		}
+	}
+	requireMetaOutputSchemaHas(t, f, toolDescribeService, "effect")
+	requireStructuredMatchesText(t, res)
 }

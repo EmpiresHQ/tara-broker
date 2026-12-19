@@ -199,11 +199,25 @@ type grantServiceGroupView struct {
 }
 
 // grantServiceChoiceView is one service block of the grant form with its local
-// icon or text fallback.
+// icon or text fallback and the tool rows carrying their declared effect label.
 type grantServiceChoiceView struct {
 	grantServiceChoice
 	Icon     string
 	IconText string
+	Choices  []grantChoiceEffectView
+}
+
+// grantChoiceEffectView is one selectable scope with effect-labelled tool rows.
+type grantChoiceEffectView struct {
+	grantChoiceView
+	Tools []grantToolEffectView
+}
+
+// grantToolEffectView is one declared tool row of the grant form with its
+// declared effect label, when the tool has one.
+type grantToolEffectView struct {
+	grantToolChoiceView
+	Effect string
 }
 
 // newGrantFormView groups the flat catalog model of the grant form by category
@@ -230,15 +244,48 @@ func (d *Dashboard) newGrantFormView(model grantFormModel) grantFormView {
 	for _, group := range groupCatalogEntries(entries) {
 		gv := grantServiceGroupView{Key: group.Key, Label: group.Label}
 		for _, entry := range group.Entries {
+			choice := byName[entry.Name]
+			effects := d.toolEffects(entry.Name)
+			choices := make([]grantChoiceEffectView, 0, len(choice.Choices))
+			for _, cv := range choice.Choices {
+				atv := grantChoiceEffectView{grantChoiceView: cv}
+				if cv.Tools != nil {
+					atv.Tools = make([]grantToolEffectView, 0, len(cv.Tools))
+					for _, tv := range cv.Tools {
+						atv.Tools = append(atv.Tools, grantToolEffectView{
+							grantToolChoiceView: tv,
+							Effect:              effects[tv.Name],
+						})
+					}
+				}
+				choices = append(choices, atv)
+			}
 			gv.Services = append(gv.Services, grantServiceChoiceView{
-				grantServiceChoice: byName[entry.Name],
+				grantServiceChoice: choice,
 				Icon:               entry.Icon,
 				IconText:           entry.IconText,
+				Choices:            choices,
 			})
 		}
 		view.Catalog = append(view.Catalog, gv)
 	}
 	return view
+}
+
+// toolEffects returns each declared tool's fixed effect label by tool name, for
+// display in the grant selection rows of one service.
+func (d *Dashboard) toolEffects(service string) map[string]string {
+	provider := d.services[service]
+	if provider == nil {
+		return nil
+	}
+	out := make(map[string]string)
+	for _, tool := range provider.Tools() {
+		if tool.Effect != "" {
+			out[tool.Name] = tool.Effect
+		}
+	}
+	return out
 }
 
 // createdTokenPage is what token_created.html renders: the token string, once.

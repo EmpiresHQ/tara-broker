@@ -166,8 +166,8 @@ func TestOnlyDeclaredEndpoints(t *testing.T) {
 		{Name: "user", Method: "GET", Path: "/api/user", StateChanging: true},
 		{Name: "fines", Method: "GET", Path: "/api/trahviteated", AgentReadable: true},
 		{Name: "fine", Method: "GET", Path: "/api/trahviteade/{nr}", AgentReadable: true},
-		{Name: "received", Method: "PUT", Path: "/api/trahvkattesaadud", AgentReadable: true},
-		{Name: "noted", Method: "PUT", Path: "/api/trahvjoustunud", AgentReadable: true},
+		{Name: "received", Method: "PUT", Path: "/api/trahvkattesaadud", AgentReadable: true, OnlyTool: "fine"},
+		{Name: "noted", Method: "PUT", Path: "/api/trahvjoustunud", AgentReadable: true, OnlyTool: "fine"},
 	}
 	got := svc.Endpoints()
 	if len(got) != len(want) {

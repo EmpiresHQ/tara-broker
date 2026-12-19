@@ -16,12 +16,14 @@ import (
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 )
 
-// newToolClient is the agent-mode fake the core hands a tool handler.
+// newToolClient is the read-grant fine client the core hands the fine tool
+// handler. Every confirmation test uses it, so received and noted are reached
+// through the one tool the E11 exception names.
 func newToolClient(t *testing.T) *taratest.FakeClient {
 	t.Helper()
 	svc := newTestService()
 	requireDeclared(t, svc)
-	return taratest.NewFakeClient(svc, true)
+	return taratest.NewToolClient(svc, "fine", false)
 }
 
 // testdata returns the contents of a file in services/fines/testdata.

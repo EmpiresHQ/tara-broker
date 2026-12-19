@@ -47,7 +47,9 @@ const describeServiceOutputSchema = `{"type":"object","properties":{` +
 	`"input_schema":{"type":"object"},` +
 	`"output_schema":{"type":"object"},` +
 	`"access":{"type":"string","enum":["read","write"],` +
-	`"description":"whether the tool reads or changes something on the portal"}},` +
+	`"description":"whether the tool reads or changes something on the portal"},` +
+	`"effect":{"type":"string",` +
+	`"description":"the labelled side effect of a read tool, when it has one"}},` +
 	`"required":["name","description","input_schema","access"],"additionalProperties":false}}},` +
 	`"required":["name","title","tools"],"additionalProperties":false}`
 
@@ -260,6 +262,7 @@ type describeTool struct {
 	InputSchema  json.RawMessage `json:"input_schema"`
 	OutputSchema json.RawMessage `json:"output_schema,omitempty"`
 	Access       string          `json:"access"`
+	Effect       string          `json:"effect,omitempty"`
 }
 
 // handleDescribe describes one service the agent may use: its tools with their
@@ -308,6 +311,7 @@ func (r *Router) handleDescribe(ctx context.Context, req *mcp.CallToolRequest) (
 			InputSchema:  tool.InputSchema,
 			OutputSchema: tool.OutputSchema,
 			Access:       access,
+			Effect:       tool.Effect,
 		})
 	}
 

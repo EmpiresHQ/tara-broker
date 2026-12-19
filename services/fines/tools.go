@@ -76,6 +76,9 @@ const (
 	}`
 	// resultLimit keeps room below tara.ResultLimit for the router's envelope.
 	resultLimit = tara.ResultLimit - 2048
+	// fineEffect is the fixed label of the E11 acknowledgement exception: fine
+	// is the only read-grant tool that confirms receipt.
+	fineEffect = "acknowledges receipt"
 )
 
 // The tool descriptions. They all state what the plugin does and that it never
@@ -490,6 +493,7 @@ func fineTool() service.Tool {
 		InputSchema:  json.RawMessage(fineInputSchema),
 		OutputSchema: json.RawMessage(fineOutputSchema),
 		Handler:      handleFine,
+		Effect:       fineEffect,
 	}
 }
 

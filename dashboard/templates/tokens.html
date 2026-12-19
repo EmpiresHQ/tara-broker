@@ -57,7 +57,7 @@
 <summary>{{.ToolSummary}}</summary>
 <label class="pick-alltools"><input type="checkbox" name="alltools" value="{{.Value}}"{{if .AllTools}} checked{{end}}{{if not .Saved}} disabled{{end}}>All tools</label>
 {{range .Tools}}<div class="pick-tool">
-<code>{{.Name}}</code><span class="meta">{{.Description}}</span>
+<code>{{.Name}}</code>{{if .Effect}}<span class="effect">{{.Effect}}</span>{{end}}<span class="meta">{{.Description}}</span>
 <label class="pick-use"><input type="checkbox" name="tool" value="{{.Value}}"{{if .Checked}} checked{{end}}{{if not $choice.Saved}} disabled{{end}}>Use</label>
 {{if .Write}}<label class="pick-toolwrite"><input type="checkbox" name="toolwrite" value="{{.Value}}"{{if .WriteChecked}} checked{{end}}{{if not $choice.Saved}} disabled{{end}}>write</label>{{end}}
 </div>

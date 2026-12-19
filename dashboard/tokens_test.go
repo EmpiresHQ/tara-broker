@@ -4129,3 +4129,35 @@ func TestMayLoginValidation(t *testing.T) {
 	}
 	assertNoEditAudit(t, fx.store, rowsBefore)
 }
+
+// TestEffectVisible: the grant selection shows the declared effect label of a
+// tool beside its name, on the creation form and the edit form, and shows no
+// effect label for a tool without one.
+func TestEffectVisible(t *testing.T) {
+	provider := tokensToolProvider{name: "health", tools: []service.Tool{
+		{Name: "fine", Description: "Reads one fine. Opening confirms receipt.", Effect: "acknowledges receipt"},
+		{Name: "fines", Description: "Lists fines. It does not pay."},
+	}}
+	fx := newToolTokensFixture(t, provider)
+	const label = `<code>fine</code><span class="effect">acknowledges receipt</span><span class="meta">Reads one fine.</span>`
+
+	page := fx.getTokens(t)
+	if !strings.Contains(page, label) {
+		t.Error("the grant selection of the creation form does not show the effect label of fine")
+	}
+	if strings.Contains(page, `<code>fines</code><span class="effect">`) {
+		t.Error("the creation form shows an effect label for a tool without one")
+	}
+
+	tok, _ := seedToken(t, fx.store, tokenLabel, store.Grant{
+		Service: "health", Selector: store.GrantSelf,
+		Tools: []store.ToolAccess{{Name: "fine"}},
+	})
+	edit := fx.editPage(t, tok.ID)
+	if !strings.Contains(edit, label) {
+		t.Error("the grant selection of the edit form does not show the effect label of fine")
+	}
+	if strings.Contains(edit, `<code>fines</code><span class="effect">`) {
+		t.Error("the edit form shows an effect label for a tool without one")
+	}
+}
