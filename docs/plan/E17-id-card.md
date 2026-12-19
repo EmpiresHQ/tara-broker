@@ -205,3 +205,11 @@ Include `EstEIDThales.hpp` for the Estonian profile. Confirm the authentication 
 ## Additions (senior, 2026-12-19): E17-T2b rework scope
 
 - **Scope amendment (E17-T2b rework).** Add `cmd/tara-cardsign/thales_test.go` to E17-T2b's files, only for the corrected `idemiaTestCertSteps` fixture after the pinned IDEMIA certificate read now requires the select FCI.
+
+## Additions (review, 2026-12-19): E17-T3a platform files
+
+- E17-T3a may add `daemon/card_platform_unix.go`,
+  `daemon/card_platform_other.go`, `cmd/tara-brokerd/card_platform_unix.go`
+  and `cmd/tara-brokerd/card_platform_other.go` for the build-constrained shared
+  card guard and helper process operations, with unsupported-platform
+  implementations.

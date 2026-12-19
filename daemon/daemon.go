@@ -102,9 +102,10 @@ type deps struct {
 	dashDefault string
 	// updates is the update loop's feed and platform hooks; a nil checker
 	// leaves the loop off. onUpdate hands the updater to a test.
-	updates  updateDeps
-	onUpdate func(*updater)
-	logger   *slog.Logger
+	updates    updateDeps
+	onUpdate   func(*updater)
+	logger     *slog.Logger
+	executable func() (string, error)
 }
 
 // productionDeps is what the real daemon is built of: the generated catalog is
@@ -117,8 +118,9 @@ func productionDeps() deps {
 		core: func(o *tara.Options) {
 			o.Logger = slog.Default()
 		},
-		clock:   tara.RealClock{},
-		updates: productionUpdateDeps(),
+		clock:      tara.RealClock{},
+		updates:    productionUpdateDeps(),
+		executable: os.Executable,
 	}
 }
 
@@ -238,11 +240,19 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 			return err
 		}
 	}
+	cardSigner, cardServices, err := cardOptionsFor(cfg.CardServices, cfg.CardHelper, cfg.StateDir,
+		providers, policies, d.executable, logger)
+	if err != nil {
+		return err
+	}
 	defs := make([]tara.Service, len(providers))
 	for i, p := range providers {
 		defs[i] = p
 	}
-	opts := tara.Options{Store: st, Services: defs, Policies: policies, Clock: d.clock}
+	opts := tara.Options{
+		Store: st, Services: defs, Policies: policies, Clock: d.clock,
+		Card: cardSigner, CardServices: cardServices,
+	}
 	hook(&opts)
 	if opts.Transport == nil {
 		// eesti.ee sits behind Cloudflare, which reads Go's TLS and HTTP/2 fingerprint as a bot.

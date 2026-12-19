@@ -617,3 +617,25 @@ func TestUpdateCommand(t *testing.T) {
 		}
 	})
 }
+
+// TestRunRejectsUnknownCardService: "run" refuses a card service name that is
+// not a known portal before it reports readiness.
+func TestRunRejectsUnknownCardService(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	res := runBin(t, "", "run",
+		"--state-dir", dir,
+		"--mcp-addr", "127.0.0.1:0",
+		"--dashboard-addr", "127.0.0.1:0",
+		"--card-services", "nope",
+	)
+	if res.code != 1 {
+		t.Fatalf("exit code = %d, want 1 (stderr=%q)", res.code, res.stderr)
+	}
+	const want = `unknown card service "nope"`
+	if !strings.Contains(res.stderr, want) {
+		t.Errorf("stderr = %q, want it to contain %q", res.stderr, want)
+	}
+	if strings.Contains(res.stdout, "mcp:") {
+		t.Errorf("stdout = %q: ready was called for a refused card service", res.stdout)
+	}
+}

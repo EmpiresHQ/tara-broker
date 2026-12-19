@@ -48,6 +48,7 @@ commands:
   agents install       connect the AI agents installed on this machine
   service install      install and start the background service (Linux)
   service uninstall    stop and remove the background service (Linux)
+  card                 manage the ID card PIN1 and lock
   update               check for and install a release
   version              print the version
 
@@ -78,6 +79,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runAgents(args[1:], os.Stdin, stdout, stderr)
 	case "service":
 		return runService(args[1:], stdout, stderr)
+	case "card":
+		return runCard(args[1:], os.Stdin, stdout, stderr)
 	case "update":
 		return runUpdate(args[1:], stdout, stderr)
 	case "version":
@@ -123,6 +126,12 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	autoUpdate := fs.Bool("auto-update", autoUpdateDefault, "install new releases on Linux (default true)")
+	defaultHelper := ""
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		defaultHelper = defaultCardHelperBeside(exe)
+	}
+	cardHelper := fs.String("card-helper", defaultHelper, "path to the ID card helper (default: tara-cardsign beside the executable)")
+	cardServices := fs.String("card-services", "", "comma-separated services that may log in with the ID card (default: TARA_BROKERD_CARD_SERVICES)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -145,6 +154,8 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 		ExtraHosts:    extraHosts.hosts("TARA_BROKERD_EXTRA_HOSTS"),
 		AutoUpdate:    *autoUpdate,
 		Version:       version,
+		CardHelper:    *cardHelper,
+		CardServices:  parseCardServicesList(flagOrEnv(*cardServices, "TARA_BROKERD_CARD_SERVICES")),
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

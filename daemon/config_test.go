@@ -171,3 +171,25 @@ func TestAllowedHosts(t *testing.T) {
 		t.Fatalf("allowedHosts without extra hosts = %q, want %q", got, want)
 	}
 }
+
+// TestCardConfigDefaults checks the card configuration fields and the default
+// helper path beside the executable.
+func TestCardConfigDefaults(t *testing.T) {
+	given := Config{
+		CardHelper:   "/opt/tara/tara-cardsign",
+		CardServices: []string{"health"},
+	}
+	got, err := given.withDefaults()
+	if err != nil {
+		t.Fatalf("withDefaults on a card Config: %v", err)
+	}
+	if got.CardHelper != given.CardHelper {
+		t.Errorf("withDefaults changed CardHelper to %q, want the given path", got.CardHelper)
+	}
+	if !reflect.DeepEqual(got.CardServices, given.CardServices) {
+		t.Errorf("withDefaults changed CardServices to %q, want %q", got.CardServices, given.CardServices)
+	}
+	if got := cardHelperBeside("/usr/local/bin/tara-brokerd"); got != "/usr/local/bin/tara-cardsign" {
+		t.Errorf("cardHelperBeside = %q, want %q", got, "/usr/local/bin/tara-cardsign")
+	}
+}

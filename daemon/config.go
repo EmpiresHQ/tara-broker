@@ -22,6 +22,8 @@ type Config struct {
 	ExtraHosts    []string
 	AutoUpdate    bool
 	Version       string
+	CardHelper    string
+	CardServices  []string
 }
 
 // Info reports the URLs the daemon is reachable on.
