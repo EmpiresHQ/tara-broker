@@ -22,6 +22,8 @@ jobs:
           go-version-file: go.mod
       - name: PC/SC headers for cmd/tara-cardsign
         run: sudo apt-get update -q && sudo apt-get install -y -q libpcsclite-dev
+      - name: contributor lint
+        run: go run ./internal/portalgen lint
       - name: gofmt
         run: |
           out=$(gofmt -l . | grep -v '^mvp/' || true)
@@ -29,7 +31,11 @@ jobs:
       - name: vet
         run: go vet ./...
       - name: test
-        run: go test -race -count=1 ./...
+        run: |
+          set -o pipefail
+          go test -race -count=1 -json ./... | tee "$RUNNER_TEMP/test-results.json"
+      - name: lifecycle kit results
+        run: go run ./internal/portalgen check -tests "$RUNNER_TEMP/test-results.json"
       - name: import rules
         run: sh scripts/check-imports.sh
       - name: portal catalog is up to date

@@ -52,12 +52,12 @@ func read(t *testing.T, dir, rel string) string {
 	return string(data)
 }
 
-// writePortal adds a package below dir that registers itself: an unconditional
-// portal.go with one Plugin function. The fixture tree is never compiled, but
-// the file is written the way a real portal writes it.
-func writePortal(t *testing.T, dir, rel, pkg string) string {
-	t.Helper()
-	return writeExpanded(t, dir, rel+"/portal.go", `package `+pkg+`
+// portalSource is the production source of a fixture portal that registers
+// itself: an unconditional portal.go with one Plugin function. The fixture
+// tree is never compiled, but the file is written the way a real portal writes
+// it, and it passes the provider and portal AST lint.
+func portalSource(pkg string) string {
+	return `package ` + pkg + `
 
 import (
 	"context"
@@ -72,8 +72,8 @@ func Plugin() service.Plugin { return stub{} }
 
 type stub struct{}
 
-func (stub) Name() string                       { return "`+pkg+`" }
-func (stub) Title() string                      { return "`+pkg+`" }
+func (stub) Name() string                       { return "` + pkg + `" }
+func (stub) Title() string                      { return "` + pkg + `" }
 func (stub) Origin() string                     { return "https://example.invalid" }
 func (stub) Endpoints() []tara.Endpoint         { return nil }
 func (stub) Tools() []service.Tool              { return nil }
@@ -84,7 +84,28 @@ func (stub) CompleteLogin(context.Context, tara.Client) (tara.Actor, time.Time, 
 func (stub) Liveness(context.Context, tara.Client) (time.Time, error) {
 	return time.Time{}, nil
 }
-`)
+`
+}
+
+// kitTestSource is a minimal runnable kit test of a fixture portal. The real
+// portals drive taratest.CheckProvider and CheckPortal; the fixture calls the
+// same kit function, unconditionally, so it satisfies the contributor check.
+func kitTestSource(pkg, name string) string {
+	call := "taratest.CheckProvider(t)"
+	if name == "TestPortalLifecycle" {
+		call = "taratest.CheckPortal(t)"
+	}
+	return "package " + pkg + "\n\nimport (\n\t\"testing\"\n\n\t\"@M@/tara/taratest\"\n)\n\nfunc " + name + "(t *testing.T) { " + call + " }\n"
+}
+
+// writePortal adds a package below dir that registers itself: an unconditional
+// portal.go with one Plugin function and the two kit test files.
+func writePortal(t *testing.T, dir, rel, pkg string) string {
+	t.Helper()
+	path := writeExpanded(t, dir, rel+"/portal.go", portalSource(pkg))
+	writeExpanded(t, dir, rel+"/conformance_test.go", kitTestSource(pkg, "TestConformance"))
+	writeExpanded(t, dir, rel+"/integration_test.go", kitTestSource(pkg, "TestPortalLifecycle"))
+	return path
 }
 
 // writeRaw adds one file below dir with its content untouched: no placeholder

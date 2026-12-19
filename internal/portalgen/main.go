@@ -13,11 +13,19 @@
 //
 //	go run ./internal/portalgen generate [-check] [-release]
 //	go run ./internal/portalgen new -dir PATH -id ID -flow FLOW
+//	go run ./internal/portalgen lint [-release]
+//	go run ./internal/portalgen check [-release] [-tests FILE]
 //
 // -check compares the bytes it would write against the file on disk and fails
 // on a difference without writing anything. -release turns a portal.pending
 // marker from a skip into a failure, so a portal cannot stay unregistered in a
 // release build.
+//
+// lint runs the provider and portal source rules of contracts section 1 and
+// requires the two runnable kit tests in every active portal. check runs the
+// same lint, refuses a stale catalog and, with -tests (the output of
+// go test -json), refuses a missing or skipped TestConformance or
+// TestPortalLifecycle. In release mode -tests is required.
 package main
 
 import (
@@ -28,7 +36,7 @@ import (
 	"os"
 )
 
-const usage = "usage: portalgen generate [-check] [-release] | portalgen new -dir PATH -id ID -flow FLOW"
+const usage = "usage: portalgen generate [-check] [-release] | portalgen new -dir PATH -id ID -flow FLOW | portalgen lint [-release] | portalgen check [-release] [-tests FILE]"
 
 func main() {
 	if err := run(os.Args[1:], ".", os.Stdout); err != nil {
@@ -50,6 +58,10 @@ func run(args []string, dir string, out io.Writer) error {
 		return runGenerate(args[1:], dir, out)
 	case "new":
 		return runNew(args[1:], dir, out)
+	case "lint":
+		return runLint(args[1:], dir, out)
+	case "check":
+		return runCheck(args[1:], dir, out)
 	default:
 		return fmt.Errorf("%s: unknown command %q", usage, args[0])
 	}
@@ -70,10 +82,91 @@ func runGenerate(args []string, dir string, out io.Writer) error {
 	if dir == "" {
 		return errors.New("no repository directory given")
 	}
+	if _, err := scanAndLint(dir, *release); err != nil {
+		return err
+	}
 	result, err := generate(dir, *check, *release)
 	if err != nil {
 		return err
 	}
 	_, err = io.WriteString(out, result)
+	return err
+}
+
+// scanAndLint discovers the portals and applies the contributor AST lint to
+// the whole provider and plugin tree before anything is generated or written.
+func scanAndLint(dir string, release bool) ([]portal, error) {
+	portals, err := scan(dir, release)
+	if err != nil {
+		return nil, err
+	}
+	if err := lintTree(dir, portals); err != nil {
+		return nil, err
+	}
+	return portals, nil
+}
+
+// runLint is the "lint" command: the provider and portal source rules plus the
+// kit test presence of every active portal.
+func runLint(args []string, dir string, out io.Writer) error {
+	fs := flag.NewFlagSet("lint", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	release := fs.Bool("release", false, "release gate: refuse a pending portal")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected argument %q: lint takes none", fs.Arg(0))
+	}
+	if dir == "" {
+		return errors.New("lint: no repository directory given")
+	}
+	portals, err := scanAndLint(dir, *release)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(out, "portalgen lint: ok (%d portals)\n", len(portals))
+	return err
+}
+
+// runCheck is the "check" command: the contributor gate of a tree. It refuses
+// pending portals in release mode, applies the AST lint, refuses a stale or
+// missing catalog and verifies the go test -json kit results when given.
+func runCheck(args []string, dir string, out io.Writer) error {
+	fs := flag.NewFlagSet("check", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	release := fs.Bool("release", false, "release gate: refuse pending portals and require -tests")
+	tests := fs.String("tests", "", "path to go test -json output")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected argument %q: check takes none", fs.Arg(0))
+	}
+	if dir == "" {
+		return errors.New("check: no repository directory given")
+	}
+	if *release && *tests == "" {
+		return errors.New("check: -tests is required with -release: run go test -json and pass the output file")
+	}
+	portals, err := scanAndLint(dir, *release)
+	if err != nil {
+		return err
+	}
+	if err := checkCatalog(dir, portals); err != nil {
+		return err
+	}
+	if *tests != "" {
+		f, err := os.Open(*tests)
+		if err != nil {
+			return fmt.Errorf("check: read test results: %w", err)
+		}
+		kitErr := checkKitResults(portals, f)
+		_ = f.Close()
+		if kitErr != nil {
+			return kitErr
+		}
+	}
+	_, err = fmt.Fprintf(out, "portalgen check: ok (%d portals)\n", len(portals))
 	return err
 }

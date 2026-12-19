@@ -19,10 +19,13 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -y -q libpcsclite-dev
       - name: checks
         run: |
+          set -o pipefail
           out=$(gofmt -l . | grep -v '^mvp/' || true)
           if [ -n "$out" ]; then echo "$out"; exit 1; fi
+          go run ./internal/portalgen lint -release
           go vet ./...
-          go test -race -count=1 ./...
+          go test -race -count=1 -json ./... | tee "$RUNNER_TEMP/test-results.json"
+          go run ./internal/portalgen check -release -tests "$RUNNER_TEMP/test-results.json"
           sh scripts/check-imports.sh
           go run ./internal/portalgen generate -check -release
       - name: build

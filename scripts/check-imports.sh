@@ -210,5 +210,16 @@ for f in $(go_files . src); do
 		complain "$f: calls a real-time function; take a tara.Clock instead"
 done
 
+# Section 1 also restricts provider and portal source to a reviewed standard-
+# library subset and forbids unsafe constructs; the generator's AST lint
+# enforces that, when this tree carries the generator. The fixture trees the
+# generator tests build do not.
+if [ -f internal/portalgen/lint.go ]; then
+	out=$(GOPROXY=off go run ./internal/portalgen lint 2>&1) || {
+		printf '%s\n' "$out"
+		status=1
+	}
+fi
+
 [ "$status" -eq 0 ] && printf 'check-imports: ok\n'
 exit "$status"

@@ -49,6 +49,28 @@ const (
 	portalLabelDisable  = "disable"
 )
 
+// The fixed-named lifecycle phase subtests of CheckPortal. Every healthy
+// portal runs all of them; a top-level pass without them is not evidence that
+// the lifecycle ran.
+const (
+	portalPhaseSetup        = "setup"
+	portalPhaseWrongSubject = "wrong-subject"
+	portalPhaseMaintenance  = "maintenance"
+	portalPhaseRevocation   = "revocation"
+)
+
+// isPortalPhase reports whether name is one of the fixed lifecycle phase
+// subtest names.
+func isPortalPhase(name string) bool {
+	switch name {
+	case portalPhaseSetup, portalLabelLogin, portalLabelCall, portalPhaseWrongSubject,
+		portalPhaseMaintenance, portalLabelRecovery, portalLabelExpiry,
+		portalPhaseRevocation, portalLabelDisable:
+		return true
+	}
+	return false
+}
+
 // portalProbeTimeout bounds the kit's own small operations. It is a deadline,
 // not a wait.
 const portalProbeTimeout = 2 * time.Second
@@ -62,49 +84,71 @@ const portalExpiryMargin = time.Minute
 // which misses a step still sees a gap well below tara.TimeJump.
 const portalMaxAdvanceStep = 30 * time.Second
 
-// CheckPortal runs the portal lifecycle checks of makeCase. The kit owns a
-// temporary store, a fake clock when Options.Clock is nil, and a fail-closed
-// exact-origin transport when Options.Transport is nil. It enables the
-// service, drives every advertised login offer, a verified call, a wrong
-// subject, maintenance or expiry, close and reopen over saved state, and
-// disable. The case's Check callback is called with the labels login, call,
-// recovery, expiry and disable once the kit's own precondition for that label
-// held.
+// CheckPortal runs the portal lifecycle checks of makeCase as fixed-named
+// phase subtests of t. The kit owns a temporary store, a fake clock when
+// Options.Clock is nil, and a fail-closed exact-origin transport when
+// Options.Transport is nil. It enables the service, drives every advertised
+// login offer, a verified call, a wrong subject, maintenance or expiry, close
+// and reopen over saved state, and disable. The case's Check callback is called
+// with the labels login, call, recovery, expiry and disable once the kit's own
+// precondition for that label held.
 func CheckPortal(t *testing.T, makeCase func(*testing.T) PortalCase) {
 	t.Helper()
-	if makeCase == nil {
-		t.Errorf("portal: CheckPortal needs a case factory")
-		return
+	failures, names := portalChecks(t, makeCase)
+	byName := make(map[string][]Failure, len(failures))
+	for _, f := range failures {
+		byName[f.Subtest] = append(byName[f.Subtest], f)
 	}
-	for _, f := range checkPortal(t, makeCase) {
-		t.Errorf("%s: %s", f.Subtest, f.Msg)
+	for _, name := range names {
+		name := name
+		t.Run(name, func(t *testing.T) {
+			for _, f := range byName[name] {
+				t.Error(f.Msg)
+			}
+		})
 	}
 }
 
 // checkPortal runs the lifecycle and returns what it found. It is the kit's
 // own test seam: *testing.T cannot be faked.
 func checkPortal(t *testing.T, makeCase func(*testing.T) PortalCase) []Failure {
+	failures, _ := portalChecks(t, makeCase)
+	return failures
+}
+
+// portalChecks runs every offer's lifecycle and reports both what it found
+// and the fixed-named phase subtests that ran.
+func portalChecks(t *testing.T, makeCase func(*testing.T) PortalCase) ([]Failure, []string) {
 	t.Helper()
 	if makeCase == nil {
-		return []Failure{{Subtest: "portal", Msg: "CheckPortal needs a case factory"}}
+		return []Failure{{Subtest: portalPhaseSetup, Msg: "CheckPortal needs a case factory"}}, []string{portalPhaseSetup}
 	}
 	probe := makeCase(t)
 	if probe.Plugin == nil {
-		return []Failure{{Subtest: "portal", Msg: "the portal case has no plugin"}}
+		return []Failure{{Subtest: portalPhaseSetup, Msg: "the portal case has no plugin"}}, []string{portalPhaseSetup}
 	}
 	offers := portalOffers(probe.Plugin)
 	if len(offers) == 0 {
-		return []Failure{{Subtest: "portal", Msg: "the portal advertises no login offer"}}
+		return []Failure{{Subtest: portalPhaseSetup, Msg: "the portal advertises no login offer"}}, []string{portalPhaseSetup}
 	}
 	var failures []Failure
+	var names []string
+	seen := make(map[string]bool)
 	for i, offer := range offers {
 		c := probe
 		if i > 0 {
 			c = makeCase(t)
 		}
-		failures = append(failures, runPortalOffer(t, c, offer)...)
+		fails, ran := runPortalOffer(t, c, offer)
+		failures = append(failures, fails...)
+		for _, name := range ran {
+			if !seen[name] {
+				seen[name] = true
+				names = append(names, name)
+			}
+		}
 	}
-	return failures
+	return failures, names
 }
 
 // portalOffers returns the effective visible login offers of a plugin: the
@@ -171,7 +215,6 @@ type portalRun struct {
 	plugin      service.Plugin
 	serviceName string
 	offer       authn.Offer
-	subtest     string
 	options     tara.Options
 	clock       tara.Clock
 
@@ -184,6 +227,7 @@ type portalRun struct {
 
 	mu             sync.Mutex
 	phase          string
+	names          []string
 	obs            []portalObservation
 	failures       []Failure
 	rec            *kitTransport
@@ -192,36 +236,59 @@ type portalRun struct {
 	probeValid     bool
 }
 
-func runPortalOffer(t *testing.T, c PortalCase, offer authn.Offer) []Failure {
+func runPortalOffer(t *testing.T, c PortalCase, offer authn.Offer) ([]Failure, []string) {
 	t.Helper()
-	label := portalOfferLabel(offer)
 	r := &portalRun{
 		t:           t,
 		c:           c,
 		plugin:      c.Plugin,
 		serviceName: c.Plugin.Name(),
 		offer:       offer,
-		subtest:     "offer/" + label,
 	}
-	return r.run()
+	failures := r.run()
+	return failures, r.snapshotNames()
+}
+
+// markPhase records that a fixed-named lifecycle phase subtest ran.
+func (r *portalRun) markPhase(name string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, have := range r.names {
+		if have == name {
+			return
+		}
+	}
+	r.names = append(r.names, name)
+}
+
+func (r *portalRun) snapshotNames() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.names...)
+}
+
+// record attaches a failure to its fixed-named subtest. Internal phase labels
+// such as clock fall back to the lifecycle phase that was running.
+func (r *portalRun) record(phase, msg string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	sub := phase
+	if !isPortalPhase(sub) {
+		if isPortalPhase(r.phase) {
+			sub = r.phase
+		} else {
+			sub = portalPhaseSetup
+		}
+	}
+	r.failures = append(r.failures, Failure{Subtest: sub, Msg: msg})
 }
 
 func (r *portalRun) fail(format string, args ...any) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.failures = append(r.failures, Failure{
-		Subtest: r.subtest,
-		Msg:     fmt.Sprintf("offer %s: %s", portalOfferLabel(r.offer), fmt.Sprintf(format, args...)),
-	})
+	r.record(portalPhaseSetup, fmt.Sprintf("offer %s: %s", portalOfferLabel(r.offer), fmt.Sprintf(format, args...)))
 }
 
 func (r *portalRun) failPhase(phase, format string, args ...any) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.failures = append(r.failures, Failure{
-		Subtest: r.subtest,
-		Msg:     fmt.Sprintf("offer %s %s: %s", portalOfferLabel(r.offer), phase, fmt.Sprintf(format, args...)),
-	})
+	r.record(phase, fmt.Sprintf("offer %s %s: %s", portalOfferLabel(r.offer), phase, fmt.Sprintf(format, args...)))
 }
 
 func (r *portalRun) failureCount() int {
@@ -555,6 +622,7 @@ func (r *portalRun) settle(cond func() bool) bool {
 }
 
 func (r *portalRun) run() []Failure {
+	r.markPhase(portalPhaseSetup)
 	if err := r.buildOptions(); err != nil {
 		r.fail("%s", err.Error())
 		return r.snapshotFailures()
@@ -583,6 +651,7 @@ func (r *portalRun) run() []Failure {
 	broker := &portalBroker{Broker: r.core, r: r}
 
 	// login
+	r.markPhase(portalLabelLogin)
 	before := r.failureCount()
 	r.beginPhase(portalLabelLogin)
 	r.c.Login(r.t, broker, r.offer)
@@ -631,6 +700,7 @@ func (r *portalRun) run() []Failure {
 	}
 
 	// verified call
+	r.markPhase(portalLabelCall)
 	before = r.failureCount()
 	r.beginPhase(portalLabelCall)
 	r.c.Call(r.t, broker)
@@ -656,6 +726,7 @@ func (r *portalRun) run() []Failure {
 	}
 
 	// wrong subject
+	r.markPhase(portalPhaseWrongSubject)
 	before = r.failureCount()
 	r.wrongSubject()
 	if r.failedSince(before) {
@@ -664,6 +735,7 @@ func (r *portalRun) run() []Failure {
 
 	// maintenance advance before restart, so that a rotated cookie has to
 	// survive close and reopen.
+	r.markPhase(portalPhaseMaintenance)
 	before = r.failureCount()
 	r.driveMaintenance()
 	if r.failedSince(before) {
@@ -671,6 +743,7 @@ func (r *portalRun) run() []Failure {
 	}
 
 	// recovery over saved state
+	r.markPhase(portalLabelRecovery)
 	before = r.failureCount()
 	if !r.recoverPhase() {
 		return r.snapshotFailures()
@@ -684,6 +757,7 @@ func (r *portalRun) run() []Failure {
 	}
 
 	// expiry
+	r.markPhase(portalLabelExpiry)
 	before = r.failureCount()
 	r.expiryPhase(broker)
 	if r.failedSince(before) {
@@ -694,6 +768,7 @@ func (r *portalRun) run() []Failure {
 	}
 
 	// upstream revocation of a live session
+	r.markPhase(portalPhaseRevocation)
 	before = r.failureCount()
 	r.revokePhase(broker)
 	if r.failedSince(before) {
@@ -701,6 +776,7 @@ func (r *portalRun) run() []Failure {
 	}
 
 	// disable
+	r.markPhase(portalLabelDisable)
 	before = r.failureCount()
 	r.disablePhase()
 	if r.failedSince(before) {
@@ -861,6 +937,7 @@ func (r *portalRun) wrongSubject() {
 // passive portal made no request), and records any rotated session cookie so
 // recovery can check the rotated value was restored.
 func (r *portalRun) driveMaintenance() {
+	r.beginPhase(portalPhaseMaintenance)
 	st, err := r.status()
 	if err != nil || st.State != tara.StateConnected {
 		return
@@ -971,6 +1048,7 @@ func (r *portalRun) recoverPhase() bool {
 // verified call: it must either succeed with a renewed future expiry or be
 // refused cleanly as not_connected.
 func (r *portalRun) expiryPhase(broker tara.Broker) {
+	r.beginPhase(portalLabelExpiry)
 	st, err := r.status()
 	if err != nil {
 		r.failPhase(portalLabelExpiry, "status failed with code %q", tara.CodeOf(err))
