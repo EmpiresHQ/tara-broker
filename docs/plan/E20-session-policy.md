@@ -354,3 +354,8 @@ The 12 h GovSSO cap is an owner decision (E18) and E20-T2a enforces it as writte
 ## Additions (senior, 2026-12-18): E20-T2b makes the shared test fixture renew
 
 - Add `tara/testsvc_test.go` to E20-T2b's files, only to change `testLoginPolicy` to a renewing policy (`Mode: Renew` with a positive `Margin` and whatever Refresher the test service already provides). The fixture always behaved as Renew; it only declared Passive. Tests that need Passive declare it explicitly. Passive keeps no maintenance as contracts §6 says; option 3 (Passive with a Refresher still refreshing) is rejected.
+
+## Additions (senior, 2026-12-19): E20-T7 scope
+
+- Add `services/fines/service_test.go` to E20-T7's files, only to update the expected endpoints in `TestOnlyDeclaredEndpoints` (`received` and `noted` gain `OnlyTool: "fine"`); moving that test into `services/fines/endpoints_test.go` is also fine.
+- No `Compile` rule in `service/manifest.go`: the plan forbids a general exception mechanism. Validate the designated exception in the fines declarations and tests: only `fine` carries `Effect: "acknowledges receipt"`, and `list` and every other fines tool are proven unable to reach `received`/`noted`.
