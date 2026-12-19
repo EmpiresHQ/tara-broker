@@ -311,9 +311,12 @@ func (thalesProfile) verifyPIN(tr cardTransport, pin []byte) error {
 	defer clearBytes(apdu)
 	// VERIFY is transmitted once and never retried: a 6Cxx answer must not
 	// turn into a second PIN attempt or leave a retry copy of the PIN.
-	_, sw, err := thalesTransmitRaw(tr, apdu)
+	data, sw, err := thalesTransmitRaw(tr, apdu)
 	if err != nil {
 		return err
+	}
+	if len(data) != 0 {
+		return fail(codeInternal)
 	}
 	return thalesVerifyStatus(sw)
 }

@@ -601,6 +601,14 @@ func commonGuardCases(p guardProfile) []guardCase {
 			want: guardWant{code: codePINFile, verifyAttempts: 0, lockExists: false, openCount: 1},
 		},
 		{
+			name: "verify unexpected data",
+			setup: func(t *testing.T, p guardProfile, env *guardEnv, sc *planScenario) {
+				sc.verifyResponse = []byte{0x63, 0xC2, 0x90, 0x00}
+				sc.stop = "verify"
+			},
+			want: guardWant{code: codeInternal, verifyAttempts: 1, lockExists: true, openCount: 1},
+		},
+		{
 			name: "removal after lock",
 			setup: func(t *testing.T, p guardProfile, env *guardEnv, sc *planScenario) {
 				sc.signErr = fail(codeCardRemoved)
