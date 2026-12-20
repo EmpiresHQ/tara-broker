@@ -65,6 +65,8 @@ func (s *Service) Manifest() service.Manifest {
 				Path:     sessionPath,
 				Domain:   s.host(),
 				Required: true,
+				// Live SESSION has no Secure attribute (measured 2026-12-20).
+				UpgradeSecure: true,
 			}},
 		},
 	}

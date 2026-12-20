@@ -77,7 +77,7 @@ func TestEestiManifest(t *testing.T) {
 		t.Fatalf("Cookies has %d rules, want exactly 2", len(cookies))
 	}
 	want := []tara.CookieRule{
-		{Name: "JWTTOKEN", Path: "/", Required: true},
+		{Name: "JWTTOKEN", Path: "/", Domain: "www.eesti.ee", Required: true},
 		{Name: "SESSION", Path: "/timur", Required: true},
 	}
 	if !reflect.DeepEqual(cookies, want) {
@@ -134,13 +134,13 @@ func TestEestiManifest(t *testing.T) {
 
 // sanitizedCookieEvidence is the senior-confirmed Set-Cookie shape of the two
 // eesti.ee session cookies from docs/plan/E12-eesti.md and sanitized capture
-// evidence: both host-only on www.eesti.ee, Secure, JWTTOKEN at / and SESSION
+// evidence: JWTTOKEN with Domain=www.eesti.ee (live 2026-12-20), SESSION host-only, both Secure, JWTTOKEN at / and SESSION
 // at /timur. No real value is recorded.
 var sanitizedCookieEvidence = []struct {
 	Name, Host, Domain, Path string
 	Secure                   bool
 }{
-	{Name: "JWTTOKEN", Host: "www.eesti.ee", Domain: "", Path: "/", Secure: true},
+	{Name: "JWTTOKEN", Host: "www.eesti.ee", Domain: "www.eesti.ee", Path: "/", Secure: true},
 	{Name: "SESSION", Host: "www.eesti.ee", Domain: "", Path: "/timur", Secure: true},
 }
 

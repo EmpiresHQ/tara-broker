@@ -5,6 +5,8 @@ import (
 	"github.com/EmpiresHQ/tara-broker/providers/govsso"
 	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/tara"
+	"net/url"
+	"strings"
 )
 
 // The catalog entry of eesti.ee (E18-T7): shown under state at order 30,
@@ -56,8 +58,11 @@ func (s *Service) Manifest() service.Manifest {
 			},
 			Cookies: []tara.CookieRule{
 				{
-					Name:     jwtCookie,
-					Path:     jwtCookiePath,
+					Name: jwtCookie,
+					Path: jwtCookiePath,
+					// Live JWTTOKEN carries Domain=www.eesti.ee, not host-only
+					// (measured 2026-12-20).
+					Domain:   s.host(),
 					Required: true,
 				},
 				{
@@ -68,4 +73,13 @@ func (s *Service) Manifest() service.Manifest {
 			},
 		},
 	}
+}
+
+// host returns the lower-case host of the service origin.
+func (s *Service) host() string {
+	u, err := url.Parse(s.origin)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
 }
