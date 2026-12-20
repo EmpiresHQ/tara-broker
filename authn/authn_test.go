@@ -230,6 +230,16 @@ func TestValidateBinding(t *testing.T) {
 		{"route path does not start with a slash", func(b *Binding) { b.Routes[0].Path = "toolaud" }},
 		{"route path carries a query", func(b *Binding) { b.Routes[0].Path = "/toolaud?x=1" }},
 		{"route path carries a template", func(b *Binding) { b.Routes[0].Path = "/toolaud/{id}" }},
+		{"portal route marked HTML", func(b *Binding) { b.Routes[0].HTML = true }},
+		{"provider POST route marked HTML", func(b *Binding) {
+			b.ProviderRoutes[0].Routes[0].HTML = true
+			b.ProviderRoutes[0].Routes[0].Method = "POST"
+		}},
+		{"route path has a partial template", func(b *Binding) { b.Routes[0].Path = "/toolaud/x{id}" }},
+		{"route path has a template beside a literal", func(b *Binding) { b.Routes[0].Path = "/toolaud/{id}x" }},
+		{"route path has an empty template name", func(b *Binding) { b.Routes[0].Path = "/toolaud/{}" }},
+		{"route path has braces in a template name", func(b *Binding) { b.Routes[0].Path = "/toolaud/{{id}}" }},
+		{"route path repeats a template name", func(b *Binding) { b.Routes[0].Path = "/toolaud/{id}/{id}" }},
 		{"route path escapes badly", func(b *Binding) { b.Routes[0].Path = "/toolaud/%zz" }},
 		{"route path cuts an escape short", func(b *Binding) { b.Routes[0].Path = "/toolaud/%2" }},
 		{"route path traverses", func(b *Binding) { b.Routes[0].Path = "/sso/../admin" }},
@@ -265,6 +275,31 @@ func TestValidateBinding(t *testing.T) {
 	b.Routes[0].Path = "/sso/re%252Fsume"
 	if err := ValidateBinding(b, portal); err != nil {
 		t.Errorf("ValidateBinding(route path /sso/re%%252Fsume) = %v, want nil", err)
+	}
+}
+
+// TestTemplatedRoutePath checks the templated provider route form: a whole
+// {name} segment is accepted in portal and provider routes, and malformed or
+// repeated names are still refused.
+func TestTemplatedRoutePath(t *testing.T) {
+	const portal = "https://minu.terviseportaal.example"
+
+	b := goodBinding()
+	b.Routes = []Route{{Key: "landing", Method: "GET", Path: "/auth/token"}}
+	b.ProviderRoutes[0].Routes = []Route{
+		{Key: "accept", Method: "POST", Path: "/api/authentication/{token}/smartid"},
+		{Key: "status", Method: "GET", Path: "/api/authentication/{token}/smartid/status"},
+		{Key: "config", Method: "GET", Path: "/auth/{token}", HTML: true},
+	}
+	if err := ValidateBinding(b, portal); err != nil {
+		t.Errorf("ValidateBinding(templated provider routes) = %v, want nil", err)
+	}
+
+	// Portal routes stay exact: PortalIO.JSON cannot substitute arguments.
+	b = goodBinding()
+	b.Routes = []Route{{Key: "landing", Method: "GET", Path: "/auth/{token}"}}
+	if err := ValidateBinding(b, portal); err == nil {
+		t.Error("ValidateBinding accepted a templated portal route")
 	}
 }
 

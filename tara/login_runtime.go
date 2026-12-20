@@ -177,8 +177,11 @@ type loginRuntime struct {
 	// safeSegments holds the literal segments of the declared static route
 	// paths and the known static login-chain paths: only those may appear in a
 	// log line; any other path segment, including a segment of the approved
-	// start path, is redacted.
+	// start path, is redacted. safePatterns remembers declared templated route
+	// paths so a value in a {name} segment is always redacted, even when it
+	// happens to equal a literal segment of another route.
 	safeSegments map[string]bool
+	safePatterns [][]string
 
 	// frameMu serializes prompt publication and frame expiry: the revision
 	// tells a stale expiry timer that a newer frame has replaced its own.
@@ -239,6 +242,7 @@ func newLoginRuntime(parent context.Context, cfg loginRuntimeConfig) (*loginRunt
 		frame:            make(map[string]bool),
 		redirects:        make(map[string]*authorizedTarget),
 		safeSegments:     make(map[string]bool),
+		safePatterns:     nil,
 		browserOrigins:   make(map[string]bool),
 		aliases:          make(map[string]string),
 		reverseAliases:   make(map[string]string),
@@ -301,7 +305,7 @@ func newLoginRuntime(parent context.Context, cfg loginRuntimeConfig) (*loginRunt
 		rt.browserOrigins[origin] = true
 	}
 	for _, r := range cfg.Routes {
-		if !validRuntimeRoute(r) {
+		if !validRuntimeRoute(r, false) {
 			return nil, errLoginRuntimeArgs
 		}
 		if _, dup := rt.portal[r.Key]; dup {
@@ -323,7 +327,7 @@ func newLoginRuntime(parent context.Context, cfg loginRuntimeConfig) (*loginRunt
 		}
 		rt.rules[origin] = issuerRule{origin: origin, allowRedirectGET: rule.AllowRedirectGET}
 		for _, r := range rule.Routes {
-			if !validRuntimeRoute(r) {
+			if !validRuntimeRoute(r, true) {
 				return nil, errLoginRuntimeArgs
 			}
 			// The portal and issuer key namespaces are disjoint: one key names
@@ -995,18 +999,24 @@ func (rt *loginRuntime) Request(ctx context.Context, q authn.Request) (authn.Rep
 	follow := q.Follow
 	// An unkeyed request walks the login chain, which returns HTML pages; a
 	// keyed request is an ordinary authentication answer unless its route is
-	// declared as a frame operation.
+	// declared as a frame operation. PathArgs and Query belong to keyed
+	// requests only: an unkeyed request keeps its exact URL as before.
 	op := opHTML
 	if q.Route != "" {
 		ir, ok := rt.issuer[q.Route]
 		if !ok {
 			return authn.Reply{}, errLoginRuntimeKey
 		}
-		if err := rt.matchRoute(target, ir); err != nil {
+		resolved, err := rt.routeTarget(target, ir, q)
+		if err != nil {
 			return authn.Reply{}, err
 		}
+		target = resolved
 		method = ir.route.Method
 		op = opAuth
+		if ir.route.HTML {
+			op = opHTML
+		}
 		if rt.frame[q.Route] {
 			op = opFrame
 		}
@@ -1014,6 +1024,9 @@ func (rt *loginRuntime) Request(ctx context.Context, q authn.Request) (authn.Rep
 		// place a redirect points at.
 		follow = q.Follow && method == http.MethodGet
 	} else {
+		if len(q.PathArgs) != 0 || q.Query != nil {
+			return authn.Reply{}, errLoginRuntimeURL
+		}
 		approved, ok := rt.unkeyedTarget(target)
 		if !ok {
 			return authn.Reply{}, errLoginRuntimeURL
@@ -1188,10 +1201,20 @@ func (rt *loginRuntime) addSafePathLocked(path string) {
 	if rt.safeSegments == nil {
 		rt.safeSegments = make(map[string]bool)
 	}
-	for _, segment := range strings.Split(path, "/") {
-		if segment != "" {
-			rt.safeSegments[segment] = true
+	segments := strings.Split(path, "/")
+	hasTemplate := false
+	for _, segment := range segments {
+		if segment == "" {
+			continue
 		}
+		if _, ok := wholePathArg(segment); ok {
+			hasTemplate = true
+			continue
+		}
+		rt.safeSegments[segment] = true
+	}
+	if hasTemplate {
+		rt.safePatterns = append(rt.safePatterns, segments)
 	}
 }
 
@@ -1219,6 +1242,30 @@ func (rt *loginRuntime) safePathLocked(target *url.URL) string {
 		path = "/"
 	}
 	parts := strings.Split(path, "/")
+	for _, pattern := range rt.safePatterns {
+		if len(pattern) != len(parts) {
+			continue
+		}
+		matched := true
+		for i, segment := range pattern {
+			if _, ok := wholePathArg(segment); ok {
+				continue
+			}
+			if segment != parts[i] {
+				matched = false
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		for i, segment := range pattern {
+			if _, ok := wholePathArg(segment); ok {
+				parts[i] = "redacted"
+			}
+		}
+		break
+	}
 	for i, part := range parts {
 		if part == "" || rt.safeSegments[part] {
 			continue
@@ -1398,8 +1445,8 @@ const (
 // may carry (contracts section 6). Any image type other than PNG is refused
 // everywhere. A PNG earns the 128 KiB PNG allowance only on an operation that
 // expects frames; elsewhere it stays under the operation's own limit. An
-// ordinary authentication operation keeps 64 KiB whether the server labels its
-// reply text/html, image/png or anything else.
+// ordinary authentication operation keeps 64 KiB whatever the server labels
+// its reply; only a declared HTML provider route gets the 1 MiB HTML limit.
 func requestBodyLimit(op runtimeOperation, contentType string) (int64, error) {
 	media, _, err := mime.ParseMediaType(contentType)
 	if err != nil {
@@ -1443,22 +1490,105 @@ func runtimeHeaderAllowed(name string) bool {
 // runtimeRedirect reports whether status starts a redirect chain.
 func runtimeRedirect(status int) bool { return status >= 300 && status < 400 }
 
-// matchRoute checks a keyed provider request against its declared route: the
-// URL must sit on exactly the route's origin (scheme, host and effective port,
-// port included), carry no userinfo or fragment, and have exactly the declared
-// path. Its query is free. A keyed request is never upgraded from http.
-func (rt *loginRuntime) matchRoute(u *url.URL, ir issuerRoute) error {
+// routeTarget checks a keyed provider request against its declared route and
+// returns the target the runtime sends: the URL must sit on exactly the
+// route's origin (scheme, host and effective port, port included) and carry
+// no userinfo or fragment. An exact-path route keeps its path unchanged. A
+// templated route substitutes each PathArg value into exactly one whole
+// {name} segment and refuses an empty, missing, extra or unsafe value before
+// transport; the runtime encodes the keyed Query. A keyed request is never
+// upgraded from http.
+func (rt *loginRuntime) routeTarget(u *url.URL, ir issuerRoute, q authn.Request) (*url.URL, error) {
 	if err := rt.checkBareURL(u); err != nil {
-		return err
+		return nil, err
 	}
 	origin, err := runtimeOriginOf(u, rt.allowInsecure)
 	if err != nil || origin != ir.origin {
-		return errLoginRuntimeURL
+		return nil, errLoginRuntimeURL
 	}
-	if u.EscapedPath() != ir.route.Path {
-		return errLoginRuntimeRoute
+	names := pathArgNames(ir.route.Path)
+	if !routeArgsExact(names, q.PathArgs) {
+		return nil, errLoginRuntimeRoute
 	}
-	return nil
+	if len(names) == 0 {
+		if u.EscapedPath() != ir.route.Path {
+			return nil, errLoginRuntimeRoute
+		}
+		out := *u
+		if q.Query != nil {
+			out.RawQuery = q.Query.Encode()
+			out.ForceQuery = false
+		}
+		return &out, nil
+	}
+	resolved, ok := substituteRoutePath(ir.route.Path, q.PathArgs)
+	if !ok {
+		return nil, errLoginRuntimeRoute
+	}
+	if path := u.EscapedPath(); path != "" && path != "/" && path != resolved && path != ir.route.Path {
+		return nil, errLoginRuntimeRoute
+	}
+	out := *u
+	out.Path = resolved
+	out.RawPath = ""
+	if q.Query != nil {
+		out.RawQuery = q.Query.Encode()
+		out.ForceQuery = false
+	}
+	return &out, nil
+}
+
+// routeArgsExact reports whether args carries exactly one value for every
+// {name} segment of a validated route path and no other name.
+func routeArgsExact(names []string, args map[string]string) bool {
+	if len(names) != len(args) {
+		return false
+	}
+	for _, name := range names {
+		if _, ok := args[name]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// substituteRoutePath fills each whole {name} segment of a validated route
+// path with its one argument value. The value stands for one segment: it must
+// be non-empty, at most 256 bytes, avoid dot segments and carry only
+// characters a path segment may hold unescaped.
+func substituteRoutePath(template string, args map[string]string) (string, bool) {
+	segments := strings.Split(template, "/")
+	for i, segment := range segments {
+		name, ok := wholePathArg(segment)
+		if !ok {
+			continue
+		}
+		value, ok := args[name]
+		if !ok || !validRouteArgValue(value) {
+			return "", false
+		}
+		segments[i] = value
+	}
+	return strings.Join(segments, "/"), true
+}
+
+// validRouteArgValue reports whether v may stand as one whole path segment
+// of a templated provider route: at most 256 bytes from the safe unreserved
+// set, no dot or dot-dot value and no embedded "..".
+func validRouteArgValue(v string) bool {
+	if v == "" || len(v) > 256 || v == "." || v == ".." || strings.Contains(v, "..") {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
+			c == '.', c == '_', c == '~', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // portalOriginMatches reports whether u sits on the portal origin. Under the
@@ -1624,8 +1754,11 @@ func (rt *loginRuntime) checkBareURL(u *url.URL) error {
 }
 
 // validRuntimeRoute checks a declared route: a key, a closed method and an
-// exact absolute path with no query, fragment, brace or traversal.
-func validRuntimeRoute(r authn.Route) bool {
+// exact or templated absolute path with no query, fragment or traversal. A
+// `{name}` template may stand as one whole segment and an HTML reply may be
+// declared, both on provider routes only; a partial brace, an empty name or a
+// repeated name is refused.
+func validRuntimeRoute(r authn.Route, provider bool) bool {
 	if r.Key == "" {
 		return false
 	}
@@ -1637,7 +1770,16 @@ func validRuntimeRoute(r authn.Route) bool {
 	if r.Path == "" || !strings.HasPrefix(r.Path, "/") || strings.HasPrefix(r.Path, "//") {
 		return false
 	}
-	if strings.ContainsAny(r.Path, "?#{}") {
+	if strings.ContainsAny(r.Path, "?#") {
+		return false
+	}
+	if !provider && strings.ContainsAny(r.Path, "{}") {
+		return false
+	}
+	if r.HTML && (!provider || r.Method != http.MethodGet) {
+		return false
+	}
+	if pathArgProblem(r.Path) != "" {
 		return false
 	}
 	for _, segment := range strings.Split(r.Path, "/") {

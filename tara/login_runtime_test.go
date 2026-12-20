@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/authn"
+	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
 
@@ -1901,4 +1903,754 @@ func TestFirstHopGzipBlockLoggedOnce(t *testing.T) {
 		t.Fatalf("the gzip challenge was logged %d time(s), want exactly 1", len(recs))
 	}
 	assertBlockLogRecord(t, recs[0], "test", "portal.test", "/redacted", http.StatusForbidden, "ray-gzip-first")
+}
+
+// TestProviderRouteTemplateSubstitution checks that a keyed provider route
+// template receives each PathArg in exactly one whole segment, that the
+// runtime encodes the keyed Query, that the method comes only from the
+// declared route, and that a request body reaches a POST route unchanged.
+func TestProviderRouteTemplateSubstitution(t *testing.T) {
+	clock := fakeportal.NewFakeClock(runtimeBaseTime)
+	var gotMethod, gotURL, gotBody, gotHeader string
+	tr := &scriptedTransport{handle: func(r *http.Request) (*http.Response, error) {
+		gotMethod = r.Method
+		gotURL = r.URL.String()
+		gotHeader = r.Header.Get("X-Requested-With")
+		gotBody = ""
+		if r.Body != nil {
+			b, err := io.ReadAll(r.Body)
+			if err != nil {
+				return nil, errors.New("scriptedTransport: unreadable body")
+			}
+			gotBody = string(b)
+		}
+		return runtimeReply(http.StatusOK, "application/json", []byte(`{"ok":true}`), nil), nil
+	}}
+	rules := taraRule(
+		authn.Route{Key: "config", Method: "GET", Path: "/auth/{token}"},
+		authn.Route{Key: "start", Method: "POST", Path: "/api/authentication/{token}/smartid"},
+		authn.Route{Key: "start-html", Method: "POST", Path: "/api/authentication/{token}/smartid-html"},
+		authn.Route{Key: "status", Method: "GET", Path: "/api/authentication/{token}/smartid/status"},
+		authn.Route{Key: "status-html", Method: "GET", Path: "/api/authentication/{token}/smartid-status-html"},
+	)
+	rt := newRuntimeForTest(t, clock, tr, nil, rules)
+	ctx := context.Background()
+
+	reply, err := rt.Request(ctx, authn.Request{
+		Route:    "config",
+		URL:      "https://tara.test",
+		PathArgs: map[string]string{"token": "aZ09._~-"},
+		Query:    url.Values{"locale": {"et"}, "version": {"2"}},
+		Header:   map[string]string{"X-Requested-With": "XMLHttpRequest"},
+	})
+	if err != nil {
+		t.Fatalf("a templated GET route returned an error: %v", err)
+	}
+	if reply.Status != http.StatusOK {
+		t.Fatalf("a templated GET route reported status %d, want %d", reply.Status, http.StatusOK)
+	}
+	if gotMethod != http.MethodGet {
+		t.Errorf("the templated GET route sent method %q, want GET", gotMethod)
+	}
+	if gotURL != "https://tara.test/auth/aZ09._~-?locale=et&version=2" {
+		t.Error("the templated GET route did not substitute the path argument and encode the query")
+	}
+	if gotHeader != "XMLHttpRequest" {
+		t.Error("the templated GET route lost the declared header")
+	}
+
+	bodyText := "codeSmartid=60001019906&countrySmartid=ee"
+	_, err = rt.Request(ctx, authn.Request{
+		Route:    "start",
+		URL:      "https://tara.test",
+		PathArgs: map[string]string{"token": "tok-123"},
+		Header:   map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
+		Body:     []byte(bodyText),
+	})
+	if err != nil {
+		t.Fatalf("a templated POST route returned an error: %v", err)
+	}
+	if gotMethod != http.MethodPost {
+		t.Errorf("the templated POST route sent method %q, want POST", gotMethod)
+	}
+	if gotURL != "https://tara.test/api/authentication/tok-123/smartid" {
+		t.Error("the templated POST route did not substitute its path argument")
+	}
+	if gotBody != bodyText {
+		t.Error("the templated POST route did not forward its body unchanged")
+	}
+
+	_, err = rt.Request(ctx, authn.Request{
+		Route:    "status",
+		URL:      "https://tara.test",
+		PathArgs: map[string]string{"token": "tok-123"},
+	})
+	if err != nil {
+		t.Fatalf("a templated status route returned an error: %v", err)
+	}
+	if gotMethod != http.MethodGet {
+		t.Errorf("the templated status route sent method %q, want GET", gotMethod)
+	}
+	if gotURL != "https://tara.test/api/authentication/tok-123/smartid/status" {
+		t.Error("the templated status route did not substitute its path argument")
+	}
+
+	// A value in a template segment is always redacted from the loggable step,
+	// even when it happens to equal a literal segment of the route.
+	if _, err := rt.Request(ctx, authn.Request{
+		Route:    "config",
+		URL:      "https://tara.test",
+		PathArgs: map[string]string{"token": "auth"},
+	}); err != nil {
+		t.Fatalf("a templated route with a literal-looking value returned an error: %v", err)
+	}
+	step, _ := rt.lastHTTPStep()
+	if step != "tara.test/auth/redacted" {
+		t.Error("the loggable step did not redact the templated path segment")
+	}
+}
+
+// TestProviderRouteTemplateRefusedValues checks that every unacceptable path
+// argument value, and every missing or extra argument name, is refused before
+// transport with a fixed error that never echoes the value. It also checks
+// that malformed route templates are refused at declaration time.
+func TestProviderRouteTemplateRefusedValues(t *testing.T) {
+	clock := fakeportal.NewFakeClock(runtimeBaseTime)
+	tr := &scriptedTransport{handle: func(r *http.Request) (*http.Response, error) {
+		return runtimeReply(http.StatusOK, "application/json", []byte(`{}`), nil), nil
+	}}
+	rules := taraRule(authn.Route{Key: "config", Method: "GET", Path: "/auth/{token}"})
+	rt := newRuntimeForTest(t, clock, tr, nil, rules)
+	ctx := context.Background()
+
+	badValues := []struct {
+		label string
+		value string
+	}{
+		{"empty", ""},
+		{"slash", "a/b"},
+		{"backslash", `a\b`},
+		{"percent", "a%2F"},
+		{"question", "a?x"},
+		{"hash", "a#y"},
+		{"dot dot", ".."},
+		{"embedded dot dot", "a..b"},
+		{"dot", "."},
+		{"space", "a b"},
+		{"newline", "a\nb"},
+		{"colon", "a:b"},
+		{"plus", "a+b"},
+		{"non ascii", "ä"},
+		{"oversized", strings.Repeat("a", 257)},
+	}
+	for _, tc := range badValues {
+		t.Run(tc.label, func(t *testing.T) {
+			before := len(tr.recorded())
+			_, err := rt.Request(ctx, authn.Request{
+				Route:    "config",
+				URL:      "https://tara.test",
+				PathArgs: map[string]string{"token": tc.value},
+			})
+			if !errors.Is(err, errLoginRuntimeRoute) {
+				t.Fatalf("a bad path argument value returned %v, want %v", err, errLoginRuntimeRoute)
+			}
+			if msg := err.Error(); strings.Contains(msg, tc.value) && tc.value != "" {
+				t.Error("a refused path argument error echoed the value")
+			}
+			if got := len(tr.recorded()); got != before {
+				t.Errorf("a refused path argument sent %d request(s), want none", got-before)
+			}
+		})
+	}
+
+	argCases := []struct {
+		label string
+		args  map[string]string
+	}{
+		{"missing name", nil},
+		{"wrong name", map[string]string{"tok": "abc"}},
+		{"extra name", map[string]string{"token": "abc", "extra": "x"}},
+	}
+	for _, tc := range argCases {
+		t.Run(tc.label, func(t *testing.T) {
+			before := len(tr.recorded())
+			_, err := rt.Request(ctx, authn.Request{
+				Route:    "config",
+				URL:      "https://tara.test",
+				PathArgs: tc.args,
+			})
+			if !errors.Is(err, errLoginRuntimeRoute) {
+				t.Fatalf("mismatched path arguments returned %v, want %v", err, errLoginRuntimeRoute)
+			}
+			if got := len(tr.recorded()); got != before {
+				t.Errorf("mismatched path arguments sent %d request(s), want none", got-before)
+			}
+		})
+	}
+
+	// The maximum accepted value size is 256 bytes.
+	before := len(tr.recorded())
+	if _, err := rt.Request(ctx, authn.Request{
+		Route:    "config",
+		URL:      "https://tara.test",
+		PathArgs: map[string]string{"token": strings.Repeat("a", 256)},
+	}); err != nil {
+		t.Fatalf("a 256-byte path argument was refused: %v", err)
+	}
+	if got := len(tr.recorded()); got != before+1 {
+		t.Error("a 256-byte path argument did not reach transport once")
+	}
+
+	// Malformed templates are refused when the runtime is built.
+	for _, path := range []string{"/auth/{token", "/auth/x{token}", "/auth/{}", "/auth/{a}/{a}"} {
+		rtBad, err := newLoginRuntime(context.Background(), loginRuntimeConfig{
+			Clock: clock, Jar: NewJar(clock.Now, false),
+			Transport:      &scriptedTransport{},
+			PortalOrigin:   "https://portal.test",
+			ProviderRoutes: taraRule(authn.Route{Key: "bad", Method: "GET", Path: path}),
+		})
+		if err == nil {
+			if rtBad != nil {
+				rtBad.Close()
+			}
+			t.Errorf("newLoginRuntime accepted the malformed template path %q", path)
+		}
+	}
+}
+
+// TestProviderRouteTemplateMethodFromRoute checks that a keyed templated
+// request takes its method only from the declared route, that a body is
+// refused on a GET route before transport, and that a PUT route carries its
+// body.
+func TestProviderRouteTemplateMethodFromRoute(t *testing.T) {
+	clock := fakeportal.NewFakeClock(runtimeBaseTime)
+	var gotMethod, gotURL, gotBody string
+	tr := &scriptedTransport{handle: func(r *http.Request) (*http.Response, error) {
+		gotMethod = r.Method
+		gotURL = r.URL.String()
+		gotBody = ""
+		if r.Body != nil {
+			b, err := io.ReadAll(r.Body)
+			if err != nil {
+				return nil, errors.New("scriptedTransport: unreadable body")
+			}
+			gotBody = string(b)
+		}
+		return runtimeReply(http.StatusOK, "application/json", []byte(`{}`), nil), nil
+	}}
+	rules := taraRule(
+		authn.Route{Key: "config", Method: "GET", Path: "/auth/{token}"},
+		authn.Route{Key: "start", Method: "POST", Path: "/api/authentication/{token}/smartid"},
+		authn.Route{Key: "put", Method: "PUT", Path: "/api/authentication/{token}/extra"},
+	)
+	rt := newRuntimeForTest(t, clock, tr, nil, rules)
+	ctx := context.Background()
+
+	if _, err := rt.Request(ctx, authn.Request{
+		Route: "start", URL: "https://tara.test",
+		PathArgs: map[string]string{"token": "tok"},
+		Body:     []byte(`{"a":1}`),
+	}); err != nil {
+		t.Fatalf("a templated POST route returned an error: %v", err)
+	}
+	if gotMethod != http.MethodPost || gotURL != "https://tara.test/api/authentication/tok/smartid" || gotBody != `{"a":1}` {
+		t.Error("the templated POST route did not use the declared method, path and body")
+	}
+
+	if _, err := rt.Request(ctx, authn.Request{
+		Route: "put", URL: "https://tara.test",
+		PathArgs: map[string]string{"token": "tok"},
+		Body:     []byte(`{"b":2}`),
+	}); err != nil {
+		t.Fatalf("a templated PUT route returned an error: %v", err)
+	}
+	if gotMethod != http.MethodPut || gotURL != "https://tara.test/api/authentication/tok/extra" || gotBody != `{"b":2}` {
+		t.Error("the templated PUT route did not use the declared method, path and body")
+	}
+
+	before := len(tr.recorded())
+	if _, err := rt.Request(ctx, authn.Request{
+		Route: "config", URL: "https://tara.test",
+		PathArgs: map[string]string{"token": "tok"},
+		Body:     []byte("not allowed"),
+	}); !errors.Is(err, errLoginRuntimeRequest) {
+		t.Fatalf("a body on a templated GET route returned %v, want %v", err, errLoginRuntimeRequest)
+	}
+	if got := len(tr.recorded()); got != before {
+		t.Errorf("a body on a templated GET route reached transport %d time(s)", got-before)
+	}
+}
+
+// TestProviderRouteTemplateUnkeyedRequestUnchanged checks that unkeyed
+// requests on a runtime declaring templated routes keep their exact URL,
+// query and approved-start behaviour, refuse the keyed-only fields, and that
+// an exact-path keyed route behaves as before.
+func TestProviderRouteTemplateUnkeyedRequestUnchanged(t *testing.T) {
+	clock := fakeportal.NewFakeClock(runtimeBaseTime)
+	var gotMethod, gotURL string
+	tr := &scriptedTransport{handle: func(r *http.Request) (*http.Response, error) {
+		gotMethod = r.Method
+		gotURL = r.URL.String()
+		return runtimeReply(http.StatusOK, "text/html", []byte("<html>ok</html>"), nil), nil
+	}}
+	rules := taraRule(
+		authn.Route{Key: "config", Method: "GET", Path: "/auth/{token}"},
+		authn.Route{Key: "exact", Method: "GET", Path: "/auth/exact"},
+	)
+	rt := newRuntimeForTest(t, clock, tr, nil, rules)
+	ctx := context.Background()
+
+	startURL := "https://portal.test/auth/plain?x=1"
+	if err := rt.approveStart(startURL); err != nil {
+		t.Fatalf("approving the unkeyed start returned an error: %v", err)
+	}
+	if _, err := rt.Request(ctx, authn.Request{URL: startURL, Follow: true}); err != nil {
+		t.Fatalf("the approved unkeyed start returned an error: %v", err)
+	}
+	if gotMethod != http.MethodGet || gotURL != startURL {
+		t.Error("an unkeyed request did not keep its exact URL, query and GET method")
+	}
+
+	before := len(tr.recorded())
+	if _, err := rt.Request(ctx, authn.Request{
+		URL:      startURL,
+		PathArgs: map[string]string{"token": "abc"},
+	}); !errors.Is(err, errLoginRuntimeURL) {
+		t.Fatalf("an unkeyed request with path arguments returned %v, want %v", err, errLoginRuntimeURL)
+	}
+	if _, err := rt.Request(ctx, authn.Request{
+		URL:   startURL,
+		Query: url.Values{"a": {"b"}},
+	}); !errors.Is(err, errLoginRuntimeURL) {
+		t.Fatalf("an unkeyed request with a keyed query returned %v, want %v", err, errLoginRuntimeURL)
+	}
+	if got := len(tr.recorded()); got != before {
+		t.Errorf("refused unkeyed requests reached transport %d time(s)", got-before)
+	}
+
+	exactURL := "https://tara.test/auth/exact?keep=1"
+	if _, err := rt.Request(ctx, authn.Request{Route: "exact", URL: exactURL}); err != nil {
+		t.Fatalf("an exact-path keyed route returned an error: %v", err)
+	}
+	if gotMethod != http.MethodGet || gotURL != exactURL {
+		t.Error("an exact-path keyed route did not keep its exact URL and query")
+	}
+
+	before = len(tr.recorded())
+	if _, err := rt.Request(ctx, authn.Request{
+		Route:    "exact",
+		URL:      exactURL,
+		PathArgs: map[string]string{"token": "abc"},
+	}); !errors.Is(err, errLoginRuntimeRoute) {
+		t.Fatalf("an exact-path keyed route with path arguments returned %v, want %v", err, errLoginRuntimeRoute)
+	}
+	if got := len(tr.recorded()); got != before {
+		t.Errorf("an exact-path keyed route with path arguments reached transport %d time(s)", got-before)
+	}
+}
+
+// TestProviderRouteHTMLBodyLimit checks that only a provider GET route
+// declared HTML gets the 1 MiB HTML limit (the Dokobit form config route),
+// while the JSON limits of the start and status routes remain 64 KiB even
+// when their oversized answers are labelled text/html.
+func TestProviderRouteHTMLBodyLimit(t *testing.T) {
+	clock := fakeportal.NewFakeClock(runtimeBaseTime)
+	htmlUnder := bytes.Repeat([]byte("h"), loginSmallJSONBodyLimit+1)
+	htmlOver := bytes.Repeat([]byte("h"), loginHTMLBodyLimit+1)
+	jsonOver := bytes.Repeat([]byte("j"), loginSmallJSONBodyLimit+1)
+	tr := &scriptedTransport{handle: func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/auth/tok":
+			return runtimeReply(http.StatusOK, "text/html; charset=utf-8", htmlUnder, nil), nil
+		case "/auth/tok-over":
+			return runtimeReply(http.StatusOK, "text/html", htmlOver, nil), nil
+		case "/api/authentication/tok/smartid":
+			return runtimeReply(http.StatusOK, "application/json", jsonOver, nil), nil
+		case "/api/authentication/tok/smartid-html":
+			return runtimeReply(http.StatusOK, "text/html", htmlUnder, nil), nil
+		case "/api/authentication/tok/smartid/status":
+			return runtimeReply(http.StatusOK, "application/json", jsonOver, nil), nil
+		case "/api/authentication/tok/smartid-status-html":
+			return runtimeReply(http.StatusOK, "text/html", htmlUnder, nil), nil
+		default:
+			return nil, errors.New("scriptedTransport: unexpected path")
+		}
+	}}
+	rules := taraRule(
+		authn.Route{Key: "config", Method: "GET", Path: "/auth/{token}", HTML: true},
+		authn.Route{Key: "start", Method: "POST", Path: "/api/authentication/{token}/smartid"},
+		authn.Route{Key: "start-html", Method: "POST", Path: "/api/authentication/{token}/smartid-html"},
+		authn.Route{Key: "status", Method: "GET", Path: "/api/authentication/{token}/smartid/status"},
+		authn.Route{Key: "status-html", Method: "GET", Path: "/api/authentication/{token}/smartid-status-html"},
+	)
+	rt := newRuntimeForTest(t, clock, tr, nil, rules)
+	ctx := context.Background()
+
+	reply, err := rt.Request(ctx, authn.Request{
+		Route: "config", URL: "https://tara.test",
+		PathArgs: map[string]string{"token": "tok"},
+	})
+	if err != nil {
+		t.Fatalf("a declared HTML config reply past the small JSON limit returned an error: %v", err)
+	}
+	if len(reply.Body) != len(htmlUnder) {
+		t.Errorf("the declared HTML config reply has %d bytes, want %d", len(reply.Body), len(htmlUnder))
+	}
+	if _, err := rt.Request(ctx, authn.Request{
+		Route: "config", URL: "https://tara.test",
+		PathArgs: map[string]string{"token": "tok-over"},
+	}); !errors.Is(err, errLoginRuntimeBody) {
+		t.Fatalf("a declared HTML config reply past the HTML limit returned %v, want %v", err, errLoginRuntimeBody)
+	}
+	if _, err := rt.Request(ctx, authn.Request{
+		Route: "start", URL: "https://tara.test",
+		PathArgs: map[string]string{"token": "tok"},
+		Body:     []byte("codeSmartid=60001019906&countrySmartid=ee"),
+	}); !errors.Is(err, errLoginRuntimeBody) {
+		t.Fatalf("a keyed start JSON reply past the small JSON limit returned %v, want %v", err, errLoginRuntimeBody)
+	}
+	if _, err := rt.Request(ctx, authn.Request{
+		Route: "start-html", URL: "https://tara.test",
+		PathArgs: map[string]string{"token": "tok"},
+		Body:     []byte("codeSmartid=60001019906&countrySmartid=ee"),
+	}); !errors.Is(err, errLoginRuntimeBody) {
+		t.Fatalf("a keyed POST text/html reply past the small JSON limit returned %v, want %v", err, errLoginRuntimeBody)
+	}
+	if _, err := rt.Request(ctx, authn.Request{
+		Route: "status", URL: "https://tara.test",
+		PathArgs: map[string]string{"token": "tok"},
+	}); !errors.Is(err, errLoginRuntimeBody) {
+		t.Fatalf("a keyed status JSON reply past the small JSON limit returned %v, want %v", err, errLoginRuntimeBody)
+	}
+	if _, err := rt.Request(ctx, authn.Request{
+		Route: "status-html", URL: "https://tara.test",
+		PathArgs: map[string]string{"token": "tok"},
+	}); !errors.Is(err, errLoginRuntimeBody) {
+		t.Fatalf("a keyed GET text/html reply past the small JSON limit returned %v, want %v", err, errLoginRuntimeBody)
+	}
+}
+
+// TestPortalRouteTemplateRejected checks that only provider routes may be
+// templated: a portal route (addressed by PortalIO.JSON) must be exact.
+func TestPortalRouteTemplateRejected(t *testing.T) {
+	clock := fakeportal.NewFakeClock(runtimeBaseTime)
+	rt, err := newLoginRuntime(context.Background(), loginRuntimeConfig{
+		Clock: clock, Jar: NewJar(clock.Now, false),
+		Transport:    &scriptedTransport{},
+		PortalOrigin: "https://portal.test",
+		Routes:       []authn.Route{{Key: "portal", Method: "GET", Path: "/portal/{id}"}},
+	})
+	if err == nil {
+		if rt != nil {
+			rt.Close()
+		}
+		t.Fatal("newLoginRuntime accepted a templated portal route")
+	}
+}
+
+// The synthetic markers of the core headless-shaped synthetic agent login.
+// None is a real value and no failure message prints one.
+const (
+	coreHeadlessKey            = "dokobit-headless-core"
+	coreHeadlessSessionToken   = "SYNTH-CORE-SESSION-TOKEN-MARKER"
+	coreHeadlessSecretToken    = "SYNTH-CORE-SECRET-TOKEN-MARKER"
+	coreHeadlessControlCode    = "0439"
+	coreHeadlessPortalMessage  = "SYNTH-CORE-PORTAL-MESSAGE-MARKER"
+	coreHeadlessConfigRoute    = "core-headless-config"
+	coreHeadlessStartRoute     = "core-headless-start"
+	coreHeadlessStatusRoute    = "core-headless-status"
+	coreHeadlessPortalCfgKey   = "core-headless-portal-config"
+	coreHeadlessPortalMintKey  = "core-headless-portal-mint"
+	coreHeadlessPortalFinKey   = "core-headless-portal-finish"
+	coreHeadlessPortalFinish   = "/api/login/dokobit"
+	coreHeadlessPortalMintPath = "/api/dokobit-session"
+)
+
+// coreHeadlessMarkerProvider is a synthetic headless-shaped classic Smart-ID
+// provider: portal mint and finish through PortalIO, templated Dokobit routes
+// on the exact issuer origin with the session token in the path, a stored
+// personal code in the start form and the control code on the compare surface.
+type coreHeadlessMarkerProvider struct {
+	fail bool
+}
+
+func (p coreHeadlessMarkerProvider) ID() string { return "dokobit" }
+
+func (p coreHeadlessMarkerProvider) Offers() []authn.Offer {
+	return []authn.Offer{{
+		Binding:    coreHeadlessKey,
+		Provider:   "dokobit",
+		Method:     authn.MethodSmartIDCode,
+		Input:      authn.InputPersonalCode,
+		Surface:    authn.SurfaceCompare,
+		StoredPush: true,
+	}}
+}
+
+func (p coreHeadlessMarkerProvider) Prepare(ctx context.Context, pio authn.PortalIO, offer authn.Offer) (authn.Start, error) {
+	if ctx == nil || pio == nil {
+		return authn.Start{}, errors.New("core-headless: invalid arguments")
+	}
+	var cfg struct{}
+	if err := pio.JSON(ctx, coreHeadlessPortalCfgKey, nil, &cfg); err != nil {
+		return authn.Start{}, err
+	}
+	var mint struct {
+		SessionToken string `json:"sessionToken"`
+	}
+	if err := pio.JSON(ctx, coreHeadlessPortalMintKey, nil, &mint); err != nil {
+		return authn.Start{}, err
+	}
+	if mint.SessionToken == "" {
+		return authn.Start{}, errors.New("core-headless: no session token")
+	}
+	return authn.Start{SessionToken: mint.SessionToken}, nil
+}
+
+func (p coreHeadlessMarkerProvider) Run(ctx context.Context, rt authn.Runtime, offer authn.Offer, start authn.Start) (authn.Proof, error) {
+	if ctx == nil || rt == nil || start.SessionToken == "" {
+		return authn.Proof{}, errors.New("core-headless: invalid attempt")
+	}
+	in, err := rt.Inputs(ctx)
+	if err != nil {
+		return authn.Proof{}, err
+	}
+	if in.IDCode == "" {
+		return authn.Proof{}, errors.New("core-headless: no personal code")
+	}
+	fixed := errors.New("core-headless: fixed failure")
+	reply, err := rt.Request(ctx, authn.Request{
+		Route:    coreHeadlessConfigRoute,
+		URL:      "https://id.dokobit.com",
+		PathArgs: map[string]string{"token": start.SessionToken},
+		Query:    url.Values{"locale": {"et"}, "version": {"2"}},
+		Header:   map[string]string{"X-Requested-With": "XMLHttpRequest"},
+	})
+	if err != nil || reply.Status < 200 || reply.Status >= 300 {
+		return authn.Proof{}, fixed
+	}
+	form := url.Values{"codeSmartid": {in.IDCode}, "countrySmartid": {"ee"}}
+	reply, err = rt.Request(ctx, authn.Request{
+		Route:    coreHeadlessStartRoute,
+		URL:      "https://id.dokobit.com",
+		PathArgs: map[string]string{"token": start.SessionToken},
+		Header: map[string]string{
+			"X-Requested-With": "XMLHttpRequest",
+			"Content-Type":     "application/x-www-form-urlencoded",
+		},
+		Body: []byte(form.Encode()),
+	})
+	if err != nil || reply.Status < 200 || reply.Status >= 300 {
+		return authn.Proof{}, fixed
+	}
+	if err := rt.Show(authn.Prompt{Surface: authn.SurfaceCompare, ControlCode: coreHeadlessControlCode}); err != nil {
+		return authn.Proof{}, err
+	}
+	if err := rt.Wait(ctx, time.Second); err != nil {
+		return authn.Proof{}, err
+	}
+	reply, err = rt.Request(ctx, authn.Request{
+		Route:    coreHeadlessStatusRoute,
+		URL:      "https://id.dokobit.com",
+		PathArgs: map[string]string{"token": start.SessionToken},
+		Header:   map[string]string{"X-Requested-With": "XMLHttpRequest"},
+	})
+	if err != nil || reply.Status < 200 || reply.Status >= 300 {
+		return authn.Proof{}, fixed
+	}
+	if p.fail {
+		return authn.Proof{}, fixed
+	}
+	return authn.Proof{Kind: authn.ReturnToken, ReturnToken: coreHeadlessSecretToken}, nil
+}
+
+func (p coreHeadlessMarkerProvider) Finalize(ctx context.Context, pio authn.PortalIO, proof authn.Proof) error {
+	if ctx == nil || pio == nil || proof.Kind != authn.ReturnToken {
+		return errors.New("core-headless: invalid proof")
+	}
+	return pio.JSON(ctx, coreHeadlessPortalFinKey, map[string]string{
+		"dokobitReturnToken": proof.ReturnToken,
+		"locale":             "et",
+	}, nil)
+}
+
+func coreHeadlessMarkerBinding(fail bool) authn.Binding {
+	p := coreHeadlessMarkerProvider{fail: fail}
+	return authn.Binding{
+		Key:      coreHeadlessKey,
+		Provider: p,
+		Allowed:  []authn.Method{authn.MethodSmartIDCode},
+		Routes: []authn.Route{
+			{Key: coreHeadlessPortalCfgKey, Method: "GET", Path: "/api/config"},
+			{Key: coreHeadlessPortalMintKey, Method: "POST", Path: coreHeadlessPortalMintPath},
+			{Key: coreHeadlessPortalFinKey, Method: "POST", Path: coreHeadlessPortalFinish},
+		},
+		ProviderRoutes: []authn.OriginRule{{Origin: "https://id.dokobit.com", Routes: []authn.Route{
+			{Key: coreHeadlessConfigRoute, Method: "GET", Path: "/auth/{token}", HTML: true},
+			{Key: coreHeadlessStartRoute, Method: "POST", Path: "/api/authentication/{token}/smartid"},
+			{Key: coreHeadlessStatusRoute, Method: "GET", Path: "/api/authentication/{token}/smartid/status"},
+		}}},
+		Prepare:  p.Prepare,
+		Finalize: p.Finalize,
+	}
+}
+
+// coreHeadlessTransport answers the synthetic portal login routes and the
+// Dokobit issuer routes; every other request reaches the fake portal's own
+// endpoints, including the session proof after the login.
+type coreHeadlessTransport struct {
+	base http.RoundTripper
+	p    *fakeportal.Portal
+	fail bool
+}
+
+func (t *coreHeadlessTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r == nil || r.URL == nil {
+		return nil, errors.New("coreHeadlessTransport: request without a URL")
+	}
+	if r.URL.Hostname() == "id.dokobit.com" {
+		switch r.URL.Path {
+		case "/auth/" + coreHeadlessSessionToken:
+			return runtimeReply(http.StatusOK, "text/html; charset=utf-8", []byte("<html></html>"), nil), nil
+		case "/api/authentication/" + coreHeadlessSessionToken + "/smartid":
+			return runtimeReply(http.StatusOK, "application/json",
+				[]byte(`{"status":"ok","control_code":"`+coreHeadlessControlCode+`"}`), nil), nil
+		case "/api/authentication/" + coreHeadlessSessionToken + "/smartid/status":
+			if t.fail {
+				return runtimeReply(http.StatusOK, "application/json",
+					[]byte(`{"status":"error","message":"`+coreHeadlessPortalMessage+`"}`), nil), nil
+			}
+			return runtimeReply(http.StatusOK, "application/json",
+				[]byte(`{"status":"ok","secretToken":"`+coreHeadlessSecretToken+`"}`), nil), nil
+		default:
+			return nil, errors.New("coreHeadlessTransport: unexpected issuer path")
+		}
+	}
+	if r.URL.Hostname() == "portal.test" {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/config":
+			return runtimeReply(http.StatusOK, "application/json", []byte(`{}`), nil), nil
+		case r.Method == http.MethodPost && r.URL.Path == coreHeadlessPortalMintPath:
+			return runtimeReply(http.StatusOK, "application/json",
+				[]byte(`{"sessionToken":"`+coreHeadlessSessionToken+`"}`), nil), nil
+		case r.Method == http.MethodPost && r.URL.Path == coreHeadlessPortalFinish:
+			h := http.Header{}
+			h.Set("Set-Cookie", "__Host-SESSION="+t.p.NewSession(registryOwnerCode)+"; Path=/; Secure; HttpOnly")
+			return runtimeReply(http.StatusOK, "application/json", nil, h), nil
+		}
+	}
+	return t.base.RoundTrip(r)
+}
+
+// TestHeadlessNoSecretsLoggedThroughCore runs synthetic agent logins through
+// the real core using a headless-shaped provider binding: one success and one
+// failure. It asserts that neither the captured core log output nor the actual
+// login-complete audit row carries the session token, secret token, personal
+// code, phone number or portal message, that the success and failure rows close
+// with the right outcomes, and that the failure log line redacts the templated
+// token path segment.
+func TestHeadlessNoSecretsLoggedThroughCore(t *testing.T) {
+	cases := []struct {
+		label       string
+		fail        bool
+		wantOutcome string
+		wantState   string
+	}{
+		{"success", false, "ok", loginStateDone},
+		{"failure", true, "failed", loginStateFailed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.label, func(t *testing.T) {
+			p := fakeportal.New(t)
+			p.AddPerson(registryOwnerCode, registryOwnerName)
+			setup := seedAgentStore(t, p, registryOwnerCode, registryOwnerName, true)
+			sink := &logSink{}
+			binding := coreHeadlessMarkerBinding(tc.fail)
+			tr := &coreHeadlessTransport{base: p.Transport(), p: p, fail: tc.fail}
+			opts := testCoreOptions(setup.st, p, newTestService(p))
+			opts.Transport = tr
+			opts.Logger = slog.New(sink)
+			opts.Policies = map[string]Policy{runService: testLoginPolicy(binding)}
+			c, err := New(opts)
+			if err != nil {
+				t.Fatalf("New returned an error: %v", err)
+			}
+			if err := c.Start(); err != nil {
+				t.Fatalf("Start returned an error: %v", err)
+			}
+			t.Cleanup(c.Close)
+			if err := c.Enable(runService, "admin"); err != nil {
+				t.Fatalf("enabling the service: %v", err)
+			}
+
+			if _, err := c.BeginLogin(runService, agentOptions(setup.tok.ID, registryOwnerCode, LoginSmartIDCode)); err != nil {
+				t.Fatalf("agent BeginLogin returned an error: %v", err)
+			}
+			p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+			view := loginOf(c)
+			if view.State != tc.wantState {
+				t.Fatalf("the agent login ended in state %q, want %q", view.State, tc.wantState)
+			}
+			if tc.fail {
+				if view.Error == "" {
+					t.Fatal("the failed agent login carries no fixed error")
+				}
+			} else if view.Error != "" {
+				t.Fatal("the successful agent login carries an error")
+			}
+
+			if tc.fail {
+				fakeportal.Eventually(t, func() bool { return len(sink.withMessage("login failed")) >= 1 })
+				if len(sink.withMessage("login failed")) != 1 {
+					t.Fatalf("the failed agent login logged %d failure line(s), want 1", len(sink.withMessage("login failed")))
+				}
+			}
+
+			rows, err := setup.st.AuditList(0, 200)
+			if err != nil {
+				t.Fatal("AuditList returned an error")
+			}
+			var completions []store.AuditRow
+			for _, row := range rows {
+				if row.Tool == "login-complete" {
+					completions = append(completions, row)
+				}
+			}
+			if len(completions) != 1 {
+				t.Fatalf("the agent login wrote %d login-complete audit row(s), want 1", len(completions))
+			}
+			row := completions[0]
+			if row.Kind != "call" || row.Agent != agentLoginLabel || row.Service != runService || row.Tool != "login-complete" {
+				t.Error("the login-complete audit row does not carry the fixed audit fields")
+			}
+			if row.Outcome != tc.wantOutcome {
+				t.Errorf("the login-complete audit outcome is %q, want %q", row.Outcome, tc.wantOutcome)
+			}
+			if row.FinishedAt == 0 {
+				t.Error("the login-complete audit row was left open")
+			}
+
+			markers := map[string]string{
+				"session token":  coreHeadlessSessionToken,
+				"secret token":   coreHeadlessSecretToken,
+				"personal code":  registryOwnerCode,
+				"phone number":   taraPushPhone,
+				"portal message": coreHeadlessPortalMessage,
+			}
+			logText := sink.allText()
+			for name, marker := range markers {
+				if strings.Contains(logText, marker) {
+					t.Errorf("captured core log output carried the %s marker", name)
+				}
+				for _, value := range []string{
+					row.Kind, row.Agent, row.Service, row.Tool,
+					row.RequestedActor, row.VerifiedActor, row.Outcome,
+				} {
+					if strings.Contains(value, marker) {
+						t.Errorf("a login-complete audit row field carried the %s marker", name)
+					}
+				}
+			}
+		})
+	}
 }

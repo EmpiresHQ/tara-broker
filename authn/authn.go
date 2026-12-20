@@ -105,11 +105,13 @@ type Prompt struct {
 // to make: Route names a declared provider route, and URL must sit on exactly
 // the origin that rule declares.
 type Request struct {
-	Route  string
-	URL    string
-	Header map[string]string
-	Body   []byte
-	Follow bool
+	Route    string
+	URL      string
+	PathArgs map[string]string
+	Query    url.Values
+	Header   map[string]string
+	Body     []byte
+	Follow   bool
 }
 
 // A Reply is what a Request came back with, after the broker's limits.
@@ -183,6 +185,7 @@ type Binding struct {
 // closed method, and the key the attempt runtime addresses it by.
 type Route struct {
 	Key, Method, Path string
+	HTML              bool
 }
 
 // An OriginRule approves one provider origin: the keyed routes it may be
@@ -233,7 +236,7 @@ func ValidateBinding(b Binding, portalOrigin string) error {
 
 	keys := make(map[string]bool)
 	for _, r := range b.Routes {
-		if err := validateRoute(r); err != nil {
+		if err := validateRoute(r, false); err != nil {
 			return err
 		}
 		if keys[r.Key] {
@@ -256,7 +259,7 @@ func ValidateBinding(b Binding, portalOrigin string) error {
 		}
 		ruleOrigins[origin] = true
 		for _, r := range rule.Routes {
-			if err := validateRoute(r); err != nil {
+			if err := validateRoute(r, true); err != nil {
 				return err
 			}
 			// Request keys share one namespace across the portal routes and
@@ -357,10 +360,11 @@ func validSurface(s Surface) bool {
 }
 
 // validateRoute checks one declared route: a key, a closed HTTP method and an
-// exact path. A path addresses one operation on the rule's own origin: it
-// carries no arguments, no query and no fragment, no traversal, and only
-// characters an origin-joined reference may hold.
-func validateRoute(r Route) error {
+// exact path or templated path. A path addresses one operation on the rule's
+// own origin: it carries no query and no fragment, no traversal, and only
+// characters an origin-joined reference may hold. A `{name}` template may
+// stand as one whole segment; the runtime substitutes one argument into it.
+func validateRoute(r Route, provider bool) error {
 	if r.Key == "" {
 		return errors.New("authn: route without a key")
 	}
@@ -374,10 +378,33 @@ func validateRoute(r Route) error {
 		return errors.New("authn: route path must start with /")
 	case strings.HasPrefix(r.Path, "//"):
 		return errors.New("authn: route path must not start with //")
-	case strings.ContainsAny(r.Path, "?#{}"):
+	case strings.ContainsAny(r.Path, "?#"):
+		return errors.New("authn: route path must be an exact path")
+	case !provider && strings.ContainsAny(r.Path, "{}"):
 		return errors.New("authn: route path must be an exact path")
 	}
+	if r.HTML {
+		if !provider {
+			return errors.New("authn: only a provider route may declare an HTML reply")
+		}
+		if r.Method != "GET" {
+			return errors.New("authn: an HTML route must be a GET route")
+		}
+	}
 	return validateRoutePath(r.Path)
+}
+
+// wholeRouteArg reports whether seg is exactly "{name}" with a non-empty name
+// that carries no braces, and returns that name.
+func wholeRouteArg(seg string) (name string, ok bool) {
+	if len(seg) < 3 || seg[0] != '{' || seg[len(seg)-1] != '}' {
+		return "", false
+	}
+	name = seg[1 : len(seg)-1]
+	if name == "" || strings.ContainsAny(name, "{}") {
+		return "", false
+	}
+	return name, true
 }
 
 // validateRoutePath checks the declared path as URI syntax: every segment is
@@ -388,7 +415,19 @@ func validateRoute(r Route) error {
 // exact path an attempt sends, so a path that would change meaning in transit
 // is rejected as declared.
 func validateRoutePath(path string) error {
+	seen := make(map[string]bool)
 	for _, segment := range strings.Split(path, "/") {
+		if strings.ContainsAny(segment, "{}") {
+			name, ok := wholeRouteArg(segment)
+			if !ok {
+				return errors.New("authn: route path argument is not a whole segment")
+			}
+			if seen[name] {
+				return errors.New("authn: route path repeats a path argument")
+			}
+			seen[name] = true
+			continue
+		}
 		if segment == "." || segment == ".." {
 			return errors.New("authn: route path must not contain traversal")
 		}

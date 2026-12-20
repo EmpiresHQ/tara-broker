@@ -450,7 +450,7 @@ type Proof struct {
     Kind ProofKind                  // Landed, SessionInJar, ReturnToken, RedirectResult
     ReturnToken, State string
 }
-type Route struct { Key, Method, Path string }
+type Route struct { Key, Method, Path string; HTML bool } // HTML: provider GET route whose reply is an HTML page within the 1 MiB limit
 type OriginRule struct {
     Origin string
     Routes []Route

@@ -1,6 +1,6 @@
 # Dokobit identity provider (as observed)
 
-State: the embedded widget binding is implemented (E22-T4a); the hosted return is unavailable and adds no offer (E22-T5). Plan: [E22](../../docs/plan/E22-dokobit-perearst24.md). First consumer: [perearst24](../../services/health/providers/perearst24/README.md).
+State: the headless classic Smart-ID binding (`dokobit.Headless`, E22-T4c) is implemented and is the primary path for classic Smart-ID; the embedded widget binding (`dokobit.Embedded`, E22-T4a) is implemented for owner-interactive use; the hosted return is unavailable and adds no offer (E22-T5). Plan: [E22](../../docs/plan/E22-dokobit-perearst24.md). First consumer: [perearst24](../../services/health/providers/perearst24/README.md).
 
 Sources: `HANDOFF-perearst24.md` (a manual widget login through a throwaway page, 2026-12-16) and the E22 owner Additions (headless classic Smart-ID, measured live with the owner on 2026-12-16: three pushes, the third end to end). Anything else is **unknown**.
 
@@ -13,7 +13,7 @@ Sources: `HANDOFF-perearst24.md` (a manual widget login through a throwaway page
 
 ## Headless path (primary for classic Smart-ID)
 
-Plain HTTP on the attempt's client, with no browser and no Dokobit JS:
+Plain HTTP on the attempt's client, with no browser and no Dokobit JS. Implemented by `dokobit.Headless` (binding key `dokobit-headless`, E22-T4c): classic Smart-ID only, `InputPersonalCode`, `SurfaceCompare`, `StoredPush`, over the three templated provider routes on the exact `https://id.dokobit.com` origin (`GET /auth/{token}`, `POST /api/authentication/{token}/smartid`, `GET /api/authentication/{token}/smartid/status`), with no redirects, one start per attempt and no start retry. The config's action and status path must equal the declared templated paths for the minted token before the start is sent. The four-digit control code is published on the compare surface with a leading zero preserved. `status:"error"` maps to a fixed local refusal, a missing or malformed control code or token is refused before any further request, and session token, secret token and personal code never enter errors or any place except the token path and the two declared request bodies. The exact JSON shape inside each form field descriptor is not recorded, so only the measured route, method, action and status path are enforced:
 
 1. Form config: `GET /auth/{sessionToken}?locale=et&version=2` with `X-Requested-With: XMLHttpRequest`. The answer is HTML with `<div id="dokobit-identity-config">`. Its `data-*` attributes hold HTML-escaped JSON:
    - `data-supported-methods`: `mobile`, `smartid`, `smartcard` for this tenant.
@@ -68,4 +68,4 @@ The binding offers only the embedded classic widget (`SurfaceWidget`); a hosted 
 | Mobile-ID | unknown | unknown | unknown |
 | ID card | unknown | unknown | blocked |
 
-Open items, and the E22 rows they gate, are listed in the [perearst24 README](../../services/health/providers/perearst24/README.md#open-items). The main one: contracts §6 has only `Embedded`, and T4a says "do not call id.dokobit.com from Go". The Additions supersede that for this tenant, so the headless binding needs a contracts change before any code is written.
+Open items, and the E22 rows they gate, are listed in the [perearst24 README](../../services/health/providers/perearst24/README.md#open-items). Contracts §6 now declares both `Embedded` and `Headless`, and the measured addition permits templated provider routes for the headless paths on the exact Dokobit origin; E22-T7a binds perearst24 to `dokobit.Headless`.
