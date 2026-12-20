@@ -118,7 +118,7 @@ section, .empty { padding: 24px; }
 }
 .service {
 	display: grid;
-	grid-template-columns: auto minmax(0, 1fr) 222px;
+	grid-template-columns: auto minmax(0, 1fr) minmax(222px, max-content);
 	align-items: center;
 	column-gap: 8px;
 	padding: 10px 14px 10px 6px;
@@ -156,16 +156,35 @@ section, .empty { padding: 24px; }
 .favorite button { width: 36px; height: 36px; }
 .favorite button:hover, .favorite [aria-pressed=true] { color: #ff91ac; }
 .favorite [aria-pressed=true] svg { fill: currentColor; }
-.service .actions { justify-content: flex-end; gap: 7px; }
-.service .actions :is(button,.connect), .service-details button { padding: 6px 11px; font-size: 13px; }
-.service .actions .qr-button { width: 34px; height: 34px; padding: 0; }
+.service .actions { --action-size: 38px; justify-content: flex-end; gap: 7px; }
+.service .actions > * { flex: none; }
+.service .actions :where(button,.connect) { min-height: var(--action-size); white-space: nowrap; }
+.service .actions :where(button,.connect), .service-details button { padding: 6px 11px; font-size: 13px; }
+.service .actions :is(.qr-button,.code-button) {
+	width: var(--action-size);
+	height: var(--action-size);
+	padding: 0;
+}
 .service .actions .qr-button svg { width: 18px; }
-.service .actions .code-button { min-width: 64px; height: 34px; padding: 0 10px; color: #d3cbff; border-color: #a795ff48; background: #9784ff19; font: 600 15px/1 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 3px; }
-.code-button .code:empty::before { content: "····"; opacity: .55; }
-.quick-code.pending .code:empty::before { animation: code-wait 1.2s ease-in-out infinite; }
-.quick-code.failed .code-button { border-color: #ff7a9a66; color: #ffb3c4; }
-@keyframes code-wait { 50% { opacity: .15; } }
-@media (prefers-reduced-motion: reduce) { .quick-code.pending .code:empty::before { animation: none; } }
+.service:has(.quick-code.pending) { --state: #7ecfff; }
+.service:has(.quick-code.failed) { --state: var(--danger); }
+.quick-code:is(.pending,.failed) .push-phone, .quick-code:not(.failed) .push-retry { display: none; }
+.quick-code .code { font: 700 13px/1 ui-monospace, monospace; letter-spacing: normal; }
+.quick-code.pending .code-button { color: white; border-color: var(--accent); background: #9784ff33; cursor: default; }
+.quick-code.pending .code:empty::before {
+	content: "";
+	display: block;
+	width: 17px;
+	height: 17px;
+	border: 2px solid #ffffff44;
+	border-top-color: currentColor;
+	border-radius: 50%;
+}
+@keyframes code-wait { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: no-preference) {
+	.quick-code.pending .code:empty::before { animation: code-wait .8s linear infinite; }
+}
+.quick-code.failed .code-button { border-color: #ff7a9a66; color: var(--danger); background: #ff537415; }
 .service-details { grid-column: 1 / -1; margin: 10px 0 6px 52px; }
 .service-details > * { margin: 12px 0 0; }
 .service-details .details { margin-top: 0; }
@@ -501,8 +520,8 @@ input:not([type=checkbox]):not([type=radio]) {
 	.service-list .service-name { grid-column: 2 / 4; }
 	.service-list .state { grid-column: 1 / 3; font-size: 12px; }
 	.summary .counts { grid-column: 3 / -1; font-size: 12px; }
-	.service .actions { grid-column: 2; margin-top: 6px; justify-content: flex-start; flex-wrap: wrap; }
-	.service .actions :is(button,.connect) { min-height: 36px; padding: 6px 9px; }
+	.service .actions { --action-size: 40px; grid-column: 2; margin-top: 6px; justify-content: flex-start; flex-wrap: wrap; }
+	.service .actions :where(button,.connect) { padding-inline: 9px; }
 	.service-details { margin-inline: 8px 0; }
 	.service-details .actors :is(td,th) { padding-inline: 6px; }
 	.order button { min-height: 36px; padding-inline: 9px; }
@@ -532,6 +551,7 @@ input:not([type=checkbox]):not([type=radio]) {
 }
 @media (max-width: 359px) {
 	.service-list .state, .summary .counts { grid-column: 1 / -1; }
+	.service .actions :where(button,.connect) { padding-inline: 6px; }
 }
 .catalog { margin-top: 28px; }
 .catalog h2 { margin-bottom: 6px; }
@@ -574,7 +594,7 @@ input:not([type=checkbox]):not([type=radio]) {
 	vertical-align: middle;
 }
 
-.actions .qr-button, .qr-retry .qr-button {
+.actions :is(.qr-button,.code-button), .qr-retry .qr-button {
 	width: 42px;
 	height: 42px;
 	padding: 0;

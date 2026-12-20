@@ -6,24 +6,47 @@
 
 	for (const form of document.querySelectorAll(".quick-code")) {
 		const button = form.querySelector("button");
-		let running = false;
+		const code = form.querySelector(".code");
+		const state = form.closest(".service").querySelector(".state");
+		const status = form.querySelector("[role=status]");
+		const service = form.dataset.title;
 
-		function done(state, title) {
-			running = false;
+		// watchLogin clears and repaints the code on each poll. Announce it
+		// only when it changes, and clear the announcement on frame expiry.
+		function progress() {
+			if (!form.classList.contains("pending")) return;
+			const digits = code.textContent;
+			const message = digits
+				? "Smart-ID code for " + service + ": " + digits.split("").join(" ") + ". If it matches your phone, enter PIN1."
+				: "Waiting for a Smart-ID push for " + service + ".";
+			if (status.textContent === message) return;
+			state.textContent = digits ? "Check phone" : "Sending push…";
+			button.title = digits ? "If the code matches your phone, enter PIN1" : "Waiting for the Smart-ID push…";
+			status.textContent = message;
+		}
+		const observer = new MutationObserver(progress);
+		observer.observe(code, { childList: true });
+
+		function failed(timedOut) {
 			form.classList.remove("pending");
-			form.classList.toggle("failed", state === "failed");
-			button.title = title;
+			form.classList.add("failed");
+			button.removeAttribute("aria-disabled");
+			state.textContent = timedOut ? "Login timed out" : "Login failed";
+			button.title = state.textContent + ". Click to try again.";
+			button.setAttribute("aria-label", "Retry Smart-ID push for " + service);
+			status.textContent = state.textContent + " for " + service + ". Try again.";
 		}
 
 		form.addEventListener("submit", async event => {
 			event.preventDefault();
-			if (running) {
+			if (form.classList.contains("pending")) {
 				return;
 			}
-			running = true;
 			form.classList.remove("failed");
 			form.classList.add("pending");
-			button.title = "Waiting for the Smart-ID push…";
+			button.setAttribute("aria-disabled", "true");
+			button.setAttribute("aria-label", "Smart-ID push for " + service);
+			progress();
 			const started = Date.now();
 			try {
 				const response = await fetch(form.action, {
@@ -40,11 +63,13 @@
 				form.dataset.statusUrl = attempt.status_url;
 				form.dataset.attemptId = attempt.attempt_id;
 				form.dataset.deadlineRemainingMs = Math.max(1, attempt.deadline_remaining_ms - (Date.now() - started));
-				button.title = "Check that the phone shows this code, then enter PIN1";
-				watchLogin(form, () => window.location.reload(), timedOut =>
-					done("failed", timedOut ? "Login timed out. Click to try again." : "Login failed. Click to try again."));
+				watchLogin(form, () => {
+					observer.disconnect();
+					status.textContent = service + " connected.";
+					window.location.reload();
+				}, failed);
 			} catch (error) {
-				done("failed", "Login failed. Click to try again.");
+				failed(error.name === "TimeoutError");
 			}
 		});
 		form.hidden = false;
