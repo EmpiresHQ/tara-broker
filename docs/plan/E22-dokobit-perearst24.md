@@ -372,7 +372,7 @@ Senior row added 2026-12-20. The owner's 2026-12-16 addendum makes headless clas
 
 **Goal** — Log in with classic Smart-ID through Dokobit's plain HTTP, with no browser or widget.
 
-**Files:** `providers/dokobit/headless.go`, `providers/dokobit/headless_test.go`, `providers/dokobit/bind.go`, `providers/dokobit/bind_test.go`, `providers/dokobit/README.md`, `docs/plan/contracts.md` (only if the landed signature needs a correction).
+**Files:** `providers/dokobit/headless.go`, `providers/dokobit/headless_test.go`, `providers/dokobit/bind.go`, `providers/dokobit/bind_test.go`, `providers/dokobit/README.md`, `authn/authn.go`, `authn/authn_test.go`, `tara/login_runtime.go`, `tara/login_runtime_test.go`, `docs/plan/contracts.md` (only if the landed signature needs a correction).
 
 **Do**
 
@@ -389,3 +389,10 @@ Senior row added 2026-12-20. The owner's 2026-12-16 addendum makes headless clas
 ## Additions (senior, 2026-12-20): E22-T7a uses the headless binding
 
 - E22-T7a binds perearst24 to `dokobit.Headless` (from E22-T4c) as its login; the embedded widget binding stays unavailable until its evidence (E22-T9). Add `providers/dokobit` to nothing in T7a: it only calls the constructor.
+
+## Additions (senior, 2026-12-20): E22-T4c templated provider routes
+
+Answers the E22-T4c question (option 1). The Dokobit paths carry the session token minted in Prepare, so a keyed provider route may be a template:
+- `authn.Route.Path` may contain `{name}` segments, as portal `tara.Endpoint` paths already do. `authn.Request` gains `PathArgs map[string]string` and `Query url.Values` (contracts §6 amended). The runtime substitutes each value into exactly one whole segment and refuses an empty value, a missing or extra name, and any value with `/`, `\`, `%`, `?`, `#`, `..` or characters outside `[A-Za-z0-9._~-]`, max 256 bytes. The method still comes only from the declared route; exact origin; no redirects unless the rule already allows them. Existing exact-path routes behave as today.
+- Dokobit declares `GET /auth/{token}` (query `locale`, `version`), `POST /api/authentication/{token}/smartid` (form body) and `GET /api/authentication/{token}/smartid/status` on `https://id.dokobit.com`. The provider checks that the config's action and status URL equal those paths for the same token before using them.
+- Tests in `tara/login_runtime_test.go`: substitution, every refused value, method from the route, unkeyed request unchanged.

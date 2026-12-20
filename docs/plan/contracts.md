@@ -481,6 +481,8 @@ type Prompt struct {
 }
 type Request struct {
     Route, URL string
+    PathArgs map[string]string // senior, 2026-12-20, E22-T4c: one value per {name} segment of the keyed Route.Path
+    Query url.Values           // E22-T4c: query of a keyed request, encoded by the runtime
     Header map[string]string
     Body []byte
     Follow bool
