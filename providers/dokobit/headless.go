@@ -270,13 +270,16 @@ func (p headlessProvider) fetchFormConfig(ctx context.Context, rt authn.Runtime,
 	if !ok {
 		return errHeadlessConfigShape
 	}
-	var methods []string
+	// Live shape (owner login 2026-12-20): objects with an id, not strings.
+	var methods []struct {
+		ID string `json:"id"`
+	}
 	if err := json.Unmarshal([]byte(rawMethods), &methods); err != nil {
 		return errHeadlessConfigShape
 	}
 	supported := false
 	for _, m := range methods {
-		if m == "smartid" {
+		if m.ID == "smartid" {
 			supported = true
 			break
 		}

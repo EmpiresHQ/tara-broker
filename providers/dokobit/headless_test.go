@@ -29,7 +29,11 @@ const (
 // syntheticConfigHTML builds the measured form config HTML with HTML-escaped
 // JSON data-* attributes, as the fake Dokobit host answers it.
 func syntheticConfigHTML(token string, methods []string, action, statusURL string) string {
-	methodsJSON, _ := json.Marshal(methods)
+	objs := make([]map[string]any, 0, len(methods))
+	for _, m := range methods {
+		objs = append(objs, map[string]any{"id": m, "attributes": []any{}, "isTabEnabled": true})
+	}
+	methodsJSON, _ := json.Marshal(objs)
 	form, _ := json.Marshal(map[string]any{
 		"fields": map[string]any{
 			"codeSmartid":    map[string]any{},
