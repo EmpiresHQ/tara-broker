@@ -68,6 +68,14 @@ Logout is `POST /api/logout`. Extend is `POST /api/login/extend` with no body. W
 - The owner's clinic shows `open: false`. Its meaning is **unknown**, maybe "not taking new conversations". Keep it as observed.
 - Verified registry-code mappings: none. The public clinic directory gives only a name alias. That is advisory and proves nothing. PracticeRegCodes and Codes stay empty.
 
+### Practice-change hints
+
+- Each clinics read reports practice evidence through `tara.ReportPractice` from the already fetched self-scoped clinics answer, before the member list is filtered. It adds no portal request.
+- The local practice key is the portal clinic id as a decimal string. A national practice registration is supplied only through the reviewed crosswalk in `clinics.go`; the production table is empty until E22-T9 records an unambiguous mapping, and an invalid or unmeasured entry is no evidence.
+- A `member: true` row is reported as member evidence and an explicit `member: false` row as former membership of that local clinic key, including the verified registration when the crosswalk has one. The core's store links the local key from a matching same-namespace registration; an explicit `member: false` for that linked clinic sets only the route's advisory stale hint, and a verified matching registration on that first read establishes the exact match and hint without any prior membership observation. Any answer with more than one `member: true` row is ambiguous, even when only one row has a crosswalk entry, so no mapped registration is reported as current-practice evidence.
+- Unrelated nonmembers, missing rows, `open: false`, unrelated brands and uncertain evidence are ignored. Never compare the portal clinic id directly with a national practice registration code, infer membership from the `open` flag, or treat a public clinic name alias as proof. A name alias alone cannot produce a hint, identify a patient or grant access.
+- The hint never changes the stored GP, route, dates, grants or portal session and starts no login, platform switch or message.
+
 ## ID wire types
 
 **Unknown** for every ID: contact, clinic, action, personId, user id and file id. The handoff recorded field names, not JSON types. The fixtures use JSON numbers as a synthetic assumption. A decoder must reject the other JSON type, with no coercion, until a measurement settles it. MCP takes IDs as nonempty strings.

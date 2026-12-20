@@ -117,6 +117,7 @@ type fakePortal struct {
 	requests []fakeRequest
 
 	nextMint int
+	nextSeed int
 	attempts map[string]*fakeAttempt // session token -> attempt
 	preauth  map[string]*fakeAttempt // pre-auth cookie value -> attempt
 	sessions map[string]*fakeSession // rotated CERTIFIC_SESSION_ID -> session
@@ -188,6 +189,28 @@ func (f *fakePortal) SetWriteOutcome(outcome fakeWriteOutcome) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.writeOutcome = outcome
+}
+
+// SetClinicsBody replaces the synthetic patient clinics answer served by the
+// fake.
+func (f *fakePortal) SetClinicsBody(body string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.clinicsBody = json.RawMessage(body)
+}
+
+// SeedSession registers an authenticated owner session directly in the fake
+// without running the Dokobit controller and returns the two cookie values the
+// seeded store session must carry. It never prints the cookie values.
+func (f *fakePortal) SeedSession(personalCode string) (cert, xauth string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextSeed++
+	n := f.nextSeed
+	cert = fmt.Sprintf("synthetic-seeded-cert-%d", n)
+	xauth = fmt.Sprintf("synthetic-seeded-xauth-%d", n)
+	f.sessions[cert] = &fakeSession{certID: cert, xauth: xauth, personalCode: personalCode}
+	return cert, xauth
 }
 
 // ApproveDokobit models the Dokobit controller succeeding for a minted session.

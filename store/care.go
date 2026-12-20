@@ -272,9 +272,20 @@ func (s *Store) ApplyPracticeEvidence(check PracticeCheck) error {
 		bind := false
 		switch check.Membership {
 		case "former":
-			// Negative evidence must identify the previously linked practice.
+			// Negative evidence identifies the previously linked practice, or
+			// establishes the exact local match from a verified same-namespace
+			// registration when no local key was linked yet.
 			if linked && check.LocalPractice == linkedPractice {
 				hint = true
+			} else if !linked && samePractice {
+				var links int
+				if err := tx.QueryRow(`SELECT count(*) FROM care_targets WHERE route_id = ?`, check.RouteID).Scan(&links); err != nil {
+					return err
+				}
+				if links == 0 {
+					hint = true
+					bind = true
+				}
 			}
 		case "member", "":
 			if different {

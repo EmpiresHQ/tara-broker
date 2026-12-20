@@ -531,3 +531,166 @@ func TestClinicPagination(t *testing.T) {
 		}
 	})
 }
+
+// clinicRowSpec is one synthetic raw portal clinic row of a clinics answer.
+type clinicRowSpec struct {
+	ID     int64
+	Name   string
+	Open   bool
+	Member bool
+	Types  []string
+}
+
+// syntheticClinicsBody builds the synthetic GET /api/prm/patient/clinics answer
+// of the given rows. Only the declared wire fields are emitted.
+func syntheticClinicsBody(t *testing.T, rows ...clinicRowSpec) string {
+	t.Helper()
+	entries := make([]any, 0, len(rows))
+	for _, row := range rows {
+		types := row.Types
+		if types == nil {
+			types = []string{"OTHER_PROBLEM"}
+		}
+		entries = append(entries, map[string]any{
+			"id":            row.ID,
+			"name":          row.Name,
+			"slug":          "synthetic-clinic-" + strconv.FormatInt(row.ID, 10),
+			"open":          row.Open,
+			"member":        row.Member,
+			"websites":      []any{},
+			"eContactTypes": types,
+		})
+	}
+	raw, err := json.Marshal(map[string]any{"clinics": entries})
+	if err != nil {
+		t.Fatal("could not build a synthetic clinics answer")
+	}
+	return string(raw)
+}
+
+// practiceRecorderClient wraps a scripted client and records the practice
+// evidence the plugin reports through tara.ReportPractice. Failure messages
+// never print a whole evidence value or any identity.
+type practiceRecorderClient struct {
+	*contactClient
+	reports []tara.PracticeEvidence
+	err     error
+}
+
+func (c *practiceRecorderClient) ReportPractice(evidence tara.PracticeEvidence) error {
+	c.reports = append(c.reports, evidence)
+	return c.err
+}
+
+// TestClinicPracticeReporting checks that the fetched clinics answer is used
+// before filtering the member list: every raw row becomes membership evidence,
+// the verified crosswalk supplies a practice registration only when it is a
+// valid eight-digit code on an unambiguous single membership, and the
+// reporting adds no request.
+func TestClinicPracticeReporting(t *testing.T) {
+	svc := newService(fakePortalOrigin)
+	owner := ownerToolSubject()
+	clinics := syntheticClinicsBody(t,
+		clinicRowSpec{ID: 7101, Name: "Synthetic Linked Clinic", Open: false, Member: true},
+		clinicRowSpec{ID: 7102, Name: "Invented Unrelated Clinic", Open: true, Member: false},
+		clinicRowSpec{ID: 7103, Name: "Synthetic Other Clinic", Open: true, Member: false, Types: []string{"REQUEST_LABS"}},
+		clinicRowSpec{ID: 7104, Name: "Synthetic Unverified Clinic", Open: true, Member: false, Types: []string{"REQUEST_LABS"}},
+	)
+	crosswalk := clinicPracticeCrosswalk{
+		7101: "00123456",
+		7103: "87654321",
+		7104: "1234",
+	}
+	base := scriptedResponses(t,
+		parsedOK(fixtureConfig(t, "self")),
+		parsedOK(clinics),
+		parsedOK(fakeClinicsFixture(t, "types")),
+	)
+	rec := &practiceRecorderClient{contactClient: base}
+	got, err := svc.handleClinicsWithCrosswalk(context.Background(), toolOp(rec, owner), json.RawMessage(`{}`), crosswalk)
+	if err != nil {
+		t.Fatalf("clinics returned error code %q, want nil", tara.CodeOf(err))
+	}
+	if got == nil {
+		t.Fatal("clinics returned no result")
+	}
+	out, _ := decodeClinicsResult(t, got)
+	if out.Total != 1 || len(out.Items) != 1 {
+		t.Fatalf("clinics returned %d item(s) with total %d, want only the one member clinic", len(out.Items), out.Total)
+	}
+	if out.Items[0].ID != "7101" {
+		t.Error("clinics did not keep only the member clinic")
+	}
+	if len(rec.reports) != 4 {
+		t.Fatalf("clinics reported %d practice evidence value(s), want one per raw row before filtering", len(rec.reports))
+	}
+	want := []struct {
+		local      string
+		reg        string
+		membership string
+	}{
+		{"7101", "00123456", "member"},
+		{"7102", "", "former"},
+		{"7103", "87654321", "former"},
+		{"7104", "", "former"},
+	}
+	for i, w := range want {
+		ev := rec.reports[i]
+		if ev.LocalPractice != w.local {
+			t.Errorf("report %d local practice = %q, want %q", i, ev.LocalPractice, w.local)
+		}
+		if ev.PracticeReg != w.reg {
+			t.Errorf("report %d practice registration = %q, want %q", i, ev.PracticeReg, w.reg)
+		}
+		if ev.Membership != w.membership {
+			t.Errorf("report %d membership = %q, want %q", i, ev.Membership, w.membership)
+		}
+		if ev.GPCode != "" || ev.LocalGP != "" {
+			t.Errorf("report %d carried an unmeasured GP key", i)
+		}
+	}
+	if len(base.requests) != 3 {
+		t.Errorf("clinics sent %d request(s), want config, clinics and types without a report request", len(base.requests))
+	}
+
+	t.Run("multiple memberships are ambiguous with only one mapped", func(t *testing.T) {
+		clinics := syntheticClinicsBody(t,
+			clinicRowSpec{ID: 7101, Name: "Synthetic Linked Clinic", Open: true, Member: true},
+			clinicRowSpec{ID: 7104, Name: "Synthetic Unmapped Clinic", Open: true, Member: true, Types: []string{"REQUEST_LABS"}},
+		)
+		base := scriptedResponses(t,
+			parsedOK(fixtureConfig(t, "self")),
+			parsedOK(clinics),
+			parsedOK(fakeClinicsFixture(t, "types")),
+		)
+		rec := &practiceRecorderClient{contactClient: base}
+		got, err := svc.handleClinicsWithCrosswalk(context.Background(), toolOp(rec, owner), json.RawMessage(`{}`), clinicPracticeCrosswalk{7101: "00123456"})
+		if err != nil || got == nil {
+			t.Fatalf("clinics failed with code %q on multiple memberships", tara.CodeOf(err))
+		}
+		if len(rec.reports) != 2 {
+			t.Fatalf("clinics reported %d practice evidence value(s), want 2", len(rec.reports))
+		}
+		for i, ev := range rec.reports {
+			if ev.Membership != "member" || ev.PracticeReg != "" {
+				t.Errorf("report %d membership = %q with practice registration %q, want member with no mapped registration", i, ev.Membership, ev.PracticeReg)
+			}
+		}
+	})
+
+	t.Run("a report failure does not change the clinics answer", func(t *testing.T) {
+		base := scriptedResponses(t,
+			parsedOK(fixtureConfig(t, "self")),
+			parsedOK(clinics),
+			parsedOK(fakeClinicsFixture(t, "types")),
+		)
+		rec := &practiceRecorderClient{
+			contactClient: base,
+			err:           tara.Errf(tara.CodeStorage, "could not save state"),
+		}
+		got, err := svc.handleClinicsWithCrosswalk(context.Background(), toolOp(rec, owner), json.RawMessage(`{}`), crosswalk)
+		if err != nil || got == nil {
+			t.Fatalf("clinics failed with code %q when practice reporting failed", tara.CodeOf(err))
+		}
+	})
+}

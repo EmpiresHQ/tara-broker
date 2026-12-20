@@ -139,21 +139,132 @@ type portalClinic struct {
 	Types  []string
 }
 
-// clinicsTool is the tool declaration of clinics({}).
-func (s *Service) clinicsTool() service.Tool {
-	return service.Tool{
-		Name:         "clinics",
-		Description:  clinicsDescription,
-		InputSchema:  json.RawMessage(clinicsSchema),
-		OutputSchema: json.RawMessage(clinicsOutputSchema),
-		Handler:      s.handleClinics,
+// clinicPracticeCrosswalk maps one portal clinic identifier to its verified
+// national practice registration code. It stays empty until E22-T9 measures an
+// unambiguous mapping; a public clinic name alias is not evidence.
+type clinicPracticeCrosswalk map[int64]string
+
+// measuredClinicPractices returns the reviewed crosswalk. E22-T1 measured no
+// registry-code mapping, so it is empty and no crosswalk is active in
+// production.
+func measuredClinicPractices() clinicPracticeCrosswalk { return nil }
+
+// validPracticeRegistration reports whether reg is exactly eight ASCII digits,
+// leading zeroes preserved.
+func validPracticeRegistration(reg string) bool {
+	if len(reg) != 8 {
+		return false
+	}
+	for i := 0; i < len(reg); i++ {
+		if reg[i] < '0' || reg[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// verifiedPracticeRegistration returns the crosswalk entry of one clinic row
+// only when it is a valid national practice registration code. An unmeasured,
+// missing or malformed entry is no evidence.
+func verifiedPracticeRegistration(crosswalk clinicPracticeCrosswalk, clinicID int64) string {
+	if len(crosswalk) == 0 || clinicID <= 0 {
+		return ""
+	}
+	reg, ok := crosswalk[clinicID]
+	if !ok || !validPracticeRegistration(reg) {
+		return ""
+	}
+	return reg
+}
+
+// reportClinicPractice reports the membership evidence of every fetched
+// portal clinic row before the member list is filtered. A member row is member
+// evidence; an explicit member:false row is former membership evidence of that
+// local clinic key. The store links a local key only against a verified
+// national practice registration and turns an explicit former membership of
+// the already linked clinic into the stale hint. When several member clinics
+// map to different verified practice registrations in one answer, the current
+// practice is ambiguous, so no mapped registration is reported as
+// current-practice evidence; only explicit nonmembership of a linked clinic
+// can still hint. Unrelated nonmembers, missing rows and the open flag change
+// nothing. A report failure never changes the clinics answer.
+func reportClinicPractice(op *tara.Op, clinics []portalClinic, crosswalk clinicPracticeCrosswalk) {
+	if op == nil || op.Client == nil {
+		return
+	}
+	memberRegistrations := make(map[string]struct{})
+	memberCount := 0
+	for _, clinic := range clinics {
+		if !clinic.Member || clinic.ID <= 0 {
+			continue
+		}
+		memberCount++
+		if reg := verifiedPracticeRegistration(crosswalk, clinic.ID); reg != "" {
+			memberRegistrations[reg] = struct{}{}
+		}
+	}
+	ambiguousMembership := memberCount > 1 || len(memberRegistrations) > 1
+	for _, clinic := range clinics {
+		if clinic.ID <= 0 {
+			continue
+		}
+		membership := "former"
+		reg := verifiedPracticeRegistration(crosswalk, clinic.ID)
+		if clinic.Member {
+			membership = "member"
+			if ambiguousMembership {
+				reg = ""
+			}
+		}
+		_ = tara.ReportPractice(op.Client, tara.PracticeEvidence{
+			PracticeReg:   reg,
+			LocalPractice: strconv.FormatInt(clinic.ID, 10),
+			Membership:    membership,
+		})
 	}
 }
 
-// handleClinics lists the verified owner's member clinics with their own
-// allowed types and improved labels. It takes no arguments and makes the
-// fresh config self check before any patient request.
-func (s *Service) handleClinics(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+// memberClinicsWithCrosswalk is the crosswalk-injectable form of memberClinics
+// used to exercise the verified positive mapping with synthetic evidence.
+func (s *Service) memberClinicsWithCrosswalk(ctx context.Context, op *tara.Op, crosswalk clinicPracticeCrosswalk) ([]memberClinic, error) {
+	user, err := s.verifiedToolOwner(ctx, op)
+	if err != nil {
+		return nil, err
+	}
+	clinics, err := fetchPortalClinics(ctx, op.Client, user.PersonID)
+	if err != nil {
+		return nil, err
+	}
+	reportClinicPractice(op, clinics, crosswalk)
+	labels, err := fetchPortalContactTypes(ctx, op.Client)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]memberClinic, 0, len(clinics))
+	for _, clinic := range clinics {
+		if !clinic.Member {
+			continue
+		}
+		types := make([]clinicType, 0, len(clinic.Types))
+		for _, id := range clinic.Types {
+			typ, ok := labels[id]
+			if !ok {
+				return nil, errClinicInconsistent
+			}
+			types = append(types, typ)
+		}
+		out = append(out, memberClinic{
+			ID:    clinic.ID,
+			Name:  clinic.Name,
+			Open:  clinic.Open,
+			Types: types,
+		})
+	}
+	return out, nil
+}
+
+// handleClinicsWithCrosswalk is the crosswalk-injectable form of handleClinics.
+func (s *Service) handleClinicsWithCrosswalk(ctx context.Context, op *tara.Op, args json.RawMessage, crosswalk clinicPracticeCrosswalk) (any, error) {
 	var in clinicsArgs
 	if err := service.DecodeArgs(args, &in); err != nil {
 		return nil, err
@@ -165,7 +276,7 @@ func (s *Service) handleClinics(ctx context.Context, op *tara.Op, args json.RawM
 	if offset < 0 {
 		return nil, errInvalidToolArguments
 	}
-	clinics, err := s.memberClinics(ctx, op)
+	clinics, err := s.memberClinicsWithCrosswalk(ctx, op, crosswalk)
 	if err != nil {
 		return nil, err
 	}
@@ -190,6 +301,24 @@ func (s *Service) handleClinics(ctx context.Context, op *tara.Op, args json.RawM
 		return nil, err
 	}
 	return result, nil
+}
+
+// clinicsTool is the tool declaration of clinics({}).
+func (s *Service) clinicsTool() service.Tool {
+	return service.Tool{
+		Name:         "clinics",
+		Description:  clinicsDescription,
+		InputSchema:  json.RawMessage(clinicsSchema),
+		OutputSchema: json.RawMessage(clinicsOutputSchema),
+		Handler:      s.handleClinics,
+	}
+}
+
+// handleClinics lists the verified owner's member clinics with their own
+// allowed types and improved labels. It takes no arguments and makes the
+// fresh config self check before any patient request.
+func (s *Service) handleClinics(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+	return s.handleClinicsWithCrosswalk(ctx, op, args, measuredClinicPractices())
 }
 
 // buildClinicPage selects the largest whole-clinic prefix from offset that
@@ -273,39 +402,7 @@ func (s *Service) resolveClinicType(ctx context.Context, op *tara.Op, clinicID, 
 // and contact types once, and joins each member clinic's own allowed types to
 // the improved labels. Non-member clinics are excluded from the result.
 func (s *Service) memberClinics(ctx context.Context, op *tara.Op) ([]memberClinic, error) {
-	user, err := s.verifiedToolOwner(ctx, op)
-	if err != nil {
-		return nil, err
-	}
-	clinics, err := fetchPortalClinics(ctx, op.Client, user.PersonID)
-	if err != nil {
-		return nil, err
-	}
-	labels, err := fetchPortalContactTypes(ctx, op.Client)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]memberClinic, 0, len(clinics))
-	for _, clinic := range clinics {
-		if !clinic.Member {
-			continue
-		}
-		types := make([]clinicType, 0, len(clinic.Types))
-		for _, id := range clinic.Types {
-			typ, ok := labels[id]
-			if !ok {
-				return nil, errClinicInconsistent
-			}
-			types = append(types, typ)
-		}
-		out = append(out, memberClinic{
-			ID:    clinic.ID,
-			Name:  clinic.Name,
-			Open:  clinic.Open,
-			Types: types,
-		})
-	}
-	return out, nil
+	return s.memberClinicsWithCrosswalk(ctx, op, measuredClinicPractices())
 }
 
 // fetchPortalClinics reads GET /api/prm/patient/clinics?personId=&locale=et

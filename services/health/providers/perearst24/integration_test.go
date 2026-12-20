@@ -8,6 +8,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +18,7 @@ import (
 
 	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/service"
+	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
@@ -774,4 +778,699 @@ func TestPortalLifecycle(t *testing.T) {
 		t.Fatal("the portal manifest declares no login binding")
 	}
 	taratest.CheckPortal(t, perearst24PortalCase)
+}
+
+// Synthetic evidence for the clinic practice-hint tests. No value is a real
+// clinic, practice registration, person or platform.
+const (
+	clinicCareSourceName        = "synthetic-care-source"
+	clinicLinkedID              = int64(7101)
+	clinicUnrelatedID           = int64(7102)
+	clinicOtherID               = int64(7103)
+	clinicAliasID               = int64(7201)
+	clinicPracticeReg           = "00123456"
+	clinicOtherReg              = "87654321"
+	clinicSyntheticPracticeName = "Synthetic Practice"
+)
+
+// clinicCareSource is a minimal synthetic care source plugin: it supplies the
+// stored practitioner observation the target perearst24 route is matched
+// against. Its own stored session is expired so no background care pass runs.
+type clinicCareSource struct {
+	name, origin string
+	owner        tara.Actor
+	expires      time.Time
+	data         tara.CareData
+}
+
+func (s *clinicCareSource) Name() string               { return s.name }
+func (s *clinicCareSource) Title() string              { return "Synthetic Care Source" }
+func (s *clinicCareSource) Origin() string             { return s.origin }
+func (s *clinicCareSource) Endpoints() []tara.Endpoint { return nil }
+
+func (s *clinicCareSource) CompleteLogin(ctx context.Context, c tara.Client) (tara.Actor, time.Time, error) {
+	return s.owner, s.expires, nil
+}
+
+func (s *clinicCareSource) Liveness(ctx context.Context, c tara.Client) (time.Time, error) {
+	return time.Time{}, tara.ErrExpired
+}
+
+func (s *clinicCareSource) ReadCare(ctx context.Context, op *tara.Op) (tara.CareData, error) {
+	return s.data, nil
+}
+
+var _ tara.CareSource = (*clinicCareSource)(nil)
+
+// clinicCareEnv is one real core and store over the local fake portal with a
+// seeded perearst24 session and a stored care route matched to perearst24.
+type clinicCareEnv struct {
+	f        *fakePortal
+	clock    *fakeportal.FakeClock
+	svc      *Service
+	core     *tara.Core
+	store    *store.Store
+	personID int64
+	at       int64
+}
+
+// newClinicCareEnv seeds a connected perearst24 session and one care route of
+// the synthetic source with the given platform host and practice registration.
+func newClinicCareEnv(t *testing.T, routeHost, routePractice string) *clinicCareEnv {
+	t.Helper()
+	f := newFakePortal(t)
+	clock := fakeportal.NewFakeClock(time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC))
+	st, err := store.Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatalf("store.Open returned an error")
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	now := clock.Now().Unix()
+	if routeHost == "" {
+		routeHost = platformHostWWW
+	}
+	if routePractice == "" {
+		routePractice = clinicPracticeReg
+	}
+	if err := st.SetServiceEnabled(clinicCareSourceName, true, nil); err != nil {
+		t.Fatalf("enabling the synthetic care source failed")
+	}
+	if err := st.SetServiceEnabled("perearst24", true, nil); err != nil {
+		t.Fatalf("enabling perearst24 failed")
+	}
+	if err := st.SaveLogin(store.Principal{ID: fakeOwnerCode, Name: "Synthetic Owner"}, store.Session{
+		Service:     clinicCareSourceName,
+		UserAgent:   tara.DefaultUserAgent,
+		ExpiresAt:   now + 3600,
+		RefreshedAt: now,
+		CreatedAt:   now,
+		Binding:     bindingKey,
+		AuthAt:      now,
+		LoginPerson: true,
+	}); err != nil {
+		t.Fatalf("seeding the synthetic care source login failed")
+	}
+	careData := tara.CareData{
+		GPCode:       "G1",
+		GPName:       "Doctor One",
+		GPList:       "List One",
+		PracticeReg:  routePractice,
+		PracticeName: clinicSyntheticPracticeName,
+		PlatformHost: routeHost,
+	}
+	if err := st.RecordCare(clinicCareSourceName, fakeOwnerCode, fakeOwnerCode, store.CareRecord{
+		GPCode:       careData.GPCode,
+		GPName:       careData.GPName,
+		GPList:       careData.GPList,
+		PracticeReg:  careData.PracticeReg,
+		PracticeName: careData.PracticeName,
+		PlatformHost: careData.PlatformHost,
+	}, now); err != nil {
+		t.Fatalf("seeding the care route failed")
+	}
+	person, err := st.KnownIdentity(fakeOwnerCode)
+	if err != nil || person.PersonID <= 0 {
+		t.Fatalf("the synthetic owner has no registry person reference")
+	}
+	cert, xauth := f.SeedSession(fakeOwnerCode)
+	cookieExpires := now + 3600
+	if err := st.SaveLogin(store.Principal{ID: fakeOwnerCode, Name: "Synthetic Owner"}, store.Session{
+		Service:   "perearst24",
+		UserAgent: tara.DefaultUserAgent,
+		Cookies: []store.Cookie{
+			{Issuer: fakePortalOrigin, Name: certCookie, Value: cert, Domain: platformHostWWW, HostOnly: true, Path: "/", Secure: true, HTTPOnly: true, Expires: cookieExpires},
+			{Issuer: fakePortalOrigin, Name: xauthCookie, Value: xauth, Domain: platformHostWWW, HostOnly: true, Path: "/", Secure: true, HTTPOnly: true, Expires: cookieExpires},
+		},
+		ExpiresAt:   now + 3600,
+		RefreshedAt: now,
+		CreatedAt:   now,
+		Binding:     bindingKey,
+		AuthAt:      now,
+		LoginPerson: true,
+	}); err != nil {
+		t.Fatalf("seeding the perearst24 session failed")
+	}
+	if err := st.ReplaceActors("perearst24", fakeOwnerCode, []store.ActorRow{{
+		ID: fakeOwnerCode, Name: "Synthetic Owner", Kind: "person",
+		Relation: "SELF", Switchable: "yes", CheckedAt: now,
+	}}); err != nil {
+		t.Fatalf("seeding the perearst24 actor cache failed")
+	}
+	svc := Plugin().(*Service)
+	source := &clinicCareSource{
+		name: clinicCareSourceName, origin: fakePortalOrigin,
+		owner:   tara.Actor{ID: fakeOwnerCode, Name: "Synthetic Owner", Kind: "person", Relation: "SELF"},
+		expires: time.Unix(now+3600, 0), data: careData,
+	}
+	basePolicy := svc.Manifest().Policy
+	sourcePolicy := tara.Policy{Login: basePolicy.Login, Session: basePolicy.Session}
+	core, err := tara.New(tara.Options{
+		Store:     st,
+		Services:  []tara.Service{source, svc},
+		Clock:     clock,
+		Transport: f.Transport(),
+		Policies: map[string]tara.Policy{
+			clinicCareSourceName: sourcePolicy,
+			"perearst24":         basePolicy,
+		},
+	})
+	if err != nil {
+		t.Fatalf("tara.New returned an error with code %q", tara.CodeOf(err))
+	}
+	if err := core.Start(); err != nil {
+		t.Fatalf("Start returned an error with code %q", tara.CodeOf(err))
+	}
+	t.Cleanup(core.Close)
+	fakeportal.Eventually(t, func() bool {
+		status, serr := core.Status("perearst24")
+		return serr == nil && status.State == tara.StateConnected
+	})
+	return &clinicCareEnv{f: f, clock: clock, svc: svc, core: core, store: st, personID: person.PersonID, at: now}
+}
+
+// runClinicsWithCrosswalk runs the clinics handler through the real broker
+// with the supplied synthetic crosswalk so the operation client is bound to
+// the matched practice target.
+func (e *clinicCareEnv) runClinicsWithCrosswalk(t *testing.T, crosswalk clinicPracticeCrosswalk) (any, error) {
+	t.Helper()
+	result, _, err := e.core.Run(context.Background(), "perearst24", "", tara.RunHooks{ToolName: "clinics"},
+		func(ctx context.Context, op *tara.Op) (any, error) {
+			return e.svc.handleClinicsWithCrosswalk(ctx, op, json.RawMessage(`{}`), crosswalk)
+		})
+	return result, err
+}
+
+// runClinics runs the production clinics handler through the real broker.
+func (e *clinicCareEnv) runClinics(t *testing.T) (any, error) {
+	t.Helper()
+	result, _, err := e.core.Run(context.Background(), "perearst24", "", tara.RunHooks{ToolName: "clinics"},
+		func(ctx context.Context, op *tara.Op) (any, error) {
+			return e.svc.handleClinics(ctx, op, json.RawMessage(`{}`))
+		})
+	return result, err
+}
+
+func requireClinicResult(t *testing.T, what string, result any, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("%s returned an error with code %q", what, tara.CodeOf(err))
+	}
+	if result == nil {
+		t.Fatalf("%s returned no result", what)
+	}
+}
+
+func clinicCarePage(t *testing.T, env *clinicCareEnv) store.CarePage {
+	t.Helper()
+	page, err := env.store.CareHistory(env.personID, clinicCareSourceName, 0, 20)
+	if err != nil {
+		t.Fatalf("CareHistory returned an error")
+	}
+	return page
+}
+
+func clinicCareCurrent(t *testing.T, env *clinicCareEnv) store.CareRecord {
+	t.Helper()
+	page := clinicCarePage(t, env)
+	if page.Current == nil {
+		t.Fatal("the synthetic care route is missing")
+	}
+	return *page.Current
+}
+
+func timePointerText(p *int64) string {
+	if p == nil {
+		return "nil"
+	}
+	return strconv.FormatInt(*p, 10)
+}
+
+// requireSameClinicCare compares every field of two stored care records
+// without printing a whole struct or any identity value.
+func requireSameClinicCare(t *testing.T, what string, got, want store.CareRecord) {
+	t.Helper()
+	if got.AssignmentID != want.AssignmentID || got.RouteID != want.RouteID {
+		t.Errorf("%s: assignment or route id changed", what)
+	}
+	if got.PersonID != want.PersonID {
+		t.Errorf("%s: person binding changed", what)
+	}
+	if got.CheckSeq != want.CheckSeq {
+		t.Errorf("%s: check sequence changed", what)
+	}
+	if got.Source != want.Source || got.GPCode != want.GPCode || got.GPName != want.GPName || got.GPList != want.GPList {
+		t.Errorf("%s: GP fields changed", what)
+	}
+	if got.PracticeReg != want.PracticeReg || got.PracticeName != want.PracticeName {
+		t.Errorf("%s: practice fields changed", what)
+	}
+	if got.PlatformCode != want.PlatformCode || got.PlatformName != want.PlatformName || got.PlatformHost != want.PlatformHost {
+		t.Errorf("%s: platform fields changed", what)
+	}
+	if got.ValidFrom != want.ValidFrom || got.LastCheckedAt != want.LastCheckedAt || got.FirstSeen != want.FirstSeen || got.LastSeen != want.LastSeen {
+		t.Errorf("%s: care dates changed", what)
+	}
+	if (got.ValidTo == nil) != (want.ValidTo == nil) || (got.ValidTo != nil && *got.ValidTo != *want.ValidTo) {
+		t.Errorf("%s: valid_to changed from %s to %s", what, timePointerText(want.ValidTo), timePointerText(got.ValidTo))
+	}
+	if (got.ChangedAt == nil) != (want.ChangedAt == nil) || (got.ChangedAt != nil && *got.ChangedAt != *want.ChangedAt) {
+		t.Errorf("%s: changed_at changed from %s to %s", what, timePointerText(want.ChangedAt), timePointerText(got.ChangedAt))
+	}
+	if got.StaleHint != want.StaleHint {
+		t.Errorf("%s: stale hint is %v, want %v", what, got.StaleHint, want.StaleHint)
+	}
+}
+
+// requireClinicToolRequests checks that one clinics operation made only the
+// expected read requests and no hint-specific portal call.
+func requireClinicToolRequests(t *testing.T, env *clinicCareEnv, what string, start int) {
+	t.Helper()
+	reqs := env.f.Requests()
+	if start < 0 || start > len(reqs) {
+		t.Fatalf("%s: request boundary is outside the recorded requests", what)
+	}
+	added := reqs[start:]
+	if len(added) != 4 {
+		t.Fatalf("%s sent %d portal request(s), want the self check, config, clinics and types", what, len(added))
+	}
+	for _, rec := range added {
+		if rec.Method != http.MethodGet {
+			t.Errorf("%s sent a non-GET portal request", what)
+		}
+		switch rec.Path {
+		case configPath, clinicsPath, contactTypesPath:
+		default:
+			t.Errorf("%s sent an undeclared portal request %s", what, rec.Path)
+		}
+	}
+}
+
+// TestLostMembershipHint checks that a verified crosswalk links the member
+// clinic to the current route and that an explicit member:false for that same
+// clinic marks only that route with the stale hint.
+func TestLostMembershipHint(t *testing.T) {
+	env := newClinicCareEnv(t, platformHostWWW, clinicPracticeReg)
+	before := clinicCareCurrent(t, env)
+	if before.StaleHint {
+		t.Fatal("the seeded route already has a stale hint")
+	}
+	crosswalk := clinicPracticeCrosswalk{clinicLinkedID: clinicPracticeReg}
+	env.f.SetClinicsBody(syntheticClinicsBody(t,
+		clinicRowSpec{ID: clinicLinkedID, Name: "Synthetic Linked Clinic", Open: false, Member: true},
+		clinicRowSpec{ID: clinicUnrelatedID, Name: "Invented Unrelated Clinic", Open: true, Member: false},
+	))
+	start := len(env.f.Requests())
+	result, err := env.runClinicsWithCrosswalk(t, crosswalk)
+	requireClinicResult(t, "member clinics call", result, err)
+	requireClinicToolRequests(t, env, "member clinics call", start)
+	afterMember := clinicCareCurrent(t, env)
+	requireSameClinicCare(t, "after verified member evidence", afterMember, before)
+
+	env.f.SetClinicsBody(syntheticClinicsBody(t,
+		clinicRowSpec{ID: clinicLinkedID, Name: "Synthetic Linked Clinic", Open: true, Member: false},
+		clinicRowSpec{ID: clinicUnrelatedID, Name: "Invented Unrelated Clinic", Open: true, Member: false},
+	))
+	start = len(env.f.Requests())
+	result, err = env.runClinicsWithCrosswalk(t, crosswalk)
+	requireClinicResult(t, "former membership call", result, err)
+	requireClinicToolRequests(t, env, "former membership call", start)
+	afterFormer := clinicCareCurrent(t, env)
+	want := before
+	want.StaleHint = true
+	requireSameClinicCare(t, "after explicit member:false", afterFormer, want)
+	if page := clinicCarePage(t, env); len(page.Previous) != 0 {
+		t.Error("the stale hint created care history")
+	}
+}
+
+// TestMultipleMappedMembershipsNoHint checks that a second mapped member
+// clinic does not become evidence of a changed current practice while the
+// patient remains a member of the linked clinic, and that the original link
+// still turns an explicit member:false of the linked clinic into the hint.
+func TestMultipleMappedMembershipsNoHint(t *testing.T) {
+	env := newClinicCareEnv(t, platformHostWWW, clinicPracticeReg)
+	crosswalk := clinicPracticeCrosswalk{
+		clinicLinkedID: clinicPracticeReg,
+		clinicOtherID:  clinicOtherReg,
+	}
+	env.f.SetClinicsBody(syntheticClinicsBody(t,
+		clinicRowSpec{ID: clinicLinkedID, Name: "Synthetic Linked Clinic", Open: true, Member: true},
+	))
+	result, err := env.runClinicsWithCrosswalk(t, crosswalk)
+	requireClinicResult(t, "linked member call", result, err)
+	before := clinicCareCurrent(t, env)
+
+	env.f.SetClinicsBody(syntheticClinicsBody(t,
+		clinicRowSpec{ID: clinicLinkedID, Name: "Synthetic Linked Clinic", Open: true, Member: true},
+		clinicRowSpec{ID: clinicOtherID, Name: "Synthetic Other Member Clinic", Open: true, Member: true, Types: []string{"REQUEST_LABS"}},
+	))
+	start := len(env.f.Requests())
+	result, err = env.runClinicsWithCrosswalk(t, crosswalk)
+	requireClinicResult(t, "multiple mapped memberships call", result, err)
+	requireClinicToolRequests(t, env, "multiple mapped memberships call", start)
+	requireSameClinicCare(t, "after a second mapped membership", clinicCareCurrent(t, env), before)
+
+	env.f.SetClinicsBody(syntheticClinicsBody(t,
+		clinicRowSpec{ID: clinicLinkedID, Name: "Synthetic Linked Clinic", Open: true, Member: false},
+	))
+	result, err = env.runClinicsWithCrosswalk(t, crosswalk)
+	requireClinicResult(t, "linked former call", result, err)
+	want := before
+	want.StaleHint = true
+	requireSameClinicCare(t, "after the linked clinic explicit member:false", clinicCareCurrent(t, env), want)
+}
+
+// TestUnmappedLinkedMemberAlongsideMappedMemberNoHint checks that a member
+// clinic linked before it lost its crosswalk entry still makes the membership
+// ambiguous when another member clinic is mapped, so the mapped membership
+// does not set the hint while the linked clinic remains a member.
+func TestUnmappedLinkedMemberAlongsideMappedMemberNoHint(t *testing.T) {
+	env := newClinicCareEnv(t, platformHostWWW, clinicPracticeReg)
+	env.f.SetClinicsBody(syntheticClinicsBody(t,
+		clinicRowSpec{ID: clinicLinkedID, Name: "Synthetic Linked Clinic", Open: true, Member: true},
+	))
+	result, err := env.runClinicsWithCrosswalk(t, clinicPracticeCrosswalk{clinicLinkedID: clinicPracticeReg})
+	requireClinicResult(t, "initial linked member call", result, err)
+	before := clinicCareCurrent(t, env)
+
+	env.f.SetClinicsBody(syntheticClinicsBody(t,
+		clinicRowSpec{ID: clinicLinkedID, Name: "Synthetic Linked Clinic", Open: true, Member: true},
+		clinicRowSpec{ID: clinicOtherID, Name: "Synthetic Other Member Clinic", Open: true, Member: true, Types: []string{"REQUEST_LABS"}},
+	))
+	start := len(env.f.Requests())
+	result, err = env.runClinicsWithCrosswalk(t, clinicPracticeCrosswalk{clinicOtherID: clinicOtherReg})
+	requireClinicResult(t, "unmapped linked member with mapped member call", result, err)
+	requireClinicToolRequests(t, env, "unmapped linked member with mapped member call", start)
+	requireSameClinicCare(t, "after an unmapped linked member with a mapped member", clinicCareCurrent(t, env), before)
+
+	env.f.SetClinicsBody(syntheticClinicsBody(t,
+		clinicRowSpec{ID: clinicLinkedID, Name: "Synthetic Linked Clinic", Open: true, Member: false},
+	))
+	result, err = env.runClinicsWithCrosswalk(t, clinicPracticeCrosswalk{clinicOtherID: clinicOtherReg})
+	requireClinicResult(t, "linked former call", result, err)
+	want := before
+	want.StaleHint = true
+	requireSameClinicCare(t, "after the unmapped linked clinic explicit member:false", clinicCareCurrent(t, env), want)
+}
+
+// TestFirstReadMemberFalseWithMatchingCrosswalkHints checks that a verified
+// matching crosswalk lets an explicit member:false of that clinic establish the
+// exact local match and set the hint on the first read, with no prior
+// membership observation.
+func TestFirstReadMemberFalseWithMatchingCrosswalkHints(t *testing.T) {
+	env := newClinicCareEnv(t, platformHostWWW, clinicPracticeReg)
+	env.f.SetClinicsBody(syntheticClinicsBody(t,
+		clinicRowSpec{ID: clinicLinkedID, Name: "Synthetic Linked Clinic", Open: true, Member: false},
+	))
+	start := len(env.f.Requests())
+	result, err := env.runClinicsWithCrosswalk(t, clinicPracticeCrosswalk{clinicLinkedID: clinicPracticeReg})
+	requireClinicResult(t, "first-read member:false call", result, err)
+	requireClinicToolRequests(t, env, "first-read member:false call", start)
+	after := clinicCareCurrent(t, env)
+	if !after.StaleHint {
+		t.Fatal("a first-read member:false with a matching verified crosswalk did not set the hint")
+	}
+	if after.GPCode != "G1" || after.PracticeReg != clinicPracticeReg || after.ValidTo != nil || after.ChangedAt != nil {
+		t.Error("the first-read hint changed the GP, practice or assignment dates")
+	}
+}
+
+// TestOtherNonmemberIgnored checks that unrelated nonmembers, a missing row
+// and the open flag leave the hint clear.
+func TestOtherNonmemberIgnored(t *testing.T) {
+	crosswalk := clinicPracticeCrosswalk{clinicLinkedID: clinicPracticeReg}
+
+	t.Run("unrelated nonmember", func(t *testing.T) {
+		env := newClinicCareEnv(t, platformHostWWW, clinicPracticeReg)
+		env.f.SetClinicsBody(syntheticClinicsBody(t,
+			clinicRowSpec{ID: clinicLinkedID, Name: "Synthetic Linked Clinic", Open: true, Member: true},
+		))
+		result, err := env.runClinicsWithCrosswalk(t, crosswalk)
+		requireClinicResult(t, "linked member call", result, err)
+		before := clinicCareCurrent(t, env)
+
+		env.f.SetClinicsBody(syntheticClinicsBody(t,
+			clinicRowSpec{ID: clinicUnrelatedID, Name: "Invented Unrelated Clinic", Open: true, Member: false, Types: []string{"REQUEST_LABS"}},
+		))
+		start := len(env.f.Requests())
+		result, err = env.runClinicsWithCrosswalk(t, crosswalk)
+		requireClinicResult(t, "unrelated nonmember call", result, err)
+		requireClinicToolRequests(t, env, "unrelated nonmember call", start)
+		requireSameClinicCare(t, "after an unrelated nonmember", clinicCareCurrent(t, env), before)
+	})
+
+	t.Run("missing row", func(t *testing.T) {
+		env := newClinicCareEnv(t, platformHostWWW, clinicPracticeReg)
+		env.f.SetClinicsBody(syntheticClinicsBody(t,
+			clinicRowSpec{ID: clinicLinkedID, Name: "Synthetic Linked Clinic", Open: true, Member: true},
+		))
+		result, err := env.runClinicsWithCrosswalk(t, crosswalk)
+		requireClinicResult(t, "linked member call", result, err)
+		before := clinicCareCurrent(t, env)
+
+		env.f.SetClinicsBody(syntheticClinicsBody(t,
+			clinicRowSpec{ID: clinicOtherID, Name: "Synthetic Other Clinic", Open: true, Member: true, Types: []string{"REQUEST_LABS"}},
+		))
+		start := len(env.f.Requests())
+		result, err = env.runClinicsWithCrosswalk(t, crosswalk)
+		requireClinicResult(t, "missing row call", result, err)
+		requireClinicToolRequests(t, env, "missing row call", start)
+		requireSameClinicCare(t, "after a missing clinic row", clinicCareCurrent(t, env), before)
+	})
+
+	t.Run("closed clinic", func(t *testing.T) {
+		env := newClinicCareEnv(t, platformHostWWW, clinicPracticeReg)
+		env.f.SetClinicsBody(syntheticClinicsBody(t,
+			clinicRowSpec{ID: clinicLinkedID, Name: "Synthetic Linked Clinic", Open: true, Member: true},
+		))
+		result, err := env.runClinicsWithCrosswalk(t, crosswalk)
+		requireClinicResult(t, "linked member call", result, err)
+		before := clinicCareCurrent(t, env)
+
+		env.f.SetClinicsBody(syntheticClinicsBody(t,
+			clinicRowSpec{ID: clinicLinkedID, Name: "Synthetic Linked Clinic", Open: false, Member: true},
+			clinicRowSpec{ID: clinicUnrelatedID, Name: "Invented Unrelated Clinic", Open: false, Member: false},
+		))
+		start := len(env.f.Requests())
+		result, err = env.runClinicsWithCrosswalk(t, crosswalk)
+		requireClinicResult(t, "closed clinic call", result, err)
+		requireClinicToolRequests(t, env, "closed clinic call", start)
+		requireSameClinicCare(t, "after an open:false member clinic", clinicCareCurrent(t, env), before)
+	})
+}
+
+// TestClinicHintNoReroute checks that the stale hint leaves the old GP, route,
+// dates, session and token grants intact and starts no login, switch or message.
+func TestClinicHintNoReroute(t *testing.T) {
+	env := newClinicCareEnv(t, platformHostWWW, clinicPracticeReg)
+	_, hash, err := tara.NewAgentToken()
+	if err != nil {
+		t.Fatalf("NewAgentToken returned an error")
+	}
+	token, err := env.store.CreateToken("synthetic-hint-token", hash, []store.Grant{{
+		Service: "perearst24", PrincipalID: fakeOwnerCode, ActorID: fakeOwnerCode,
+		Tools: []store.ToolAccess{{Name: "clinics"}},
+	}}, env.at, nil)
+	if err != nil {
+		t.Fatalf("CreateToken returned an error")
+	}
+	grantsBefore, err := env.store.EffectiveGrants(token.ID)
+	if err != nil {
+		t.Fatalf("EffectiveGrants returned an error")
+	}
+	if len(grantsBefore) != 1 {
+		t.Fatalf("seed token has %d effective grant(s), want 1", len(grantsBefore))
+	}
+	statusBefore, err := env.core.Status("perearst24")
+	if err != nil || statusBefore.State != tara.StateConnected || statusBefore.Principal == nil {
+		t.Fatal("perearst24 is not connected to the seeded principal")
+	}
+	principalID := statusBefore.Principal.ID
+	before := clinicCareCurrent(t, env)
+
+	crosswalk := clinicPracticeCrosswalk{clinicLinkedID: clinicPracticeReg}
+	env.f.SetClinicsBody(syntheticClinicsBody(t,
+		clinicRowSpec{ID: clinicLinkedID, Name: "Synthetic Linked Clinic", Open: false, Member: true},
+	))
+	result, err := env.runClinicsWithCrosswalk(t, crosswalk)
+	requireClinicResult(t, "linked member call", result, err)
+
+	env.f.SetClinicsBody(syntheticClinicsBody(t,
+		clinicRowSpec{ID: clinicLinkedID, Name: "Synthetic Linked Clinic", Open: true, Member: false},
+	))
+	start := len(env.f.Requests())
+	result, err = env.runClinicsWithCrosswalk(t, crosswalk)
+	requireClinicResult(t, "former membership call", result, err)
+	requireClinicToolRequests(t, env, "former membership call", start)
+
+	want := before
+	want.StaleHint = true
+	after := clinicCareCurrent(t, env)
+	requireSameClinicCare(t, "after the stale hint", after, want)
+	page := clinicCarePage(t, env)
+	if len(page.Previous) != 0 {
+		t.Error("the stale hint changed care history")
+	}
+	if page.Current == nil || page.Current.ValidTo != nil || page.Current.ChangedAt != nil {
+		t.Error("the stale hint closed or changed the assignment")
+	}
+	grantsAfter, err := env.store.EffectiveGrants(token.ID)
+	if err != nil {
+		t.Fatalf("EffectiveGrants after the hint returned an error")
+	}
+	if !reflect.DeepEqual(grantsAfter, grantsBefore) {
+		t.Error("the stale hint changed the token's effective grants")
+	}
+	statusAfter, err := env.core.Status("perearst24")
+	if err != nil || statusAfter.State != tara.StateConnected || statusAfter.Principal == nil {
+		t.Error("the stale hint disconnected or replaced the session")
+	} else {
+		if statusAfter.Principal.ID != principalID {
+			t.Error("the stale hint changed the principal")
+		}
+		if !statusAfter.ExpiresAt.Equal(statusBefore.ExpiresAt) {
+			t.Error("the stale hint changed the session expiry")
+		}
+	}
+	for _, rec := range env.f.Requests() {
+		if rec.Method != http.MethodGet {
+			t.Errorf("the hint flow sent a non-GET portal request %s", rec.Path)
+		}
+		switch rec.Path {
+		case configPath, clinicsPath, contactTypesPath:
+		default:
+			t.Errorf("the hint flow sent an undeclared portal request %s", rec.Path)
+		}
+	}
+}
+
+// TestPublicAliasAdvisoryOnly checks that a public clinic and practice name
+// alias is advisory only: without a verified host or practice registration the
+// route stays unmatched, no hint is produced, and no patient or grant appears.
+func TestPublicAliasAdvisoryOnly(t *testing.T) {
+	t.Run("without verified host or practice number the route stays unmatched", func(t *testing.T) {
+		idx, err := tara.NewPlatformIndex(map[string]tara.PlatformClaims{
+			"perearst24": Plugin().Manifest().Policy.Platforms,
+		})
+		if err != nil {
+			t.Fatalf("NewPlatformIndex returned an error with code %q", tara.CodeOf(err))
+		}
+		if gotService, gotBy := idx.Match("alias-clinic.example", clinicPracticeReg); gotService != "" || gotBy != "none" {
+			t.Errorf("Match on an unverified alias host = (%q, %q), want unmatched", gotService, gotBy)
+		}
+
+		env := newClinicCareEnv(t, "alias-clinic.example", clinicPracticeReg)
+		before := clinicCareCurrent(t, env)
+		crosswalk := clinicPracticeCrosswalk{clinicAliasID: clinicPracticeReg}
+		env.f.SetClinicsBody(syntheticClinicsBody(t,
+			clinicRowSpec{ID: clinicAliasID, Name: clinicSyntheticPracticeName, Open: true, Member: true},
+		))
+		result, err := env.runClinicsWithCrosswalk(t, crosswalk)
+		requireClinicResult(t, "unmatched member call", result, err)
+		env.f.SetClinicsBody(syntheticClinicsBody(t,
+			clinicRowSpec{ID: clinicAliasID, Name: clinicSyntheticPracticeName, Open: true, Member: false},
+		))
+		start := len(env.f.Requests())
+		result, err = env.runClinicsWithCrosswalk(t, crosswalk)
+		requireClinicResult(t, "unmatched former call", result, err)
+		requireClinicToolRequests(t, env, "unmatched former call", start)
+		requireSameClinicCare(t, "after unmatched alias evidence", clinicCareCurrent(t, env), before)
+	})
+
+	t.Run("a public alias name alone cannot hint, identify a patient or grant access", func(t *testing.T) {
+		env := newClinicCareEnv(t, platformHostWWW, clinicPracticeReg)
+		identitiesBefore, err := env.store.KnownIdentities()
+		if err != nil {
+			t.Fatalf("KnownIdentities returned an error")
+		}
+		_, hash, err := tara.NewAgentToken()
+		if err != nil {
+			t.Fatalf("NewAgentToken returned an error")
+		}
+		unauthorized, err := env.store.CreateTokenWithAccess("synthetic-alias-token", hash,
+			store.Access{MayLogin: true}, env.at, nil)
+		if err != nil {
+			t.Fatalf("CreateTokenWithAccess returned an error")
+		}
+		grantsBefore, err := env.store.EffectiveGrants(unauthorized.ID)
+		if err != nil {
+			t.Fatalf("EffectiveGrants returned an error")
+		}
+		if len(grantsBefore) != 0 {
+			t.Fatalf("the seed token already has %d effective grant(s), want none", len(grantsBefore))
+		}
+		canBefore, err := env.store.CanLogin(unauthorized.ID, "perearst24", fakeOwnerCode)
+		if err != nil {
+			t.Fatalf("CanLogin returned an error")
+		}
+		if canBefore {
+			t.Fatal("the seed token could already start a login")
+		}
+		before := clinicCareCurrent(t, env)
+		env.f.SetClinicsBody(syntheticClinicsBody(t,
+			clinicRowSpec{ID: clinicAliasID, Name: clinicSyntheticPracticeName, Open: true, Member: true},
+		))
+		result, err := env.runClinics(t)
+		requireClinicResult(t, "alias member call", result, err)
+		env.f.SetClinicsBody(syntheticClinicsBody(t,
+			clinicRowSpec{ID: clinicAliasID, Name: clinicSyntheticPracticeName, Open: true, Member: false},
+		))
+		start := len(env.f.Requests())
+		result, err = env.runClinics(t)
+		requireClinicResult(t, "alias former call", result, err)
+		requireClinicToolRequests(t, env, "alias former call", start)
+		requireSameClinicCare(t, "after public alias evidence", clinicCareCurrent(t, env), before)
+		identitiesAfter, err := env.store.KnownIdentities()
+		if err != nil {
+			t.Fatalf("KnownIdentities after the alias call returned an error")
+		}
+		if len(identitiesAfter) != len(identitiesBefore) {
+			t.Error("a public alias name created a known identity")
+		}
+		grantsAfter, err := env.store.EffectiveGrants(unauthorized.ID)
+		if err != nil {
+			t.Fatalf("EffectiveGrants after the alias call returned an error")
+		}
+		if !reflect.DeepEqual(grantsAfter, grantsBefore) || len(grantsAfter) != 0 {
+			t.Error("the public alias flow granted effective access to an unauthorized token")
+		}
+		canAfter, err := env.store.CanLogin(unauthorized.ID, "perearst24", fakeOwnerCode)
+		if err != nil {
+			t.Fatalf("CanLogin after the alias call returned an error")
+		}
+		if canAfter {
+			t.Error("the public alias flow enabled login access for an unauthorized token")
+		}
+		base := scriptedResponses(t,
+			parsedOK(fixtureConfig(t, "self")),
+			parsedOK(syntheticClinicsBody(t, clinicRowSpec{ID: clinicAliasID, Name: clinicSyntheticPracticeName, Open: true, Member: false})),
+			parsedOK(fakeClinicsFixture(t, "types")),
+		)
+		rec := &practiceRecorderClient{contactClient: base}
+		reportClinicPractice(&tara.Op{Client: rec, Subject: ownerToolSubject(), Principal: ownerToolSubject()},
+			[]portalClinic{{ID: clinicAliasID, Name: clinicSyntheticPracticeName, Open: true, Member: false}}, measuredClinicPractices())
+		if len(rec.reports) != 1 {
+			t.Fatalf("production alias evidence reported %d value(s), want exactly the local former observation", len(rec.reports))
+		}
+		if rec.reports[0].PracticeReg != "" || rec.reports[0].Membership != "former" || rec.reports[0].LocalPractice != strconv.FormatInt(clinicAliasID, 10) {
+			t.Error("a public alias name produced a verified practice registration or different membership")
+		}
+		if len(measuredClinicPractices()) != 0 {
+			t.Error("the production crosswalk holds an unmeasured mapping")
+		}
+		reqs := env.f.Requests()
+		for _, rec := range reqs {
+			if rec.Path == clinicsPath {
+				query, qerr := url.ParseQuery(rec.RawQuery)
+				if qerr != nil || query.Get("personId") != strconv.Itoa(fakeOwnerPersonID) {
+					t.Error("the clinics request did not use the verified personId")
+				}
+			}
+			for _, forbidden := range []string{"/api/persons", "/api/prm/clinic", "/api/login/extend"} {
+				if rec.Path == forbidden || strings.HasPrefix(rec.Path, forbidden+"/") {
+					t.Errorf("the alias flow sent a forbidden portal request %s", rec.Path)
+				}
+			}
+		}
+	})
 }
