@@ -12,9 +12,20 @@ const contactsPath = "/api/prm/patient/e-contacts"
 // argument is the verified member conversation id.
 const timelinePath = contactsPath + "/{id}/timeline"
 
+// The two send_message write routes: an open conversation uses info and a
+// completed conversation uses reopen. Both carry the verified conversation id
+// as their only path argument and the exact info body.
+const (
+	infoEndpoint   = "info"
+	reopenEndpoint = "reopen"
+	infoPath       = contactsPath + "/{id}/info"
+	reopenPath     = contactsPath + "/{id}/reopen"
+)
+
 // endpoints is every request this plugin makes through the scoped client.
 // POST /api/login/extend is deliberately absent: what it buys was never
-// measured (E22-T1), and the session policy is Passive.
+// measured (E22-T1), and the session policy is Passive. The two named writes
+// belong only to the send_message tool and each validates its exact body.
 var endpoints = []tara.Endpoint{
 	{Name: "config", Method: "GET", Path: configPath, AgentReadable: true, SendOrigin: true},
 	{
@@ -32,5 +43,15 @@ var endpoints = []tara.Endpoint{
 	{
 		Name: "e-contact-types", Method: "GET", Path: contactTypesPath,
 		Query: []string{"locale"}, AgentReadable: true, SendOrigin: true,
+	},
+	{
+		Name: infoEndpoint, Method: "POST", Path: infoPath,
+		StateChanging: true, AgentWriteTool: "send_message", SendOrigin: true,
+		ValidateBody: validateInfoWriteBody,
+	},
+	{
+		Name: reopenEndpoint, Method: "POST", Path: reopenPath,
+		StateChanging: true, AgentWriteTool: "send_message", SendOrigin: true,
+		ValidateBody: validateInfoWriteBody,
 	},
 }

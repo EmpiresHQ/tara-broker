@@ -473,15 +473,63 @@ func TestNoGenericResource(t *testing.T) {
 		}
 	}
 
+	sendTool := findServiceTool(t, svc, "send_message")
+	if !sendTool.Write {
+		t.Error("send_message is not declared as a write tool")
+	}
+	if sendTool.Effect != "" {
+		t.Error("send_message declares an effect")
+	}
+	if !strings.Contains(sendTool.Description, "answer_question") {
+		t.Error("send_message description does not direct an awaiting inquiry to answer_question")
+	}
+	var sendSchema struct {
+		Type                 string                     `json:"type"`
+		Properties           map[string]json.RawMessage `json:"properties"`
+		Required             []string                   `json:"required"`
+		AdditionalProperties *bool                      `json:"additionalProperties"`
+	}
+	if err := json.Unmarshal(sendTool.InputSchema, &sendSchema); err != nil {
+		t.Fatal("send_message input schema is not JSON")
+	}
+	if sendSchema.Type != "object" || sendSchema.AdditionalProperties == nil ||
+		*sendSchema.AdditionalProperties {
+		t.Fatal("send_message input schema is not a closed object")
+	}
+	if len(sendSchema.Properties) != 2 {
+		t.Fatalf("send_message schema has %d properties, want only conversation_id and text", len(sendSchema.Properties))
+	}
+	for _, key := range []string{"conversation_id", "text"} {
+		if _, ok := sendSchema.Properties[key]; !ok {
+			t.Errorf("send_message schema is missing %q", key)
+		}
+	}
+	if len(sendSchema.Required) != 2 {
+		t.Error("send_message schema does not require both conversation_id and text")
+	}
+	if len(sendTool.OutputSchema) == 0 {
+		t.Error("send_message tool has no output schema")
+	}
+
 	eps := svc.Endpoints()
-	if len(eps) != 5 {
-		t.Fatalf("service declares %d endpoint(s), want config, e-contacts, timeline, clinics and e-contact-types", len(eps))
+	if len(eps) != 7 {
+		t.Fatalf("service declares %d endpoint(s), want the five reads plus the info and reopen writes", len(eps))
 	}
 	for _, ep := range eps {
 		switch ep.Name {
 		case "timeline":
 			if ep.Path != "/api/prm/patient/e-contacts/{id}/timeline" {
 				t.Errorf("timeline endpoint path = %q, want the exact templated path", ep.Path)
+			}
+		case "info":
+			if ep.Path != "/api/prm/patient/e-contacts/{id}/info" || !ep.StateChanging ||
+				ep.AgentWriteTool != "send_message" || ep.AgentReadable {
+				t.Error("info endpoint is not the exact send_message write route")
+			}
+		case "reopen":
+			if ep.Path != "/api/prm/patient/e-contacts/{id}/reopen" || !ep.StateChanging ||
+				ep.AgentWriteTool != "send_message" || ep.AgentReadable {
+				t.Error("reopen endpoint is not the exact send_message write route")
 			}
 		case "clinics":
 			if ep.Path != "/api/prm/patient/clinics" {
@@ -585,6 +633,39 @@ func TestNoGenericResource(t *testing.T) {
 		Endpoint: "e-contact-types", Query: url.Values{"personId": []string{"800002"}},
 	}); err == nil || err.Error() != "bad_request: query parameter not declared" {
 		t.Error("e-contact-types accepted an undeclared query parameter")
+	}
+	if _, _, err := tara.CheckRequest(eps, true, tara.Request{
+		Endpoint: "info", PathArgs: map[string]string{"id": "5003"},
+		Body: []byte(`{"infoText":"Synthetic text","infoFileIds":[]}`),
+	}); err == nil || err.Error() != "bad_request: endpoint not available to tools" {
+		t.Errorf("a read-mode client was allowed to call the info write (code %q)", tara.CodeOf(err))
+	}
+	if _, _, err := tara.CheckRequest(eps, true, tara.Request{
+		Endpoint: "reopen", PathArgs: map[string]string{"id": "5001"},
+		Body: []byte(`{"infoText":"Synthetic text","infoFileIds":[]}`),
+	}); err == nil || err.Error() != "bad_request: endpoint not available to tools" {
+		t.Errorf("a read-mode client was allowed to call the reopen write (code %q)", tara.CodeOf(err))
+	}
+	writeAuthority := tara.Authority{Agent: true, ToolName: "send_message", Write: true}
+	if ep, path, err := tara.CheckAuthorized(eps, writeAuthority, tara.Request{
+		Endpoint: "info", PathArgs: map[string]string{"id": "5003"},
+		Body: []byte(`{"infoText":"Synthetic text","infoFileIds":[]}`),
+	}); err != nil {
+		t.Errorf("the named send_message authority was refused the info write (code %q)", tara.CodeOf(err))
+	} else if ep.Method != http.MethodPost || path != "/api/prm/patient/e-contacts/5003/info" {
+		t.Error("info write did not resolve to the exact measured route")
+	}
+	if _, _, err := tara.CheckAuthorized(eps, writeAuthority, tara.Request{
+		Endpoint: "info", PathArgs: map[string]string{"id": "5003"},
+		Body: []byte(`{"infoText":"Synthetic text","infoFileIds":[1]}`),
+	}); err == nil || err.Error() != "bad_request: invalid request body" {
+		t.Errorf("info path accepted an invalid body without the fixed refusal (code %q)", tara.CodeOf(err))
+	}
+	if _, _, err := tara.CheckAuthorized(eps, writeAuthority, tara.Request{
+		Endpoint: "reopen", PathArgs: map[string]string{"id": "../persons"},
+		Body: []byte(`{"infoText":"Synthetic text","infoFileIds":[]}`),
+	}); err == nil || err.Error() != "bad_request: path arguments do not match" {
+		t.Errorf("reopen accepted a traversal path argument (code %q)", tara.CodeOf(err))
 	}
 }
 

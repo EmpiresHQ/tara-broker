@@ -22,6 +22,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/writecheck"
 )
 
 const (
@@ -1473,4 +1474,148 @@ func TestPublicAliasAdvisoryOnly(t *testing.T) {
 			}
 		}
 	})
+}
+
+// sendEnv is one real core and store over the local fake portal with a
+// seeded perearst24 owner session, used to exercise send_message through the
+// real router, grants and audit rows.
+type sendEnv struct {
+	f     *fakePortal
+	clock *fakeportal.FakeClock
+	svc   *Service
+	core  *tara.Core
+	st    *store.Store
+}
+
+func newSendEnv(t *testing.T) *sendEnv {
+	t.Helper()
+	f := newFakePortal(t)
+	clock := fakeportal.NewFakeClock(time.Date(2026, 1, 3, 12, 0, 0, 0, time.UTC))
+	st, err := store.Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatalf("store.Open returned an error")
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	now := clock.Now().Unix()
+	if err := st.SetServiceEnabled("perearst24", true, nil); err != nil {
+		t.Fatalf("enabling perearst24 failed")
+	}
+	cert, xauth := f.SeedSession(fakeOwnerCode)
+	if err := st.SaveLogin(store.Principal{ID: fakeOwnerCode, Name: "Synthetic Owner"}, store.Session{
+		Service:   "perearst24",
+		UserAgent: tara.DefaultUserAgent,
+		Cookies: []store.Cookie{
+			{Issuer: fakePortalOrigin, Name: certCookie, Value: cert, Domain: platformHostWWW, HostOnly: true, Path: "/", Secure: true, HTTPOnly: true, Expires: now + 3600},
+			{Issuer: fakePortalOrigin, Name: xauthCookie, Value: xauth, Domain: platformHostWWW, HostOnly: true, Path: "/", Secure: true, HTTPOnly: true, Expires: now + 3600},
+		},
+		ExpiresAt:   now + 3600,
+		RefreshedAt: now,
+		CreatedAt:   now,
+		Binding:     bindingKey,
+		AuthAt:      now,
+		LoginPerson: true,
+	}); err != nil {
+		t.Fatalf("seeding the perearst24 session failed")
+	}
+	if err := st.ReplaceActors("perearst24", fakeOwnerCode, []store.ActorRow{{
+		ID: fakeOwnerCode, Name: "Synthetic Owner", Kind: "person",
+		Relation: "SELF", Switchable: "yes", CheckedAt: now,
+	}}); err != nil {
+		t.Fatalf("seeding the perearst24 actor cache failed")
+	}
+	svc := Plugin().(*Service)
+	core, err := tara.New(tara.Options{
+		Store:     st,
+		Services:  []tara.Service{svc},
+		Clock:     clock,
+		Transport: f.Transport(),
+		Policies:  map[string]tara.Policy{"perearst24": svc.Manifest().Policy},
+	})
+	if err != nil {
+		t.Fatalf("tara.New returned an error with code %q", tara.CodeOf(err))
+	}
+	if err := core.Start(); err != nil {
+		t.Fatalf("Start returned an error with code %q", tara.CodeOf(err))
+	}
+	t.Cleanup(core.Close)
+	fakeportal.Eventually(t, func() bool {
+		status, serr := core.Status("perearst24")
+		return serr == nil && status.State == tara.StateConnected
+	})
+	return &sendEnv{f: f, clock: clock, svc: svc, core: core, st: st}
+}
+
+// TestSendGrantAudit checks the one named write through the real router with
+// real grants and audit rows: an unrestricted read grant and a sibling tool
+// grant dispatch nothing, the matching named write dispatches exactly one
+// info POST with the exact body, and no audit row, log or response repeats the
+// synthetic body marker.
+func TestSendGrantAudit(t *testing.T) {
+	env := newSendEnv(t)
+	const marker = "SYNTHETIC-BODY-MARKER-SEND-7f3a"
+	args := `{"conversation_id":"5003","text":"` + marker + `"}`
+	writecheck.Check(t, writecheck.Case{
+		Plugin:        env.svc,
+		Broker:        env.core,
+		Store:         env.st,
+		Clock:         env.clock,
+		PrincipalID:   fakeOwnerCode,
+		Tool:          "send_message",
+		OtherTool:     "conversation",
+		Args:          args,
+		Outcome:       "ok",
+		Marker:        marker,
+		Mutations:     env.f.writeAttempts,
+		WantMutations: 1,
+	})
+
+	writes := env.f.sendWriteRequests()
+	if len(writes) != 1 {
+		t.Fatalf("the named write sent %d write attempt(s), want exactly one", len(writes))
+	}
+	write := writes[0]
+	if write.Method != http.MethodPost {
+		t.Errorf("write method = %q, want POST", write.Method)
+	}
+	if want := contactsPath + "/5003/info"; write.Path != want {
+		t.Errorf("write path = %q, want the exact info route", write.Path)
+	}
+	wantBody := `{"infoText":"` + marker + `","infoFileIds":[]}`
+	if string(write.Body) != wantBody {
+		t.Error("write body is not the exact infoText and empty infoFileIds body")
+	}
+	if write.Origin != env.f.Origin() {
+		t.Error("write request did not carry the configured portal origin")
+	}
+	if got := write.Header.Get("Accept"); got != acceptJSON {
+		t.Errorf("write Accept = %q, want %q", got, acceptJSON)
+	}
+	if got := write.Header.Get("Content-Type"); got != contentTypeJSON {
+		t.Errorf("write Content-Type = %q, want %q", got, contentTypeJSON)
+	}
+	for _, rec := range env.f.Requests() {
+		if rec.Method == http.MethodPost {
+			if rec.Path != write.Path {
+				t.Errorf("an unexpected POST reached %q", rec.Path)
+			}
+		}
+	}
+	rows, err := env.st.AuditList(0, 20)
+	if err != nil {
+		t.Fatal("the audit rows could not be read")
+	}
+	if len(rows) != 3 {
+		t.Fatalf("audit rows = %d, want two denied rows and one authorized call", len(rows))
+	}
+	if rows[0].Kind != "call" || rows[0].Tool != "send_message" || rows[0].Outcome != "ok" {
+		t.Error("the newest audit row is not the finished authorized send_message call")
+	}
+	for _, row := range rows {
+		for _, field := range []string{row.Kind, row.Agent, row.Service, row.Tool, row.RequestedActor, row.VerifiedActor, row.Outcome} {
+			if strings.Contains(field, marker) {
+				t.Error("an audit field contains the synthetic body marker")
+				break
+			}
+		}
+	}
 }

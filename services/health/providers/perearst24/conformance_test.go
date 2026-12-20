@@ -141,6 +141,18 @@ func conformanceCases(t *testing.T, cur *conformanceCurrent) []taratest.ToolCase
 			Script:    script,
 			SubjectID: fakeOwnerCode,
 		},
+		{
+			Name: "send message",
+			Tool: "send_message",
+			Args: `{"conversation_id":"5003","text":"SYNTHETIC-BODY-MARKER-CONFORMANCE"}`,
+			Responses: map[string]string{
+				"e-contacts": fixtureContacts(t, "self_page"),
+				"timeline":   fakeTimelineFixture(t, "not_waiting"),
+				"info":       `{}`,
+			},
+			Script:    script,
+			SubjectID: fakeOwnerCode,
+		},
 	}
 }
 

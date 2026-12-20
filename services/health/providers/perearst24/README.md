@@ -102,6 +102,19 @@ Delivery responses: **unknown for all four routes.** No success or error body ha
 - A 5xx response, a timeout, a transport error after dispatch, or a body that cannot be read → `delivery_unknown`: "check the conversation before acting".
 - A refusal or lost reply on `info` never falls back to `reopen`, and the reverse holds too. `inquiry/complete` never falls back to `info`.
 
+### send_message (implemented, E22-T8a)
+
+`send_message({conversation_id,text})` is a separate `Write: true` tool bound only to the two named write endpoints `info` and `reopen`. It validates its closed arguments before any request: the conversation id is a nonempty canonical decimal string, and the text is preserved exactly, must be nonblank valid UTF-8 and at most 8192 bytes.
+
+It reads the fresh config identity, the bounded self-only membership list and the conversation timeline before choosing one route:
+
+- `waitingFor: PATIENT` (the timeline confirms the same state): refused with a fixed `bad_request` direction to `answer_question`; no POST is sent.
+- confirmed open `SUBMITTED`: one `POST /api/prm/patient/e-contacts/{id}/info`.
+- `COMPLETED` with no waiting inquiry: one `POST /api/prm/patient/e-contacts/{id}/reopen`.
+- any other or conflicting state (including a timeline that disagrees with the membership record or a completed contact awaiting the patient): refused before any POST.
+
+Both endpoints accept exactly `{"infoText": <text>, "infoFileIds": []}` and their declared body validators enforce that exact shape. A confirmed 2xx with an empty or syntactically valid JSON body returns `service.Delivery{status: "sent", conversation_id, operation}` with operation `info` or `reopen`; the body is never decoded and no new conversation id is invented. A 4xx is the fixed refusal `resource_denied: the portal refused this request`. A 5xx, redirect or other unknown status, timeout, transport error after dispatch, unreadable body or unexpected client error becomes the fixed `delivery_unknown` error ("delivery unknown, check the conversation before sending again") with exactly one dispatch. A refusal or lost reply never retries and never calls the alternate endpoint. Message text, subject and portal response text never enter audit, logs or errors; the fake verifies the exact request shape and no test sends to a real portal.
+
 ## Per-method support for this tenant
 
 | Method | Headless (plain HTTP, stored inputs) | Widget in a broker page | Agent may start a stored push with no new owner form |

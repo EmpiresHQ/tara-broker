@@ -228,6 +228,68 @@ func (f *fakePortal) ApproveDokobit(sessionToken, personalCode string) string {
 	return a.secret
 }
 
+// fakeSendBodyValid verifies the exact write shape both send routes accept,
+// independently of the production validator: {"infoText": <nonblank string>,
+// "infoFileIds": []} and nothing else. A malformed body is refused with 400.
+func fakeSendBodyValid(body []byte) bool {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(body, &doc); err != nil || len(doc) != 2 {
+		return false
+	}
+	textRaw, ok := doc["infoText"]
+	if !ok {
+		return false
+	}
+	var text string
+	if err := json.Unmarshal(textRaw, &text); err != nil || strings.TrimSpace(text) == "" {
+		return false
+	}
+	filesRaw, ok := doc["infoFileIds"]
+	if !ok {
+		return false
+	}
+	var files []json.RawMessage
+	if err := json.Unmarshal(filesRaw, &files); err != nil || files == nil || len(files) != 0 {
+		return false
+	}
+	return true
+}
+
+// writeAttempts counts the POST requests the fake received on the two
+// send_message routes: info and reopen. Every attempt is counted, including a
+// refused or lost one, because the fake records a request before answering it.
+func (f *fakePortal) writeAttempts() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, r := range f.requests {
+		if r.Method == http.MethodPost && fakeSendWritePath(r.Path) {
+			n++
+		}
+	}
+	return n
+}
+
+// sendWriteRequests returns the recorded send_message write attempts in order.
+func (f *fakePortal) sendWriteRequests() []fakeRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []fakeRequest
+	for _, r := range f.requests {
+		if r.Method == http.MethodPost && fakeSendWritePath(r.Path) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func fakeSendWritePath(path string) bool {
+	if !strings.HasPrefix(path, contactsPath+"/") {
+		return false
+	}
+	return strings.HasSuffix(path, "/info") || strings.HasSuffix(path, "/reopen")
+}
+
 // Requests returns a copy of every request the fake received, in order.
 func (f *fakePortal) Requests() []fakeRequest {
 	f.mu.Lock()
@@ -469,6 +531,9 @@ func (f *fakePortal) serve(r *http.Request, body []byte) (*http.Response, error)
 				}
 				if _, ok := f.timelineBodies[id]; !ok {
 					return fakeResponse(r, http.StatusNotFound, nil), nil
+				}
+				if !fakeSendBodyValid(body) {
+					return fakeResponse(r, http.StatusBadRequest, nil), nil
 				}
 				return f.writeAnswerLocked(r, body)
 			}
