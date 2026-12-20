@@ -528,3 +528,30 @@ func TestWriteSkillRefusesLinks(t *testing.T) {
 		t.Error("a skill landed outside the skill tree")
 	}
 }
+
+// TestWriteSkillRefusesLinkedParent checks that a linked intermediate
+// directory cannot redirect one agent's skill into another agent's tree.
+func TestWriteSkillRefusesLinkedParent(t *testing.T) {
+	home := t.TempDir()
+	env := Env{Home: home}
+	piSkills := filepath.Join(home, ".pi", "agent", "skills")
+	if err := writeSkill(env, piSkills); err != nil {
+		t.Fatal(err)
+	}
+	piFile := filepath.Join(piSkills, ServerName, "SKILL.md")
+	if err := os.WriteFile(piFile, []byte("pi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".hermes", "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(piSkills, filepath.Join(home, ".hermes", "skills", "productivity")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSkill(env, filepath.Join(home, ".hermes", "skills", "productivity")); err == nil {
+		t.Error("writeSkill wrote through a linked parent directory")
+	}
+	if b, _ := os.ReadFile(piFile); string(b) != "pi" {
+		t.Error("another agent's skill was overwritten")
+	}
+}

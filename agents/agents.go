@@ -108,11 +108,15 @@ func run(ctx context.Context, env Env, stdin, name string, args ...string) error
 // can never redirect the write to another file.
 func writeSkill(env Env, skillDir string) error {
 	dir := filepath.Join(skillDir, ServerName)
+	if err := noLinkedDirs(env.Home, dir); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("skill directory: %w", err)
 	}
-	if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
-		return errors.New("skill directory: not a plain directory")
+	// Checked again after MkdirAll: nothing it created may be a link either.
+	if err := noLinkedDirs(env.Home, dir); err != nil {
+		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".SKILL-*.md")
 	if err != nil {
@@ -132,6 +136,28 @@ func writeSkill(env Env, skillDir string) error {
 	}
 	if err := os.Rename(tmp.Name(), filepath.Join(dir, "SKILL.md")); err != nil {
 		return fmt.Errorf("skill file: %w", err)
+	}
+	return nil
+}
+
+// noLinkedDirs refuses a skill directory any of whose existing components
+// below home is a link or not a directory, so one agent's skill path can never
+// be redirected into another agent's tree or elsewhere.
+func noLinkedDirs(home, dir string) error {
+	rel, err := filepath.Rel(home, dir)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return errors.New("skill directory: outside the home directory")
+	}
+	cur := home
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil || !fi.IsDir() {
+			return errors.New("skill directory: not a plain directory")
+		}
 	}
 	return nil
 }
