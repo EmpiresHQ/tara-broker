@@ -22,6 +22,7 @@ import (
 
 	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/service"
+	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 )
 
@@ -508,7 +509,16 @@ type cardTestProvider struct {
 	name string
 }
 
-func (p cardTestProvider) Name() string { return p.name }
+func (p cardTestProvider) Name() string               { return p.name }
+func (p cardTestProvider) Title() string              { return p.name }
+func (p cardTestProvider) Origin() string             { return "https://health.example" }
+func (p cardTestProvider) Endpoints() []tara.Endpoint { return nil }
+func (p cardTestProvider) CompleteLogin(context.Context, tara.Client) (tara.Actor, time.Time, error) {
+	return tara.Actor{}, time.Time{}, nil
+}
+func (p cardTestProvider) Liveness(context.Context, tara.Client) (time.Time, error) {
+	return time.Time{}, nil
+}
 
 // cardTestAuthProvider implements the local-card adapter capability.
 type cardTestAuthProvider struct {
@@ -520,6 +530,10 @@ func (p cardTestAuthProvider) Offers() []authn.Offer {
 	return []authn.Offer{{
 		Binding: p.binding, Provider: p.id,
 		Method: authn.MethodSmartIDQR, Input: authn.InputNone, Surface: authn.SurfaceQRLink,
+	}, {
+		Binding: p.binding, Provider: p.id,
+		Method: authn.MethodIDCard, Input: authn.InputNone,
+		Surface: authn.SurfaceNone, LocalCard: true,
 	}}
 }
 func (p cardTestAuthProvider) Run(context.Context, authn.Runtime, authn.Offer, authn.Start) (authn.Proof, error) {
@@ -659,4 +673,102 @@ func TestCardServiceValidationAndWiring(t *testing.T) {
 		t.Errorf("an incompatible helper: signer present %t, services count %d, err %v; want card hidden without error",
 			signer != nil, len(services), err)
 	}
+}
+
+func TestHelperProtocolMismatch(t *testing.T) {
+	providers := []service.Provider{cardTestProvider{name: "health"}}
+	cardProvider := cardTestAuthProvider{id: "govsso", binding: "govsso"}
+	policy := tara.Policy{
+		Session: tara.SessionPolicy{Mode: tara.Passive},
+		Login: tara.LoginPlan{Bindings: []authn.Binding{{
+			Key:      "govsso",
+			Provider: cardProvider,
+			Allowed:  []authn.Method{authn.MethodSmartIDQR, authn.MethodIDCard},
+			Prepare: func(context.Context, authn.PortalIO, authn.Offer) (authn.Start, error) {
+				return authn.Start{}, nil
+			},
+			Finalize: func(context.Context, authn.PortalIO, authn.Proof) error { return nil },
+		}}},
+	}
+	policies := map[string]tara.Policy{"health": policy}
+
+	offersFor := func(t *testing.T, signer *cardSigner, services []string) []authn.Method {
+		t.Helper()
+		dir := t.TempDir()
+		st, err := store.Open(filepath.Join(dir, "state"))
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		core, err := tara.New(tara.Options{
+			Store:        st,
+			Services:     []tara.Service{providers[0]},
+			Policies:     policies,
+			Card:         signer,
+			CardServices: services,
+		})
+		if err != nil {
+			t.Fatalf("tara.New: %v", err)
+		}
+		if err := core.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(core.Close)
+		if err := core.Enable("health", "admin"); err != nil {
+			t.Fatalf("Enable: %v", err)
+		}
+		status, err := core.Status("health")
+		if err != nil {
+			t.Fatalf("Status: %v", err)
+		}
+		methods := make([]authn.Method, 0, len(status.Offers))
+		for _, o := range status.Offers {
+			methods = append(methods, o.Method)
+		}
+		return methods
+	}
+
+	check := func(t *testing.T, name, helper string, wantCard bool) {
+		t.Helper()
+		dir := t.TempDir()
+		signer, services, err := cardOptionsFor([]string{"health"}, helper, dir, providers, policies,
+			func() (string, error) { return "", nil }, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err != nil {
+			t.Fatalf("%s: cardOptionsFor returned an error", name)
+		}
+		if wantCard {
+			if signer == nil || !reflect.DeepEqual(services, []string{"health"}) {
+				t.Fatalf("%s: card options not wired (signer present %t, services %q)", name, signer != nil, services)
+			}
+			if got, want := offersFor(t, signer, services),
+				[]authn.Method{authn.MethodSmartIDQR, authn.MethodIDCard}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s: offers = %v, want %v", name, got, want)
+			}
+			return
+		}
+		if signer != nil || len(services) != 0 {
+			t.Fatalf("%s: card not disabled (signer present %t, services %q)", name, signer != nil, services)
+		}
+		if got, want := offersFor(t, signer, services),
+			[]authn.Method{authn.MethodSmartIDQR}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: offers = %v, want only %v", name, got, want)
+		}
+	}
+
+	t.Run("valid helper offers card and other methods", func(t *testing.T) {
+		helper := writeFakeCardHelper(t, "1\\n", "")
+		check(t, "valid helper", helper, true)
+	})
+	t.Run("absent helper hides card only", func(t *testing.T) {
+		helper := filepath.Join(t.TempDir(), "missing-tara-cardsign")
+		check(t, "absent helper", helper, false)
+	})
+	t.Run("incompatible protocol hides card only", func(t *testing.T) {
+		helper := writeFakeCardHelper(t, "2\\n", "")
+		check(t, "incompatible protocol", helper, false)
+	})
+	t.Run("empty protocol hides card only", func(t *testing.T) {
+		helper := writeFakeCardHelper(t, "", "")
+		check(t, "empty protocol", helper, false)
+	})
 }

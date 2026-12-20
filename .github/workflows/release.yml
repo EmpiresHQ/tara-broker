@@ -8,7 +8,7 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  checks:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -28,32 +28,88 @@ jobs:
           go run ./internal/portalgen check -release -tests "$RUNNER_TEMP/test-results.json"
           sh scripts/check-imports.sh
           go run ./internal/portalgen generate -check -release
+
+  build:
+    needs: checks
+    strategy:
+      matrix:
+        include:
+          - os: linux
+            arch: amd64
+            runs-on: ubuntu-latest
+          - os: linux
+            arch: arm64
+            runs-on: ubuntu-24.04-arm
+          - os: darwin
+            arch: amd64
+            runs-on: ubuntu-latest
+          - os: darwin
+            arch: arm64
+            runs-on: ubuntu-latest
+          - os: windows
+            arch: amd64
+            runs-on: ubuntu-latest
+          - os: windows
+            arch: arm64
+            runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runs-on }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: PC/SC headers for cmd/tara-cardsign
+        if: matrix.os == 'linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q libpcsclite-dev
       - name: build
         env:
-          CGO_ENABLED: "0"
           TAG: ${{ github.ref_name }}
+          OS: ${{ matrix.os }}
+          ARCH: ${{ matrix.arch }}
         run: |
+          set -euo pipefail
           mkdir -p dist
-          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
-            os=${target%/*}; arch=${target#*/}
-            dir="tara-broker-${os}-${arch}"
-            exe=tara-brokerd; [ "$os" = windows ] && exe=tara-brokerd.exe
-            mkdir -p "build/${dir}"
-            GOOS=$os GOARCH=$arch go build -trimpath -ldflags "-s -w -X main.version=${TAG}" -o "build/${dir}/${exe}" ./cmd/tara-brokerd
-            cp README.md "build/${dir}/"
-            if [ "$os" = linux ]; then cp cmd/tara-brokerd/tara-brokerd.service "build/${dir}/" 2>/dev/null || true; fi
-            if [ "$os" = windows ]; then
-              (cd build && zip -qr "../dist/${dir}.zip" "${dir}")
-            else
-              tar -C build -czf "dist/${dir}.tar.gz" "${dir}"
-            fi
-          done
-          (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS)
+          dir="tara-broker-${OS}-${ARCH}"
+          exe=tara-brokerd
+          if [ "$OS" = windows ]; then exe=tara-brokerd.exe; fi
+          mkdir -p "build/${dir}"
+          # the daemon stays cgo-free on every platform
+          CGO_ENABLED=0 GOOS=$OS GOARCH=$ARCH go build -trimpath -ldflags "-s -w -X main.version=${TAG}" -o "build/${dir}/${exe}" ./cmd/tara-brokerd
+          cp README.md "build/${dir}/"
+          if [ "$OS" = linux ]; then
+            # the helper is cgo and is built on a native runner of this architecture
+            CGO_ENABLED=1 GOOS=linux GOARCH=${ARCH} go build -trimpath -ldflags "-s -w" -o "build/${dir}/tara-cardsign" ./cmd/tara-cardsign
+            cp cmd/tara-cardsign/NOTICE "build/${dir}/"
+            cp cmd/tara-brokerd/tara-brokerd.service "build/${dir}/" 2>/dev/null || true
+          fi
+          if [ "$OS" = windows ]; then
+            (cd build && zip -qr "../dist/${dir}.zip" "${dir}")
+          else
+            tar -C build -czf "dist/${dir}.tar.gz" "${dir}"
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
       - name: sign
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
           set -euo pipefail
+          (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS)
           key=$(mktemp "$RUNNER_TEMP/release-signing-key.XXXXXX")
           trap 'rm -f "$key"' EXIT
           printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key"

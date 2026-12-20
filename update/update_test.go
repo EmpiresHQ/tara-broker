@@ -796,3 +796,337 @@ func TestIsRelease(t *testing.T) {
 		})
 	}
 }
+
+func readRepoFile(t *testing.T, rel string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", rel))
+	if err != nil {
+		t.Fatalf("reading %s: %v", rel, err)
+	}
+	return string(data)
+}
+
+func requireSubstrings(t *testing.T, label, text string, wants ...string) {
+	t.Helper()
+	for _, want := range wants {
+		if !strings.Contains(text, want) {
+			t.Errorf("%s does not contain %q", label, want)
+		}
+	}
+}
+
+func hasExactLine(text, want string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		if line == want {
+			return true
+		}
+	}
+	return false
+}
+
+func hasLineWith(text string, tokens ...string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		ok := true
+		for _, tok := range tokens {
+			if !strings.Contains(line, tok) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+func hasMatrixItem(text string, wants ...string) bool {
+	var item []string
+	flush := func() bool {
+		if len(item) == 0 {
+			return false
+		}
+		joined := strings.Join(item, "\n")
+		for _, want := range wants {
+			if !strings.Contains(joined, want) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, line := range strings.Split(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "- ") {
+			if flush() {
+				return true
+			}
+			item = []string{trimmed}
+			continue
+		}
+		if len(item) > 0 && trimmed != "" {
+			item = append(item, trimmed)
+		}
+	}
+	return flush()
+}
+
+func workflowJob(text, name string) string {
+	lines := strings.Split(text, "\n")
+	start := -1
+	for i, line := range lines {
+		if line == "  "+name+":" {
+			start = i + 1
+			break
+		}
+	}
+	if start < 0 {
+		return ""
+	}
+	var out []string
+	for _, line := range lines[start:] {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(line, "  ") && !strings.HasPrefix(line, "   ") &&
+			strings.HasSuffix(trimmed, ":") && !strings.HasPrefix(trimmed, "-") {
+			break
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
+}
+
+func shellBlockAfterLine(text, needle string) string {
+	lines := strings.Split(text, "\n")
+	start := -1
+	for i, line := range lines {
+		if strings.TrimSpace(line) == needle {
+			start = i + 1
+			break
+		}
+	}
+	if start < 0 {
+		return ""
+	}
+	depth := 1
+	var out []string
+	for _, line := range lines[start:] {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "if ") && strings.HasSuffix(trimmed, "then") {
+			depth++
+		}
+		if trimmed == "fi" {
+			depth--
+			if depth == 0 {
+				return strings.Join(out, "\n")
+			}
+		}
+		out = append(out, line)
+	}
+	return ""
+}
+
+func TestArchiveWithHelper(t *testing.T) {
+	pub, priv := testKeyPair(t)
+	const tag = "v1.2.4"
+	const archiveName = "tara-broker-linux-amd64.tar.gz"
+	daemon := []byte("#!/bin/sh\necho new daemon\n")
+	archive := makeArchive(t, map[string]string{
+		"tara-broker-linux-amd64/tara-brokerd":  string(daemon),
+		"tara-broker-linux-amd64/tara-cardsign": "helper binary",
+		"tara-broker-linux-amd64/NOTICE":        "MIT License\n",
+		"tara-broker-linux-amd64/README.md":     "readme",
+	})
+	goodSums := []byte(sumsLine(archiveName, archive))
+
+	newChecker := func(srvURL string) *Checker {
+		return &Checker{
+			Download:  srvURL + "/download",
+			Client:    &http.Client{},
+			PublicKey: pub,
+			GOOS:      "linux",
+			GOARCH:    "amd64",
+		}
+	}
+
+	t.Run("extracts only the daemon from a helper archive", func(t *testing.T) {
+		files := map[string][]byte{
+			"/download/" + tag + "/SHA256SUMS":     goodSums,
+			"/download/" + tag + "/SHA256SUMS.sig": ed25519.Sign(priv, goodSums),
+			"/download/" + tag + "/" + archiveName: archive,
+		}
+		srv := serveFiles(t, files)
+		c := newChecker(srv.URL)
+		c.Client = srv.Client()
+		got, err := c.Fetch(context.Background(), tag)
+		if err != nil {
+			t.Fatalf("Fetch returned an error: %v", err)
+		}
+		if !bytes.Equal(got, daemon) {
+			t.Errorf("Fetch returned %d bytes, want the %d bytes of tara-brokerd only", len(got), len(daemon))
+		}
+	})
+
+	t.Run("bad signature still rejects a helper archive", func(t *testing.T) {
+		var archiveHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/download/" + tag + "/SHA256SUMS":
+				_, _ = w.Write(goodSums)
+			case "/download/" + tag + "/SHA256SUMS.sig":
+				_, _ = w.Write(make([]byte, ed25519.SignatureSize))
+			case "/download/" + tag + "/" + archiveName:
+				archiveHits.Add(1)
+				_, _ = w.Write(archive)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+		got, err := newChecker(srv.URL).Fetch(context.Background(), tag)
+		if err == nil {
+			t.Fatalf("Fetch accepted a bad signature, returned %d bytes", len(got))
+		}
+		if want := "the release signature does not verify"; err.Error() != want {
+			t.Errorf("error = %q, want %q", err.Error(), want)
+		}
+		if archiveHits.Load() != 0 {
+			t.Errorf("Fetch downloaded the archive %d time(s) with a bad signature", archiveHits.Load())
+		}
+	})
+
+	t.Run("wrong checksum still rejects a helper archive", func(t *testing.T) {
+		const wrongHex = "0000000000000000000000000000000000000000000000000000000000000000"
+		sums := []byte(wrongHex + "  " + archiveName + "\n")
+		files := map[string][]byte{
+			"/download/" + tag + "/SHA256SUMS":     sums,
+			"/download/" + tag + "/SHA256SUMS.sig": ed25519.Sign(priv, sums),
+			"/download/" + tag + "/" + archiveName: archive,
+		}
+		srv := serveFiles(t, files)
+		c := newChecker(srv.URL)
+		c.Client = srv.Client()
+		got, err := c.Fetch(context.Background(), tag)
+		if err == nil {
+			t.Fatalf("Fetch accepted an archive with the wrong checksum, returned %d bytes", len(got))
+		}
+		if want := "the release archive does not match its SHA-256 in SHA256SUMS"; err.Error() != want {
+			t.Errorf("error = %q, want %q", err.Error(), want)
+		}
+	})
+}
+
+func TestHelperPackagedForLinux(t *testing.T) {
+	build := readRepoFile(t, ".github/workflows/build.yml")
+	release := readRepoFile(t, ".github/workflows/release.yml")
+	readme := readRepoFile(t, "README.md")
+
+	t.Run("workflow matrix", func(t *testing.T) {
+		if !hasMatrixItem(build, "goarch: amd64", "runs-on: ubuntu-latest") {
+			t.Error("build.yml has no amd64 helper build on ubuntu-latest")
+		}
+		if !hasMatrixItem(build, "goarch: arm64", "runs-on: ubuntu-24.04-arm") {
+			t.Error("build.yml has no arm64 helper build on ubuntu-24.04-arm")
+		}
+		if !hasMatrixItem(release, "os: linux", "arch: amd64", "runs-on: ubuntu-latest") {
+			t.Error("release.yml has no Linux amd64 build on ubuntu-latest")
+		}
+		if !hasMatrixItem(release, "os: linux", "arch: arm64", "runs-on: ubuntu-24.04-arm") {
+			t.Error("release.yml has no Linux arm64 build on ubuntu-24.04-arm")
+		}
+		if !hasMatrixItem(release, "os: darwin", "runs-on: ubuntu-latest") {
+			t.Error("release.yml has no macOS daemon build")
+		}
+		for name, workflow := range map[string]string{"build.yml": build, "release.yml": release} {
+			job := workflowJob(workflow, "build")
+			if job == "" {
+				t.Fatalf("%s has no build job", name)
+			}
+			if !hasExactLine(job, "    runs-on: ${{ matrix.runs-on }}") {
+				t.Errorf("%s build job does not select its runner with ${{ matrix.runs-on }}", name)
+			}
+			if hasExactLine(job, "    runs-on: ubuntu-latest") {
+				t.Errorf("%s build job hardcodes the job runner to ubuntu-latest", name)
+			}
+		}
+		requireSubstrings(t, "build.yml", build, "libpcsclite-dev")
+		requireSubstrings(t, "release.yml", release, "libpcsclite-dev")
+	})
+
+	t.Run("linux helper is cgo and the daemon stays cgo-free", func(t *testing.T) {
+		for name, workflow := range map[string]string{"build.yml": build, "release.yml": release} {
+			if !hasLineWith(workflow, "CGO_ENABLED=1", "go build", "./cmd/tara-cardsign") {
+				t.Errorf("%s does not build cmd/tara-cardsign with CGO_ENABLED=1", name)
+			}
+			if !hasLineWith(workflow, "CGO_ENABLED=0", "go build", "./cmd/tara-brokerd") {
+				t.Errorf("%s does not build cmd/tara-brokerd with CGO_ENABLED=0", name)
+			}
+		}
+		if !hasLineWith(build, "go build", "dist/tara-cardsign", "./cmd/tara-cardsign") {
+			t.Error("build.yml does not package the helper in the Linux artifact")
+		}
+		if !hasLineWith(build, "cp", "cmd/tara-cardsign/NOTICE") {
+			t.Error("build.yml does not include cmd/tara-cardsign/NOTICE in the Linux artifact")
+		}
+	})
+
+	t.Run("release contents", func(t *testing.T) {
+		linux := shellBlockAfterLine(release, `if [ "$OS" = linux ]; then`)
+		if linux == "" {
+			t.Fatal("release.yml has no Linux-only packaging block")
+		}
+		requireSubstrings(t, "release.yml Linux block", linux,
+			`./cmd/tara-cardsign`,
+			`"build/${dir}/tara-cardsign"`,
+		)
+		if !hasLineWith(linux, "cp", "cmd/tara-cardsign/NOTICE", `"build/${dir}/"`) {
+			t.Error("release.yml does not copy NOTICE into the Linux archive staging directory")
+		}
+		if got := strings.Count(release, "cmd/tara-cardsign/NOTICE"); got != 1 {
+			t.Errorf("release.yml copies NOTICE %d time(s), want once inside the Linux block", got)
+		}
+		if got := strings.Count(release, "./cmd/tara-cardsign"); got != 1 {
+			t.Errorf("release.yml builds cmd/tara-cardsign %d time(s), want once inside the Linux block", got)
+		}
+		nonLinux := strings.Replace(release, linux, "", 1)
+		if strings.Contains(nonLinux, "NOTICE") {
+			t.Error("release.yml mentions NOTICE outside the Linux-only block")
+		}
+		if strings.Contains(nonLinux, "build/${dir}/tara-cardsign") {
+			t.Error("release.yml packages tara-cardsign outside the Linux-only block")
+		}
+	})
+
+	t.Run("documentation", func(t *testing.T) {
+		requireSubstrings(t, "README.md", readme,
+			"pcsclite",
+			"ccid",
+			"pcscd.socket",
+			"pcscd",
+			"tara-brokerd card set-pin",
+			"tara-brokerd card unlock",
+			"tara-brokerd card status",
+			"-card-services",
+			"TARA_BROKERD_CARD_SERVICES",
+			"tara-cardsign",
+			"physical custody",
+			"protocol version 1",
+			"separately",
+			"replaces only the daemon",
+			"successful verified owner login by any supported method",
+			"no prior ID-card login is needed",
+			"shared `card.lock`",
+			"pin_tries_low",
+			"before the lock file is created",
+			"`tara-brokerd card unlock` removes only the marker",
+			"successful owner login",
+			"clears the service suspension",
+		)
+		for _, wrong := range []string{
+			"previously logged in with the card",
+			"suspends automatic card login for every service until you recover explicitly",
+		} {
+			if strings.Contains(readme, wrong) {
+				t.Errorf("README.md still contains the incorrect statement %q", wrong)
+			}
+		}
+	})
+}
