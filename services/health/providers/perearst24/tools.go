@@ -174,7 +174,22 @@ type conversationsResult struct {
 
 // Tools returns the tools this plugin offers an agent, in a fixed order.
 func (s *Service) Tools() []service.Tool {
-	return []service.Tool{s.conversationsTool(), s.conversationTool(), s.clinicsTool(), s.sendMessageTool()}
+	return []service.Tool{
+		s.conversationsTool(), s.conversationTool(), s.clinicsTool(),
+		s.sendMessageTool(), s.answerQuestionTool(),
+	}
+}
+
+// answerQuestionTool completes one current clinic inquiry.
+func (s *Service) answerQuestionTool() service.Tool {
+	return service.Tool{
+		Name:         "answer_question",
+		Description:  answerQuestionDescription,
+		InputSchema:  json.RawMessage(answerQuestionSchema),
+		OutputSchema: json.RawMessage(answerQuestionOutputSchema),
+		Write:        true,
+		Handler:      s.handleAnswerQuestion,
+	}
 }
 
 // conversationTool reads one verified conversation's whole messages.

@@ -511,9 +511,45 @@ func TestNoGenericResource(t *testing.T) {
 		t.Error("send_message tool has no output schema")
 	}
 
+	answerTool := findServiceTool(t, svc, "answer_question")
+	if !answerTool.Write {
+		t.Error("answer_question is not declared as a write tool")
+	}
+	if answerTool.Effect != "" {
+		t.Error("answer_question declares an effect")
+	}
+	var answerSchema struct {
+		Type                 string                     `json:"type"`
+		Properties           map[string]json.RawMessage `json:"properties"`
+		Required             []string                   `json:"required"`
+		AdditionalProperties *bool                      `json:"additionalProperties"`
+	}
+	if err := json.Unmarshal(answerTool.InputSchema, &answerSchema); err != nil {
+		t.Fatal("answer_question input schema is not JSON")
+	}
+	if answerSchema.Type != "object" || answerSchema.AdditionalProperties == nil ||
+		*answerSchema.AdditionalProperties {
+		t.Fatal("answer_question input schema is not a closed object")
+	}
+	if len(answerSchema.Properties) != 3 {
+		t.Fatalf("answer_question schema has %d properties, want only conversation_id, action_id and text",
+			len(answerSchema.Properties))
+	}
+	for _, key := range []string{"conversation_id", "action_id", "text"} {
+		if _, ok := answerSchema.Properties[key]; !ok {
+			t.Errorf("answer_question schema is missing %q", key)
+		}
+	}
+	if len(answerSchema.Required) != 3 {
+		t.Error("answer_question schema does not require conversation_id, action_id and text")
+	}
+	if len(answerTool.OutputSchema) == 0 {
+		t.Error("answer_question tool has no output schema")
+	}
+
 	eps := svc.Endpoints()
-	if len(eps) != 7 {
-		t.Fatalf("service declares %d endpoint(s), want the five reads plus the info and reopen writes", len(eps))
+	if len(eps) != 8 {
+		t.Fatalf("service declares %d endpoint(s), want the five reads plus the info, reopen and inquiry completion writes", len(eps))
 	}
 	for _, ep := range eps {
 		switch ep.Name {
@@ -530,6 +566,11 @@ func TestNoGenericResource(t *testing.T) {
 			if ep.Path != "/api/prm/patient/e-contacts/{id}/reopen" || !ep.StateChanging ||
 				ep.AgentWriteTool != "send_message" || ep.AgentReadable {
 				t.Error("reopen endpoint is not the exact send_message write route")
+			}
+		case "inquiry-complete":
+			if ep.Path != "/api/prm/patient/actions/{actionId}/inquiry/complete" || !ep.StateChanging ||
+				ep.AgentWriteTool != "answer_question" || ep.AgentReadable {
+				t.Error("inquiry-complete endpoint is not the exact answer_question write route")
 			}
 		case "clinics":
 			if ep.Path != "/api/prm/patient/clinics" {
@@ -549,11 +590,13 @@ func TestNoGenericResource(t *testing.T) {
 		for _, forbidden := range []string{
 			"/api/persons", "/api/prm/clinic", "/api/prm/misp",
 			"/api/prm/patient/e-contacts/fallback", "/api/prm/patient/unknown",
-			"/api/prm/patient/actions",
 		} {
 			if strings.Contains(ep.Path, forbidden) {
 				t.Errorf("endpoint %q exposes a forbidden or generic path", ep.Name)
 			}
+		}
+		if strings.HasPrefix(ep.Path, "/api/prm/patient/actions") && ep.Name != "inquiry-complete" {
+			t.Errorf("endpoint %q exposes a generic actions path", ep.Name)
 		}
 	}
 
@@ -666,6 +709,45 @@ func TestNoGenericResource(t *testing.T) {
 		Body: []byte(`{"infoText":"Synthetic text","infoFileIds":[]}`),
 	}); err == nil || err.Error() != "bad_request: path arguments do not match" {
 		t.Errorf("reopen accepted a traversal path argument (code %q)", tara.CodeOf(err))
+	}
+	answerAuthority := tara.Authority{Agent: true, ToolName: "answer_question", Write: true}
+	if ep, path, err := tara.CheckAuthorized(eps, answerAuthority, tara.Request{
+		Endpoint: "inquiry-complete", PathArgs: map[string]string{"actionId": "6004"},
+		Body: []byte(`{"answer":"Synthetic text","answerFileIds":[]}`),
+	}); err != nil {
+		t.Errorf("the named answer_question authority was refused the completion write (code %q)", tara.CodeOf(err))
+	} else if ep.Method != http.MethodPost || path != "/api/prm/patient/actions/6004/inquiry/complete" {
+		t.Error("completion write did not resolve to the exact measured route")
+	}
+	if _, _, err := tara.CheckAuthorized(eps, answerAuthority, tara.Request{
+		Endpoint: "inquiry-complete", PathArgs: map[string]string{"actionId": "6004"},
+		Body: []byte(`{"answer":"Synthetic text","answerFileIds":[1]}`),
+	}); err == nil || err.Error() != "bad_request: invalid request body" {
+		t.Errorf("completion path accepted an invalid body without the fixed refusal (code %q)", tara.CodeOf(err))
+	}
+	if _, _, err := tara.CheckAuthorized(eps, answerAuthority, tara.Request{
+		Endpoint: "inquiry-complete", PathArgs: map[string]string{"actionId": "../6004"},
+		Body: []byte(`{"answer":"Synthetic text","answerFileIds":[]}`),
+	}); err == nil || err.Error() != "bad_request: path arguments do not match" {
+		t.Errorf("completion write accepted a traversal action id (code %q)", tara.CodeOf(err))
+	}
+	if _, _, err := tara.CheckAuthorized(eps, answerAuthority, tara.Request{
+		Endpoint: "inquiry-complete", PathArgs: map[string]string{"actionId": "6004"},
+		Body: []byte(`{"infoText":"Synthetic text","infoFileIds":[]}`),
+	}); err == nil || err.Error() != "bad_request: invalid request body" {
+		t.Errorf("completion path accepted an info body (code %q)", tara.CodeOf(err))
+	}
+	if _, _, err := tara.CheckAuthorized(eps, writeAuthority, tara.Request{
+		Endpoint: "inquiry-complete", PathArgs: map[string]string{"actionId": "6004"},
+		Body: []byte(`{"answer":"Synthetic text","answerFileIds":[]}`),
+	}); err == nil || err.Error() != "bad_request: endpoint not available to tools" {
+		t.Errorf("a send_message authority was allowed to call the completion write (code %q)", tara.CodeOf(err))
+	}
+	if _, _, err := tara.CheckAuthorized(eps, answerAuthority, tara.Request{
+		Endpoint: "info", PathArgs: map[string]string{"id": "5003"},
+		Body: []byte(`{"infoText":"Synthetic text","infoFileIds":[]}`),
+	}); err == nil || err.Error() != "bad_request: endpoint not available to tools" {
+		t.Errorf("an answer_question authority was allowed to call the info write (code %q)", tara.CodeOf(err))
 	}
 }
 

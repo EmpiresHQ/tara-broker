@@ -115,6 +115,21 @@ It reads the fresh config identity, the bounded self-only membership list and th
 
 Both endpoints accept exactly `{"infoText": <text>, "infoFileIds": []}` and their declared body validators enforce that exact shape. A confirmed 2xx with an empty or syntactically valid JSON body returns `service.Delivery{status: "sent", conversation_id, operation}` with operation `info` or `reopen`; the body is never decoded and no new conversation id is invented. A 4xx is the fixed refusal `resource_denied: the portal refused this request`. A 5xx, redirect or other unknown status, timeout, transport error after dispatch, unreadable body or unexpected client error becomes the fixed `delivery_unknown` error ("delivery unknown, check the conversation before sending again") with exactly one dispatch. A refusal or lost reply never retries and never calls the alternate endpoint. Message text, subject and portal response text never enter audit, logs or errors; the fake verifies the exact request shape and no test sends to a real portal.
 
+### answer_question (implemented, E22-T8b)
+
+`answer_question({conversation_id,action_id,text})` is a separate `Write: true` tool bound only to the single named write endpoint `inquiry-complete`: `POST /api/prm/patient/actions/{actionId}/inquiry/complete`. It validates its closed arguments before any request: `conversation_id` and `action_id` are canonical positive decimal strings, and `text` is preserved exactly, must be nonblank valid UTF-8 and at most 8192 bytes.
+
+It refetches the fresh config identity, the bounded self-only membership list and the conversation timeline immediately before the mutation, and refuses without any POST when:
+
+- the conversation is not in the verified member list (`resource_denied`, no timeline read);
+- the contact is not `waitingFor: PATIENT` (`bad_request: no question awaits the patient`, no timeline read);
+- the contact is `COMPLETED` while still reporting `waitingFor: PATIENT` (`upstream_failure: inconsistent answer`, no timeline read or POST);
+- the timeline's `latestAction.id` is not the caller's `action_id` (`bad_request: the question is no longer current`);
+- that latest action id is not exactly one action across the whole verified membership list, belonging to the selected contact, with `type: INQUIRY` and `party: CLINIC` (`upstream_failure: inconsistent answer`); a missing, duplicate, shared or other-contact action is refused with no POST;
+- the timeline's `eContact` disagrees with the verified membership record (the existing inconsistent-answer refusal).
+
+The completion endpoint accepts exactly `{"answer": <text>, "answerFileIds": []}` and its declared body validator enforces that exact shape. A confirmed 2xx with an empty or syntactically valid JSON body returns `service.Delivery{status: "sent", conversation_id, action_id, operation: "inquiry-complete"}`; the body is never decoded. A 4xx is the fixed `resource_denied: the portal refused this request`. A 5xx, redirect or other unknown status, timeout, transport error after dispatch, unreadable body or unexpected client error becomes the fixed `delivery_unknown` error with exactly one dispatch. A refusal or lost reply never retries and never falls back to `info`, `reopen` or the fallback route. Answer text and portal response text never enter audit, logs or errors; the fake validates the exact completion body and `TestAnswerGrantAudit` runs `writecheck.Check` over the real router and audit rows.
+
 ## Per-method support for this tenant
 
 | Method | Headless (plain HTTP, stored inputs) | Widget in a broker page | Agent may start a stored push with no new owner form |

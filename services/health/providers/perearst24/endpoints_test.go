@@ -56,6 +56,10 @@ func TestOnlyDeclaredEndpoints(t *testing.T) {
 			Name: "reopen", Method: "POST", Path: "/api/prm/patient/e-contacts/{id}/reopen",
 			StateChanging: true, AgentWriteTool: "send_message", SendOrigin: true,
 		},
+		{
+			Name: "inquiry-complete", Method: "POST", Path: "/api/prm/patient/actions/{actionId}/inquiry/complete",
+			StateChanging: true, AgentWriteTool: "answer_question", SendOrigin: true,
+		},
 	}
 	got := svc.Endpoints()
 	if len(got) != len(want) {
@@ -73,18 +77,21 @@ func TestOnlyDeclaredEndpoints(t *testing.T) {
 			t.Errorf("endpoint %d (%q) does not match the exact declared table", i, want[i].Name)
 		}
 	}
-	for _, ep := range got {
+	for i, ep := range got {
 		if ep.Path == "/api/login/extend" || strings.Contains(ep.Path, "extend") {
 			t.Errorf("endpoint %q calls the unmeasured extend route", ep.Name)
 		}
 		for _, forbidden := range []string{
 			"/api/prm/clinic", "/api/prm/misp", "/api/persons", "/api/ws-prm",
 			"/api/prm/public/clinic", "/api/login/dokobit/redirect",
-			"/api/prm/patient/actions", "/api/prm/patient/e-contacts/fallback",
+			"/api/prm/patient/e-contacts/fallback",
 		} {
 			if strings.Contains(ep.Path, forbidden) {
 				t.Errorf("endpoint %q names a forbidden or out-of-scope route", ep.Name)
 			}
+		}
+		if strings.HasPrefix(ep.Path, "/api/prm/patient/actions") && ep.Name != "inquiry-complete" {
+			t.Errorf("endpoint %q names a generic actions route", ep.Name)
 		}
 		if ep.AgentReadable && ep.StateChanging {
 			t.Errorf("endpoint %q is both agent-readable and state-changing", ep.Name)
@@ -93,33 +100,70 @@ func TestOnlyDeclaredEndpoints(t *testing.T) {
 			t.Errorf("endpoint %q declares an OnlyTool restriction", ep.Name)
 		}
 		if ep.StateChanging {
-			if ep.AgentWriteTool != "send_message" {
-				t.Errorf("state-changing endpoint %q is not bound to the exact send_message tool", ep.Name)
+			wantTool := "send_message"
+			if ep.Name == "inquiry-complete" {
+				wantTool = "answer_question"
+			}
+			if ep.AgentWriteTool != wantTool {
+				t.Errorf("state-changing endpoint %q is not bound to the exact %s tool", ep.Name, wantTool)
 			}
 		} else if ep.AgentWriteTool != "" {
 			t.Errorf("read endpoint %q declares an agent write tool", ep.Name)
 		}
-		if ep.Method == "POST" && ep.ValidateBody != nil {
-			if err := ep.ValidateBody([]byte(`{"infoText":"Synthetic text","infoFileIds":[]}`)); err != nil {
-				t.Errorf("endpoint %q refused the exact info body", ep.Name)
+		if ep.Name == "inquiry-complete" {
+			if ep.Path != "/api/prm/patient/actions/{actionId}/inquiry/complete" {
+				t.Errorf("inquiry-complete path = %q, want the exact measured completion route", ep.Path)
+			}
+		}
+		if ep.Method != "POST" {
+			continue
+		}
+		if ep.ValidateBody == nil {
+			t.Errorf("POST endpoint %q has no exact body validator", ep.Name)
+			continue
+		}
+		if ep.Name == "inquiry-complete" {
+			if err := ep.ValidateBody([]byte(`{"answer":"Synthetic text","answerFileIds":[]}`)); err != nil {
+				t.Errorf("endpoint %q refused the exact answer body", ep.Name)
 			}
 			for _, bad := range []string{
-				`infoFileIds":[]}`,
-				`{"infoText":"Synthetic text"}`,
-				`{"infoText":"Synthetic text","infoFileIds":[1]}`,
-				`{"infoText":"   ","infoFileIds":[]}`,
-				`{"infoText":7,"infoFileIds":[]}`,
-				`{"infoText":null,"infoFileIds":[]}`,
-				`{"infoText":"Synthetic text","infoFileIds":null}`,
-				`{"infoText":"Synthetic text","infoFileIds":[],"extra":1}`,
-				`{"infoText":"Synthetic text","infoText":"Synthetic text","infoFileIds":[]}`,
-				"{\"infoText\":\"bad\xff\",\"infoFileIds\":[]}",
-				`{"infoText":"Synthetic text","infoFileIds":[],"answer":"x"}`,
+				`{"answer":"Synthetic text"}`,
+				`{"answer":"Synthetic text","answerFileIds":[1]}`,
+				`{"answer":"   ","answerFileIds":[]}`,
+				`{"answer":7,"answerFileIds":[]}`,
+				`{"answer":null,"answerFileIds":[]}`,
+				`{"answer":"Synthetic text","answerFileIds":null}`,
+				`{"answer":"Synthetic text","answerFileIds":[],"extra":1}`,
+				`{"answer":"Synthetic text","answer":"Synthetic text","answerFileIds":[]}`,
+				"{\"answer\":\"bad\xff\",\"answerFileIds\":[]}",
+				`{"infoText":"Synthetic text","infoFileIds":[]}`,
 				`not json`,
 			} {
 				if err := ep.ValidateBody([]byte(bad)); err == nil {
-					t.Errorf("endpoint %q accepted a body that is not the exact info shape", ep.Name)
+					t.Errorf("endpoint %q accepted a body that is not the exact answer shape", ep.Name)
 				}
+			}
+			continue
+		}
+		if err := got[i].ValidateBody([]byte(`{"infoText":"Synthetic text","infoFileIds":[]}`)); err != nil {
+			t.Errorf("endpoint %q refused the exact info body", ep.Name)
+		}
+		for _, bad := range []string{
+			`infoFileIds":[]}`,
+			`{"infoText":"Synthetic text"}`,
+			`{"infoText":"Synthetic text","infoFileIds":[1]}`,
+			`{"infoText":"   ","infoFileIds":[]}`,
+			`{"infoText":7,"infoFileIds":[]}`,
+			`{"infoText":null,"infoFileIds":[]}`,
+			`{"infoText":"Synthetic text","infoFileIds":null}`,
+			`{"infoText":"Synthetic text","infoFileIds":[],"extra":1}`,
+			`{"infoText":"Synthetic text","infoText":"Synthetic text","infoFileIds":[]}`,
+			"{\"infoText\":\"bad\xff\",\"infoFileIds\":[]}",
+			`{"infoText":"Synthetic text","infoFileIds":[],"answer":"x"}`,
+			`not json`,
+		} {
+			if err := got[i].ValidateBody([]byte(bad)); err == nil {
+				t.Errorf("endpoint %q accepted a body that is not the exact info shape", ep.Name)
 			}
 		}
 	}

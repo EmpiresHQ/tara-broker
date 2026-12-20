@@ -22,10 +22,15 @@ const (
 	reopenPath     = contactsPath + "/{id}/reopen"
 )
 
+// answerPath is the single inquiry completion write route. Its only path
+// argument is the verified current action id.
+const answerPath = "/api/prm/patient/actions/{actionId}/inquiry/complete"
+
 // endpoints is every request this plugin makes through the scoped client.
 // POST /api/login/extend is deliberately absent: what it buys was never
-// measured (E22-T1), and the session policy is Passive. The two named writes
-// belong only to the send_message tool and each validates its exact body.
+// measured (E22-T1), and the session policy is Passive. The info and reopen
+// writes belong only to send_message; the inquiry completion write belongs
+// only to answer_question. Each validates its exact body.
 var endpoints = []tara.Endpoint{
 	{Name: "config", Method: "GET", Path: configPath, AgentReadable: true, SendOrigin: true},
 	{
@@ -53,5 +58,10 @@ var endpoints = []tara.Endpoint{
 		Name: reopenEndpoint, Method: "POST", Path: reopenPath,
 		StateChanging: true, AgentWriteTool: "send_message", SendOrigin: true,
 		ValidateBody: validateInfoWriteBody,
+	},
+	{
+		Name: answerEndpoint, Method: "POST", Path: answerPath,
+		StateChanging: true, AgentWriteTool: "answer_question", SendOrigin: true,
+		ValidateBody: validateAnswerWriteBody,
 	},
 }

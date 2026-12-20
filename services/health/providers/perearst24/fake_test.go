@@ -232,11 +232,17 @@ func (f *fakePortal) ApproveDokobit(sessionToken, personalCode string) string {
 // independently of the production validator: {"infoText": <nonblank string>,
 // "infoFileIds": []} and nothing else. A malformed body is refused with 400.
 func fakeSendBodyValid(body []byte) bool {
+	return fakeTextWriteBodyValid(body, "infoText", "infoFileIds")
+}
+
+// fakeTextWriteBodyValid verifies the exact two-key body shared by the local
+// write routes: one nonblank text member and one empty file-id array.
+func fakeTextWriteBodyValid(body []byte, textKey, filesKey string) bool {
 	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(body, &doc); err != nil || len(doc) != 2 {
 		return false
 	}
-	textRaw, ok := doc["infoText"]
+	textRaw, ok := doc[textKey]
 	if !ok {
 		return false
 	}
@@ -244,7 +250,7 @@ func fakeSendBodyValid(body []byte) bool {
 	if err := json.Unmarshal(textRaw, &text); err != nil || strings.TrimSpace(text) == "" {
 		return false
 	}
-	filesRaw, ok := doc["infoFileIds"]
+	filesRaw, ok := doc[filesKey]
 	if !ok {
 		return false
 	}
@@ -288,6 +294,52 @@ func fakeSendWritePath(path string) bool {
 		return false
 	}
 	return strings.HasSuffix(path, "/info") || strings.HasSuffix(path, "/reopen")
+}
+
+// fakeAnswerBodyValid verifies the exact completion write shape independently
+// of the production validator: {"answer": <nonblank string>,
+// "answerFileIds": []} and nothing else. A malformed body is refused with 400.
+func fakeAnswerBodyValid(body []byte) bool {
+	return fakeTextWriteBodyValid(body, "answer", "answerFileIds")
+}
+
+// fakeAnswerWritePath reports whether path is a numerically keyed inquiry
+// completion route.
+func fakeAnswerWritePath(path string) bool {
+	rest, ok := strings.CutPrefix(path, "/api/prm/patient/actions/")
+	if !ok {
+		return false
+	}
+	parts := strings.Split(rest, "/")
+	return len(parts) == 3 && fakeNumericID(parts[0]) && parts[1] == "inquiry" && parts[2] == "complete"
+}
+
+// answerWriteRequests returns the recorded inquiry completion write attempts in
+// order.
+func (f *fakePortal) answerWriteRequests() []fakeRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []fakeRequest
+	for _, r := range f.requests {
+		if r.Method == http.MethodPost && fakeAnswerWritePath(r.Path) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// answerAttempts counts the POST requests the fake received on the inquiry
+// completion route. Every attempt is counted, including a refused or lost one.
+func (f *fakePortal) answerAttempts() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, r := range f.requests {
+		if r.Method == http.MethodPost && fakeAnswerWritePath(r.Path) {
+			n++
+		}
+	}
+	return n
 }
 
 // Requests returns a copy of every request the fake received, in order.
@@ -546,6 +598,9 @@ func (f *fakePortal) serve(r *http.Request, body []byte) (*http.Response, error)
 		if len(parts) == 3 && fakeNumericID(parts[0]) && parts[1] == "inquiry" && parts[2] == "complete" {
 			if r.Method != http.MethodPost {
 				return fakeResponse(r, http.StatusMethodNotAllowed, nil), nil
+			}
+			if !fakeAnswerBodyValid(body) {
+				return fakeResponse(r, http.StatusBadRequest, nil), nil
 			}
 			return f.writeAnswerLocked(r, body)
 		}

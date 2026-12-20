@@ -1619,3 +1619,78 @@ func TestSendGrantAudit(t *testing.T) {
 		}
 	}
 }
+
+// TestAnswerGrantAudit checks the answer_question write through the real
+// router with real grants and audit rows: an unrestricted read grant and a
+// sibling write tool grant dispatch nothing, the matching named write
+// dispatches exactly one completion POST with the exact body and path, and no
+// audit row, log or response repeats the synthetic body marker.
+func TestAnswerGrantAudit(t *testing.T) {
+	env := newSendEnv(t)
+	const marker = "SYNTHETIC-BODY-MARKER-ANSWER-7f3a"
+	args := `{"conversation_id":"5002","action_id":"6004","text":"` + marker + `"}`
+	writecheck.Check(t, writecheck.Case{
+		Plugin:      env.svc,
+		Broker:      env.core,
+		Store:       env.st,
+		Clock:       env.clock,
+		PrincipalID: fakeOwnerCode,
+		Tool:        "answer_question",
+		OtherTool:   "send_message",
+		Args:        args,
+		Outcome:     "ok",
+		Marker:      marker,
+		Mutations: func() int {
+			return env.f.answerAttempts() + env.f.writeAttempts()
+		},
+		WantMutations: 1,
+	})
+
+	writes := env.f.answerWriteRequests()
+	if len(writes) != 1 {
+		t.Fatalf("the named write sent %d completion attempt(s), want exactly one", len(writes))
+	}
+	write := writes[0]
+	if write.Method != http.MethodPost {
+		t.Errorf("write method = %q, want POST", write.Method)
+	}
+	if want := "/api/prm/patient/actions/6004/inquiry/complete"; write.Path != want {
+		t.Errorf("write path = %q, want the exact completion route", write.Path)
+	}
+	wantBody := `{"answer":"` + marker + `","answerFileIds":[]}`
+	if string(write.Body) != wantBody {
+		t.Error("write body is not the exact answer and empty answerFileIds body")
+	}
+	if write.Origin != env.f.Origin() {
+		t.Error("write request did not carry the configured portal origin")
+	}
+	if got := write.Header.Get("Accept"); got != acceptJSON {
+		t.Errorf("write Accept = %q, want %q", got, acceptJSON)
+	}
+	if got := write.Header.Get("Content-Type"); got != contentTypeJSON {
+		t.Errorf("write Content-Type = %q, want %q", got, contentTypeJSON)
+	}
+	for _, rec := range env.f.Requests() {
+		if rec.Method == http.MethodPost && rec.Path != write.Path {
+			t.Errorf("an unexpected POST reached %q", rec.Path)
+		}
+	}
+	rows, err := env.st.AuditList(0, 20)
+	if err != nil {
+		t.Fatal("the audit rows could not be read")
+	}
+	if len(rows) != 3 {
+		t.Fatalf("audit rows = %d, want two denied rows and one authorized call", len(rows))
+	}
+	if rows[0].Kind != "call" || rows[0].Tool != "answer_question" || rows[0].Outcome != "ok" {
+		t.Error("the newest audit row is not the finished authorized answer_question call")
+	}
+	for _, row := range rows {
+		for _, field := range []string{row.Kind, row.Agent, row.Service, row.Tool, row.RequestedActor, row.VerifiedActor, row.Outcome} {
+			if strings.Contains(field, marker) {
+				t.Error("an audit field contains the synthetic body marker")
+				break
+			}
+		}
+	}
+}
