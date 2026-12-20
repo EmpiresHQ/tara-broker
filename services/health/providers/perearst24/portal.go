@@ -59,7 +59,7 @@ func (s *Service) Manifest() service.Manifest {
 			Session: sessionPolicy(),
 			Cookies: []tara.CookieRule{
 				{Name: certCookie, Path: cookiePath, Required: true, UpgradeSecure: true},
-				{Name: xauthCookie, Path: cookiePath, Required: true, UpgradeSecure: true},
+				{Name: xauthCookie, Path: cookiePath, Required: true},
 			},
 		},
 	}

@@ -918,6 +918,23 @@ func TestUpgradeSecureRule(t *testing.T) {
 	if _, ok := promoteCookies("https://portal.test", policy, stored, clk.Now()); ok {
 		t.Fatal("promotion without UpgradeSecure accepted a non-Secure cookie")
 	}
+	// The permission belongs to the exact rule: a same-name cookie on another
+	// declared path without UpgradeSecure stays refused.
+	mixed := &Policy{Cookies: []CookieRule{
+		{Name: "SESSION", Path: "/api", UpgradeSecure: true},
+		{Name: "SESSION", Path: "/", Required: true},
+	}}
+	root, _ := url.Parse("https://portal.test/")
+	strict := newScopedJar(clk.Now, false, "https://portal.test", mixed)
+	strict.SetCookies(root, []*http.Cookie{{Name: "SESSION", Value: "v", Path: "/"}})
+	if n := len(strict.Snapshot()); n != 0 {
+		t.Fatal("UpgradeSecure on /api upgraded a same-name cookie at /")
+	}
+	atRoot := []store.Cookie{{Issuer: "https://portal.test", Name: "SESSION", Value: "v",
+		Domain: "portal.test", HostOnly: true, Path: "/"}}
+	if _, ok := promoteCookies("https://portal.test", mixed, atRoot, clk.Now()); ok {
+		t.Fatal("promotion upgraded a same-name cookie on a path without UpgradeSecure")
+	}
 }
 
 // TestExplicitZeroRulesRejectUndeclared checks that a non-nil policy with no

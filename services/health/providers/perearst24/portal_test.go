@@ -64,7 +64,7 @@ func TestNoUnapprovedOffer(t *testing.T) {
 	}
 	wantCookies := []tara.CookieRule{
 		{Name: "CERTIFIC_SESSION_ID", Path: "/api", Required: true, UpgradeSecure: true},
-		{Name: "x-auth", Path: "/api", Required: true, UpgradeSecure: true},
+		{Name: "x-auth", Path: "/api", Required: true},
 	}
 	if !reflect.DeepEqual(cookies, wantCookies) {
 		t.Error("cookie rules are not the two measured session cookies on the root path of the portal host")

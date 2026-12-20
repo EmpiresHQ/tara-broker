@@ -332,9 +332,12 @@ func (s *Service) readIdentity(ctx context.Context, c tara.Client, liveness bool
 	return *cfg.user, nil
 }
 
-// parseConfig decodes GET /api/config: a null or absent loggedInUser is
-// anonymous (the live anonymous answer omits the key, owner login 2026-12-20);
-// an incomplete loggedInUser is malformed. The error never carries the answer.
+// parseConfig decodes GET /api/config: a null loggedInUser is anonymous, and
+// so is an absent one in a recognizable portal config (the live anonymous
+// answer omits the key but carries prmFeatures and dokobitApiPath, owner login
+// 2026-12-20). Any other answer without it, or an incomplete loggedInUser, is
+// malformed, so a transient error page never reads as an expired session.
+// The error never carries the answer.
 func parseConfig(body []byte) (portalConfig, error) {
 	var top map[string]json.RawMessage
 	if err := service.DecodeOne(body, &top); err != nil || top == nil {
@@ -365,6 +368,9 @@ func parseConfig(body []byte) (portalConfig, error) {
 		}
 	}
 	raw, ok := top["loggedInUser"]
+	if !ok && !(cfg.dokobitAPIPathPresent && cfg.featurePresent) {
+		return portalConfig{}, errUnreadableAnswer
+	}
 	if !ok || isJSONNull(raw) {
 		cfg.anonymous = true
 		return cfg, nil

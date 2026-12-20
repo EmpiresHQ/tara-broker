@@ -217,23 +217,37 @@ func (sc *jarScope) allows(name, domain string, hostOnly bool, path string) bool
 		}
 		return false
 	}
-	domain = strings.ToLower(domain)
 	for _, r := range sc.rules {
-		if r.Name != name || r.Path != path {
-			continue
-		}
-		ruleDomain := strings.ToLower(r.Domain)
-		if ruleDomain == "" {
-			if hostOnly && domain == sc.host {
-				return true
-			}
-			continue
-		}
-		if domain == ruleDomain {
+		if sc.matches(r, name, domain, hostOnly, path) {
 			return true
 		}
 	}
 	return false
+}
+
+// upgrades reports whether the exact declared rule matching a cookie tuple
+// lets a non-Secure cookie from an https portal be stored as Secure.
+func (sc *jarScope) upgrades(name, domain string, hostOnly bool, path string) bool {
+	for _, r := range sc.rules {
+		if r.UpgradeSecure && sc.matches(r, name, domain, hostOnly, path) {
+			return true
+		}
+	}
+	return false
+}
+
+// matches reports whether one declared rule covers a cookie tuple exactly:
+// name, path and domain (host-only on the portal host when the rule has none).
+func (sc *jarScope) matches(r CookieRule, name, domain string, hostOnly bool, path string) bool {
+	if r.Name != name || r.Path != path {
+		return false
+	}
+	domain = strings.ToLower(domain)
+	ruleDomain := strings.ToLower(r.Domain)
+	if ruleDomain == "" {
+		return hostOnly && domain == sc.host
+	}
+	return domain == ruleDomain
 }
 
 // cookiePrefixAllowed enforces the cookie name prefix rules and the Secure
@@ -305,7 +319,7 @@ func (j *Jar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 		secure := c.Secure
 		if !deleting && j.scope != nil && len(j.scope.rules) > 0 &&
 			strings.HasPrefix(issuer, "https://") && !secure {
-			if !upgradeSecure(j.scope.rules, c.Name) {
+			if !j.scope.upgrades(c.Name, domain, hostOnly, path) {
 				continue
 			}
 			secure = true
@@ -984,17 +998,6 @@ func cookiesSatisfyRule(cookies []store.Cookie, r CookieRule, issuer string) boo
 	return false
 }
 
-// upgradeSecure reports whether the declared rule for name lets a non-Secure
-// cookie from an https portal be stored as Secure.
-func upgradeSecure(rules []CookieRule, name string) bool {
-	for _, r := range rules {
-		if r.Name == name && r.UpgradeSecure {
-			return true
-		}
-	}
-	return false
-}
-
 // promoteCookies selects the attempt jar's cookies that may join the published
 // session: only cookies issued by the portal's exact origin and allowed by the
 // declared rules (or exact-host cookies for the bare fixture). Every required
@@ -1033,7 +1036,7 @@ func promoteCookies(origin string, policy *Policy, cookies []store.Cookie, now t
 		}
 		if len(rules) > 0 && strings.HasPrefix(issuer, "https://") && !c.Secure &&
 			scope.allows(c.Name, strings.ToLower(c.Domain), c.HostOnly, c.Path) {
-			if !upgradeSecure(rules, c.Name) {
+			if !scope.upgrades(c.Name, strings.ToLower(c.Domain), c.HostOnly, c.Path) {
 				return nil, false
 			}
 			c.Secure = true
