@@ -2,8 +2,10 @@ package dashboard
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/authn"
@@ -53,6 +55,11 @@ const (
 	// rendered. A pending answer with an empty picture would leave the owner
 	// waiting for a code that never comes; the link itself is never shown.
 	qrFailedText = "The QR code could not be drawn. Start the login again."
+
+	// browserLoginHint is the owner's instruction while a browser-required
+	// attempt is displayed on the connect page.
+	browserLoginHint    = "Continue in the browser login window."
+	browserHandoffError = "The browser login could not be opened. Start the login again."
 )
 
 // loginStatus is the JSON the progress area polls for. The device link is not
@@ -72,11 +79,12 @@ type loginStatus struct {
 // push whose saved details are missing is not a button but a link to the
 // owner's setup page.
 type loginOfferView struct {
-	Binding    string
-	Method     string
-	Label      string
-	NeedsSetup bool
-	SetupText  string
+	Binding         string
+	Method          string
+	Label           string
+	NeedsSetup      bool
+	SetupText       string
+	BrowserRequired bool
 }
 
 // serviceLoginPage is what service_login.html renders.
@@ -163,6 +171,21 @@ func (d *Dashboard) postServiceLogin(w http.ResponseWriter, r *http.Request) {
 	opt := tara.LoginOptions{Binding: offer.Binding, Method: method}
 	attemptID, err := d.broker.BeginLogin(st.Service, opt)
 	d.auditLoginBegin(st.Service, err)
+	browserURL := ""
+	if err == nil && offer.BrowserRequired {
+		issued, issueErr := d.issueOwnerBrowserURL(st.Service, attemptID)
+		if issueErr != nil {
+			d.broker.CancelAttempt(st.Service, attemptID)
+			if r.Header.Get("Accept") == "application/json" {
+				writeText(w, http.StatusInternalServerError, browserHandoffError)
+				return
+			}
+			d.flashCode(r, tara.CodeUpstream)
+			redirect(w, loginPagePath(st.Service))
+			return
+		}
+		browserURL = issued
+	}
 	// The services dialog stays on the page. Bind it to the attempt this
 	// POST started, even if another tab immediately replaces it.
 	if r.Header.Get("Accept") == "application/json" {
@@ -174,13 +197,80 @@ func (d *Dashboard) postServiceLogin(w http.ResponseWriter, r *http.Request) {
 			AttemptID           string `json:"attempt_id"`
 			StatusURL           string `json:"status_url"`
 			DeadlineRemainingMS int64  `json:"deadline_remaining_ms"`
-		}{attemptID, loginStatusPath(st.Service, attemptID), tara.LoginTimeout.Milliseconds()})
+			BrowserRequired     bool   `json:"browser_required,omitempty"`
+			BrowserURL          string `json:"browser_url,omitempty"`
+		}{attemptID, loginStatusPath(st.Service, attemptID), tara.LoginTimeout.Milliseconds(),
+			offer.BrowserRequired, browserURL})
 		return
 	}
 	if err != nil {
 		d.flashCode(r, tara.CodeOf(err))
+		redirect(w, loginPagePath(st.Service))
+		return
+	}
+	if offer.BrowserRequired {
+		target, ok := liveTicketURL(browserURL)
+		if !ok {
+			d.broker.CancelAttempt(st.Service, attemptID)
+			d.flashCode(r, tara.CodeUpstream)
+			redirect(w, loginPagePath(st.Service))
+			return
+		}
+		// The issued URL names the canonical live origin; redirecting to it
+		// keeps the viewer on the origin the claim handler requires even when
+		// this dashboard request arrived through another allowed host.
+		redirect(w, target)
+		return
 	}
 	redirect(w, loginPagePath(st.Service))
+}
+
+// ownerLiveIssuer is the owner ticket issuer of the shared live page. The real
+// *liveqr.Manager implements it; pass-through test viewers need not.
+type ownerLiveIssuer interface {
+	IssueOwner(service, attemptID string) (string, error)
+}
+
+// issueOwnerBrowserURL mints one scoped owner live URL for a browser-required
+// dashboard attempt. Failures are fixed and never quote a ticket or launch value.
+func (d *Dashboard) issueOwnerBrowserURL(service, attemptID string) (string, error) {
+	if d.live == nil || service == "" || attemptID == "" {
+		return "", errors.New("live viewer is not available")
+	}
+	underlying := d.live
+	if cfg, ok := underlying.(*liveFrameConfig); ok && cfg.liveViewer != nil {
+		underlying = cfg.liveViewer
+	}
+	issuer, ok := underlying.(ownerLiveIssuer)
+	if !ok {
+		return "", errors.New("live viewer is not available")
+	}
+	issued, err := issuer.IssueOwner(service, attemptID)
+	if err != nil || issued == "" {
+		return "", errors.New("live viewer is not available")
+	}
+	return issued, nil
+}
+
+// liveTicketURL validates an issued canonical live URL, returning it unchanged
+// and refusing non-HTTP schemes, credentials, query, fragment and multi-segment
+// ticket values.
+func liveTicketURL(raw string) (string, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" ||
+		u.RawPath != "" || u.Opaque != "" {
+		return "", false
+	}
+	const prefix = "/live/"
+	if !strings.HasPrefix(u.Path, prefix) {
+		return "", false
+	}
+	ticket := strings.TrimPrefix(u.Path, prefix)
+	if ticket == "" || strings.ContainsAny(ticket, "/?#") {
+		return "", false
+	}
+	return raw, true
 }
 
 // hasContactFields reports whether a submitted form still carries one of the
@@ -275,6 +365,12 @@ func (d *Dashboard) getServiceLoginStatus(w http.ResponseWriter, r *http.Request
 	if !frameExpired {
 		out.FrameRemainingMS = remainingMS(view.FrameUntil, now)
 	}
+	if view.Surface == authn.SurfaceWidget || view.Surface == authn.SurfaceRedirect {
+		// The browser page owns its prompt and comparison; no broker code or
+		// fake QR picture is projected into the dashboard status.
+		d.writeJSON(w, http.StatusOK, out)
+		return
+	}
 	switch view.Method {
 	case tara.LoginMobileID, tara.LoginSmartIDCode:
 		if !frameExpired {
@@ -336,10 +432,37 @@ func hasLocalCardOffer(offers []authn.Offer) bool {
 	return false
 }
 
+// isBrowserLoginOffer reports whether an offer must be completed on the
+// shared browser live page with an owner URL.
+func isBrowserLoginOffer(offer authn.Offer) bool {
+	if offer.LocalCard {
+		return false
+	}
+	return offer.Surface == authn.SurfaceWidget || offer.Surface == authn.SurfaceRedirect
+}
+
+// browserLoginLabel names a browser-required offer without echoing a contact
+// value or a portal-specific brand.
+func browserLoginLabel(offer authn.Offer) string {
+	if len(offer.Choices) > 0 {
+		return "Choose a login method in the browser"
+	}
+	switch offer.Method {
+	case tara.LoginSmartIDCode:
+		return "Smart-ID in browser"
+	case tara.LoginMobileID:
+		return "Mobile-ID in browser"
+	case tara.LoginIDCard:
+		return "ID card in browser"
+	default:
+		return "Log in in browser"
+	}
+}
+
 // loginOffers maps a service's effective offers to the ones this page can
-// render: QR links, stored pushes through saved details and the owner-only ID
-// card method. Browser-only and malformed offers stay hidden, and no offer
-// ever renders a contact input.
+// render: QR links, stored pushes through saved details, browser-required
+// handoffs and the owner-only ID card method. Malformed offers stay hidden, and
+// no offer ever renders a contact input.
 func (d *Dashboard) loginOffers(st tara.Status) []loginOfferView {
 	contact := store.OwnerContact{}
 	if d.store != nil {
@@ -358,6 +481,18 @@ func (d *Dashboard) loginOffers(st tara.Status) []loginOfferView {
 			continue
 		}
 		if offer.LocalCard {
+			continue
+		}
+		if isBrowserLoginOffer(offer) {
+			switch offer.Method {
+			case tara.LoginSmartIDCode, tara.LoginMobileID, tara.LoginIDCard:
+				out = append(out, loginOfferView{
+					Binding:         offer.Binding,
+					Method:          string(offer.Method),
+					Label:           browserLoginLabel(offer),
+					BrowserRequired: true,
+				})
+			}
 			continue
 		}
 		switch offer.Method {
@@ -503,6 +638,10 @@ func newServiceLoginPage(st tara.Status, view tara.LoginView, now time.Time, off
 	expiredFrame := frameExpired(view, now)
 	if !expiredFrame {
 		p.FrameRemainingMS = remainingMS(view.FrameUntil, now)
+	}
+	if view.Surface == authn.SurfaceWidget || view.Surface == authn.SurfaceRedirect {
+		p.Hint = browserLoginHint
+		return p
 	}
 	switch view.Method {
 	case tara.LoginMobileID, tara.LoginSmartIDCode:

@@ -131,9 +131,25 @@ Fields are additive: the old `attempt_id`, `method`, `state`, `device_link`,
 `device_link`, `qr_png` or `control_code` matching the offer's surface, and
 the fixed `code` on failure when one is set. Times are RFC 3339 in UTC.
 
+A browser-required owner attempt (`surface` is `widget` or `redirect`) carries
+`"browser_required":true` and a single scoped `browser_url` pointing at the
+shared `/live/<ticket>` page on the configured dashboard base. The URL is
+minted once per event-stream consumer and attempt. Both fields appear only on
+the first event line emitted for that attempt; later revisions omit them while
+unchanged snapshots stay deduplicated. Old and new clients ignore the additive
+fields. The socket never
+carries a raw browser launch, `sessionToken`, callback token, browser state,
+widget comparison code or saved contact value. `tara-brokerd login` prints that
+URL once and leaves opening it to an explicit action by the owner on the owner's
+machine; it never launches a browser on the daemon host. Claiming a manual
+push-capable widget on the live page also requires an admin session in that
+browser. Agent MCP answers never expose this owner URL or any launch value.
+
 `surface` names which prompt field is present. `qr-link` fills `device_link`;
 `compare` fills `control_code`; and `qr-png` fills `qr_png` with the standard
-Base64 encoding of the PNG bytes, without a `data:` URI prefix:
+Base64 encoding of the PNG bytes, without a `data:` URI prefix. A `widget` or
+`redirect` surface fills none of them: the browser page owns input and
+comparison, so the event carries only the browser handoff fields above.
 
 ```
 {"attempt_id":"3f2a1c9e","binding":"native","provider":"direct","method":"smartid-qr","state":"pending","surface":"qr-png","revision":1,"deadline":"2026-12-15T12:05:00Z","frame_until":"2026-12-15T12:01:00Z","qr_png":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAEklEQVR4nAAFAPr/AgAAAAADAAAPAANCp/UOAAAAAElFTkSuQmCC"}

@@ -1218,6 +1218,140 @@ func TestInterruptClearsTerminalPrompt(t *testing.T) {
 	}
 }
 
+// TestCLIWidgetHandoff covers E22-T3: a browser-required login prints one
+// owner URL even when repeated snapshots carry the same message, never draws a
+// fake QR code or widget comparison code, and leaves the URL for an explicit
+// user action instead of opening a browser on the daemon host.
+func TestCLIWidgetHandoff(t *testing.T) {
+	const (
+		browserURL     = "http://127.0.0.1:8788/live/ticket-SYNTHETIC-WIDGET-TICKET"
+		widgetServices = `[{"service":"health","title":"Terviseportaal","state":"not_connected","offers":[{"binding":"dokobit","provider":"dokobit","method":"smartid-code","input":"widget","surface":"widget"}]}]`
+	)
+	dir := startLoginFake(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/services":
+			loginServicesAnswer(w, widgetServices)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/login/health":
+			requireSelectorBody(t, r, "smartid-code", "dokobit")
+			loginAnswer(t, w, "attempt-1")
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/login/health/events":
+			requireAttemptQuery(t, r, "attempt-1")
+			loginEvents(w,
+				`{"attempt_id":"attempt-1","method":"smartid-code","surface":"widget","state":"pending","revision":1,"browser_required":true,"browser_url":"`+browserURL+`","control_code":"9999"}`,
+				`{"attempt_id":"attempt-1","method":"smartid-code","surface":"widget","state":"verifying","revision":2,"browser_required":true,"browser_url":"`+browserURL+`"}`,
+				`{"attempt_id":"attempt-1","method":"smartid-code","surface":"widget","state":"pending","revision":3,"browser_required":true,"browser_url":"`+browserURL+`","control_code":"8888"}`,
+				`{"attempt_id":"attempt-1","method":"smartid-code","surface":"widget","state":"done","revision":4}`,
+			)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+
+	var stdout, stderr bytes.Buffer
+	code := loginCommand(context.Background(),
+		[]string{"-state-dir", dir, "-method", "smartid-code", "-binding", "dokobit", "health"},
+		strings.NewReader(""), &stdout, &stderr, true)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0", code)
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("stderr is not empty, want nothing on standard error")
+	}
+	out := stdout.String()
+	if got := strings.Count(out, browserURL); got != 1 {
+		t.Errorf("the CLI printed the browser URL %d times, want 1 despite repeated snapshots", got)
+	}
+	if !strings.Contains(out, "Open this URL in a browser") {
+		t.Errorf("the terminal output does not tell the owner to open the URL in a browser")
+	}
+	if !strings.Contains(out, "Logged in to health.\n") {
+		t.Errorf("the terminal output is missing the logged-in line")
+	}
+	for _, notWant := range []string{"▀", "Scan with the Smart-ID app", "Check that your phone shows", "9999", "8888"} {
+		if strings.Contains(out, notWant) {
+			t.Errorf("the widget output contains a fake QR or comparison prompt %q", notWant)
+		}
+	}
+}
+
+// TestCLIWidgetCardHandoff covers E22-T3 rework: an explicit id-card
+// selection is allowed when the advertised offer is the browser widget card
+// with no input, while a local card signing offer stays refused.
+func TestCLIWidgetCardHandoff(t *testing.T) {
+	const (
+		browserURL   = "http://127.0.0.1:8788/live/ticket-SYNTHETIC-CARD-TICKET"
+		cardServices = `[{"service":"health","title":"Terviseportaal","state":"not_connected","offers":[{"binding":"dokobit","provider":"dokobit","method":"id-card","input":"none","surface":"widget"}]}]`
+	)
+	dir := startLoginFake(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/services":
+			loginServicesAnswer(w, cardServices)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/login/health":
+			requireSelectorBody(t, r, "id-card", "dokobit")
+			loginAnswer(t, w, "attempt-1")
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/login/health/events":
+			requireAttemptQuery(t, r, "attempt-1")
+			loginEvents(w,
+				`{"attempt_id":"attempt-1","method":"id-card","surface":"widget","state":"pending","revision":1,"browser_required":true,"browser_url":"`+browserURL+`"}`,
+				`{"attempt_id":"attempt-1","method":"id-card","surface":"widget","state":"done","revision":2}`,
+			)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+
+	var stdout, stderr bytes.Buffer
+	code := loginCommand(context.Background(),
+		[]string{"-state-dir", dir, "-method", "id-card", "-binding", "dokobit", "health"},
+		strings.NewReader(""), &stdout, &stderr, true)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0", code)
+	}
+	if got := strings.Count(stdout.String(), browserURL); got != 1 {
+		t.Errorf("the CLI printed the card browser URL %d times, want 1", got)
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("stderr is not empty, want nothing on standard error")
+	}
+
+	// A local signing offer (surface none) stays refused before any POST.
+	posts := make(chan struct{}, 1)
+	localDir := startLoginFake(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/services":
+			loginServicesAnswer(w, `[{"service":"health","title":"Terviseportaal","state":"not_connected","offers":[{"binding":"local","provider":"direct","method":"id-card","input":"none","surface":"none"}]}]`)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/login/health":
+			select {
+			case posts <- struct{}{}:
+			default:
+			}
+			http.Error(w, "unexpected login POST", http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	stdout.Reset()
+	stderr.Reset()
+	code = loginCommand(context.Background(),
+		[]string{"-state-dir", localDir, "-method", "id-card", "-binding", "local", "health"},
+		strings.NewReader(""), &stdout, &stderr, true)
+	if code != 1 {
+		t.Fatalf("local card signing exit code = %d, want 1", code)
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("local card signing printed on stdout, want nothing")
+	}
+	const wantErr = "tara-brokerd: login method is not supported\n"
+	if stderr.String() != wantErr {
+		t.Errorf("local card signing stderr = %q, want %q", stderr.String(), wantErr)
+	}
+	select {
+	case <-posts:
+		t.Error("a login POST was sent for a local card signing offer")
+	default:
+	}
+}
+
 // TestTruncatedStreamClearsTerminalPrompt covers the rework finding: an EOF
 // without a terminal event clears the active terminal prompt before failing.
 func TestTruncatedStreamClearsTerminalPrompt(t *testing.T) {

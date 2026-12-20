@@ -1901,6 +1901,171 @@ func TestChildGrantNoOwnerDisclosure(t *testing.T) {
 	})
 }
 
+// rawOfferBroker exposes the configured offers without the fake's visible
+// offer filter and counts any BeginLogin attempt.
+type rawOfferBroker struct {
+	*taratest.FakeBroker
+	mu     sync.Mutex
+	status tara.Status
+	begins int
+}
+
+func (b *rawOfferBroker) Status(service string) (tara.Status, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if service != b.status.Service {
+		return tara.Status{}, tara.Errf(tara.CodeBadRequest, "unknown service")
+	}
+	return b.status, nil
+}
+
+func (b *rawOfferBroker) BeginLogin(service string, opt tara.LoginOptions) (string, error) {
+	b.mu.Lock()
+	b.begins++
+	b.mu.Unlock()
+	return b.FakeBroker.BeginLogin(service, opt)
+}
+
+func (b *rawOfferBroker) beginCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.begins
+}
+
+// widgetViewBroker makes a normally supported QR agent attempt publish a
+// widget-shaped view carrying synthetic prompt data, so the surface gating of
+// the agent answer can be checked.
+type widgetViewBroker struct {
+	*taratest.FakeBroker
+	deviceLink  string
+	controlCode string
+}
+
+func (b *widgetViewBroker) BeginLogin(service string, opt tara.LoginOptions) (string, error) {
+	id, err := b.FakeBroker.BeginLogin(service, opt)
+	if err != nil {
+		return id, err
+	}
+	view := b.FakeBroker.Login(service)
+	if view.AttemptID == id {
+		view.Surface = authn.SurfaceWidget
+		view.Method = tara.LoginSmartIDCode
+		view.DeviceLink = b.deviceLink
+		view.ControlCode = b.controlCode
+		b.FakeBroker.SetLogin(service, view)
+	}
+	return id, nil
+}
+
+// TestAgentChooserNeedsOwner covers E22-T3: an agent may not select a manual
+// push-capable browser chooser; the method stays with the owner and no ticket
+// or broker attempt is created.
+func TestAgentChooserNeedsOwner(t *testing.T) {
+	chooser := authn.Offer{
+		Binding: "dokobit", Provider: "dokobit",
+		Method: authn.MethodSmartIDCode, Input: authn.InputWidget,
+		Surface: authn.SurfaceWidget,
+		Choices: []authn.Method{authn.MethodSmartIDCode, authn.MethodMobileID},
+	}
+	var raw *rawOfferBroker
+	env := newLoginEnvWith(t, tara.StateNotConnected, []authn.Offer{chooser},
+		func(base *taratest.FakeBroker) tara.Broker {
+			raw = &rawOfferBroker{
+				FakeBroker: base,
+				status: tara.Status{
+					Service: testProviderName, Title: "Terviseportaal",
+					State: tara.StateNotConnected, Principal: standardOwnerActor(),
+					Offers: []authn.Offer{chooser},
+				},
+			}
+			return raw
+		})
+	a := loginAgent(t, env.r, env.token)
+	res := callLogin(t, env.r, a, `{"service":"health","binding":"dokobit","method":"smartid-code"}`)
+	requireLoginErrorText(t, res, "bad_request: a manual browser login requires the owner")
+	if got := raw.beginCount(); got != 0 {
+		t.Errorf("BeginLogin calls = %d, want 0 for an agent manual chooser", got)
+	}
+	if got := len(env.live.calls()); got != 0 {
+		t.Errorf("issued viewer URLs = %d, want 0 for an agent manual chooser", got)
+	}
+}
+
+// TestWidgetHasNoTextQR covers E22-T3: a widget-only offer is not selectable by
+// an agent, and a widget surface never turns widget-owned data into a broker
+// comparison code or a fake QR text in the agent response or status answer.
+func TestWidgetHasNoTextQR(t *testing.T) {
+	t.Run("widget-only offer refused", func(t *testing.T) {
+		widget := authn.Offer{
+			Binding: "dokobit", Provider: "dokobit",
+			Method: authn.MethodSmartIDCode, Input: authn.InputWidget,
+			Surface: authn.SurfaceWidget,
+		}
+		var raw *rawOfferBroker
+		env := newLoginEnvWith(t, tara.StateNotConnected, []authn.Offer{widget},
+			func(base *taratest.FakeBroker) tara.Broker {
+				raw = &rawOfferBroker{
+					FakeBroker: base,
+					status: tara.Status{
+						Service: testProviderName, Title: "Terviseportaal",
+						State: tara.StateNotConnected, Principal: standardOwnerActor(),
+						Offers: []authn.Offer{widget},
+					},
+				}
+				return raw
+			})
+		a := loginAgent(t, env.r, env.token)
+		res := callLogin(t, env.r, a, `{"service":"health","method":"smartid-code","binding":"dokobit"}`)
+		requireLoginErrorText(t, res, "bad_request: a manual browser login requires the owner")
+		if got := raw.beginCount(); got != 0 {
+			t.Errorf("BeginLogin calls = %d, want 0 for a widget-only offer", got)
+		}
+		if got := len(env.live.calls()); got != 0 {
+			t.Errorf("issued viewer URLs = %d, want 0 for a widget-only offer", got)
+		}
+	})
+
+	t.Run("widget view omits text qr and broker code", func(t *testing.T) {
+		const (
+			deviceLink  = "https://smart-id.example/device?token=SYNTHETIC-WIDGET-LINK"
+			controlCode = "7391"
+		)
+		env := newLoginEnvWith(t, tara.StateNotConnected, []authn.Offer{qrToolOffer},
+			func(base *taratest.FakeBroker) tara.Broker {
+				return &widgetViewBroker{FakeBroker: base, deviceLink: deviceLink, controlCode: controlCode}
+			})
+		a := loginAgent(t, env.r, env.token)
+		res := callLogin(t, env.r, a, `{"service":"health"}`)
+		ans := decodeLoginAnswer(t, res)
+		if ans.State != "pending" || ans.Surface != string(authn.SurfaceWidget) {
+			t.Errorf("login answer state/surface = {%q, %q}, want {pending, widget}", ans.State, ans.Surface)
+		}
+		if ans.URL == "" {
+			t.Error("the widget login answer carries no viewer URL")
+		}
+		if ans.QRText != "" {
+			t.Error("a widget login answer carried a fake text QR code")
+		}
+		if ans.ControlCode != "" {
+			t.Error("a widget login answer carried a widget comparison code as a broker code")
+		}
+		body := resultText(t, res)
+		if strings.Contains(body, deviceLink) || strings.Contains(body, controlCode) {
+			t.Error("a widget login answer leaked widget link or comparison data")
+		}
+
+		status := callLoginStatus(t, env.r, a, `{"service":"health"}`)
+		statusAns := decodeLoginStatusAnswer(t, status)
+		if statusAns.QRText != "" || statusAns.ControlCode != "" {
+			t.Error("a widget status answer carried a fake text QR code or broker comparison code")
+		}
+		statusBody := resultText(t, status)
+		if strings.Contains(statusBody, deviceLink) || strings.Contains(statusBody, controlCode) {
+			t.Error("a widget status answer leaked widget link or comparison data")
+		}
+	})
+}
+
 // TestStatusArgumentValidation rejects every argument outside the closed
 // service-only object before the broker is touched.
 func TestStatusArgumentValidation(t *testing.T) {

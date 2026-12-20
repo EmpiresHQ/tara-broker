@@ -378,26 +378,40 @@ func (c *control) auditLoginBegin(service string, beginErr error) {
 // omitted when empty; state is always present, so that no attempt is exactly
 // {"state":""}.
 type controlEvent struct {
-	AttemptID   string `json:"attempt_id,omitempty"`
-	Binding     string `json:"binding,omitempty"`
-	Provider    string `json:"provider,omitempty"`
-	Method      string `json:"method,omitempty"`
-	State       string `json:"state"`
-	Surface     string `json:"surface,omitempty"`
-	Revision    uint64 `json:"revision,omitempty"`
-	Deadline    string `json:"deadline,omitempty"`
-	FrameUntil  string `json:"frame_until,omitempty"`
-	DeviceLink  string `json:"device_link,omitempty"`
-	QRPNG       string `json:"qr_png,omitempty"`
-	ControlCode string `json:"control_code,omitempty"`
-	Code        string `json:"code,omitempty"`
-	Error       string `json:"error,omitempty"`
+	AttemptID       string `json:"attempt_id,omitempty"`
+	Binding         string `json:"binding,omitempty"`
+	Provider        string `json:"provider,omitempty"`
+	Method          string `json:"method,omitempty"`
+	State           string `json:"state"`
+	Surface         string `json:"surface,omitempty"`
+	Revision        uint64 `json:"revision,omitempty"`
+	Deadline        string `json:"deadline,omitempty"`
+	FrameUntil      string `json:"frame_until,omitempty"`
+	DeviceLink      string `json:"device_link,omitempty"`
+	QRPNG           string `json:"qr_png,omitempty"`
+	ControlCode     string `json:"control_code,omitempty"`
+	BrowserRequired bool   `json:"browser_required,omitempty"`
+	BrowserURL      string `json:"browser_url,omitempty"`
+	Code            string `json:"code,omitempty"`
+	Error           string `json:"error,omitempty"`
+}
+
+// controlEventBrowserRequired reports whether one owner attempt needs the
+// shared live page in a browser. Agent attempts never receive an owner URL.
+func controlEventBrowserRequired(view tara.LoginView) bool {
+	if view.Source != tara.Owner {
+		return false
+	}
+	return view.Surface == authn.SurfaceWidget || view.Surface == authn.SurfaceRedirect ||
+		view.Need == authn.InputWidget
 }
 
 // controlEventFromView turns one broker view into its additive event line.
 // Terminal states and expired frames carry no prompt credentials, and only the
-// field the offer's surface renders is included.
-func controlEventFromView(view tara.LoginView, now time.Time) controlEvent {
+// field the offer's surface renders is included. A browser-required owner
+// attempt carries browser_required and its scoped browser_url, never a widget
+// code, fake QR field or raw browser launch value.
+func controlEventFromView(view tara.LoginView, now time.Time, browserURL string) controlEvent {
 	ev := controlEvent{
 		AttemptID:  view.AttemptID,
 		Binding:    view.Binding,
@@ -420,6 +434,13 @@ func controlEventFromView(view tara.LoginView, now time.Time) controlEvent {
 	if !view.FrameUntil.IsZero() && !now.Before(view.FrameUntil) {
 		return ev
 	}
+	if controlEventBrowserRequired(view) {
+		if browserURL != "" {
+			ev.BrowserRequired = true
+			ev.BrowserURL = browserURL
+		}
+		return ev
+	}
 	switch view.Surface {
 	case authn.SurfaceQRLink:
 		ev.DeviceLink = view.DeviceLink
@@ -427,6 +448,9 @@ func controlEventFromView(view tara.LoginView, now time.Time) controlEvent {
 		ev.QRPNG = view.QRPNG
 	case authn.SurfaceCompare:
 		ev.ControlCode = view.ControlCode
+	case authn.SurfaceWidget, authn.SurfaceRedirect, authn.SurfaceNone:
+		// A widget or redirect owns its prompt and comparison; nothing from
+		// the broker is forwarded.
 	default:
 		// Older fixtures from before the surface field carry the prompt value
 		// directly. At most one of them is ever forwarded.
@@ -500,7 +524,9 @@ func (c *control) getLoginEvents(w http.ResponseWriter, r *http.Request) {
 
 	bound := ""
 	boundSet := false
-	lastLine := ""
+	browserURL := ""
+	browserEmitted := false
+	lastKey := ""
 	for {
 		view := c.broker.Login(name)
 		if !boundSet {
@@ -522,17 +548,47 @@ func (c *control) getLoginEvents(w http.ResponseWriter, r *http.Request) {
 			sendEmpty()
 			return
 		}
-		ev := controlEventFromView(view, c.clock.Now())
-		line, err := encodeControlEvent(ev)
-		if err != nil {
+		now := c.clock.Now()
+		if browserURL == "" && c.live != nil && controlEventBrowserRequired(view) &&
+			view.State != "" && view.State != "done" && view.State != "failed" &&
+			(view.Deadline.IsZero() || now.Before(view.Deadline)) {
+			// One scoped owner URL per stream consumer and attempt; repeated
+			// snapshots reuse it, and only the ticket URL crosses the socket.
+			url, ierr := c.live.IssueOwner(name, view.AttemptID)
+			if ierr != nil {
+				c.logger.Warn("control socket: cannot issue the owner browser URL", "service", name)
+			} else {
+				browserURL = url
+			}
+		}
+		handoffURL := ""
+		if !browserEmitted {
+			handoffURL = browserURL
+		}
+		ev := controlEventFromView(view, now, handoffURL)
+		// The one-time browser handoff fields do not change the snapshot
+		// identity, so an unchanged view emits no extra line when they drop.
+		keyEvent := ev
+		keyEvent.BrowserRequired = false
+		keyEvent.BrowserURL = ""
+		key, kerr := encodeControlEvent(keyEvent)
+		if kerr != nil {
 			c.logger.Error("control socket: cannot encode a login event", "service", name)
 			return
 		}
-		if string(line) != lastLine {
+		if string(key) != lastKey || (ev.BrowserURL != "" && !browserEmitted) {
+			line, lerr := encodeControlEvent(ev)
+			if lerr != nil {
+				c.logger.Error("control socket: cannot encode a login event", "service", name)
+				return
+			}
 			if !writeLine(line) {
 				return
 			}
-			lastLine = string(line)
+			lastKey = string(key)
+			if ev.BrowserURL != "" {
+				browserEmitted = true
+			}
 		}
 		if view.State == "" || view.State == "done" || view.State == "failed" {
 			return

@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/authn"
+	"github.com/EmpiresHQ/tara-broker/internal/liveqr"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
@@ -1765,6 +1766,188 @@ func TestControlBodyTooLarge(t *testing.T) {
 		t.Fatalf("AuditList: %v", err)
 	} else if len(rows) != 0 {
 		t.Errorf("the audit holds %d rows after a bad body, want 0", len(rows))
+	}
+}
+
+// ctlBrowserBroker serves a browser-required owner attempt with raw offers so
+// the control socket's handoff can be tested without the core's temporary
+// browser-offer filter.
+type ctlBrowserBroker struct {
+	*taratest.FakeBroker
+	mu     sync.Mutex
+	status tara.Status
+	view   tara.LoginView
+}
+
+func (b *ctlBrowserBroker) Status(service string) (tara.Status, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if service != b.status.Service {
+		return tara.Status{}, tara.Errf(tara.CodeBadRequest, "unknown service")
+	}
+	return b.status, nil
+}
+
+func (b *ctlBrowserBroker) Login(service string) tara.LoginView {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if service != b.status.Service {
+		return tara.LoginView{}
+	}
+	return b.view
+}
+
+func (b *ctlBrowserBroker) SetView(view tara.LoginView) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.view = view
+}
+
+// TestNoLaunchTokenOnSocket: a browser-required owner attempt carries
+// browser_required and one browser_url on the owner socket, never raw launch
+// tokens, widget codes or saved contact values, and repeated snapshots reuse
+// the same URL.
+func TestNoLaunchTokenOnSocket(t *testing.T) {
+	const (
+		sessionSecret  = "SYNTHETIC-SESSION-TOKEN-7a1b"
+		callbackSecret = "SYNTHETIC-CALLBACK-TOKEN-7c2d"
+		stateSecret    = "SYNTHETIC-BROWSER-STATE-9e3f"
+	)
+	clock := fakeportal.NewFakeClock(ctlFixedTime)
+	st := ctlOpenStore(t)
+	ctlSeedAdmin(t, st, ctlFixedTime)
+	ctlSaveContact(t, st, ctlFixedTime, ctlContactCode, ctlContactPhone)
+	offer := authn.Offer{
+		Binding: "dokobit", Provider: "dokobit", Method: authn.MethodSmartIDCode,
+		Input: authn.InputWidget, Surface: authn.SurfaceWidget,
+	}
+	deadline := ctlFixedTime.Add(tara.LoginTimeout)
+	view := tara.LoginView{
+		AttemptID:   "attempt-1",
+		Binding:     "dokobit",
+		Provider:    "dokobit",
+		Method:      tara.LoginSmartIDCode,
+		State:       "pending",
+		Surface:     authn.SurfaceWidget,
+		Need:        authn.InputWidget,
+		Revision:    1,
+		Deadline:    deadline,
+		Source:      tara.Owner,
+		DeviceLink:  "https://id.dokobit.com/auth/" + sessionSecret,
+		QRPNG:       callbackSecret,
+		ControlCode: stateSecret,
+	}
+	b := &ctlBrowserBroker{
+		FakeBroker: taratest.NewFakeBroker(taratest.FakeService{
+			Name: "health", Title: "Terviseportaal", State: tara.StateLoggingIn,
+			Clock: clock, Offers: []authn.Offer{offer},
+		}),
+		status: tara.Status{
+			Service: "health", Title: "Terviseportaal", State: tara.StateLoggingIn,
+			Offers: []authn.Offer{offer},
+		},
+		view: view,
+	}
+	mgr, err := liveqr.New(clock, b, st, "http://control.test:8788")
+	if err != nil {
+		t.Fatalf("liveqr.New: %v", err)
+	}
+	t.Cleanup(mgr.Close)
+	h := newControl(b, st, clock, mgr, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	_, client := ctlStartUnixServer(t, h)
+
+	lines, errc := ctlOpenEvents(t, client, "/v1/login/health/events?attempt_id=attempt-1")
+	type widgetEvent struct {
+		State           string `json:"state"`
+		Surface         string `json:"surface"`
+		BrowserRequired bool   `json:"browser_required"`
+		BrowserURL      string `json:"browser_url"`
+	}
+	decode := func(line string) (widgetEvent, map[string]json.RawMessage) {
+		t.Helper()
+		var ev widgetEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("an events line is not JSON: %v", err)
+		}
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(line), &raw); err != nil {
+			t.Fatalf("an events line is not a JSON object: %v", err)
+		}
+		for _, forbidden := range []string{"device_link", "qr_png", "control_code", "session_token", "return_token"} {
+			if _, ok := raw[forbidden]; ok {
+				t.Errorf("the browser event carries the forbidden field %q", forbidden)
+			}
+		}
+		for _, secret := range []string{sessionSecret, callbackSecret, stateSecret, ctlContactCode, ctlContactPhone} {
+			if strings.Contains(line, secret) {
+				t.Error("the socket event carried a synthetic launch or contact secret")
+			}
+		}
+		return ev, raw
+	}
+
+	first, raw := decode(ctlNextLine(t, nil, lines, errc))
+	if first.State != "pending" || first.Surface != string(authn.SurfaceWidget) {
+		t.Errorf("first event state/surface = {%q, %q}, want {pending, widget}", first.State, first.Surface)
+	}
+	if !first.BrowserRequired {
+		t.Error("the browser-required owner event does not carry browser_required")
+	}
+	if first.BrowserURL == "" {
+		t.Fatal("the browser-required owner event carries no browser_url")
+	}
+	if !strings.HasPrefix(first.BrowserURL, "http://control.test:8788/live/") {
+		t.Error("browser_url is not a live ticket URL on the configured base")
+	}
+	if _, ok := raw["browser_url"]; !ok {
+		t.Error("the browser event omits browser_url")
+	}
+	for _, secret := range []string{sessionSecret, callbackSecret, stateSecret} {
+		if strings.Contains(first.BrowserURL, secret) {
+			t.Error("browser_url carries a launch secret")
+		}
+	}
+
+	// An unchanged snapshot emits no extra line even though the handoff fields
+	// appear only once.
+	clock.WaitWaiters(t, 1)
+	clock.Advance(controlPollInterval)
+	select {
+	case <-lines:
+		t.Fatal("an unchanged snapshot emitted an extra event line")
+	case <-time.After(25 * time.Millisecond):
+	}
+	clock.WaitWaiters(t, 1)
+
+	view.State = "verifying"
+	view.Revision = 2
+	view.DeviceLink = "https://id.dokobit.com/auth/" + sessionSecret + "-second"
+	view.ControlCode = "2468"
+	b.SetView(view)
+	second, secondRaw := decode(ctlNextLine(t, clock, lines, errc))
+	if second.State != "verifying" {
+		t.Errorf("second event state = %q, want verifying", second.State)
+	}
+	if second.BrowserRequired || second.BrowserURL != "" {
+		t.Error("a later revision repeated browser_required or browser_url")
+	}
+	for _, once := range []string{"browser_required", "browser_url"} {
+		if _, ok := secondRaw[once]; ok {
+			t.Errorf("a later revision carries the one-time field %q", once)
+		}
+	}
+
+	view.State = "done"
+	view.Revision = 3
+	b.SetView(view)
+	third, thirdRaw := decode(ctlNextLine(t, clock, lines, errc))
+	if third.State != "done" {
+		t.Errorf("third event state = %q, want done", third.State)
+	}
+	for _, once := range []string{"browser_required", "browser_url"} {
+		if _, ok := thirdRaw[once]; ok {
+			t.Errorf("the terminal revision carries the one-time field %q", once)
+		}
 	}
 }
 

@@ -43,14 +43,20 @@ const (
 	loginClearScreen = "\x1b[H\x1b[2J"
 	// loginSmartIDHint is the one line under the QR code.
 	loginSmartIDHint = "Scan with the Smart-ID app. Ctrl-C cancels.\n"
+	// loginBrowserHint precedes the owner URL of a browser-required login. The
+	// CLI only prints the URL; the owner opens it by explicit action.
+	loginBrowserHint = "Open this URL in a browser to log in:\n"
 
 	// The login methods and surfaces the command can render.
 	loginMethodQR         = "smartid-qr"
 	loginSmartIDCode      = "smartid-code"
 	loginMobileID         = "mobile-id"
+	loginMethodIDCard     = "id-card"
 	loginSurfaceQRLink    = "qr-link"
 	loginSurfaceQRPNG     = "qr-png"
 	loginSurfaceCompare   = "compare"
+	loginSurfaceWidget    = "widget"
+	loginSurfaceRedirect  = "redirect"
 	loginInputNone        = "none"
 	loginInputPersonal    = "personal-code"
 	loginInputPhoneAndPin = "phone-and-code"
@@ -82,20 +88,22 @@ const (
 
 // loginEvent is one NDJSON line of the control socket's events stream.
 type loginEvent struct {
-	AttemptID   string `json:"attempt_id"`
-	Binding     string `json:"binding"`
-	Provider    string `json:"provider"`
-	Method      string `json:"method"`
-	State       string `json:"state"`
-	Surface     string `json:"surface"`
-	Revision    uint64 `json:"revision"`
-	Deadline    string `json:"deadline"`
-	FrameUntil  string `json:"frame_until"`
-	DeviceLink  string `json:"device_link"`
-	QRPNG       string `json:"qr_png"`
-	ControlCode string `json:"control_code"`
-	Code        string `json:"code"`
-	Error       string `json:"error"`
+	AttemptID       string `json:"attempt_id"`
+	Binding         string `json:"binding"`
+	Provider        string `json:"provider"`
+	Method          string `json:"method"`
+	State           string `json:"state"`
+	Surface         string `json:"surface"`
+	Revision        uint64 `json:"revision"`
+	Deadline        string `json:"deadline"`
+	FrameUntil      string `json:"frame_until"`
+	DeviceLink      string `json:"device_link"`
+	QRPNG           string `json:"qr_png"`
+	ControlCode     string `json:"control_code"`
+	BrowserRequired bool   `json:"browser_required"`
+	BrowserURL      string `json:"browser_url"`
+	Code            string `json:"code"`
+	Error           string `json:"error"`
 }
 
 // loginService is one service in the answer of GET /v1/services.
@@ -144,7 +152,7 @@ func loginCommand(ctx context.Context, args []string, stdin io.Reader, stdout, s
 	fs.SetOutput(stderr)
 	stateDir := fs.String("state-dir", "", "state directory (default: the user's state directory)")
 	bindingFlag := fs.String("binding", "", "login binding (optional)")
-	methodFlag := fs.String("method", "", "login method: smartid-qr, smartid-code or mobile-id")
+	methodFlag := fs.String("method", "", "login method: smartid-qr, smartid-code, mobile-id or id-card")
 	mobileID := fs.Bool("mobile-id", false, "log in with Mobile-ID (alias for -method mobile-id)")
 	jsonOut := fs.Bool("json", false, "print the login events as JSON lines")
 	if err := fs.Parse(args); err != nil {
@@ -373,23 +381,39 @@ func loginHasBinding(offers []loginOffer, binding string) bool {
 // render this method.
 func loginMethodSupported(method string) bool {
 	switch method {
-	case loginMethodQR, loginSmartIDCode, loginMobileID:
+	case loginMethodQR, loginSmartIDCode, loginMobileID, loginMethodIDCard:
 		return true
 	}
 	return false
 }
 
+// loginOfferBrowserRequired reports whether an offer is completed in a
+// browser page, handed off through the owner socket as a live URL.
+func loginOfferBrowserRequired(offer loginOffer) bool {
+	return offer.Surface == loginSurfaceWidget || offer.Surface == loginSurfaceRedirect
+}
+
 // loginOfferUsable reports whether an offer needs only the stored login
-// details and has a rendering shape the command supports.
+// details or a browser handoff and has a rendering shape the command supports.
 func loginOfferUsable(offer loginOffer) bool {
 	switch offer.Method {
 	case loginMethodQR:
 		return offer.Input == loginInputNone &&
 			(offer.Surface == loginSurfaceQRLink || offer.Surface == loginSurfaceQRPNG)
 	case loginSmartIDCode:
-		return offer.StoredPush && offer.Surface == loginSurfaceCompare && offer.Input == loginInputPersonal
+		if offer.StoredPush && offer.Surface == loginSurfaceCompare && offer.Input == loginInputPersonal {
+			return true
+		}
+		return loginOfferBrowserRequired(offer)
 	case loginMobileID:
-		return offer.StoredPush && offer.Surface == loginSurfaceCompare && offer.Input == loginInputPhoneAndPin
+		if offer.StoredPush && offer.Surface == loginSurfaceCompare && offer.Input == loginInputPhoneAndPin {
+			return true
+		}
+		return loginOfferBrowserRequired(offer)
+	case loginMethodIDCard:
+		// Only the browser widget card is reachable here; a local signing
+		// offer has surface "none" and stays refused.
+		return offer.Input == loginInputNone && offer.Surface == loginSurfaceWidget
 	default:
 		return false
 	}
@@ -416,13 +440,15 @@ func loginFollowEvents(ctx context.Context, client *http.Client, base, servicePa
 	type pictureKey struct{ link, png string }
 	var lastPicture pictureKey
 	var lastCode string
+	var lastBrowserURL string
 	clearPrompt := func() {
-		if jsonOut || (lastPicture == (pictureKey{}) && lastCode == "") {
+		if jsonOut || (lastPicture == (pictureKey{}) && lastCode == "" && lastBrowserURL == "") {
 			return
 		}
 		fmt.Fprint(stdout, loginClearScreen)
 		lastPicture = pictureKey{}
 		lastCode = ""
+		lastBrowserURL = ""
 	}
 	for {
 		line, readErr := br.ReadBytes('\n')
@@ -445,36 +471,54 @@ func loginFollowEvents(ctx context.Context, client *http.Client, base, servicePa
 				return fail(stderr, errors.New(loginErrEvent))
 			}
 			if !jsonOut {
-				picture := pictureKey{link: ev.DeviceLink, png: ev.QRPNG}
-				if picture.link != "" || picture.png != "" {
-					if picture != lastPicture {
-						out, err := loginqr.Terminal(picture.link, picture.png)
-						if err != nil {
-							clearPrompt()
-							return fail(stderr, errors.New(loginErrPicture))
-						}
+				browserOwned := ev.BrowserRequired || ev.BrowserURL != "" ||
+					ev.Surface == loginSurfaceWidget || ev.Surface == loginSurfaceRedirect
+				if browserOwned {
+					// A browser-required attempt owns its prompt and comparison.
+					// One URL is shown, never a fake QR picture or widget code.
+					if ev.BrowserURL != "" && ev.BrowserURL != lastBrowserURL {
 						fmt.Fprint(stdout, loginClearScreen)
-						fmt.Fprint(stdout, out)
-						fmt.Fprint(stdout, loginSmartIDHint)
-						lastPicture = picture
+						lastPicture = pictureKey{}
+						lastCode = ""
+						lastBrowserURL = ev.BrowserURL
+						fmt.Fprintf(stdout, "%s%s\n", loginBrowserHint, ev.BrowserURL)
+					}
+				} else {
+					if lastBrowserURL != "" {
+						fmt.Fprint(stdout, loginClearScreen)
+						lastBrowserURL = ""
+					}
+					picture := pictureKey{link: ev.DeviceLink, png: ev.QRPNG}
+					if picture.link != "" || picture.png != "" {
+						if picture != lastPicture {
+							out, err := loginqr.Terminal(picture.link, picture.png)
+							if err != nil {
+								clearPrompt()
+								return fail(stderr, errors.New(loginErrPicture))
+							}
+							fmt.Fprint(stdout, loginClearScreen)
+							fmt.Fprint(stdout, out)
+							fmt.Fprint(stdout, loginSmartIDHint)
+							lastPicture = picture
+							lastCode = ""
+						}
+					} else if lastPicture != (pictureKey{}) {
+						fmt.Fprint(stdout, loginClearScreen)
+						lastPicture = pictureKey{}
+					}
+					if ev.ControlCode != "" {
+						if ev.ControlCode != lastCode {
+							if lastPicture != (pictureKey{}) || lastCode != "" {
+								fmt.Fprint(stdout, loginClearScreen)
+								lastPicture = pictureKey{}
+							}
+							lastCode = ev.ControlCode
+							fmt.Fprintf(stdout, "Check that your phone shows %s, then enter PIN1.\n", ev.ControlCode)
+						}
+					} else if lastCode != "" {
+						fmt.Fprint(stdout, loginClearScreen)
 						lastCode = ""
 					}
-				} else if lastPicture != (pictureKey{}) {
-					fmt.Fprint(stdout, loginClearScreen)
-					lastPicture = pictureKey{}
-				}
-				if ev.ControlCode != "" {
-					if ev.ControlCode != lastCode {
-						if lastPicture != (pictureKey{}) || lastCode != "" {
-							fmt.Fprint(stdout, loginClearScreen)
-							lastPicture = pictureKey{}
-						}
-						lastCode = ev.ControlCode
-						fmt.Fprintf(stdout, "Check that your phone shows %s, then enter PIN1.\n", ev.ControlCode)
-					}
-				} else if lastCode != "" {
-					fmt.Fprint(stdout, loginClearScreen)
-					lastCode = ""
 				}
 			}
 			switch ev.State {

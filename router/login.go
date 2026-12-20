@@ -24,16 +24,17 @@ const (
 	loginAttemptLimit  = 3
 	loginAttemptWindow = 10 * time.Minute
 
-	loginDeniedText      = "login is not allowed for this token"
-	loginDisabledText    = "the service is disabled"
-	loginTooManyText     = "too many login attempts, wait"
-	loginUnavailableText = "login is not available"
-	loginNotWaitingText  = "service is not waiting for a login"
-	loginCardText        = "an agent may not use local signing"
-	loginStoredPushText  = "login method does not support stored inputs"
-	loginViewerText      = "login viewer is not available"
-	loginAttemptText     = "the login attempt could not be confirmed"
-	loginCancelledText   = "login request was cancelled"
+	loginDeniedText       = "login is not allowed for this token"
+	loginDisabledText     = "the service is disabled"
+	loginTooManyText      = "too many login attempts, wait"
+	loginUnavailableText  = "login is not available"
+	loginNotWaitingText   = "service is not waiting for a login"
+	loginCardText         = "an agent may not use local signing"
+	loginOwnerBrowserText = "a manual browser login requires the owner"
+	loginStoredPushText   = "login method does not support stored inputs"
+	loginViewerText       = "login viewer is not available"
+	loginAttemptText      = "the login attempt could not be confirmed"
+	loginCancelledText    = "login request was cancelled"
 
 	loginPendingState   = "pending"
 	loginVerifyingState = "verifying"
@@ -382,10 +383,12 @@ func buildLoginStatusAnswer(view tara.LoginView, capturedID string) loginStatusA
 	ans := loginStatusAnswer{State: view.State}
 	switch view.State {
 	case loginPendingState, loginVerifyingState:
-		if code := loginControlCode(view.ControlCode); code != "" {
-			ans.ControlCode = code
+		if view.Surface == authn.SurfaceCompare {
+			if code := loginControlCode(view.ControlCode); code != "" {
+				ans.ControlCode = code
+			}
 		}
-		if qr := loginQRText(view); qr != "" {
+		if qr := loginQRTextFor(view.Surface, view); qr != "" {
 			ans.QRText = qr
 		}
 	case loginFailedState:
@@ -827,29 +830,38 @@ func selectToolLoginOffer(offers []authn.Offer, binding string, method tara.Logi
 		}
 	}
 
-	if chosen.LocalCard || chosen.Method == tara.LoginIDCard ||
-		chosen.Surface == authn.SurfaceWidget || chosen.Surface == authn.SurfaceRedirect {
+	if chosen.LocalCard || chosen.Method == tara.LoginIDCard {
 		return authn.Offer{}, tara.Errf(tara.CodeBadRequest, loginCardText)
 	}
-	if chosen.Method != authn.MethodSmartIDQR && !chosen.StoredPush {
+	if manualBrowserOffer(chosen) {
+		return authn.Offer{}, tara.Errf(tara.CodeBadRequest, loginOwnerBrowserText)
+	}
+	if !agentToolLoginOffer(chosen) {
 		return authn.Offer{}, tara.Errf(tara.CodeBadRequest, loginStoredPushText)
 	}
 	return chosen, nil
 }
 
+// manualBrowserOffer reports whether an offer is a provider page or manual
+// chooser that owns its input and comparison and therefore needs the owner.
+func manualBrowserOffer(o authn.Offer) bool {
+	return len(o.Choices) > 0 || o.Input == authn.InputWidget ||
+		o.Surface == authn.SurfaceWidget || o.Surface == authn.SurfaceRedirect
+}
+
 // agentToolLoginOffer reports whether an offer is one the agent login tool can
-// select: no local card, widget or redirect, and only a QR offer or a
-// supported stored push.
+// select: no local card, widget or redirect, and only a proved scan-only QR
+// offer or a supported stored push.
 func agentToolLoginOffer(o authn.Offer) bool {
-	if o.LocalCard || o.Method == tara.LoginIDCard ||
-		o.Surface == authn.SurfaceWidget || o.Surface == authn.SurfaceRedirect {
+	if o.LocalCard || o.Method == tara.LoginIDCard || manualBrowserOffer(o) {
 		return false
 	}
 	switch o.Method {
 	case authn.MethodSmartIDQR:
-		return true
+		return o.Input == authn.InputNone &&
+			(o.Surface == authn.SurfaceQRLink || o.Surface == authn.SurfaceQRPNG)
 	case authn.MethodSmartIDCode, authn.MethodMobileID:
-		return o.StoredPush
+		return o.StoredPush && o.Surface == authn.SurfaceCompare
 	default:
 		return false
 	}
@@ -859,22 +871,25 @@ func agentToolLoginOffer(o authn.Offer) bool {
 // and the effective offer. The raw device link is rendered to bounded terminal
 // text and never returned itself.
 func loginResultAnswer(view tara.LoginView, offer authn.Offer, url string) loginAnswer {
+	surface := view.Surface
+	if surface == "" {
+		surface = offer.Surface
+	}
 	ans := loginAnswer{
 		State:   view.State,
-		Surface: string(view.Surface),
+		Surface: string(surface),
 		URL:     url,
 		Next:    loginNextStatus,
 	}
 	if ans.State == "" {
 		ans.State = loginPendingState
 	}
-	if ans.Surface == "" {
-		ans.Surface = string(offer.Surface)
+	if surface == authn.SurfaceCompare && !manualBrowserOffer(offer) {
+		if code := loginControlCode(view.ControlCode); code != "" {
+			ans.ControlCode = code
+		}
 	}
-	if code := loginControlCode(view.ControlCode); code != "" {
-		ans.ControlCode = code
-	}
-	if qr := loginQRText(view); qr != "" {
+	if qr := loginQRTextFor(surface, view); qr != "" {
 		ans.QRText = qr
 	}
 	switch {
@@ -902,9 +917,19 @@ func loginControlCode(raw string) string {
 	return raw
 }
 
-// loginQRText renders the fresh picture as bounded terminal text. Any invalid
-// or absent picture is omitted rather than failing the login call.
+// loginQRText renders the fresh picture of a QR surface as bounded terminal
+// text. Any invalid, absent or non-QR picture is omitted rather than failing
+// the login call.
 func loginQRText(view tara.LoginView) string {
+	return loginQRTextFor(view.Surface, view)
+}
+
+// loginQRTextFor renders the fresh picture only for an explicit QR surface; a
+// widget, redirect or comparison surface never becomes a fake text QR code.
+func loginQRTextFor(surface authn.Surface, view tara.LoginView) string {
+	if surface != authn.SurfaceQRLink && surface != authn.SurfaceQRPNG {
+		return ""
+	}
 	if view.DeviceLink == "" && view.QRPNG == "" {
 		return ""
 	}

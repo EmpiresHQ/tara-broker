@@ -292,6 +292,117 @@ func methodValues(page string) []string {
 // offerForm finds every begin form of the connect page.
 var offerForm = regexp.MustCompile(`(?s)<form method="post" action="/services/health/login">.*?</form>`)
 
+// browserOfferBroker exposes one browser-required offer and starts a matching
+// owner attempt without the fake's visible-offer filter.
+type browserOfferBroker struct {
+	*taratest.FakeBroker
+	status tara.Status
+	view   tara.LoginView
+	begins int
+}
+
+func (b *browserOfferBroker) Status(service string) (tara.Status, error) {
+	if service != "health" {
+		return b.FakeBroker.Status(service)
+	}
+	return b.status, nil
+}
+
+func (b *browserOfferBroker) BeginLogin(service string, opt tara.LoginOptions) (string, error) {
+	b.begins++
+	if service != "health" {
+		return "", tara.Errf(tara.CodeBadRequest, "unknown service")
+	}
+	const id = "attempt-1"
+	b.view = tara.LoginView{
+		AttemptID: id, Binding: opt.Binding, Provider: "dokobit", Method: opt.Method,
+		State: "pending", Surface: authn.SurfaceWidget, Need: authn.InputWidget,
+		Revision: 1, Deadline: testStart.Add(tara.LoginTimeout), Source: tara.Owner,
+	}
+	return id, nil
+}
+
+func (b *browserOfferBroker) Login(service string) tara.LoginView {
+	if service != "health" {
+		return tara.LoginView{}
+	}
+	return b.view
+}
+
+// ownerIssueFake records the owner live URLs the dashboard mints.
+type ownerIssueFake struct {
+	*fakeLive
+	issued []string
+	err    error
+}
+
+func (o *ownerIssueFake) IssueOwner(service, attemptID string) (string, error) {
+	if o.err != nil {
+		return "", o.err
+	}
+	u := o.base + "/live/ticket-dashboard-owner"
+	o.issued = append(o.issued, service+":"+attemptID)
+	return u, nil
+}
+
+// TestDashboardBrowserHandoff covers E22-T3's dashboard consumer: a
+// browser-required owner offer is rendered, starting it mints one scoped owner
+// URL and redirects to the shared live page, and repeated page snapshots do
+// not mint another URL or draw a fake QR code.
+func TestDashboardBrowserHandoff(t *testing.T) {
+	widget := authn.Offer{
+		Binding: "dokobit", Provider: "dokobit",
+		Method: authn.MethodSmartIDCode, Input: authn.InputWidget, Surface: authn.SurfaceWidget,
+	}
+	offers := []authn.Offer{widget}
+	base := taratest.NewFakeBroker(loginService(offers...))
+	broker := &browserOfferBroker{
+		FakeBroker: base,
+		status: tara.Status{
+			Service: "health", Title: "Terviseportaal",
+			State: tara.StateNotConnected, Offers: offers,
+		},
+	}
+	fx := newServicesFixtureOver(t, broker, base)
+	live := &ownerIssueFake{fakeLive: newFakeLive()}
+	live.base = "http://canonical.example:8788"
+	fx.d.live = live
+	if err := fx.d.ConfigureLiveFrame("https://approved.example", "/bridge"); err != nil {
+		t.Fatalf("ConfigureLiveFrame rejected an approved widget origin: %v", err)
+	}
+
+	page := fx.loginPage(t)
+	for _, want := range []string{"Smart-ID in browser", `value="dokobit"`, `value="smartid-code"`} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the connect page does not offer the browser login form with %q", want)
+		}
+	}
+	csrf := csrfOfPage(t, page)
+	rec := fx.send(t, http.MethodPost, "/services/health/login", url.Values{
+		"csrf":    {csrf},
+		"binding": {"dokobit"},
+		"method":  {string(tara.LoginSmartIDCode)},
+	})
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST the browser login: status %d, want 303", rec.Code)
+	}
+	if got := rec.Result().Header.Get("Location"); got != "http://canonical.example:8788/live/ticket-dashboard-owner" {
+		t.Errorf("POST the browser login: Location %q, want the issued canonical live URL", got)
+	}
+	if len(live.issued) != 1 || live.issued[0] != "health:attempt-1" {
+		t.Errorf("IssueOwner calls = %d, want one for health/attempt-1", len(live.issued))
+	}
+
+	page = fx.loginPage(t)
+	if len(live.issued) != 1 {
+		t.Errorf("a repeated page snapshot minted %d owner URLs, want still 1", len(live.issued))
+	}
+	if strings.Contains(page, `<img class="qr"`) {
+		t.Error("a browser-required attempt page drew a QR picture")
+	}
+}
+
+// TestBeginSmartID: POST of a rendered offer starts exactly that attempt
 func TestBeginSmartID(t *testing.T) {
 	fx := newServicesFixture(t, loginService())
 
@@ -987,21 +1098,34 @@ func TestDashboardOfferMatrix(t *testing.T) {
 	}
 	fx := newServicesFixtureOver(t, broker, base)
 
-	// No saved details: QR and the owner-only local card are buttons; the
-	// stored pushes link to setup.
+	// No saved details: QR, the owner-only local card and the browser-required
+	// offers are buttons; the stored pushes link to setup.
 	page := fx.loginPage(t)
-	if got := methodValues(page); len(got) != 2 || got[0] != string(tara.LoginSmartIDQR) ||
-		got[1] != string(tara.LoginIDCard) {
-		t.Fatal("the page does not offer exactly QR and the ID card method without saved details")
+	got := methodValues(page)
+	wantMethodsNoSetup := []string{
+		string(tara.LoginSmartIDQR),
+		string(tara.LoginIDCard),
+		string(tara.LoginSmartIDCode),
+		string(tara.LoginMobileID),
 	}
-	for _, want := range []string{"Smart-ID (code)", "Mobile-ID", "Logs in by ID card", `href="/login-details"`} {
+	if len(got) != len(wantMethodsNoSetup) {
+		t.Fatalf("the page without saved details offers %d form(s), want %d", len(got), len(wantMethodsNoSetup))
+	}
+	for i, want := range wantMethodsNoSetup {
+		if got[i] != want {
+			t.Errorf("offer form %d has method %q, want %q", i, got[i], want)
+		}
+	}
+	for _, want := range []string{
+		"Smart-ID (code)", "Mobile-ID", "Logs in by ID card",
+		"Smart-ID in browser", "Mobile-ID in browser", `href="/login-details"`,
+	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("the page without saved details does not contain %q", want)
 		}
 	}
 	for _, notWant := range []string{
-		`value="smartid-code"`, `value="mobile-id"`, "card-plain",
-		"Dokobit", `name="phone"`, `name="id_code"`,
+		"card-plain", "Dokobit", `name="phone"`, `name="id_code"`,
 	} {
 		if strings.Contains(page, notWant) {
 			t.Errorf("the page without saved details contains %q", notWant)
@@ -1011,14 +1135,17 @@ func TestDashboardOfferMatrix(t *testing.T) {
 		t.Error("the page without saved details has no setup link for a stored push")
 	}
 
-	// Code only: classic is a push button, Mobile-ID still needs the phone.
+	// Code only: classic is a push button, Mobile-ID still needs the phone,
+	// and the browser-required offers stay buttons.
 	saveLoginContact(t, fx, testIDCode, "")
 	page = fx.loginPage(t)
-	got := methodValues(page)
+	got = methodValues(page)
 	wantEarly := []string{
 		string(tara.LoginSmartIDQR),
 		string(tara.LoginSmartIDCode),
 		string(tara.LoginIDCard),
+		string(tara.LoginSmartIDCode),
+		string(tara.LoginMobileID),
 	}
 	if len(got) != len(wantEarly) {
 		t.Fatalf("the page with only a code offers %d form(s), want %d", len(got), len(wantEarly))
@@ -1035,7 +1162,8 @@ func TestDashboardOfferMatrix(t *testing.T) {
 		t.Error("the page shows the saved personal code")
 	}
 
-	// Code and phone: all four supported methods are buttons.
+	// Code and phone: every stored push, the ID card and the browser offers
+	// are buttons.
 	saveLoginContact(t, fx, testIDCode, testPhone)
 	page = fx.loginPage(t)
 	got = methodValues(page)
@@ -1044,6 +1172,8 @@ func TestDashboardOfferMatrix(t *testing.T) {
 		string(tara.LoginSmartIDCode),
 		string(tara.LoginMobileID),
 		string(tara.LoginIDCard),
+		string(tara.LoginSmartIDCode),
+		string(tara.LoginMobileID),
 	}
 	if len(got) != len(want) {
 		t.Fatalf("the page with full saved details offers %d form(s), want %d", len(got), len(want))
