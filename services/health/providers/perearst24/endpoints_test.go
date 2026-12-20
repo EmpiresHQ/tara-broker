@@ -30,11 +30,15 @@ func TestOnlyDeclaredEndpoints(t *testing.T) {
 	}
 
 	want := []tara.Endpoint{
-		{Name: "config", Method: "GET", Path: "/api/config", SendOrigin: true},
+		{Name: "config", Method: "GET", Path: "/api/config", AgentReadable: true, SendOrigin: true},
+		{
+			Name: "e-contacts", Method: "GET", Path: "/api/prm/patient/e-contacts",
+			Query: []string{"size", "page"}, AgentReadable: true, SendOrigin: true,
+		},
 	}
 	got := svc.Endpoints()
 	if !reflect.DeepEqual(got, want) {
-		t.Errorf("Endpoints() has %d endpoint(s), want the exact T7a table", len(got))
+		t.Errorf("Endpoints() has %d endpoint(s), want the exact T7a/T7b table", len(got))
 	}
 	for _, ep := range got {
 		if ep.Path == "/api/login/extend" || strings.Contains(ep.Path, "extend") {

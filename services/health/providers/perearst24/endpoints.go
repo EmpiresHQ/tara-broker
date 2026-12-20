@@ -5,10 +5,16 @@ import "github.com/EmpiresHQ/tara-broker/tara"
 // configPath is the portal's config and session check path.
 const configPath = "/api/config"
 
-// endpoints is every request this plugin makes through the scoped client. The
-// session check GET /api/config is the only T7a request; patient endpoints
-// arrive with their tools. POST /api/login/extend is deliberately absent:
-// what it buys was never measured (E22-T1), and the session policy is Passive.
+// contactsPath is the patient conversation list below /api/prm/patient.
+const contactsPath = "/api/prm/patient/e-contacts"
+
+// endpoints is every request this plugin makes through the scoped client.
+// POST /api/login/extend is deliberately absent: what it buys was never
+// measured (E22-T1), and the session policy is Passive.
 var endpoints = []tara.Endpoint{
-	{Name: "config", Method: "GET", Path: configPath, SendOrigin: true},
+	{Name: "config", Method: "GET", Path: configPath, AgentReadable: true, SendOrigin: true},
+	{
+		Name: "e-contacts", Method: "GET", Path: contactsPath,
+		Query: []string{"size", "page"}, AgentReadable: true, SendOrigin: true,
+	},
 }

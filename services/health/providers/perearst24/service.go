@@ -253,6 +253,36 @@ func (s *Service) VerifySelf(ctx context.Context, c tara.Client) (tara.Actor, er
 	return actor, nil
 }
 
+// verifiedToolOwner rechecks GET /api/config before a tool reads patient data.
+// The verified subject must be a plain person equal to the current config
+// principal; a different person, represented role or incomplete proof is a
+// denied resource. The portal's answer text never enters the error.
+func (s *Service) verifiedToolOwner(ctx context.Context, op *tara.Op) (portalUser, error) {
+	if ctx == nil {
+		return portalUser{}, errNoContext
+	}
+	if err := service.CheckOp(op); err != nil {
+		return portalUser{}, err
+	}
+	if op.Subject.Kind != "person" {
+		return portalUser{}, tara.Errf(tara.CodeActorRefused, "the actor is not a person")
+	}
+	if op.Subject.Relation != "" && op.Subject.Relation != "SELF" {
+		return portalUser{}, errMembershipDenied
+	}
+	if op.Principal.ID != "" && op.Principal.ID != op.Subject.ID {
+		return portalUser{}, errMembershipDenied
+	}
+	user, err := s.readIdentity(ctx, op.Client, false)
+	if err != nil {
+		return portalUser{}, err
+	}
+	if user.PersonalCode != op.Subject.ID {
+		return portalUser{}, errMembershipDenied
+	}
+	return user, nil
+}
+
 // readIdentity performs the declared config read and applies the status table.
 // The liveness caller is the only one that treats a 401 as a dead session.
 func (s *Service) readIdentity(ctx context.Context, c tara.Client, liveness bool) (portalUser, error) {
