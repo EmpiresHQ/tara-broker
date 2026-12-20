@@ -412,15 +412,84 @@ func TestNoGenericResource(t *testing.T) {
 		t.Error("conversation description does not describe portal order without a chronological guarantee")
 	}
 
+	clinics := findServiceTool(t, svc, "clinics")
+	var clinicsSchema struct {
+		Type                 string                     `json:"type"`
+		Properties           map[string]json.RawMessage `json:"properties"`
+		Required             []string                   `json:"required"`
+		AdditionalProperties *bool                      `json:"additionalProperties"`
+	}
+	if err := json.Unmarshal(clinics.InputSchema, &clinicsSchema); err != nil {
+		t.Fatal("clinics input schema is not JSON")
+	}
+	if clinicsSchema.Type != "object" || clinicsSchema.AdditionalProperties == nil ||
+		*clinicsSchema.AdditionalProperties {
+		t.Fatal("clinics input schema is not a closed object")
+	}
+	if len(clinicsSchema.Properties) != 1 {
+		t.Fatalf("clinics schema has %d properties, want only offset", len(clinicsSchema.Properties))
+	}
+	if len(clinicsSchema.Required) != 0 {
+		t.Error("clinics schema must leave offset optional")
+	}
+	offsetRaw, ok := clinicsSchema.Properties["offset"]
+	if !ok {
+		t.Fatal("clinics schema is missing offset")
+	}
+	var offsetSchema struct {
+		Type        string `json:"type"`
+		Minimum     *int   `json:"minimum"`
+		Description string `json:"description"`
+	}
+	if err := json.Unmarshal(offsetRaw, &offsetSchema); err != nil {
+		t.Fatal("clinics offset schema is not JSON")
+	}
+	if offsetSchema.Type != "integer" || offsetSchema.Minimum == nil ||
+		*offsetSchema.Minimum != 0 || offsetSchema.Description == "" {
+		t.Error("clinics offset schema is not an optional described nonnegative integer")
+	}
+	if len(clinics.OutputSchema) == 0 {
+		t.Error("clinics tool has no output schema")
+	}
+	for _, args := range []string{
+		`{"clinic_id":"7001"}`,
+		`{"path":"/api/persons"}`,
+		`{"clinic_id":null}`,
+		`{"clinic_id":"7001","clinic_id":"7001"}`,
+		`{"offset":-1}`,
+		`{"offset":null}`,
+		`{"offset":"0"}`,
+	} {
+		c := scriptedResponses(t)
+		got, err := callClinics(t, svc, c, ownerToolSubject(), args)
+		if err == nil {
+			t.Fatal("clinics accepted an argument despite taking none")
+		}
+		if tara.CodeOf(err) != tara.CodeBadRequest {
+			t.Errorf("clinics argument error code = %q, want %q", tara.CodeOf(err), tara.CodeBadRequest)
+		}
+		if got != nil || len(c.requests) != 0 {
+			t.Error("clinics argument error still reached the portal or returned data")
+		}
+	}
+
 	eps := svc.Endpoints()
-	if len(eps) != 3 {
-		t.Fatalf("service declares %d endpoint(s), want config, e-contacts and timeline only", len(eps))
+	if len(eps) != 5 {
+		t.Fatalf("service declares %d endpoint(s), want config, e-contacts, timeline, clinics and e-contact-types", len(eps))
 	}
 	for _, ep := range eps {
 		switch ep.Name {
 		case "timeline":
 			if ep.Path != "/api/prm/patient/e-contacts/{id}/timeline" {
 				t.Errorf("timeline endpoint path = %q, want the exact templated path", ep.Path)
+			}
+		case "clinics":
+			if ep.Path != "/api/prm/patient/clinics" {
+				t.Errorf("clinics endpoint path = %q, want the exact member clinics path", ep.Path)
+			}
+		case "e-contact-types":
+			if ep.Path != "/api/prm/patient/e-contact-types" {
+				t.Errorf("e-contact-types endpoint path = %q, want the exact types path", ep.Path)
 			}
 		case "config", "e-contacts":
 			if strings.Contains(ep.Path, "{") {
@@ -487,6 +556,35 @@ func TestNoGenericResource(t *testing.T) {
 		t.Errorf("declared timeline GET was refused: code %q", tara.CodeOf(err))
 	} else if ep.Method != http.MethodGet || path != "/api/prm/patient/e-contacts/5002/timeline" {
 		t.Error("timeline did not resolve to the exact measured timeline path")
+	}
+	if _, _, err := tara.CheckRequest(eps, true, tara.Request{
+		Endpoint: "clinics", Query: url.Values{"personId": []string{"800002"}, "locale": []string{"et"}},
+	}); err != nil {
+		t.Errorf("declared clinics GET with its bound query was refused: code %q", tara.CodeOf(err))
+	}
+	if ep, path, err := tara.CheckRequest(eps, true, tara.Request{
+		Endpoint: "clinics", Query: url.Values{"personId": []string{"800002"}, "locale": []string{"et"}},
+	}); err != nil {
+		t.Errorf("clinics GET was refused: code %q", tara.CodeOf(err))
+	} else if ep.Method != http.MethodGet || path != "/api/prm/patient/clinics" {
+		t.Error("clinics did not resolve to the exact member clinics path")
+	}
+	if _, _, err := tara.CheckRequest(eps, true, tara.Request{
+		Endpoint: "clinics", Query: url.Values{"id": []string{"900001"}},
+	}); err == nil || err.Error() != "bad_request: query parameter not declared" {
+		t.Error("clinics accepted an undeclared query parameter")
+	}
+	if ep, path, err := tara.CheckRequest(eps, true, tara.Request{
+		Endpoint: "e-contact-types", Query: url.Values{"locale": []string{"et"}},
+	}); err != nil {
+		t.Errorf("declared e-contact-types GET was refused: code %q", tara.CodeOf(err))
+	} else if ep.Method != http.MethodGet || path != "/api/prm/patient/e-contact-types" {
+		t.Error("e-contact-types did not resolve to the exact types path")
+	}
+	if _, _, err := tara.CheckRequest(eps, true, tara.Request{
+		Endpoint: "e-contact-types", Query: url.Values{"personId": []string{"800002"}},
+	}); err == nil || err.Error() != "bad_request: query parameter not declared" {
+		t.Error("e-contact-types accepted an undeclared query parameter")
 	}
 }
 

@@ -39,6 +39,14 @@ func TestOnlyDeclaredEndpoints(t *testing.T) {
 			Name: "timeline", Method: "GET", Path: "/api/prm/patient/e-contacts/{id}/timeline",
 			AgentReadable: true, SendOrigin: true,
 		},
+		{
+			Name: "clinics", Method: "GET", Path: "/api/prm/patient/clinics",
+			Query: []string{"personId", "locale"}, AgentReadable: true, SendOrigin: true,
+		},
+		{
+			Name: "e-contact-types", Method: "GET", Path: "/api/prm/patient/e-contact-types",
+			Query: []string{"locale"}, AgentReadable: true, SendOrigin: true,
+		},
 	}
 	got := svc.Endpoints()
 	if !reflect.DeepEqual(got, want) {

@@ -130,6 +130,17 @@ func conformanceCases(t *testing.T, cur *conformanceCurrent) []taratest.ToolCase
 			Script:    script,
 			SubjectID: fakeOwnerCode,
 		},
+		{
+			Name: "list clinics and types",
+			Tool: "clinics",
+			Args: `{}`,
+			Responses: map[string]string{
+				"clinics":         fakeClinicsFixture(t, "clinics"),
+				"e-contact-types": fakeClinicsFixture(t, "types"),
+			},
+			Script:    script,
+			SubjectID: fakeOwnerCode,
+		},
 	}
 }
 

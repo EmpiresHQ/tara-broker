@@ -25,4 +25,12 @@ var endpoints = []tara.Endpoint{
 		Name: "timeline", Method: "GET", Path: timelinePath,
 		AgentReadable: true, SendOrigin: true,
 	},
+	{
+		Name: "clinics", Method: "GET", Path: clinicsPath,
+		Query: []string{"personId", "locale"}, AgentReadable: true, SendOrigin: true,
+	},
+	{
+		Name: "e-contact-types", Method: "GET", Path: contactTypesPath,
+		Query: []string{"locale"}, AgentReadable: true, SendOrigin: true,
+	},
 }
