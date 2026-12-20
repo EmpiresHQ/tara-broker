@@ -1076,14 +1076,10 @@ func TestRevoke(t *testing.T) {
 		t.Errorf("the revocation audit row's at is %d, want the clock's time %d", got.At, want)
 	}
 
-	// The page says so, and offers no second Revoke for a dead token.
+	// A revoked token is no longer listed.
 	page := fx.getTokens(t)
-	row := tokenRow(t, page, tokenLabel)
-	if !strings.Contains(row, "Revoked at") {
-		t.Error("the token's row does not say when the token was revoked")
-	}
-	if strings.Contains(row, `action="/tokens/`+strconv.FormatInt(created.ID, 10)+`/revoke"`) {
-		t.Error("the token's row still offers to revoke a revoked token")
+	if strings.Contains(page, tokenLabel) {
+		t.Error("the tokens page still lists a revoked token")
 	}
 
 	// An id that names no token is no page.
@@ -1495,8 +1491,8 @@ func TestTokensPageShowsAccess(t *testing.T) {
 	if !strings.Contains(writeRow, `href="/tokens/`+strconv.FormatInt(writeTok.ID, 10)+`/edit"`) {
 		t.Error("the row of a second valid token does not link to its edit page")
 	}
-	if retiredRow := tokenRow(t, page, "retired"); strings.Contains(retiredRow, "/edit") {
-		t.Error("the row of a revoked token still links to its edit page")
+	if strings.Contains(page, "retired") {
+		t.Error("the tokens page still lists a revoked token")
 	}
 }
 

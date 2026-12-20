@@ -488,6 +488,9 @@ func (d *Dashboard) tokenViews() ([]tokenView, error) {
 	people := d.registryPeople()
 	views := make([]tokenView, 0, len(tokens))
 	for _, tok := range tokens {
+		if tok.RevokedAt != 0 {
+			continue // owner: revoked tokens need not be listed; the audit keeps them
+		}
 		grants, err := d.store.GrantsOf(tok.ID)
 		if err != nil {
 			return nil, err
