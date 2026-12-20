@@ -365,3 +365,27 @@ The contract is `services/health/providers/perearst24/README.md` and `providers/
 
 - Dokobit's successful finish is an empty HTTP 200, so `PortalIO.JSON` gains a status-only form: nil output means send, require 2xx, read and discard the body within the small JSON limit, decode nothing (contracts §6 amended in this commit). Transport and status errors stay as today.
 - Add `tara/login_runtime.go`, `tara/login_runtime_test.go` and `authn/authn.go` (doc comment only) to E22-T4a's files for that change, with an empty-200 regression test in `tara/login_runtime_test.go` and the finish test in `providers/dokobit`.
+
+## E22-T4c. Implement the headless classic Dokobit binding
+
+Senior row added 2026-12-20. The owner's 2026-12-16 addendum makes headless classic Smart-ID the primary perearst24 login, and E19's E22-T7a addition requires it, but no row built it (the E22-T7a review stopped on that). Run it before E22-T7a.
+
+**Goal** — Log in with classic Smart-ID through Dokobit's plain HTTP, with no browser or widget.
+
+**Files:** `providers/dokobit/headless.go`, `providers/dokobit/headless_test.go`, `providers/dokobit/bind.go`, `providers/dokobit/bind_test.go`, `providers/dokobit/README.md`, `docs/plan/contracts.md` (only if the landed signature needs a correction).
+
+**Do**
+
+1. Add `Headless(key string, cfg Portal) authn.Binding` (contracts §6, binding key `dokobit-headless`). Offer only classic Smart-ID: `InputPersonalCode`, `SurfaceCompare`, `StoredPush`, like the `native` classic offer in `providers/direct`. Mobile-ID stays unoffered (not exercised live).
+2. Follow addendum steps 1–5 exactly on one attempt jar: mint through `PortalIO.JSON`; fetch the form config from `https://id.dokobit.com/auth/{sessionToken}?locale=et&version=2` with `X-Requested-With: XMLHttpRequest` and parse only `#dokobit-identity-config` `data-*` (HTML-escaped JSON) within the HTML limit; require `smartid` in supported methods and the exact form action and status URL shapes under `/api/authentication/{token}/`; POST the form-urlencoded start with the stored personal code and `countrySmartid=ee`; publish the four-digit control code (leading zero kept) on the compare surface; poll the status URL by GET every 3 s on the injected clock until `ok` with `secretToken`, `error`, or the attempt deadline; finalize with `{"dokobitReturnToken":secretToken,"locale":<cfg.Locale>}` through `PortalIO.JSON`.
+3. Exact origin `https://id.dokobit.com` for every Dokobit request; no redirects followed; one start per attempt and no retry of the start; refuse a missing or malformed control code, a token that is not opaque, or an unknown status. Session token, secret token and personal code never in logs, audit, errors or URLs other than the token path Dokobit itself defines.
+
+**Tests:** `TestHeadlessClassicLogin` runs mint → config → start → waiting, waiting, ok → finish against a synthetic fake Dokobit host and fake portal. `TestHeadlessControlCodeLeadingZero` publishes `"0439"`. `TestHeadlessRefusal` maps `error` and timeout to fixed codes without a finish request. `TestHeadlessConfigShape` rejects a missing config div, no smartid method and a foreign action path. `TestHeadlessOneStart` sends exactly one start. `TestHeadlessNoSecretsLogged` checks logs, errors and audit.
+
+**Accept:** `GOPROXY=off go test -race -count=1 ./providers/dokobit ./tara/... && sh scripts/check-imports.sh`
+
+**Do not** load the widget script, use a browser, offer Mobile-ID or card, or send a live push.
+
+## Additions (senior, 2026-12-20): E22-T7a uses the headless binding
+
+- E22-T7a binds perearst24 to `dokobit.Headless` (from E22-T4c) as its login; the embedded widget binding stays unavailable until its evidence (E22-T9). Add `providers/dokobit` to nothing in T7a: it only calls the constructor.
