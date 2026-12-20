@@ -1,6 +1,6 @@
 # Dokobit identity provider (as observed)
 
-State: contract only, no code. Plan: [E22](../../docs/plan/E22-dokobit-perearst24.md). First consumer: [perearst24](../../services/health/providers/perearst24/README.md).
+State: the embedded widget binding is implemented (E22-T4a); the hosted return is unavailable and adds no offer (E22-T5). Plan: [E22](../../docs/plan/E22-dokobit-perearst24.md). First consumer: [perearst24](../../services/health/providers/perearst24/README.md).
 
 Sources: `HANDOFF-perearst24.md` (a manual widget login through a throwaway page, 2026-12-16) and the E22 owner Additions (headless classic Smart-ID, measured live with the owner on 2026-12-16: three pushes, the third end to end). Anything else is **unknown**.
 
@@ -41,10 +41,23 @@ Mobile-ID follows the same pattern with the mobile form and status URL. It was *
 ## Widget path (owner-interactive only)
 
 - SDK: `https://id.dokobit.com/js/dokobit-integration.min.js`, `new DokobitIdentity({sessionToken, container, callback})`. The `callback` receives the return token. The shape of the callback argument is not recorded.
-- Callback vs hosted return: the callback was observed once (method by the owner's account: classic Smart-ID). The hosted return (`POST /api/dokobit-session/redirect {state}` → `{url}`, back to the portal SPA at `/login/dokobit/redirect?session_token&state`) was **not tried**. It returns only to the portal SPA, so it is unavailable to the broker (E22-T5). State binding for it is unknown.
+- Callback vs hosted return: the callback was observed once (method by the owner's account: classic Smart-ID). The hosted return (`POST /api/dokobit-session/redirect {state}` → `{url}`, back to the portal SPA at `/login/dokobit/redirect?session_token&state`) was **not tried**. It returns only to the portal SPA, so it is unavailable to the broker (E22-T5); see [Hosted return](#hosted-return-e22-t5). State binding for it is unknown.
 - Origin: the widget worked from one non-portal throwaway origin. The registered `origin_host`, whether Dokobit enforces one, and whether the SDK can be restricted to one method are all **unknown**.
 - Browser storage (third-party cookies, localStorage, sessionStorage): **unknown**. Not measured.
 - Isolation policy (from the plan, not measured): serve the wrapper from a separately approved HTTPS site that shares no cookies with the dashboard or the portal. Put no third-party JS in the dashboard. The viewer CSP allows only that one frame origin. Use `frame-ancestors 'none'`, no-referrer and no-store. postMessage checks the exact origin, source, challenge, schema and phase, and the result is posted once. A widget card can never reach the E17 helper.
+
+## Hosted return (E22-T5)
+
+The observed candidate is `POST /api/dokobit-session/redirect` on the portal with a fresh `{state}`, answering `{url}` on `id.dokobit.com`. The only return destination seen is the portal SPA at `/login/dokobit/redirect?session_token&state` on the portal origin. T1 did not try it, and its only landing is the portal SPA. A broker-compatible return would need an exact approved destination, a documented bridge, one-use state, the verified method and the pre-auth jar; none of those was proven beyond the portal-SPA landing.
+
+`redirect.go` implements negative capability validation for that candidate, and the offer stays absent:
+
+- The candidate must be `POST` on `/api/dokobit-session/redirect`, with an exact `https://id.dokobit.com` provider URL (no credentials, fragment or query), a bound pre-auth jar, the one verified classic Smart-ID method and a fresh bounded opaque state.
+- A state is one-use: a mismatch is refused without consuming the fresh state, the exact state is accepted once and every replay is refused. No state or token is echoed in an error.
+- The destination must be an exact portal-SPA URL with exactly `session_token` and `state`, and the returned state must match. That portal-only landing is refused as unavailable because the broker must not intercept a portal callback or put return tokens in broker URLs.
+- A non-portal destination requires a documented broker-compatible bridge. T1 documented none, so an arbitrary bridge label does not enable anything and `hostedReturnOffer` produces no offer. Smart-ID plus redirect therefore stays absent, and no Smart-ID QR surface or scan instruction is invented.
+
+The binding offers only the embedded classic widget (`SurfaceWidget`); a hosted redirect (`SurfaceRedirect`) is not advertised.
 
 ## Per-method status for perearst24
 
