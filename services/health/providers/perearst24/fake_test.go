@@ -736,7 +736,7 @@ func fakeNumericID(s string) bool {
 }
 
 func fakeCookie(name, value string) *http.Cookie {
-	return &http.Cookie{Name: name, Value: value, Path: "/", HttpOnly: true}
+	return &http.Cookie{Name: name, Value: value, Path: "/api", HttpOnly: true} // live: path /api, no Secure on CERTIFIC_SESSION_ID
 }
 
 func fakeResponse(r *http.Request, status int, body []byte, cookies ...*http.Cookie) *http.Response {

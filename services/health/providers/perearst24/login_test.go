@@ -166,7 +166,7 @@ func TestPreauthCookieRequired(t *testing.T) {
 	fakeAssertAnonymous(t, f, minting)
 
 	sessionToken := fakeMint(t, f, minting)
-	u, err := url.Parse(f.Origin())
+	u, err := url.Parse(f.Origin() + "/api/")
 	if err != nil {
 		t.Fatalf("parsing the fake origin: %v", err)
 	}
@@ -301,7 +301,7 @@ func TestSwappedReturnRejected(t *testing.T) {
 		t.Fatal("two approvals returned the same return token")
 	}
 
-	u, err := url.Parse(f.Origin())
+	u, err := url.Parse(f.Origin() + "/api/")
 	if err != nil {
 		t.Fatalf("parsing the fake origin: %v", err)
 	}
@@ -1137,7 +1137,7 @@ func TestDisabledMethodsHidden(t *testing.T) {
 	if len(reqs) != 1 || reqs[0].Method != http.MethodGet || reqs[0].Path != "/api/config" {
 		t.Errorf("disabled feature made %d portal request(s), want only the config check", len(reqs))
 	}
-	u, err := url.Parse(f.Origin())
+	u, err := url.Parse(f.Origin() + "/api/")
 	if err != nil {
 		t.Fatal("fake origin does not parse")
 	}
@@ -1164,7 +1164,7 @@ func TestDifferentBrandNoCookies(t *testing.T) {
 	if len(offers) != 1 {
 		t.Fatalf("binding offers %d method(s), want exactly one", len(offers))
 	}
-	u, err := url.Parse(f.Origin())
+	u, err := url.Parse(f.Origin() + "/api/")
 	if err != nil {
 		t.Fatal("fake origin does not parse")
 	}
@@ -1266,7 +1266,7 @@ func TestDifferentBrandNoCookies(t *testing.T) {
 		if start.SessionToken == "" {
 			t.Error("loopback fake Prepare returned no session token")
 		}
-		lu, err := url.Parse(local.Origin())
+		lu, err := url.Parse(local.Origin() + "/api/")
 		if err != nil {
 			t.Fatal("fake origin does not parse")
 		}
@@ -1295,7 +1295,7 @@ func TestDifferentBrandNoCookies(t *testing.T) {
 		if start.SessionToken == "" {
 			t.Error("local fake Prepare returned no session token")
 		}
-		lu, err := url.Parse(local.Origin())
+		lu, err := url.Parse(local.Origin() + "/api/")
 		if err != nil {
 			t.Fatal("fake origin does not parse")
 		}
@@ -1353,7 +1353,7 @@ func TestSameJarFinalize(t *testing.T) {
 	if len(reqs[1].Body) != 0 {
 		t.Error("the mint request carried a body, want no body at all")
 	}
-	u, err := url.Parse(f.Origin())
+	u, err := url.Parse(f.Origin() + "/api/")
 	if err != nil {
 		t.Fatal("fake origin does not parse")
 	}

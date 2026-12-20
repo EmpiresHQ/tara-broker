@@ -25,7 +25,9 @@ const (
 	// verified by config. Only these names may join the published session.
 	certCookie  = "CERTIFIC_SESSION_ID"
 	xauthCookie = "x-auth"
-	cookiePath  = "/"
+	// Both cookies come without Path from /api/... answers: RFC 6265 default-path
+	// "/api" (measured 2026-12-20 for CERTIFIC_SESSION_ID).
+	cookiePath = "/api"
 )
 
 // Plugin builds the perearst24 portal as a catalog plugin. The concrete
@@ -56,8 +58,8 @@ func (s *Service) Manifest() service.Manifest {
 			Login:   tara.LoginPlan{Bindings: bindings},
 			Session: sessionPolicy(),
 			Cookies: []tara.CookieRule{
-				{Name: certCookie, Path: cookiePath, Required: true},
-				{Name: xauthCookie, Path: cookiePath, Required: true},
+				{Name: certCookie, Path: cookiePath, Required: true, UpgradeSecure: true},
+				{Name: xauthCookie, Path: cookiePath, Required: true, UpgradeSecure: true},
 			},
 		},
 	}

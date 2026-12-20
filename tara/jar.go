@@ -302,11 +302,15 @@ func (j *Jar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 		}
 		key := cookieKey{issuer: issuer, domain: domain, path: path, name: c.Name}
 		deleting := c.MaxAge < 0 || (c.MaxAge == 0 && !c.Expires.IsZero() && !c.Expires.After(now))
+		secure := c.Secure
 		if !deleting && j.scope != nil && len(j.scope.rules) > 0 &&
-			strings.HasPrefix(issuer, "https://") && !c.Secure {
-			continue
+			strings.HasPrefix(issuer, "https://") && !secure {
+			if !upgradeSecure(j.scope.rules, c.Name) {
+				continue
+			}
+			secure = true
 		}
-		if old, found := j.cookies[key]; found && old.Secure && !c.Secure && !deleting {
+		if old, found := j.cookies[key]; found && old.Secure && !secure && !deleting {
 			continue
 		}
 
@@ -332,7 +336,7 @@ func (j *Jar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 			Domain:   domain,
 			HostOnly: hostOnly,
 			Path:     path,
-			Secure:   c.Secure,
+			Secure:   secure,
 			HTTPOnly: c.HttpOnly,
 			Expires:  unixSeconds(expires),
 		}
@@ -980,6 +984,17 @@ func cookiesSatisfyRule(cookies []store.Cookie, r CookieRule, issuer string) boo
 	return false
 }
 
+// upgradeSecure reports whether the declared rule for name lets a non-Secure
+// cookie from an https portal be stored as Secure.
+func upgradeSecure(rules []CookieRule, name string) bool {
+	for _, r := range rules {
+		if r.Name == name && r.UpgradeSecure {
+			return true
+		}
+	}
+	return false
+}
+
 // promoteCookies selects the attempt jar's cookies that may join the published
 // session: only cookies issued by the portal's exact origin and allowed by the
 // declared rules (or exact-host cookies for the bare fixture). Every required
@@ -1018,7 +1033,10 @@ func promoteCookies(origin string, policy *Policy, cookies []store.Cookie, now t
 		}
 		if len(rules) > 0 && strings.HasPrefix(issuer, "https://") && !c.Secure &&
 			scope.allows(c.Name, strings.ToLower(c.Domain), c.HostOnly, c.Path) {
-			return nil, false
+			if !upgradeSecure(rules, c.Name) {
+				return nil, false
+			}
+			c.Secure = true
 		}
 		if !scope.allows(c.Name, strings.ToLower(c.Domain), c.HostOnly, c.Path) {
 			continue

@@ -64,6 +64,10 @@ type CookieRule struct {
 	Name, Path string // exact name, permitted cookie path
 	Domain     string // empty means the portal host only
 	Required   bool
+	// UpgradeSecure accepts this cookie from an https portal that omits the
+	// Secure attribute and stores it as Secure, so it still never travels over
+	// plain http (perearst24, measured 2026-12-20).
+	UpgradeSecure bool
 }
 
 // Refresher is the service side of Renew: it extends the session and returns

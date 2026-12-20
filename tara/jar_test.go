@@ -891,6 +891,35 @@ func TestSecureRotationPreserved(t *testing.T) {
 	}
 }
 
+// TestUpgradeSecureRule checks that a rule with UpgradeSecure keeps a non-Secure
+// cookie from an HTTPS portal as Secure at receipt and at promotion, so it never
+// travels over plain http, while a rule without it still refuses the cookie.
+func TestUpgradeSecureRule(t *testing.T) {
+	clk := &jarClock{t: jarBaseTime}
+	u, _ := url.Parse("https://portal.test/api/config")
+	policy := &Policy{Cookies: []CookieRule{{Name: "SESSION", Path: "/api", Required: true, UpgradeSecure: true}}}
+	jar := newScopedJar(clk.Now, false, "https://portal.test", policy)
+	jar.SetCookies(u, []*http.Cookie{{Name: "SESSION", Value: "v"}})
+	snap := jar.Snapshot()
+	if len(snap) != 1 || !snap[0].Secure || snap[0].Path != "/api" {
+		t.Fatal("UpgradeSecure did not store the non-Secure cookie as Secure at its default path")
+	}
+	plain, _ := url.Parse("http://portal.test/api/x")
+	if got := jar.Cookies(plain); len(got) != 0 {
+		t.Fatal("an upgraded cookie was offered over plain http")
+	}
+	stored := []store.Cookie{{Issuer: "https://portal.test", Name: "SESSION", Value: "v",
+		Domain: "portal.test", HostOnly: true, Path: "/api"}}
+	promoted, ok := promoteCookies("https://portal.test", policy, stored, clk.Now())
+	if !ok || len(promoted) != 1 || !promoted[0].Secure {
+		t.Fatal("promotion did not upgrade the non-Secure cookie")
+	}
+	policy.Cookies[0].UpgradeSecure = false
+	if _, ok := promoteCookies("https://portal.test", policy, stored, clk.Now()); ok {
+		t.Fatal("promotion without UpgradeSecure accepted a non-Secure cookie")
+	}
+}
+
 // TestExplicitZeroRulesRejectUndeclared checks that a non-nil policy with no
 // cookie rules is not unrestricted: undeclared cookies are refused at receipt,
 // promotion and reload (the bare nil policy remains the test fixture exception).

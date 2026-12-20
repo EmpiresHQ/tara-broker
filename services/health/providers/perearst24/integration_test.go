@@ -170,7 +170,7 @@ func (d *fakeDokobit) serveLocked(r *http.Request, body []byte) *http.Response {
 }
 
 func perearst24DokobitHTML(token string) string {
-	methods := `["mobile","smartid","smartcard"]`
+	methods := `[{"id":"mobile","attributes":[]},{"id":"smartid","attributes":[]},{"id":"smartcard","attributes":[]}]`
 	form := `{"fields":{"codeSmartid":{},"countrySmartid":{"value":"ee"}},` +
 		`"method":"POST","action":"/api/authentication/` + token + `/smartid"}`
 	return `<div id="dokobit-identity-config"` +
@@ -899,8 +899,8 @@ func newClinicCareEnv(t *testing.T, routeHost, routePractice string) *clinicCare
 		Service:   "perearst24",
 		UserAgent: tara.DefaultUserAgent,
 		Cookies: []store.Cookie{
-			{Issuer: fakePortalOrigin, Name: certCookie, Value: cert, Domain: platformHostWWW, HostOnly: true, Path: "/", Secure: true, HTTPOnly: true, Expires: cookieExpires},
-			{Issuer: fakePortalOrigin, Name: xauthCookie, Value: xauth, Domain: platformHostWWW, HostOnly: true, Path: "/", Secure: true, HTTPOnly: true, Expires: cookieExpires},
+			{Issuer: fakePortalOrigin, Name: certCookie, Value: cert, Domain: platformHostWWW, HostOnly: true, Path: "/api", Secure: true, HTTPOnly: true, Expires: cookieExpires},
+			{Issuer: fakePortalOrigin, Name: xauthCookie, Value: xauth, Domain: platformHostWWW, HostOnly: true, Path: "/api", Secure: true, HTTPOnly: true, Expires: cookieExpires},
 		},
 		ExpiresAt:   now + 3600,
 		RefreshedAt: now,
@@ -1505,8 +1505,8 @@ func newSendEnv(t *testing.T) *sendEnv {
 		Service:   "perearst24",
 		UserAgent: tara.DefaultUserAgent,
 		Cookies: []store.Cookie{
-			{Issuer: fakePortalOrigin, Name: certCookie, Value: cert, Domain: platformHostWWW, HostOnly: true, Path: "/", Secure: true, HTTPOnly: true, Expires: now + 3600},
-			{Issuer: fakePortalOrigin, Name: xauthCookie, Value: xauth, Domain: platformHostWWW, HostOnly: true, Path: "/", Secure: true, HTTPOnly: true, Expires: now + 3600},
+			{Issuer: fakePortalOrigin, Name: certCookie, Value: cert, Domain: platformHostWWW, HostOnly: true, Path: "/api", Secure: true, HTTPOnly: true, Expires: now + 3600},
+			{Issuer: fakePortalOrigin, Name: xauthCookie, Value: xauth, Domain: platformHostWWW, HostOnly: true, Path: "/api", Secure: true, HTTPOnly: true, Expires: now + 3600},
 		},
 		ExpiresAt:   now + 3600,
 		RefreshedAt: now,
