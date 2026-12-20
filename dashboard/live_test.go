@@ -1,6 +1,7 @@
 package dashboard
 
 import (
+	"bytes"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/internal/liveqr"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
@@ -39,16 +41,28 @@ type fakeLive struct {
 	tickets     map[string]liveqr.Viewer
 	views       map[string]liveqr.View
 	viewErr     error
+	launch      authn.BrowserLaunch
+	base        string
+	claimErr    error
+	submitErr   error
+	lastResult  authn.BrowserResult
 	redeemCalls int
 	redeemed    int
 	viewCalls   int
+	claimCalls  int
+	submitCalls int
 }
 
 func newFakeLive() *fakeLive {
 	return &fakeLive{
 		tickets: make(map[string]liveqr.Viewer),
 		views:   make(map[string]liveqr.View),
+		base:    "http://" + testHost,
 	}
+}
+
+func (f *fakeLive) Base() string {
+	return f.base
 }
 
 func (f *fakeLive) addTicket(ticket string, v liveqr.Viewer) {
@@ -79,6 +93,47 @@ func (f *fakeLive) counts() (redeem, view int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.redeemCalls, f.viewCalls
+}
+
+func (f *fakeLive) controllerCounts() (claim, submit int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.claimCalls, f.submitCalls
+}
+
+func (f *fakeLive) setLaunch(l authn.BrowserLaunch) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.launch = l
+}
+
+func (f *fakeLive) Claim(id, secret, nonce string) (authn.BrowserLaunch, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.claimCalls++
+	if f.claimErr != nil {
+		return authn.BrowserLaunch{}, f.claimErr
+	}
+	v, ok := f.views[id+"\x00"+secret]
+	if !ok || nonce == "" || nonce != v.Nonce {
+		return authn.BrowserLaunch{}, errors.New("the live viewer controller is invalid")
+	}
+	return f.launch, nil
+}
+
+func (f *fakeLive) Submit(id, secret, nonce string, result authn.BrowserResult) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.submitCalls++
+	if f.submitErr != nil {
+		return f.submitErr
+	}
+	v, ok := f.views[id+"\x00"+secret]
+	if !ok || nonce == "" || nonce != v.Nonce {
+		return errors.New("the live viewer controller is invalid")
+	}
+	f.lastResult = result
+	return nil
 }
 
 func (f *fakeLive) redeemedCount() int {
@@ -863,5 +918,315 @@ func TestLiveCompare(t *testing.T) {
 		if strings.Contains(script, forbidden) {
 			t.Errorf("the live script contains forbidden %q", forbidden)
 		}
+	}
+}
+
+// livePostJSON sends one strictly typed POST to a live route with the exact
+// given Origin header values: empty means absent, two values mean repeated.
+func livePostJSON(t *testing.T, h http.Handler, target string, cookies []*http.Cookie, origins []string, bodyText string) *httptest.ResponseRecorder {
+	t.Helper()
+	return livePostJSONHost(t, h, testHost, target, cookies, origins, []byte(bodyText))
+}
+
+func livePostJSONHost(t *testing.T, h http.Handler, host, target string, cookies []*http.Cookie, origins []string, body []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, target, bytes.NewReader(body))
+	req.Host = host
+	req.Header.Set("Content-Type", "application/json")
+	for _, origin := range origins {
+		req.Header.Add("Origin", origin)
+	}
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+// TestForeignOrigin proves that both new live POST routes refuse a missing,
+// repeated or wrong Origin before any live viewer or controller work runs,
+// and that the exact configured Origin reaches the route.
+func TestForeignOrigin(t *testing.T) {
+	fake := newFakeLive()
+	d, _, _ := newLiveFakeDashboard(t, fake)
+	const (
+		viewID     = "viewOrigin1"
+		viewSecret = "viewer-secret-origin-marker"
+		viewNonce  = "viewer-nonce-origin-marker"
+	)
+	fake.setView(viewID, viewSecret, liveqr.View{
+		State: "pending", Surface: "compare", Nonce: viewNonce,
+	})
+	fake.setLaunch(authn.BrowserLaunch{
+		Origin: "https://id.dokobit.com", Path: "/auth/synthetic",
+		SessionToken: "synthetic-session-token", State: "synthetic-state",
+		Challenge: "synthetic-challenge", Method: authn.MethodSmartIDCode,
+		Until: testStart.Add(time.Minute),
+	})
+	h := d.Handler()
+	viewerCookie := []*http.Cookie{{Name: testLiveCookieName, Value: viewSecret}}
+	claimPath := "/live/view/" + viewID + "/claim"
+	resultPath := "/live/view/" + viewID + "/result"
+	claimBody := `{"nonce":"` + viewNonce + `"}`
+	resultBody := `{"nonce":"` + viewNonce + `","challenge":"synthetic-challenge","return_token":"synthetic-return-token","state":"synthetic-state"}`
+	ownOrigin := "http://" + testHost
+
+	for _, tc := range []struct {
+		name    string
+		origins []string
+	}{
+		{"absent", nil},
+		{"repeated", []string{ownOrigin, ownOrigin}},
+		{"wrong host", []string{"https://evil.example"}},
+		{"wrong scheme", []string{"http://evil.example"}},
+		{"wrong path", []string{ownOrigin + "/"}},
+	} {
+		for _, route := range []struct {
+			name, path, body string
+		}{
+			{"claim", claimPath, claimBody},
+			{"result", resultPath, resultBody},
+		} {
+			rec := livePostJSON(t, h, route.path, viewerCookie, tc.origins, route.body)
+			if rec.Code != http.StatusForbidden {
+				t.Errorf("%s %s: status %d, want 403", tc.name, route.name, rec.Code)
+			}
+		}
+	}
+	if claim, submit := fake.controllerCounts(); claim != 0 || submit != 0 {
+		t.Fatalf("foreign-origin requests reached the live controller: claim %d, submit %d, want none", claim, submit)
+	}
+
+	// The exact configured Origin reaches both routes.
+	rec := livePostJSON(t, h, claimPath, viewerCookie, []string{ownOrigin}, claimBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST claim with the configured Origin: status %d, want 200", rec.Code)
+	}
+	var launch struct {
+		Origin       string `json:"origin"`
+		Path         string `json:"path"`
+		SessionToken string `json:"session_token"`
+		State        string `json:"state"`
+		Challenge    string `json:"challenge"`
+		Method       string `json:"method"`
+		Until        int64  `json:"until"`
+	}
+	if err := json.Unmarshal([]byte(body(t, rec)), &launch); err != nil {
+		t.Fatalf("POST claim answer is not one JSON object: %v", err)
+	}
+	if launch.Origin != "https://id.dokobit.com" || launch.Path != "/auth/synthetic" ||
+		launch.SessionToken != "synthetic-session-token" || launch.State != "synthetic-state" ||
+		launch.Challenge != "synthetic-challenge" || launch.Method != string(authn.MethodSmartIDCode) ||
+		launch.Until != testStart.Add(time.Minute).Unix() {
+		t.Fatal("POST claim did not return the exact bounded browser launch")
+	}
+	rec = livePostJSON(t, h, resultPath, viewerCookie, []string{ownOrigin}, resultBody)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("POST result with the configured Origin: status %d, want 204", rec.Code)
+	}
+	if claim, submit := fake.controllerCounts(); claim != 1 || submit != 1 {
+		t.Fatalf("the configured-Origin requests reached the live controller %d claim/%d submit times, want 1 each", claim, submit)
+	}
+	fake.mu.Lock()
+	got := fake.lastResult
+	fake.mu.Unlock()
+	want := authn.BrowserResult{
+		Challenge:   "synthetic-challenge",
+		ReturnToken: "synthetic-return-token",
+		State:       "synthetic-state",
+	}
+	if got != want {
+		t.Fatal("POST result did not pass the exact browser result to the controller")
+	}
+}
+
+// TestLiveManualChooserNeedsAdmin proves that an owner manual browser chooser
+// requires an admin session on both claim and result while an agent push
+// comparison surface does not.
+func TestLiveManualChooserNeedsAdmin(t *testing.T) {
+	fake := newFakeLive()
+	d, _, _ := newLiveFakeDashboard(t, fake)
+	const (
+		viewID     = "viewAdmin1"
+		viewSecret = "viewer-secret-admin-marker"
+		viewNonce  = "viewer-nonce-admin-marker"
+	)
+	fake.setView(viewID, viewSecret, liveqr.View{
+		State: "pending", Surface: string(authn.SurfaceWidget), Nonce: viewNonce,
+	})
+	fake.setLaunch(authn.BrowserLaunch{
+		Origin: "https://id.dokobit.com", Path: "/auth/chooser",
+		SessionToken: "synthetic-session-token", State: "synthetic-state",
+		Challenge: "synthetic-challenge", Method: authn.MethodSmartIDCode,
+		Until: testStart.Add(time.Minute),
+	})
+	h := d.Handler()
+	ownOrigin := "http://" + testHost
+	viewerCookie := &http.Cookie{Name: testLiveCookieName, Value: viewSecret}
+	claimPath := "/live/view/" + viewID + "/claim"
+	resultPath := "/live/view/" + viewID + "/result"
+	claimBody := `{"nonce":"` + viewNonce + `"}`
+	resultBody := `{"nonce":"` + viewNonce + `","challenge":"synthetic-challenge","return_token":"synthetic-return-token","state":"synthetic-state"}`
+
+	// No admin session: both routes are refused and nothing reaches the live
+	// controller.
+	rec := livePostJSON(t, h, claimPath, []*http.Cookie{viewerCookie}, []string{ownOrigin}, claimBody)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("POST claim without admin authorization: status %d, want 404", rec.Code)
+	}
+	rec = livePostJSON(t, h, resultPath, []*http.Cookie{viewerCookie}, []string{ownOrigin}, resultBody)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("POST result without admin authorization: status %d, want 404", rec.Code)
+	}
+	if claim, submit := fake.controllerCounts(); claim != 0 || submit != 0 {
+		t.Fatalf("unadministered manual chooser requests reached the controller: claim %d, submit %d", claim, submit)
+	}
+
+	sess, _, err := d.auth.open()
+	if err != nil || sess.id == "" {
+		t.Fatal("the test could not open an admin session")
+	}
+	adminCookie := &http.Cookie{Name: adminCookieName, Value: sess.id}
+	both := []*http.Cookie{viewerCookie, adminCookie}
+	rec = livePostJSON(t, h, claimPath, both, []string{ownOrigin}, claimBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST claim with admin authorization: status %d, want 200", rec.Code)
+	}
+	rec = livePostJSON(t, h, resultPath, both, []string{ownOrigin}, resultBody)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("POST result with admin authorization: status %d, want 204", rec.Code)
+	}
+	if claim, submit := fake.controllerCounts(); claim != 1 || submit != 1 {
+		t.Fatalf("the administered manual chooser requests reached the controller %d/%d times, want 1 each", claim, submit)
+	}
+
+	// A non-manual agent comparison surface does not require an admin session.
+	fake2 := newFakeLive()
+	d2, _, _ := newLiveFakeDashboard(t, fake2)
+	fake2.setView(viewID, viewSecret, liveqr.View{
+		State: "pending", Surface: string(authn.SurfaceCompare), Nonce: viewNonce,
+	})
+	fake2.setLaunch(authn.BrowserLaunch{
+		Origin: "https://id.dokobit.com", Path: "/auth/push",
+		SessionToken: "synthetic-session-token", State: "synthetic-state",
+		Challenge: "synthetic-challenge", Method: authn.MethodSmartIDCode,
+		Until: testStart.Add(time.Minute),
+	})
+	rec = livePostJSON(t, d2.Handler(), claimPath, []*http.Cookie{viewerCookie}, []string{ownOrigin}, claimBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST claim for a comparison surface without an admin session: status %d, want 200", rec.Code)
+	}
+}
+
+// TestLivePostBaseOrigin proves that both POST controller routes accept only
+// the configured live base origin, not another allowed dashboard Host with
+// its own matching Origin.
+func TestLivePostBaseOrigin(t *testing.T) {
+	const secondaryHost = "secondary.local:8788"
+	fake := newFakeLive()
+	fake.base = "http://" + testHost
+	s := openStore(t)
+	if err := s.SetAdminHash(testAdminHash, testStart.Unix(), nil); err != nil {
+		t.Fatal("SetAdminHash failed")
+	}
+	clock := fakeportal.NewFakeClock(testStart)
+	d, err := New(Options{
+		Broker:             taratest.NewFakeBroker(loginService()),
+		Store:              s,
+		Clock:              clock,
+		Hosts:              []string{testHost, secondaryHost},
+		PasswordIterations: testPasswordIterations,
+	})
+	if err != nil {
+		t.Fatal("New returned an error")
+	}
+	d.live = fake
+	const (
+		viewID     = "viewBase1"
+		viewSecret = "viewer-secret-base-marker"
+		viewNonce  = "viewer-nonce-base-marker"
+	)
+	fake.setView(viewID, viewSecret, liveqr.View{
+		State: "pending", Surface: "compare", Nonce: viewNonce,
+	})
+	fake.setLaunch(authn.BrowserLaunch{
+		Origin: "https://id.dokobit.com", Path: "/auth/synthetic",
+		SessionToken: "synthetic-session-token", State: "synthetic-state",
+		Challenge: "synthetic-challenge", Method: authn.MethodSmartIDCode,
+		Until: testStart.Add(time.Minute),
+	})
+	h := d.Handler()
+	cookie := []*http.Cookie{{Name: testLiveCookieName, Value: viewSecret}}
+	claimBody := []byte(`{"nonce":"` + viewNonce + `"}`)
+	resultBody := []byte(`{"nonce":"` + viewNonce + `","challenge":"synthetic-challenge","return_token":"synthetic-return-token","state":"synthetic-state"}`)
+	secondaryOrigin := "http://" + secondaryHost
+	rec := livePostJSONHost(t, h, secondaryHost, "/live/view/"+viewID+"/claim", cookie, []string{secondaryOrigin}, claimBody)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("POST claim on a secondary allowed Host: status %d, want 403", rec.Code)
+	}
+	rec = livePostJSONHost(t, h, secondaryHost, "/live/view/"+viewID+"/result", cookie, []string{secondaryOrigin}, resultBody)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("POST result on a secondary allowed Host: status %d, want 403", rec.Code)
+	}
+	if claim, submit := fake.controllerCounts(); claim != 0 || submit != 0 {
+		t.Fatalf("secondary-host requests reached the controller: claim %d, submit %d", claim, submit)
+	}
+	ownOrigin := "http://" + testHost
+	rec = livePostJSON(t, h, "/live/view/"+viewID+"/claim", cookie, []string{ownOrigin}, string(claimBody))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST claim on the configured live base origin: status %d, want 200", rec.Code)
+	}
+}
+
+// TestLiveStrictJSONBody proves that invalid UTF-8 and non-JSON whitespace are
+// refused before decoding both controller requests.
+func TestLiveStrictJSONBody(t *testing.T) {
+	fake := newFakeLive()
+	d, _, _ := newLiveFakeDashboard(t, fake)
+	const (
+		viewID     = "viewJSON1"
+		viewSecret = "viewer-secret-json-marker"
+		viewNonce  = "viewer-nonce-json-marker"
+	)
+	fake.setView(viewID, viewSecret, liveqr.View{
+		State: "pending", Surface: "compare", Nonce: viewNonce,
+	})
+	fake.setLaunch(authn.BrowserLaunch{
+		Origin: "https://id.dokobit.com", Path: "/auth/synthetic",
+		SessionToken: "synthetic-session-token", State: "synthetic-state",
+		Challenge: "synthetic-challenge", Method: authn.MethodSmartIDCode,
+		Until: testStart.Add(time.Minute),
+	})
+	h := d.Handler()
+	cookie := []*http.Cookie{{Name: testLiveCookieName, Value: viewSecret}}
+	ownOrigin := "http://" + testHost
+	resultPath := "/live/view/" + viewID + "/result"
+	valid := []byte(`{"nonce":"` + viewNonce + `","challenge":"synthetic-challenge","return_token":"synthetic-return-token","state":"synthetic-state"}`)
+	invalidUTF8 := append([]byte(nil), valid...)
+	idx := bytes.Index(invalidUTF8, []byte("synthetic-return-token"))
+	if idx < 0 {
+		t.Fatal("the synthetic result body lost its token marker")
+	}
+	invalidUTF8[idx] = 0xff
+	nonJSONSpace := append([]byte{0x0b}, valid...)
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{"invalid utf-8", invalidUTF8},
+		{"non-json whitespace", nonJSONSpace},
+	} {
+		rec := livePostJSONHost(t, h, testHost, resultPath, cookie, []string{ownOrigin}, tc.body)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: status %d, want 400", tc.name, rec.Code)
+		}
+	}
+	if _, submit := fake.controllerCounts(); submit != 0 {
+		t.Fatalf("invalid JSON bodies reached the controller %d times, want none", submit)
+	}
+	rec := livePostJSONHost(t, h, testHost, resultPath, cookie, []string{ownOrigin}, valid)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("valid result body: status %d, want 204", rec.Code)
 	}
 }

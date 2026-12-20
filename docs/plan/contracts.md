@@ -1289,6 +1289,7 @@ type Manager struct { /* private */ }
 type Viewer struct { ID, Secret string; Until time.Time }
 type View struct { State, Surface, DeviceLink, QRPNG, ControlCode, Nonce string }
 func New(clock tara.Clock, broker tara.Broker, db *store.Store, base string) (*Manager, error)
+func (m *Manager) Base() string // the canonical direct base origin of issued viewer URLs
 func (m *Manager) IssueOwner(service, attemptID string) (string, error)
 func (m *Manager) IssueAgent(service, attemptID string, tokenID int64) (string, error)
 func (m *Manager) Invalidate(issuedURL string)

@@ -24,9 +24,10 @@ type Manager struct {
 	db     *store.Store
 	base   string
 
-	closed  bool
-	tickets map[[32]byte]*ticketEntry
-	views   map[string]*viewerEntry
+	closed      bool
+	tickets     map[[32]byte]*ticketEntry
+	views       map[string]*viewerEntry
+	controllers map[string]*controllerEntry
 }
 
 // Viewer is the one-time result of redeeming a ticket.
@@ -55,9 +56,19 @@ func New(clock tara.Clock, broker tara.Broker, db *store.Store, base string) (*M
 	}
 	return &Manager{
 		clock: clock, broker: broker, db: db, base: canonical,
-		tickets: make(map[[32]byte]*ticketEntry),
-		views:   make(map[string]*viewerEntry),
+		tickets:     make(map[[32]byte]*ticketEntry),
+		views:       make(map[string]*viewerEntry),
+		controllers: make(map[string]*controllerEntry),
 	}, nil
+}
+
+// Base returns the canonical direct origin this manager issues viewer URLs
+// for. It is the configured live base origin, never an inbound Host header.
+func (m *Manager) Base() string {
+	if m == nil {
+		return ""
+	}
+	return m.base
 }
 
 // IssueOwner issues one ticket for an owner-started live attempt.
@@ -544,6 +555,7 @@ func (m *Manager) Close() {
 	m.closed = true
 	m.tickets = nil
 	m.views = nil
+	m.controllers = nil
 }
 
 func (m *Manager) purgeExpiredLocked(now time.Time) {
@@ -555,6 +567,13 @@ func (m *Manager) purgeExpiredLocked(now time.Time) {
 	for id, e := range m.views {
 		if !now.Before(e.deadline) {
 			delete(m.views, id)
+		}
+	}
+	for key, c := range m.controllers {
+		if !c.attemptDeadline.IsZero() && !now.Before(c.attemptDeadline) {
+			delete(m.controllers, key)
+		} else if c.attemptDeadline.IsZero() && !c.deadline.IsZero() && !now.Before(c.deadline) {
+			delete(m.controllers, key)
 		}
 	}
 }

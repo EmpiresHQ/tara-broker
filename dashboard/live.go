@@ -2,13 +2,19 @@ package dashboard
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"html"
 	"html/template"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"unicode/utf8"
 
+	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/internal/liveqr"
+	"github.com/EmpiresHQ/tara-broker/service"
 )
 
 const (
@@ -18,12 +24,41 @@ const (
 	// liveCSP is the restrictive policy of the standalone viewer: only the
 	// dashboard's own stylesheet, script and data-URI pictures.
 	liveCSP = "default-src 'none'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+	// livePostLimit bounds one claim or result body to 16 KiB.
+	livePostLimit = 16 << 10
+	// liveBadRequestText is the fixed refusal of a malformed live POST body.
+	liveBadRequestText = "Bad Request"
 )
 
 // liveViewer is what the dashboard needs from the one-time viewer manager.
 type liveViewer interface {
+	Base() string
 	Redeem(ticket string) (liveqr.Viewer, error)
 	View(id, secret string) (liveqr.View, error)
+	Claim(id, secret, nonce string) (authn.BrowserLaunch, error)
+	Submit(id, secret, nonce string, result authn.BrowserResult) error
+}
+
+type liveClaimRequest struct {
+	Nonce string `json:"nonce"`
+}
+
+type liveResultRequest struct {
+	Nonce       string `json:"nonce"`
+	Challenge   string `json:"challenge"`
+	ReturnToken string `json:"return_token"`
+	State       string `json:"state"`
+}
+
+type liveLaunchJSON struct {
+	Origin       string `json:"origin"`
+	Path         string `json:"path"`
+	SessionToken string `json:"session_token"`
+	State        string `json:"state"`
+	Challenge    string `json:"challenge"`
+	Method       string `json:"method"`
+	Until        int64  `json:"until"`
 }
 
 // liveStatus is the small projection the standalone viewer may see. It never
@@ -50,6 +85,8 @@ const (
 	liveRouteTicket
 	liveRoutePage
 	liveRouteStatus
+	liveRouteClaim
+	liveRouteResult
 )
 
 // isLivePath reports whether a request is an attempt at a live route. Any
@@ -122,6 +159,10 @@ func (d *Dashboard) serveLive(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		d.writeJSON(w, http.StatusOK, projectLive(view))
+	case liveRouteClaim:
+		d.handleLiveClaim(w, r, id)
+	case liveRouteResult:
+		d.handleLiveResult(w, r, id)
 	default:
 		writeText(w, http.StatusNotFound, notFoundText)
 	}
@@ -183,13 +224,11 @@ func liveStatusPath(id string) string {
 	return liveViewPath(id) + "status"
 }
 
-// matchLivePath accepts only the exact canonical GET paths of contracts
-// section 11. Encoded paths, queries, HEAD, POST and every nested or aliased
-// path are refused before any credential is looked at.
+// matchLivePath accepts only the exact canonical GET viewer paths and the two
+// exact POST controller paths of contracts section 11. Encoded paths, queries,
+// HEAD and every nested or aliased path are refused before any credential is
+// looked at.
 func matchLivePath(r *http.Request) (kind liveRouteKind, id, ticket string, ok bool) {
-	if r.Method != http.MethodGet {
-		return liveRouteNone, "", "", false
-	}
 	if r.URL.RawPath != "" || r.URL.RawQuery != "" || r.URL.ForceQuery ||
 		r.URL.Fragment != "" || r.URL.Opaque != "" {
 		return liveRouteNone, "", "", false
@@ -202,31 +241,56 @@ func matchLivePath(r *http.Request) (kind liveRouteKind, id, ticket string, ok b
 	if rest == "" {
 		return liveRouteNone, "", "", false
 	}
-	if !strings.Contains(rest, "/") {
-		if !validLiveSegment(rest) {
+	switch r.Method {
+	case http.MethodGet:
+		if !strings.Contains(rest, "/") {
+			if !validLiveSegment(rest) {
+				return liveRouteNone, "", "", false
+			}
+			return liveRouteTicket, "", rest, true
+		}
+		if !strings.HasPrefix(rest, "view/") {
 			return liveRouteNone, "", "", false
 		}
-		return liveRouteTicket, "", rest, true
-	}
-	if !strings.HasPrefix(rest, "view/") {
+		tail := strings.TrimPrefix(rest, "view/")
+		if strings.HasSuffix(tail, "/status") {
+			id = strings.TrimSuffix(tail, "/status")
+			if !validLiveSegment(id) {
+				return liveRouteNone, "", "", false
+			}
+			return liveRouteStatus, id, "", true
+		}
+		if strings.HasSuffix(tail, "/") {
+			id = strings.TrimSuffix(tail, "/")
+			if !validLiveSegment(id) {
+				return liveRouteNone, "", "", false
+			}
+			return liveRoutePage, id, "", true
+		}
+		return liveRouteNone, "", "", false
+	case http.MethodPost:
+		if !strings.HasPrefix(rest, "view/") {
+			return liveRouteNone, "", "", false
+		}
+		tail := strings.TrimPrefix(rest, "view/")
+		if strings.HasSuffix(tail, "/claim") {
+			id = strings.TrimSuffix(tail, "/claim")
+			if strings.Contains(id, "/") || !validLiveSegment(id) {
+				return liveRouteNone, "", "", false
+			}
+			return liveRouteClaim, id, "", true
+		}
+		if strings.HasSuffix(tail, "/result") {
+			id = strings.TrimSuffix(tail, "/result")
+			if strings.Contains(id, "/") || !validLiveSegment(id) {
+				return liveRouteNone, "", "", false
+			}
+			return liveRouteResult, id, "", true
+		}
+		return liveRouteNone, "", "", false
+	default:
 		return liveRouteNone, "", "", false
 	}
-	tail := strings.TrimPrefix(rest, "view/")
-	if strings.HasSuffix(tail, "/status") {
-		id = strings.TrimSuffix(tail, "/status")
-		if !validLiveSegment(id) {
-			return liveRouteNone, "", "", false
-		}
-		return liveRouteStatus, id, "", true
-	}
-	if strings.HasSuffix(tail, "/") {
-		id = strings.TrimSuffix(tail, "/")
-		if !validLiveSegment(id) {
-			return liveRouteNone, "", "", false
-		}
-		return liveRoutePage, id, "", true
-	}
-	return liveRouteNone, "", "", false
 }
 
 // validLiveSegment accepts one canonical base64url segment and nothing else.
@@ -243,6 +307,145 @@ func validLiveSegment(s string) bool {
 		}
 	}
 	return true
+}
+
+// liveManualChooser reports whether a viewer surface is a manual browser
+// chooser that also requires an admin session.
+func liveManualChooser(view liveqr.View) bool {
+	s := authn.Surface(view.Surface)
+	return s == authn.SurfaceWidget || s == authn.SurfaceRedirect
+}
+
+// liveAdminAuthorized checks for a live admin session without attaching it to
+// the live request chain.
+func (d *Dashboard) liveAdminAuthorized(r *http.Request) bool {
+	_, ok := d.auth.touch(d.clock.Now(), sessionCookie(r))
+	return ok
+}
+
+// liveControllerAccess checks the scoped viewer credential, live broker
+// authorization and the admin gate of a manual chooser before reading a body.
+func (d *Dashboard) liveControllerAccess(w http.ResponseWriter, r *http.Request, id string) (string, bool) {
+	origins := r.Header.Values("Origin")
+	if base := d.live.Base(); base == "" || len(origins) != 1 || origins[0] != base {
+		writeText(w, http.StatusForbidden, forbiddenText)
+		return "", false
+	}
+	secret, ok := liveSecret(r)
+	if !ok {
+		writeText(w, http.StatusNotFound, notFoundText)
+		return "", false
+	}
+	view, err := d.live.View(id, secret)
+	if err != nil {
+		writeText(w, http.StatusNotFound, notFoundText)
+		return "", false
+	}
+	if liveManualChooser(view) && !d.liveAdminAuthorized(r) {
+		writeText(w, http.StatusNotFound, notFoundText)
+		return "", false
+	}
+	return secret, true
+}
+
+// decodeLiveRequest reads one bounded strict JSON object. Unknown, repeated,
+// null, wrongly-case or trailing members and oversized bodies are refused.
+func decodeLiveRequest(w http.ResponseWriter, r *http.Request, v any) bool {
+	ct := r.Header.Get("Content-Type")
+	if i := strings.IndexByte(ct, ';'); i >= 0 {
+		ct = ct[:i]
+	}
+	if !strings.EqualFold(strings.TrimSpace(ct), "application/json") {
+		writeText(w, http.StatusBadRequest, liveBadRequestText)
+		return false
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, livePostLimit))
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeText(w, http.StatusRequestEntityTooLarge, liveBadRequestText)
+			return false
+		}
+		writeText(w, http.StatusBadRequest, liveBadRequestText)
+		return false
+	}
+	if !utf8.Valid(body) {
+		writeText(w, http.StatusBadRequest, liveBadRequestText)
+		return false
+	}
+	trimmed := trimJSONWhitespace(body)
+	if len(trimmed) == 0 || string(trimmed) == "null" || !json.Valid(trimmed) {
+		writeText(w, http.StatusBadRequest, liveBadRequestText)
+		return false
+	}
+	if err := service.DecodeArgs(json.RawMessage(trimmed), v); err != nil {
+		writeText(w, http.StatusBadRequest, liveBadRequestText)
+		return false
+	}
+	return true
+}
+
+// trimJSONWhitespace trims only the four JSON whitespace characters, so any
+// other delimiter is left for the strict decoder to reject.
+func trimJSONWhitespace(body []byte) []byte {
+	isSpace := func(c byte) bool {
+		return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+	}
+	i := 0
+	for i < len(body) && isSpace(body[i]) {
+		i++
+	}
+	j := len(body)
+	for j > i && isSpace(body[j-1]) {
+		j--
+	}
+	return body[i:j]
+}
+
+func (d *Dashboard) handleLiveClaim(w http.ResponseWriter, r *http.Request, id string) {
+	secret, ok := d.liveControllerAccess(w, r, id)
+	if !ok {
+		return
+	}
+	var req liveClaimRequest
+	if !decodeLiveRequest(w, r, &req) {
+		return
+	}
+	launch, err := d.live.Claim(id, secret, req.Nonce)
+	if err != nil {
+		writeText(w, http.StatusNotFound, notFoundText)
+		return
+	}
+	d.writeJSON(w, http.StatusOK, liveLaunchJSON{
+		Origin:       launch.Origin,
+		Path:         launch.Path,
+		SessionToken: launch.SessionToken,
+		State:        launch.State,
+		Challenge:    launch.Challenge,
+		Method:       string(launch.Method),
+		Until:        launch.Until.Unix(),
+	})
+}
+
+func (d *Dashboard) handleLiveResult(w http.ResponseWriter, r *http.Request, id string) {
+	secret, ok := d.liveControllerAccess(w, r, id)
+	if !ok {
+		return
+	}
+	var req liveResultRequest
+	if !decodeLiveRequest(w, r, &req) {
+		return
+	}
+	result := authn.BrowserResult{
+		Challenge:   req.Challenge,
+		ReturnToken: req.ReturnToken,
+		State:       req.State,
+	}
+	if err := d.live.Submit(id, secret, req.Nonce, result); err != nil {
+		writeText(w, http.StatusNotFound, notFoundText)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // projectLive turns the internal viewer view into the only fields a viewer
