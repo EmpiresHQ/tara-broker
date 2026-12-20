@@ -400,3 +400,7 @@ Answers the E22-T4c question (option 1). The Dokobit paths carry the session tok
 ## Additions (senior, 2026-12-20): E22-T7b runs on the T1 fixture assumptions
 
 T1 open items 5–7 (paging base and order, represented-patient scope, ID wire types) cannot be measured in a CODER row. E22 coder rows use the frozen synthetic fixtures: page base 0, default size 20, maximum 100; scan every page, then sort locally by `createdAt`, newest first; only the self-only membership rule; IDs as positive JSON integers with no coercion. Anything else fails closed with a fixed malformed error. The owner measures items 5–7 in E22-T9 before the first live write; a mismatch becomes a plan correction there. No QUESTIONS.md entry is needed for them.
+
+## Additions (senior, 2026-12-20): E22-T7f scope
+
+E22-T7f may change `store/care.go` and `store/care_test.go`. The change is limited to `ApplyPracticeEvidence`: a first-read `former` observation with a verified same-namespace registration may establish the exact local link and the stale hint when the route has no link yet. It must never rebind an already linked route.
