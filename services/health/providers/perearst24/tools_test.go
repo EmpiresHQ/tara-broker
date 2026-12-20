@@ -378,17 +378,61 @@ func TestNoGenericResource(t *testing.T) {
 		}
 	}
 
+	conversation := findServiceTool(t, svc, "conversation")
+	var conversationSchema struct {
+		Type                 string                     `json:"type"`
+		Properties           map[string]json.RawMessage `json:"properties"`
+		Required             []string                   `json:"required"`
+		AdditionalProperties *bool                      `json:"additionalProperties"`
+	}
+	if err := json.Unmarshal(conversation.InputSchema, &conversationSchema); err != nil {
+		t.Fatal("conversation input schema is not JSON")
+	}
+	if conversationSchema.Type != "object" || conversationSchema.AdditionalProperties == nil ||
+		*conversationSchema.AdditionalProperties {
+		t.Fatal("conversation input schema is not a closed object")
+	}
+	if len(conversationSchema.Properties) != 3 {
+		t.Fatalf("conversation schema has %d properties, want only conversation_id, limit and offset",
+			len(conversationSchema.Properties))
+	}
+	for _, key := range []string{"conversation_id", "limit", "offset"} {
+		if _, ok := conversationSchema.Properties[key]; !ok {
+			t.Errorf("conversation schema is missing %q", key)
+		}
+	}
+	if len(conversationSchema.Required) != 1 || conversationSchema.Required[0] != "conversation_id" {
+		t.Error("conversation schema does not require exactly conversation_id")
+	}
+	if len(conversation.OutputSchema) == 0 {
+		t.Error("conversation tool has no output schema")
+	}
+	if strings.Contains(conversation.Description, "oldest first") ||
+		!strings.Contains(conversation.Description, "portal order") {
+		t.Error("conversation description does not describe portal order without a chronological guarantee")
+	}
+
 	eps := svc.Endpoints()
-	if len(eps) != 2 {
-		t.Fatalf("service declares %d endpoint(s), want config and e-contacts only", len(eps))
+	if len(eps) != 3 {
+		t.Fatalf("service declares %d endpoint(s), want config, e-contacts and timeline only", len(eps))
 	}
 	for _, ep := range eps {
-		if strings.Contains(ep.Path, "{") {
-			t.Errorf("endpoint %q exposes a path argument", ep.Name)
+		switch ep.Name {
+		case "timeline":
+			if ep.Path != "/api/prm/patient/e-contacts/{id}/timeline" {
+				t.Errorf("timeline endpoint path = %q, want the exact templated path", ep.Path)
+			}
+		case "config", "e-contacts":
+			if strings.Contains(ep.Path, "{") {
+				t.Errorf("endpoint %q exposes a path argument", ep.Name)
+			}
+		default:
+			t.Errorf("unexpected endpoint %q", ep.Name)
 		}
 		for _, forbidden := range []string{
 			"/api/persons", "/api/prm/clinic", "/api/prm/misp",
-			"/api/prm/patient/e-contacts/", "/api/prm/patient/unknown",
+			"/api/prm/patient/e-contacts/fallback", "/api/prm/patient/unknown",
+			"/api/prm/patient/actions",
 		} {
 			if strings.Contains(ep.Path, forbidden) {
 				t.Errorf("endpoint %q exposes a forbidden or generic path", ep.Name)
@@ -422,6 +466,27 @@ func TestNoGenericResource(t *testing.T) {
 		if ep.Method != http.MethodGet || path != "/api/prm/patient/e-contacts" {
 			t.Error("e-contacts did not resolve to the exact measured patient list path")
 		}
+	}
+	if _, _, err := tara.CheckRequest(eps, true, tara.Request{Endpoint: "timeline"}); err == nil ||
+		err.Error() != "bad_request: path arguments do not match" {
+		t.Error("timeline without its verified id was not refused with the fixed path-argument message")
+	}
+	if _, _, err := tara.CheckRequest(eps, true, tara.Request{
+		Endpoint: "timeline", PathArgs: map[string]string{"id": "../persons"},
+	}); err == nil || err.Error() != "bad_request: path arguments do not match" {
+		t.Error("timeline accepted a traversal path argument")
+	}
+	if _, _, err := tara.CheckRequest(eps, true, tara.Request{
+		Endpoint: "timeline", PathArgs: map[string]string{"id": "5002"}, Query: url.Values{"url": []string{"x"}},
+	}); err == nil || err.Error() != "bad_request: query parameter not declared" {
+		t.Error("timeline accepted an undeclared query parameter")
+	}
+	if ep, path, err := tara.CheckRequest(eps, true, tara.Request{
+		Endpoint: "timeline", PathArgs: map[string]string{"id": "5002"},
+	}); err != nil {
+		t.Errorf("declared timeline GET was refused: code %q", tara.CodeOf(err))
+	} else if ep.Method != http.MethodGet || path != "/api/prm/patient/e-contacts/5002/timeline" {
+		t.Error("timeline did not resolve to the exact measured timeline path")
 	}
 }
 

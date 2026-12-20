@@ -110,14 +110,27 @@ func conformanceCases(t *testing.T, cur *conformanceCurrent) []taratest.ToolCase
 			}
 		})
 	}
-	return []taratest.ToolCase{{
-		Name:      "list conversations",
-		Tool:      "conversations",
-		Args:      `{}`,
-		Responses: map[string]string{"e-contacts": fixtureContacts(t, "self_page")},
-		Script:    script,
-		SubjectID: fakeOwnerCode,
-	}}
+	return []taratest.ToolCase{
+		{
+			Name:      "list conversations",
+			Tool:      "conversations",
+			Args:      `{}`,
+			Responses: map[string]string{"e-contacts": fixtureContacts(t, "self_page")},
+			Script:    script,
+			SubjectID: fakeOwnerCode,
+		},
+		{
+			Name: "read conversation",
+			Tool: "conversation",
+			Args: `{"conversation_id":"5002"}`,
+			Responses: map[string]string{
+				"e-contacts": fixtureContacts(t, "self_page"),
+				"timeline":   fakeTimelineFixture(t, "waiting_inquiry"),
+			},
+			Script:    script,
+			SubjectID: fakeOwnerCode,
+		},
+	}
 }
 
 func conformanceIdentity(t *testing.T) taratest.IdentityCase {

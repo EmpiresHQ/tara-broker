@@ -35,10 +35,14 @@ func TestOnlyDeclaredEndpoints(t *testing.T) {
 			Name: "e-contacts", Method: "GET", Path: "/api/prm/patient/e-contacts",
 			Query: []string{"size", "page"}, AgentReadable: true, SendOrigin: true,
 		},
+		{
+			Name: "timeline", Method: "GET", Path: "/api/prm/patient/e-contacts/{id}/timeline",
+			AgentReadable: true, SendOrigin: true,
+		},
 	}
 	got := svc.Endpoints()
 	if !reflect.DeepEqual(got, want) {
-		t.Errorf("Endpoints() has %d endpoint(s), want the exact T7a/T7b table", len(got))
+		t.Errorf("Endpoints() has %d endpoint(s), want the exact T7a/T7b/T7d table", len(got))
 	}
 	for _, ep := range got {
 		if ep.Path == "/api/login/extend" || strings.Contains(ep.Path, "extend") {

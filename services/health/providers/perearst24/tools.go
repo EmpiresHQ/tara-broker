@@ -62,6 +62,81 @@ const (
 	conversationsDescription = "Lists the logged-in patient's conversations with the family doctor " +
 		"or nurse, newest first. A page with more records reports next_page; " +
 		"null waitingFor means no answer is awaited from the patient."
+	conversationSchema = `{
+		"type": "object",
+		"properties": {
+			"conversation_id": {
+				"type": "string",
+				"description": "Conversation id from the conversations list."
+			},
+			"limit": {
+				"type": "integer",
+				"minimum": 1,
+				"maximum": 25,
+				"description": "Messages per page, 1 to 25; the default is 10."
+			},
+			"offset": {
+				"type": "integer",
+				"minimum": 0,
+				"description": "How many messages to skip; 0 starts at the first."
+			}
+		},
+		"required": ["conversation_id"],
+		"additionalProperties": false
+	}`
+	conversationOutputSchema = `{
+		"type": "object",
+		"properties": {
+			"id": {"type": "string"},
+			"clinicId": {"type": "string"},
+			"clinicName": {"type": "string"},
+			"status": {"type": "string"},
+			"type": {"type": "string"},
+			"flow": {"type": "string"},
+			"createdAt": {"type": "string"},
+			"waitingFor": {"type": ["string", "null"]},
+			"waits_for_patient": {"type": "boolean"},
+			"actionable_action_id": {"type": "string"},
+			"items": {
+				"type": "array",
+				"items": {
+					"type": "object",
+					"properties": {
+						"type": {"type": "string"},
+						"text": {"type": "string"},
+						"sender": {"type": "string"},
+						"createdAt": {"type": "string"},
+						"files": {
+							"type": "array",
+							"items": {
+								"type": "object",
+								"properties": {
+									"id": {"type": "string"},
+									"name": {"type": "string"},
+									"mimeType": {"type": "string"},
+									"pending": {"type": "boolean"},
+									"scanResult": {"type": ["string", "null"]}
+								},
+								"required": ["id", "name", "mimeType", "pending", "scanResult"]
+							}
+						}
+					},
+					"required": ["type", "text", "sender", "createdAt", "files"]
+				}
+			},
+			"total": {"type": "integer"},
+			"offset": {"type": "integer"},
+			"complete": {"type": "boolean"},
+			"next_offset": {"type": "integer"}
+		},
+		"required": [
+			"id", "clinicId", "clinicName", "status", "type", "flow",
+			"createdAt", "waitingFor", "waits_for_patient", "items",
+			"total", "offset", "complete"
+		]
+	}`
+	conversationDescription = "Reads one conversation and its messages in portal order, with whole-message pages. " +
+		"The actionable_action_id is present only when a verified clinic inquiry awaits the patient."
 )
 
 const conversationResultBudget = tara.ResultLimit - 2048
@@ -99,7 +174,18 @@ type conversationsResult struct {
 
 // Tools returns the tools this plugin offers an agent, in a fixed order.
 func (s *Service) Tools() []service.Tool {
-	return []service.Tool{s.conversationsTool()}
+	return []service.Tool{s.conversationsTool(), s.conversationTool()}
+}
+
+// conversationTool reads one verified conversation's whole messages.
+func (s *Service) conversationTool() service.Tool {
+	return service.Tool{
+		Name:         "conversation",
+		Description:  conversationDescription,
+		InputSchema:  json.RawMessage(conversationSchema),
+		OutputSchema: json.RawMessage(conversationOutputSchema),
+		Handler:      s.handleConversation,
+	}
 }
 
 // conversationsTool lists the owner's patient conversations.

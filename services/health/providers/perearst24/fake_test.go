@@ -229,6 +229,23 @@ func fakeLoadJSON(t testing.TB, name string, dst any) {
 	}
 }
 
+// fakeTimelineFixture returns the synthetic response body of one named entry
+// in testdata/timeline.json.
+func fakeTimelineFixture(t testing.TB, name string) string {
+	t.Helper()
+	var all map[string]json.RawMessage
+	fakeLoadJSON(t, "timeline.json", &all)
+	raw, ok := all[name]
+	if !ok {
+		t.Fatalf("timeline.json has no %s fixture", name)
+	}
+	var entry fakeFixtureCase
+	if err := json.Unmarshal(raw, &entry); err != nil || len(entry.Response.Body) == 0 {
+		t.Fatalf("timeline.json %s fixture is malformed", name)
+	}
+	return string(entry.Response.Body)
+}
+
 func (f *fakePortal) loadFixtures() {
 	f.t.Helper()
 
