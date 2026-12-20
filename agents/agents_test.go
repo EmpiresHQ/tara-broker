@@ -481,3 +481,50 @@ func TestInstallRejectsBadArguments(t *testing.T) {
 		})
 	}
 }
+
+// TestWriteSkillRefusesLinks checks that a planted link can never redirect the
+// skill write: a linked SKILL.md is replaced, not followed, and a linked skill
+// directory is refused.
+func TestWriteSkillRefusesLinks(t *testing.T) {
+	home := t.TempDir()
+	env := Env{Home: home}
+	victim := filepath.Join(home, "mcp.json")
+	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	skillDir := filepath.Join(home, "skills")
+	dir := filepath.Join(skillDir, ServerName)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, filepath.Join(dir, "SKILL.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSkill(env, skillDir); err != nil {
+		t.Fatalf("writeSkill: %v", err)
+	}
+	if b, _ := os.ReadFile(victim); string(b) != "keep" {
+		t.Fatal("writeSkill followed a SKILL.md symlink")
+	}
+	if fi, err := os.Lstat(filepath.Join(dir, "SKILL.md")); err != nil || fi.Mode()&os.ModeSymlink != 0 {
+		t.Error("SKILL.md is still a link")
+	}
+
+	linked := filepath.Join(home, "linked")
+	if err := os.MkdirAll(linked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(home, "other")
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, filepath.Join(linked, ServerName)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSkill(env, linked); err == nil {
+		t.Error("writeSkill wrote through a linked skill directory")
+	}
+	if _, err := os.Stat(filepath.Join(other, "SKILL.md")); err == nil {
+		t.Error("a skill landed outside the skill tree")
+	}
+}

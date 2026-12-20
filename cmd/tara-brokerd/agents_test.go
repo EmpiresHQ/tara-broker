@@ -1628,3 +1628,42 @@ func TestAgentsInstallSkillsOnly(t *testing.T) {
 		t.Error("-skills-only accepted an unknown agent")
 	}
 }
+
+// TestAgentsInstallSkillsOnlySelection checks that -agent limits the update to
+// the named agents, that a bad name writes nothing, and that -dry-run writes
+// nothing.
+func TestAgentsInstallSkillsOnlySelection(t *testing.T) {
+	piSkill := ".pi/agent/skills/tara-broker/SKILL.md"
+	hermesSkill := ".hermes/skills/productivity/tara-broker/SKILL.md"
+	exists := func(env agents.Env, p string) bool {
+		_, err := os.Stat(filepath.Join(env.Home, p))
+		return err == nil
+	}
+
+	env := newFakeEnv(t, &agentRunner{}, "pi", "hermes")
+	if res := runInstallWithPasswords(t, env, []string{"-skills-only", "-agent", "hermes"}, "", &scriptedPasswords{}); res.code != 0 {
+		t.Fatalf("exit %d: %s", res.code, res.combined())
+	}
+	if !exists(env, hermesSkill) || exists(env, piSkill) {
+		t.Error("-agent hermes did not update exactly hermes")
+	}
+
+	env = newFakeEnv(t, &agentRunner{}, "pi", "hermes")
+	if res := runInstallWithPasswords(t, env, []string{"-skills-only", "-agent", "pi", "-agent", "nope"}, "", &scriptedPasswords{}); res.code == 0 {
+		t.Error("an unknown agent next to pi was accepted")
+	}
+	if res := runInstallWithPasswords(t, env, []string{"-skills-only", "-agent", "pi", "-agent", "claude"}, "", &scriptedPasswords{}); res.code == 0 {
+		t.Error("an undetected agent next to pi was accepted")
+	}
+	if exists(env, piSkill) {
+		t.Error("a rejected selection still wrote a skill")
+	}
+
+	res := runInstallWithPasswords(t, env, []string{"-skills-only", "-dry-run"}, "", &scriptedPasswords{})
+	if res.code != 0 || !strings.Contains(res.stdout, "would update the pi skill") {
+		t.Errorf("dry run: exit %d: %s", res.code, res.combined())
+	}
+	if exists(env, piSkill) || exists(env, hermesSkill) {
+		t.Error("-dry-run wrote a skill")
+	}
+}

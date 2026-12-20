@@ -103,12 +103,34 @@ func run(ctx context.Context, env Env, stdin, name string, args ...string) error
 }
 
 // writeSkill creates <skillDir>/tara-broker and writes SKILL.md in it.
+// The skill directory must be a real directory, not a link, and SKILL.md is
+// replaced by rename from a fresh file in that directory, so a planted link
+// can never redirect the write to another file.
 func writeSkill(env Env, skillDir string) error {
 	dir := filepath.Join(skillDir, ServerName)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("skill directory: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(skills.TaraBroker), 0o644); err != nil {
+	if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
+		return errors.New("skill directory: not a plain directory")
+	}
+	tmp, err := os.CreateTemp(dir, ".SKILL-*.md")
+	if err != nil {
+		return fmt.Errorf("skill file: %w", err)
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.WriteString(skills.TaraBroker); err != nil {
+		tmp.Close()
+		return fmt.Errorf("skill file: %w", err)
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		tmp.Close()
+		return fmt.Errorf("skill file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("skill file: %w", err)
+	}
+	if err := os.Rename(tmp.Name(), filepath.Join(dir, "SKILL.md")); err != nil {
 		return fmt.Errorf("skill file: %w", err)
 	}
 	return nil

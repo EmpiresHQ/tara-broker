@@ -401,19 +401,40 @@ func groupPeople(connected []grantService) []personChoice {
 
 // agentsUpdateSkills rewrites the tara-broker skill of the detected agents
 // (or only the named ones) and touches nothing else: after a release the
-// skill changes, while each agent keeps its token and its grants.
-func agentsUpdateSkills(names []string, stdout, stderr io.Writer, env agents.Env) int {
+// skill changes, while each agent keeps its token and its grants. Every name
+// is checked before anything is written.
+func agentsUpdateSkills(names []string, dryRun bool, stdout, stderr io.Writer, env agents.Env) int {
+	known := make(map[string]bool)
+	for _, a := range agents.All() {
+		known[a.Name] = true
+	}
 	want := make(map[string]bool, len(names))
 	for _, n := range names {
+		if !known[n] {
+			return fail(stderr, fmt.Errorf("unknown agent %q", n))
+		}
 		want[n] = true
 	}
-	updated, failed := 0, false
+	var targets []agents.Agent
 	for _, a := range agents.All() {
 		if len(want) > 0 && !want[a.Name] {
 			continue
 		}
-		delete(want, a.Name)
 		if !a.Detected(env) {
+			if want[a.Name] {
+				return fail(stderr, fmt.Errorf("agent %q is not installed", a.Name))
+			}
+			continue
+		}
+		targets = append(targets, a)
+	}
+	if len(targets) == 0 {
+		return fail(stderr, errors.New("no supported agents found on this machine"))
+	}
+	failed := false
+	for _, a := range targets {
+		if dryRun {
+			fmt.Fprintf(stdout, "would update the %s skill\n", a.Name)
 			continue
 		}
 		if err := a.InstallSkill(env); err != nil {
@@ -422,13 +443,6 @@ func agentsUpdateSkills(names []string, stdout, stderr io.Writer, env agents.Env
 			continue
 		}
 		fmt.Fprintf(stdout, "%s: skill updated\n", a.Name)
-		updated++
-	}
-	for n := range want {
-		return fail(stderr, fmt.Errorf("unknown agent %q", n))
-	}
-	if updated == 0 && !failed {
-		return fail(stderr, errors.New("no supported agents found on this machine"))
 	}
 	if failed {
 		return 1
@@ -458,7 +472,7 @@ func agentsInstall(args []string, stdin io.Reader, stdout, stderr io.Writer, env
 	}
 
 	if *skillsOnly {
-		return agentsUpdateSkills(agentFlags, stdout, stderr, env)
+		return agentsUpdateSkills(agentFlags, *dryRun, stdout, stderr, env)
 	}
 
 	addr := strings.TrimSpace(*dashboardFlag)
