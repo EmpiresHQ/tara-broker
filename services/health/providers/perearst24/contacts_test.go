@@ -383,3 +383,50 @@ func TestPatientMismatch(t *testing.T) {
 		}
 	})
 }
+
+// TestLiveOmittedFields checks the live shapes measured 2026-12-20: closed
+// conversations omit waitingFor, INFO actions omit question, and timeline
+// points may omit text and files. Each absent key reads as null or empty.
+func TestLiveOmittedFields(t *testing.T) {
+	body := editedContactsFixture(t, func(entries []any) {
+		for _, e := range entries {
+			ct := e.(map[string]any)
+			if ct["waitingFor"] == nil {
+				delete(ct, "waitingFor")
+			}
+			for _, a := range ct["actions"].([]any) {
+				if a.(map[string]any)["question"] == nil {
+					delete(a.(map[string]any), "question")
+				}
+			}
+		}
+	})
+	cts, err := parseContactsPage([]byte(body), 20)
+	if err != nil || len(cts) == 0 {
+		t.Fatalf("contacts without waitingFor/question: err=%v", err)
+	}
+	for _, ct := range cts {
+		if ct.WaitingFor != nil && *ct.WaitingFor != "PATIENT" {
+			t.Error("an omitted waitingFor did not read as null")
+		}
+	}
+	if _, err := parseContactsPage([]byte(strings.Replace(body, `"feedbackNeeded"`, `"feedbackNeededX"`, 1)), 20); err == nil {
+		t.Error("a missing required field is still refused")
+	}
+
+	tl := editedTimelineFixture(t, "waiting_inquiry", func(doc map[string]any) {
+		for _, p := range doc["timelinePoints"].([]any) {
+			delete(p.(map[string]any), "files")
+		}
+		delete(doc["timelinePoints"].([]any)[0].(map[string]any), "text")
+	})
+	var member contact
+	for _, ct := range cts {
+		if ct.ID == 5002 {
+			member = ct
+		}
+	}
+	if _, err := parseTimelineAnswer([]byte(tl), member); err != nil {
+		t.Fatalf("timeline without text/files: err=%v", err)
+	}
+}

@@ -235,7 +235,7 @@ func parseTimelineContact(raw json.RawMessage) (timelineContact, error) {
 	if out.ClinicName, ok = requiredJSONString(doc, "clinicName"); !ok {
 		return timelineContact{}, errUnreadableAnswer
 	}
-	if out.WaitingFor, ok = requiredNullableString(doc, "waitingFor"); !ok {
+	if out.WaitingFor, ok = optionalNullableString(doc, "waitingFor"); !ok {
 		return timelineContact{}, errUnreadableAnswer
 	}
 	if out.WaitingFor != nil && *out.WaitingFor != "PATIENT" {
@@ -297,8 +297,11 @@ func parseTimelinePoint(raw json.RawMessage) (timelinePointItem, error) {
 	if out.Type != "PATIENT" && out.Type != "CLINIC" {
 		return timelinePointItem{}, errUnreadableAnswer
 	}
-	if out.Text, ok = requiredJSONString(doc, "text"); !ok {
-		return timelinePointItem{}, errUnreadableAnswer
+	// The live portal omits text on some points (measured 2026-12-20).
+	if _, present := doc["text"]; present {
+		if out.Text, ok = requiredJSONString(doc, "text"); !ok {
+			return timelinePointItem{}, errUnreadableAnswer
+		}
 	}
 	actorRaw, ok := doc["actorName"]
 	actorName := ""
@@ -332,7 +335,8 @@ func parseTimelinePoint(raw json.RawMessage) (timelinePointItem, error) {
 	out.CreatedAt = createdRaw
 	filesRaw, ok := doc["files"]
 	if !ok {
-		return timelinePointItem{}, errUnreadableAnswer
+		// Most live points carry no files key at all (measured 2026-12-20).
+		filesRaw = json.RawMessage("[]")
 	}
 	fileEntries, ok := decodeJSONArray(filesRaw)
 	if !ok {
