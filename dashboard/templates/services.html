@@ -33,18 +33,19 @@
 <div class="service-list">
 {{range .Services}}
 <section class="service" data-state="{{if .Degraded}}degraded{{else if .Expired}}expired{{else if .Connected}}connected{{else if .Disabled}}disabled{{else if .NotConnected}}offline{{else}}pending{{end}}" data-service-entry data-search="{{.Title}} {{.Name}}">
+<span class="state" id="state-{{.Name}}"{{if .Degraded}} title="{{.StateText}}"{{end}}>{{if .Degraded}}<span class="visually-hidden">Connected, </span>Refresh failing{{else}}{{.StateText}}{{end}}</span>
 <form class="favorite" method="post" action="/services/{{.Name}}/favorite">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
 {{template "heart" .}}</form>
-<button type="button" class="summary" aria-expanded="false" aria-controls="details-{{.Name}}">
+<button type="button" class="summary" aria-expanded="false" aria-controls="details-{{.Name}}" aria-describedby="state-{{.Name}}">
 {{template "catalog-icon" .}}
 <span class="service-name">{{.Title}} <code>{{.Name}}</code></span>
-<span class="state">{{.StateText}}</span>
 <span class="counts">{{if .ActorsError}}Identities unavailable{{else}}{{len .Actors}} {{if eq (len .Actors) 1}}identity{{else}}identities{{end}}{{if not .GrantsUnavailable}} · {{.Granted}} granted{{end}}{{end}}</span>
 </button>
 <div class="actions">
-<form method="post" action="/services/{{.Name}}/disable"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Disable</button></form>
-{{if or .NotConnected .Expired}}<a class="connect" href="/services/{{.Name}}/login">Connect</a>
+<form method="post" action="/services/{{.Name}}/disable"><input type="hidden" name="csrf" value="{{$.CSRF}}">
+<button type="submit" class="disable" aria-label="Disable {{.Title}}" title="Disable {{.Title}}"><svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 2v10M6.5 5.9a9 9 0 1 0 11 0"/></svg><span>Disable</span></button></form>
+{{if or .NotConnected .Expired}}<a class="connect" href="/services/{{.Name}}/login" aria-label="Connect {{.Title}}">Connect</a>
 {{if .QuickQR}}{{$hasQR = true}}<form class="quick-qr" method="post" action="/services/{{.Name}}/login" data-title="{{.Title}}" hidden>
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
 <input type="hidden" name="binding" value="{{.QuickQR.Binding}}">
@@ -63,7 +64,9 @@
 <span class="visually-hidden" id="push-status-{{.Name}}" role="status" aria-atomic="true"></span>
 </form>
 {{end}}{{end}}</div>
-<div class="service-details" id="details-{{.Name}}" hidden>
+</section>
+<div class="service-details" id="details-{{.Name}}" hidden role="region" aria-labelledby="heading-{{.Name}}">
+<h3 id="heading-{{.Name}}">{{.Title}} <code>{{.Name}}</code></h3>
 {{if .ReasonText}}<p class="meta">{{.StateText}}: {{.ReasonText}}</p>{{end}}
 {{if .CardMethod}}<p class="card-method">Logs in by ID card</p>{{end}}
 {{if .CardEligible}}<p class="card-eligible">ID card reconnect is eligible</p>{{end}}
@@ -117,7 +120,6 @@
 {{end}}
 {{if not (or .Actors .ActorsError .Connected .ReasonText)}}<p class="meta">No identities available.</p>{{end}}
 </div>
-</section>
 {{end}}</div>
 </div>
 {{end}}<script src="/static/services.js" defer></script>
@@ -151,16 +153,16 @@
 <div class="catalog-list">
 {{range .Services}}
 <section class="service" data-state="disabled" data-catalog-entry data-search="{{.Title}} {{.Name}} {{$group.Label}}">
+<span class="state">{{.StateText}}</span>
 <form class="favorite" method="post" action="/services/{{.Name}}/favorite">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
 {{template "heart" .}}</form>
 <div class="summary">
 {{template "catalog-icon" .}}
 <span class="service-name">{{.Title}} <code>{{.Name}}</code></span>
-<span class="state">{{.StateText}}</span>
 </div>
 <div class="actions">
-<form method="post" action="/services/{{.Name}}/enable"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit">Enable</button></form>
+<form method="post" action="/services/{{.Name}}/enable"><input type="hidden" name="csrf" value="{{$.CSRF}}"><button type="submit" aria-label="Enable {{.Title}}">Enable</button></form>
 </div>
 </section>
 {{end}}</div>
