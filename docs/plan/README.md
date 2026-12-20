@@ -134,7 +134,7 @@ The owner adds work here; it is done in this order, one task at a time.
 11. [E20-session-policy.md](E20-session-policy.md) — durable bounds (v6), authorization, conformance and scaffolding.
 12. [E17-id-card.md](E17-id-card.md) — T1a, T2a–c, T3a–d, T4. Reconnect eligibility (v8) follows v7 (dashboard favorites).
 13. [E21-eperearstikeskus.md](E21-eperearstikeskus.md) — native patient login, reads and doctor messages.
-14. [E22-dokobit-perearst24.md](E22-dokobit-perearst24.md) — approved browser integration and patient conversations with writes.
+14. [E22-dokobit-perearst24.md](E22-dokobit-perearst24.md) — approved browser integration and patient conversations with writes. Senior, 2026-12-20: E22's coder rows run before E21's, because E21-T2/T3a wait on open item O1 and E22 needs nothing from E21.
 15. [E8-emta.md](E8-emta.md) remains later. E23 settings and eID Easy are deferred.
 
 In E16–E22 each numbered CODER heading, including its letter suffix, is one commit. Use the assigned epic's common rules and wire tables as part of that row. The focused command supplements rule 7. A pending package is excluded from discovery and forbidden in releases. Evidence gates belong to SENIOR with the owner. Never transmit a real doctor message as a test. Only the owner may initiate the first live send.
