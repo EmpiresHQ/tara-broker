@@ -165,7 +165,7 @@ func TestConfigIdentity(t *testing.T) {
 		want expectation
 	}{
 		{name: "null is explicit anonymous", body: anonymousBody, want: expectation{expired: true}},
-		{name: "missing loggedInUser is malformed", body: missingUserBody, want: expectation{malformed: true}},
+		{name: "missing loggedInUser is anonymous", body: missingUserBody, want: expectation{expired: true}},
 		{name: "missing personId is incomplete", body: missingPersonBody, want: expectation{malformed: true}},
 		{name: "missing personalCode is incomplete", body: missingCodeBody, want: expectation{malformed: true}},
 		{name: "changed person is reported as that person", body: otherBody, want: expectation{actor: &other, phone: "+3720000001"}},

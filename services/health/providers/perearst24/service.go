@@ -332,9 +332,9 @@ func (s *Service) readIdentity(ctx context.Context, c tara.Client, liveness bool
 	return *cfg.user, nil
 }
 
-// parseConfig decodes GET /api/config with explicit presence semantics: a
-// present null loggedInUser is anonymous, a missing key or an incomplete
-// loggedInUser is malformed. The error never carries the answer.
+// parseConfig decodes GET /api/config: a null or absent loggedInUser is
+// anonymous (the live anonymous answer omits the key, owner login 2026-12-20);
+// an incomplete loggedInUser is malformed. The error never carries the answer.
 func parseConfig(body []byte) (portalConfig, error) {
 	var top map[string]json.RawMessage
 	if err := service.DecodeOne(body, &top); err != nil || top == nil {
@@ -365,10 +365,7 @@ func parseConfig(body []byte) (portalConfig, error) {
 		}
 	}
 	raw, ok := top["loggedInUser"]
-	if !ok {
-		return portalConfig{}, errUnreadableAnswer
-	}
-	if isJSONNull(raw) {
+	if !ok || isJSONNull(raw) {
 		cfg.anonymous = true
 		return cfg, nil
 	}
