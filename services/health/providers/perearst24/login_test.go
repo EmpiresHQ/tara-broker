@@ -2,13 +2,17 @@ package perearst24
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/EmpiresHQ/tara-broker/authn"
 )
 
 func fakeDo(t *testing.T, c *http.Client, method, target string, body []byte) *http.Response {
@@ -922,5 +926,489 @@ func TestFakeWriteOutcomes(t *testing.T) {
 	}
 	if got := len(f.Requests()); got != before+1 {
 		t.Fatalf("lost-reply recorded %d new requests, want 1", got-before)
+	}
+}
+
+// countingPortalIO records every portal operation a binding attempts and
+// answers none, so a refusal can be proven to touch nothing.
+type countingPortalIO struct{ calls int }
+
+func (c *countingPortalIO) JSON(context.Context, string, any, any) error {
+	c.calls++
+	return errors.New("test portal io: no answer")
+}
+
+// testPortalCall is one portal operation a binding performed.
+type testPortalCall struct {
+	Key string
+	In  any
+	Out any
+}
+
+// testPortalIO is the attempt's portal face over the local fake portal and one
+// attempt client jar, mirroring the attempt runtime's declared-route JSON call:
+// nil input sends no body, nil output is status-only, and a non-2xx answer is
+// an error.
+type testPortalIO struct {
+	t     *testing.T
+	f     *fakePortal
+	c     *http.Client
+	calls []testPortalCall
+}
+
+func (p *testPortalIO) JSON(ctx context.Context, key string, in, out any) error {
+	if ctx == nil {
+		return errors.New("test portal io: nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p.calls = append(p.calls, testPortalCall{Key: key, In: in, Out: out})
+	var method, path string
+	switch key {
+	case "config":
+		method, path = http.MethodGet, "/api/config"
+	case "dokobit-mint":
+		method, path = http.MethodPost, "/api/dokobit-session"
+	case "dokobit-finish":
+		method, path = http.MethodPost, "/api/login/dokobit"
+	default:
+		return errors.New("test portal io: unknown route key")
+	}
+	var body io.Reader
+	if in != nil {
+		raw, err := json.Marshal(in)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, p.f.Origin()+path, body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", p.f.Origin())
+	resp, err := p.c.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	answer, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return errors.New("test portal io: unexpected answer status")
+	}
+	if out == nil {
+		return nil
+	}
+	return json.Unmarshal(answer, out)
+}
+
+// fakeConfigBodyWith returns one synthetic config body from testdata/config.json
+// after applying mutate to its top-level JSON object.
+func fakeConfigBodyWith(t *testing.T, name string, mutate func(top map[string]json.RawMessage)) json.RawMessage {
+	t.Helper()
+	var all map[string]json.RawMessage
+	fakeLoadJSON(t, "config.json", &all)
+	raw, ok := all[name]
+	if !ok {
+		t.Fatalf("testdata/config.json has no %s fixture", name)
+	}
+	var fixture struct {
+		Status int             `json:"status"`
+		Body   json.RawMessage `json:"body"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil || len(fixture.Body) == 0 {
+		t.Fatalf("testdata/config.json %s fixture is malformed", name)
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(fixture.Body, &top); err != nil || top == nil {
+		t.Fatalf("testdata/config.json %s body is not an object", name)
+	}
+	mutate(top)
+	out, err := json.Marshal(top)
+	if err != nil {
+		t.Fatal("could not build the synthetic config body")
+	}
+	return out
+}
+
+// TestDisabledMethodsHidden checks that only the verified headless classic
+// Smart-ID stored push is offered, that the unverified embedded widget stays
+// unavailable, and that a disabled Dokobit feature prevents the mint.
+func TestDisabledMethodsHidden(t *testing.T) {
+	f := newFakePortal(t)
+	svc := newService(f.Origin())
+
+	t.Run("headless classic offered without browser frame", func(t *testing.T) {
+		b := svc.loginBinding()
+		if err := authn.ValidateBinding(b, svc.Origin()); err != nil {
+			t.Fatalf("the headless binding did not validate without a browser frame: %v", err)
+		}
+		if b.Key != "dokobit-headless" {
+			t.Error("binding key is not the stable dokobit-headless key")
+		}
+		if b.Provider == nil || b.Provider.ID() != "dokobit" {
+			t.Fatal("binding does not carry the dokobit provider")
+		}
+		if want := []authn.Method{authn.MethodSmartIDCode}; !reflect.DeepEqual(b.Allowed, want) {
+			t.Error("binding Allowed does not carry only classic Smart-ID")
+		}
+		offers := b.Provider.Offers()
+		if len(offers) != 1 {
+			t.Fatalf("headless binding offers %d method(s), want exactly one classic Smart-ID push", len(offers))
+		}
+		offer := offers[0]
+		if offer.Method != authn.MethodSmartIDCode || offer.Input != authn.InputPersonalCode ||
+			offer.Surface != authn.SurfaceCompare || !offer.StoredPush || offer.LocalCard || len(offer.Choices) != 0 {
+			t.Error("offer is not the verified stored headless classic Smart-ID push")
+		}
+		if offer.Surface == authn.SurfaceWidget || offer.Input == authn.InputWidget {
+			t.Error("the unavailable embedded widget is still offered")
+		}
+		if len(b.ProviderRoutes) != 1 || b.ProviderRoutes[0].Origin != dokobitIssuer {
+			t.Error("the headless binding does not declare exactly the Dokobit issuer origin")
+		}
+	})
+
+	b := svc.loginBinding()
+	if err := authn.ValidateBinding(b, svc.Origin()); err != nil {
+		t.Errorf("the headless binding did not validate: %v", err)
+	}
+	if b.Key != "dokobit-headless" {
+		t.Error("binding key is not the stable dokobit-headless key")
+	}
+	if b.Provider == nil {
+		t.Fatal("binding has no provider")
+	}
+	if got := b.Provider.ID(); got != "dokobit" {
+		t.Errorf("provider ID = %q, want dokobit", got)
+	}
+	if want := []authn.Method{authn.MethodSmartIDCode}; !reflect.DeepEqual(b.Allowed, want) {
+		t.Errorf("binding Allowed has %d method(s), want only classic Smart-ID", len(b.Allowed))
+	}
+	offers := b.Provider.Offers()
+	if len(offers) != 1 {
+		t.Fatalf("binding offers %d method(s), want exactly the measured headless classic push", len(offers))
+	}
+	offer := offers[0]
+	if offer.Method != authn.MethodSmartIDCode || offer.Input != authn.InputPersonalCode ||
+		offer.Surface != authn.SurfaceCompare || !offer.StoredPush || offer.LocalCard || len(offer.Choices) != 0 {
+		t.Error("offer is not exactly the stored headless classic Smart-ID push")
+	}
+	wantRoutes := []authn.Route{
+		{Key: "config", Method: http.MethodGet, Path: "/api/config"},
+		{Key: "dokobit-mint", Method: http.MethodPost, Path: "/api/dokobit-session"},
+		{Key: "dokobit-finish", Method: http.MethodPost, Path: "/api/login/dokobit"},
+	}
+	if !reflect.DeepEqual(b.Routes, wantRoutes) {
+		t.Error("binding routes are not exactly the measured config, mint and finish routes")
+	}
+	if b.Prepare == nil {
+		t.Fatal("binding has no Prepare")
+	}
+
+	// The unverified embedded widget offer is refused before any portal call.
+	io := &countingPortalIO{}
+	widgetOffer := authn.Offer{
+		Binding: b.Key, Provider: b.Provider.ID(), Method: authn.MethodSmartIDCode,
+		Input: authn.InputWidget, Surface: authn.SurfaceWidget,
+	}
+	if _, err := b.Prepare(context.Background(), io, widgetOffer); err == nil {
+		t.Error("Prepare accepted the unavailable embedded widget offer")
+	}
+	if io.calls != 0 {
+		t.Errorf("Prepare touched the portal %d time(s) before refusing the widget offer", io.calls)
+	}
+
+	// The portal feature DOKOBIT_LOGIN_ENABLED false refuses before the mint.
+	f.SetConfigState(fakeConfigDokobitDisabled)
+	before := len(f.Requests())
+	client := f.NewClient()
+	pio := &testPortalIO{t: t, f: f, c: client}
+	if _, err := b.Prepare(context.Background(), pio, offer); err == nil {
+		t.Fatal("Prepare minted although Dokobit login is disabled")
+	}
+	reqs := f.Requests()[before:]
+	if len(reqs) != 1 || reqs[0].Method != http.MethodGet || reqs[0].Path != "/api/config" {
+		t.Errorf("disabled feature made %d portal request(s), want only the config check", len(reqs))
+	}
+	u, err := url.Parse(f.Origin())
+	if err != nil {
+		t.Fatal("fake origin does not parse")
+	}
+	if got := client.Jar.Cookies(u); len(got) != 0 {
+		t.Error("a disabled-feature config check left cookies in the attempt jar")
+	}
+}
+
+// TestDifferentBrandNoCookies checks that a portal config naming an impostor
+// issuer or any other host is refused before the mint, that the binding only
+// declares the measured Dokobit issuer, and that the attempt jar gets no
+// cookies from the refusal.
+func TestDifferentBrandNoCookies(t *testing.T) {
+	f := newFakePortal(t)
+	svc := newService(f.Origin())
+	b := svc.loginBinding()
+	if err := authn.ValidateBinding(b, svc.Origin()); err != nil {
+		t.Fatalf("the binding did not validate: %v", err)
+	}
+	if len(b.ProviderRoutes) != 1 || b.ProviderRoutes[0].Origin != dokobitIssuer {
+		t.Error("the binding does not declare exactly the Dokobit issuer origin")
+	}
+	offers := b.Provider.Offers()
+	if len(offers) != 1 {
+		t.Fatalf("binding offers %d method(s), want exactly one", len(offers))
+	}
+	u, err := url.Parse(f.Origin())
+	if err != nil {
+		t.Fatal("fake origin does not parse")
+	}
+
+	f.SetConfigState(fakeConfigWrongDokobitPath)
+	for _, tc := range []struct {
+		name   string
+		issuer string
+	}{
+		{"impostor issuer", "https://id.dokobit.example"},
+		{"other brand host", "https://www.emo24.ee"},
+		{"plain http issuer", "http://id.dokobit.com"},
+		{"issuer with a path", "https://id.dokobit.com/auth"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fakeConfigBodyWith(t, "wrong_dokobit_path", func(top map[string]json.RawMessage) {
+				quoted, err := json.Marshal(tc.issuer)
+				if err != nil {
+					t.Fatal("could not build the synthetic issuer")
+				}
+				top["dokobitApiPath"] = quoted
+			})
+			f.mu.Lock()
+			f.configBodies["wrong_dokobit_path"] = body
+			f.mu.Unlock()
+
+			before := len(f.Requests())
+			client := f.NewClient()
+			io := &testPortalIO{t: t, f: f, c: client}
+			if _, err := b.Prepare(context.Background(), io, offers[0]); err == nil {
+				t.Fatal("Prepare accepted a config naming a different Dokobit issuer")
+			}
+			reqs := f.Requests()[before:]
+			if len(reqs) != 1 || reqs[0].Method != http.MethodGet || reqs[0].Path != "/api/config" {
+				t.Errorf("a refused issuer made %d portal request(s), want only the config check", len(reqs))
+			}
+			if got := client.Jar.Cookies(u); len(got) != 0 {
+				t.Error("a refused issuer left cookies in the attempt jar")
+			}
+		})
+	}
+
+	// Another brand portal with the correct issuer is refused before any
+	// request and gets no cookie, while a local fake origin still works.
+	for _, origin := range []string{
+		"https://www.emo24.ee",
+		"https://earsts.lv",
+		"https://eorvosirendelo.hu",
+		"https://mojakonsultacja.pl",
+		"https://www.perearst24.ee.emo24.ee",
+		"https://127.emo24.ee",
+	} {
+		t.Run("other brand portal "+origin, func(t *testing.T) {
+			brand := newFakePortalAt(t, origin)
+			brandSvc := newService(brand.Origin())
+			brandBinding := brandSvc.loginBinding()
+			if err := authn.ValidateBinding(brandBinding, brandSvc.Origin()); err != nil {
+				t.Fatalf("the binding did not validate: %v", err)
+			}
+			offers := brandBinding.Provider.Offers()
+			if len(offers) != 1 {
+				t.Fatalf("binding offers %d method(s), want exactly one", len(offers))
+			}
+			client := brand.NewClient()
+			io := &testPortalIO{t: t, f: brand, c: client}
+			if _, err := brandBinding.Prepare(context.Background(), io, offers[0]); err == nil {
+				t.Fatal("Prepare minted on another brand portal")
+			}
+			if got := len(brand.Requests()); got != 0 {
+				t.Errorf("a refused brand portal received %d request(s), want none", got)
+			}
+			bu, err := url.Parse(brand.Origin())
+			if err != nil {
+				t.Fatal("fake origin does not parse")
+			}
+			if got := client.Jar.Cookies(bu); len(got) != 0 {
+				t.Error("another brand portal received cookies")
+			}
+		})
+	}
+
+	t.Run("local loopback IP fake portal still mints", func(t *testing.T) {
+		local := newFakePortalAt(t, "https://127.0.0.1")
+		localSvc := newService(local.Origin())
+		localBinding := localSvc.loginBinding()
+		if err := authn.ValidateBinding(localBinding, localSvc.Origin()); err != nil {
+			t.Fatalf("the local loopback binding did not validate: %v", err)
+		}
+		offers := localBinding.Provider.Offers()
+		if len(offers) != 1 {
+			t.Fatalf("local binding offers %d method(s), want exactly one", len(offers))
+		}
+		client := local.NewClient()
+		io := &testPortalIO{t: t, f: local, c: client}
+		start, err := localBinding.Prepare(context.Background(), io, offers[0])
+		if err != nil {
+			t.Fatalf("Prepare failed on a loopback fake origin: %v", err)
+		}
+		if start.SessionToken == "" {
+			t.Error("loopback fake Prepare returned no session token")
+		}
+		lu, err := url.Parse(local.Origin())
+		if err != nil {
+			t.Fatal("fake origin does not parse")
+		}
+		if c := cookieByName(client.Jar.Cookies(lu), "CERTIFIC_SESSION_ID"); c == nil || c.Value != "synthetic-preauth-1" {
+			t.Error("loopback fake Prepare did not receive the pre-auth cookie")
+		}
+	})
+
+	t.Run("local fake portal still mints", func(t *testing.T) {
+		local := newFakePortalAt(t, "https://perearst24.test")
+		localSvc := newService(local.Origin())
+		localBinding := localSvc.loginBinding()
+		if err := authn.ValidateBinding(localBinding, localSvc.Origin()); err != nil {
+			t.Fatalf("the local binding did not validate: %v", err)
+		}
+		offers := localBinding.Provider.Offers()
+		if len(offers) != 1 {
+			t.Fatalf("local binding offers %d method(s), want exactly one", len(offers))
+		}
+		client := local.NewClient()
+		io := &testPortalIO{t: t, f: local, c: client}
+		start, err := localBinding.Prepare(context.Background(), io, offers[0])
+		if err != nil {
+			t.Fatalf("Prepare failed on a local fake origin: %v", err)
+		}
+		if start.SessionToken == "" {
+			t.Error("local fake Prepare returned no session token")
+		}
+		lu, err := url.Parse(local.Origin())
+		if err != nil {
+			t.Fatal("fake origin does not parse")
+		}
+		if c := cookieByName(client.Jar.Cookies(lu), "CERTIFIC_SESSION_ID"); c == nil || c.Value != "synthetic-preauth-1" {
+			t.Error("local fake Prepare did not receive the pre-auth cookie")
+		}
+	})
+}
+
+// TestSameJarFinalize checks the measured mint and finish shapes on the same
+// attempt jar: an empty mint body, the exact locale finish body, status-only
+// finish, and refusal of the same token on a fresh jar.
+func TestSameJarFinalize(t *testing.T) {
+	f := newFakePortal(t)
+	svc := newService(f.Origin())
+	b := svc.loginBinding()
+	if err := authn.ValidateBinding(b, svc.Origin()); err != nil {
+		t.Fatalf("the binding did not validate: %v", err)
+	}
+	offers := b.Provider.Offers()
+	if len(offers) != 1 {
+		t.Fatalf("binding offers %d method(s), want exactly one", len(offers))
+	}
+	offer := offers[0]
+
+	client := f.NewClient()
+	pio := &testPortalIO{t: t, f: f, c: client}
+	start, err := b.Prepare(context.Background(), pio, offer)
+	if err != nil {
+		t.Fatalf("Prepare failed: %v", err)
+	}
+	if start.Redirect != "" || start.State != "" {
+		t.Error("Prepare returned a redirect or browser state, want the headless login only")
+	}
+	if start.SessionToken != "synthetic-session-token-1" {
+		t.Error("Prepare did not return the minted session token")
+	}
+	if len(pio.calls) != 2 || pio.calls[0].Key != "config" || pio.calls[1].Key != "dokobit-mint" {
+		t.Errorf("Prepare made %d portal call(s), want the config check then the mint", len(pio.calls))
+	}
+	if len(pio.calls) > 1 && pio.calls[1].In != nil {
+		t.Error("Prepare sent a mint body, want the measured empty body")
+	}
+
+	reqs := f.Requests()
+	if len(reqs) != 2 {
+		t.Fatalf("the fake recorded %d request(s) during Prepare, want config and mint", len(reqs))
+	}
+	if reqs[0].Method != http.MethodGet || reqs[0].Path != "/api/config" {
+		t.Error("Prepare did not start with GET /api/config")
+	}
+	if reqs[1].Method != http.MethodPost || reqs[1].Path != "/api/dokobit-session" {
+		t.Error("Prepare did not POST /api/dokobit-session")
+	}
+	if len(reqs[1].Body) != 0 {
+		t.Error("the mint request carried a body, want no body at all")
+	}
+	u, err := url.Parse(f.Origin())
+	if err != nil {
+		t.Fatal("fake origin does not parse")
+	}
+	if preauth := cookieByName(client.Jar.Cookies(u), "CERTIFIC_SESSION_ID"); preauth == nil || preauth.Value != "synthetic-preauth-1" {
+		t.Error("Prepare did not leave the mint's pre-auth cookie in the attempt jar")
+	}
+
+	secret := f.ApproveDokobit(start.SessionToken, fakeOwnerCode)
+	pio.calls = nil
+	beforeFinish := len(f.Requests())
+	proof := authn.Proof{Kind: authn.ReturnToken, ReturnToken: secret}
+	if err := b.Finalize(context.Background(), pio, proof); err != nil {
+		t.Fatalf("Finalize failed: %v", err)
+	}
+	if len(pio.calls) != 1 || pio.calls[0].Key != "dokobit-finish" {
+		t.Errorf("Finalize made %d portal call(s), want one finish call", len(pio.calls))
+	} else {
+		if pio.calls[0].Out != nil {
+			t.Error("Finalize asked to decode a finish body, want status-only")
+		}
+		gotIn, ok := pio.calls[0].In.(map[string]string)
+		wantIn := map[string]string{"dokobitReturnToken": secret, "locale": "et"}
+		if !ok || !reflect.DeepEqual(gotIn, wantIn) {
+			t.Error("Finalize body is not exactly dokobitReturnToken and locale et")
+		}
+	}
+	finishReqs := f.Requests()[beforeFinish:]
+	if len(finishReqs) != 1 || finishReqs[0].Method != http.MethodPost || finishReqs[0].Path != "/api/login/dokobit" {
+		t.Fatalf("the fake recorded %d finish request(s), want one POST /api/login/dokobit", len(finishReqs))
+	}
+	wantFinish := `{"dokobitReturnToken":"` + secret + `","locale":"et"}`
+	if string(finishReqs[0].Body) != wantFinish {
+		t.Error("the finish request body is not the exact measured JSON body")
+	}
+
+	jarCookies := client.Jar.Cookies(u)
+	if cert := cookieByName(jarCookies, "CERTIFIC_SESSION_ID"); cert == nil || cert.Value != "synthetic-session-1" {
+		t.Error("the finish did not rotate CERTIFIC_SESSION_ID in the attempt jar")
+	}
+	if xauth := cookieByName(jarCookies, "x-auth"); xauth == nil || xauth.Value != "synthetic-xauth-1" {
+		t.Error("the finish did not set x-auth in the attempt jar")
+	}
+	resp := fakeDo(t, client, http.MethodGet, f.Origin()+"/api/config", nil)
+	user := fakeConfigUser(t, resp)
+	if user.PersonalCode != fakeOwnerCode || user.PersonID != fakeOwnerPersonID {
+		t.Error("the finished session does not resolve to the approved owner in config")
+	}
+
+	// The same token on a fresh jar is refused: finish needs the minting jar.
+	freshClient := f.NewClient()
+	fresh := &testPortalIO{t: t, f: f, c: freshClient}
+	if err := b.Finalize(context.Background(), fresh, proof); err == nil {
+		t.Error("Finalize accepted the return token on a fresh jar")
+	}
+	if got := cookieByName(freshClient.Jar.Cookies(u), "x-auth"); got != nil {
+		t.Error("a refused finish set x-auth on the fresh jar")
 	}
 }

@@ -1,0 +1,5 @@
+This portal is pending registration (E22-T7c): the portal session is built in
+E22-T7a and the patient tools are still to come. Fill in README.md with the
+measured evidence, finish the E22 rows, then remove this marker and run:
+
+	go run ./internal/portalgen generate
