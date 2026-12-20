@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="et">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<!-- The approved wrapper deployment fills in the exact broker parent origin. -->
+<meta name="tara-widget-parent" content="">
+<title>Dokobit login</title>
+</head>
+<body>
+<!-- Dokobit's SDK renders its own fields and, for manual classic Smart-ID, its
+     own comparison code inside this container. This site shares no cookies
+     with any portal or with the broker dashboard. -->
+<div id="dokobit-identity"></div>
+<script src="https://id.dokobit.com/js/dokobit-integration.min.js" defer></script>
+<script src="bridge.js" defer></script>
+</body>
+</html>

@@ -425,6 +425,65 @@ func TestLoginBodyLimit(t *testing.T) {
 	})
 }
 
+// TestJSONStatusOnlyFinish checks the senior-approved status-only PortalIO.JSON
+// form: a nil output sends the declared request, accepts an empty 200 answer
+// without decoding it, and preserves status, body-limit and transport errors.
+// A typed output still refuses an empty answer.
+func TestJSONStatusOnlyFinish(t *testing.T) {
+	clock := fakeportal.NewFakeClock(runtimeBaseTime)
+	big := bytes.Repeat([]byte("x"), loginSmallJSONBodyLimit+1)
+	tr := &scriptedTransport{handle: func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/portal/empty":
+			return runtimeReply(http.StatusOK, "application/json", nil, nil), nil
+		case "/portal/json":
+			return runtimeReply(http.StatusOK, "application/json", []byte(`{"ok":true}`), nil), nil
+		case "/portal/denied":
+			return runtimeReply(http.StatusUnauthorized, "application/json", nil, nil), nil
+		case "/portal/over":
+			return runtimeReply(http.StatusOK, "application/json", big, nil), nil
+		case "/portal/fail":
+			return nil, errors.New("scriptedTransport: connection refused")
+		default:
+			return nil, errors.New("scriptedTransport: unexpected path")
+		}
+	}}
+	routes := []authn.Route{
+		{Key: "empty", Method: "POST", Path: "/portal/empty"},
+		{Key: "json", Method: "POST", Path: "/portal/json"},
+		{Key: "denied", Method: "POST", Path: "/portal/denied"},
+		{Key: "over", Method: "POST", Path: "/portal/over"},
+		{Key: "fail", Method: "POST", Path: "/portal/fail"},
+	}
+	rt := newRuntimeForTest(t, clock, tr, routes, taraRule())
+	ctx := context.Background()
+
+	if err := rt.JSON(ctx, "empty", map[string]string{"locale": "et"}, nil); err != nil {
+		t.Fatalf("a status-only empty 200 answer returned an error: %v", err)
+	}
+	hops := tr.recorded()
+	if len(hops) != 1 || hops[0].method != http.MethodPost ||
+		!strings.HasSuffix(hops[0].url, "/portal/empty") {
+		t.Fatalf("a status-only empty 200 answer sent %d requests, want one POST to the declared route", len(hops))
+	}
+	if err := rt.JSON(ctx, "json", nil, nil); err != nil {
+		t.Fatalf("a status-only JSON 200 answer returned an error: %v", err)
+	}
+	var out struct{}
+	if err := rt.JSON(ctx, "empty", nil, &out); !errors.Is(err, errLoginRuntimeDecode) {
+		t.Fatalf("an empty body decoded into a typed output returned %v, want %v", err, errLoginRuntimeDecode)
+	}
+	if err := rt.JSON(ctx, "denied", nil, nil); !errors.Is(err, errLoginRuntimeStatus) {
+		t.Fatalf("a status-only 401 answer returned %v, want %v", err, errLoginRuntimeStatus)
+	}
+	if err := rt.JSON(ctx, "over", nil, nil); !errors.Is(err, errLoginRuntimeBody) {
+		t.Fatalf("a status-only oversized answer returned %v, want %v", err, errLoginRuntimeBody)
+	}
+	if err := rt.JSON(ctx, "fail", nil, nil); !errors.Is(err, errLoginRuntimeTransport) {
+		t.Fatalf("a status-only transport failure returned %v, want %v", err, errLoginRuntimeTransport)
+	}
+}
+
 // paddedJSON returns a valid JSON object of exactly size bytes.
 func paddedJSON(size int) []byte {
 	pad := strings.Repeat("p", size-len(`{"pad":""}`))

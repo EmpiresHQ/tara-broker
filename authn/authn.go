@@ -144,7 +144,9 @@ type WebEIDToken struct {
 
 // PortalIO is the same-origin face of one attempt: JSON takes a declared
 // portal route key, an input value (nil for no body) and a pointer to decode
-// the answer into.
+// the answer into. A nil output asks for status only: the request is sent, a
+// 2xx answer is required, the body is discarded within the small JSON limit
+// and nothing is decoded.
 type PortalIO interface {
 	JSON(context.Context, string, any, any) error
 }

@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dokobit bridge synthetic harness</title>
+</head>
+<body>
+<h1>Dokobit bridge synthetic harness</h1>
+<p>Serve this directory over loopback HTTP and open this page. It uses only a fake SDK and synthetic values.</p>
+<div id="root"></div>
+<script>
+(function () {
+	"use strict";
+	var query = new URLSearchParams(window.location.search);
+	var role = query.get("role");
+	if (role === "widget") {
+		runWidget(query.get("case") || "");
+		return;
+	}
+	var VERSION = 1;
+	var READY_TYPE = "tara-widget-ready";
+	var LAUNCH_TYPE = "tara-widget-launch";
+	var RESULT_TYPE = "tara-widget-result";
+	var CASES = ["wrong-source", "hostile-origin", "replay", "wrong-challenge", "expired-launch"];
+
+	function syntheticLaunch(until) {
+		return {
+			type: LAUNCH_TYPE,
+			version: VERSION,
+			session_token: "synthetic-session-token",
+			state: "synthetic-state",
+			challenge: "synthetic-challenge",
+			method: "smartid-code",
+			until: until
+		};
+	}
+
+	function validHostResult(launch, data) {
+		if (!launch || !data || data.type !== RESULT_TYPE || data.version !== VERSION) {
+			return false;
+		}
+		if (data.challenge !== launch.challenge || data.state !== launch.state) {
+			return false;
+		}
+		return typeof data.return_token === "string" && data.return_token.length > 0;
+	}
+
+	function hostileOrigin() {
+		return "https:" + String.fromCharCode(47, 47) + "evil.example";
+	}
+
+	function runWidget(name) {
+		var meta = document.createElement("meta");
+		meta.name = "tara-widget-parent";
+		meta.content = window.location.origin;
+		document.head.appendChild(meta);
+		var container = document.createElement("div");
+		container.id = "dokobit-identity";
+		document.body.appendChild(container);
+		/* The fake SDK stands in for the remote integration script in this
+		   synthetic page only. It shows the widget-owned comparison code and
+		   calls the callback once, or twice for the replay case. */
+		window.DokobitIdentity = function (options) {
+			options.container.textContent = "Comparison code: 1234";
+			setTimeout(function () {
+				if (name === "replay") {
+					options.callback("synthetic-return-token");
+					options.callback("replayed-return-token");
+					return;
+				}
+				options.callback("synthetic-return-token");
+			}, 20);
+		};
+		var script = document.createElement("script");
+		script.src = "bridge.js";
+		document.body.appendChild(script);
+	}
+
+	function runTop() {
+		var root = document.getElementById("root");
+		CASES.forEach(function (name) {
+			var row = document.createElement("section");
+			row.setAttribute("data-case", name);
+			var title = document.createElement("h2");
+			title.textContent = name;
+			var output = document.createElement("pre");
+			output.textContent = "waiting";
+			row.appendChild(title);
+			row.appendChild(output);
+			root.appendChild(row);
+			var frame = document.createElement("iframe");
+			frame.src = window.location.pathname + "?role=widget&case=" + encodeURIComponent(name);
+			frame.sandbox = "allow-scripts allow-same-origin";
+			frame.width = "640";
+			frame.height = "300";
+			row.appendChild(frame);
+			var launch = null;
+			var results = [];
+			var started = false;
+			window.addEventListener("message", function (event) {
+				if (event.origin !== window.location.origin || event.source !== frame.contentWindow) {
+					return;
+				}
+				var data = event.data;
+				if (!data || typeof data !== "object") {
+					return;
+				}
+				if (data.type === READY_TYPE) {
+					if (started || data.version !== VERSION) {
+						return;
+					}
+					started = true;
+					var until = Math.floor(Date.now() / 1000) + 60;
+					if (name === "expired-launch") {
+						until = Math.floor(Date.now() / 1000) - 10;
+					}
+					launch = syntheticLaunch(until);
+					if (name === "hostile-origin") {
+						var hostile = syntheticLaunch(until);
+						hostile.session_token = "hostile-session-token";
+						hostile.challenge = "hostile-challenge";
+						frame.contentWindow.dispatchEvent(new MessageEvent("message", {
+							origin: hostileOrigin(), source: window, data: hostile
+						}));
+					}
+					if (name === "wrong-source") {
+						var alien = syntheticLaunch(until);
+						alien.session_token = "wrong-source-session-token";
+						alien.challenge = "wrong-source-challenge";
+						frame.contentWindow.dispatchEvent(new MessageEvent("message", {
+							origin: window.location.origin, source: null, data: alien
+						}));
+					}
+					frame.contentWindow.postMessage(launch, window.location.origin);
+					return;
+				}
+				if (data.type === RESULT_TYPE) {
+					results.push(data);
+					if (name === "replay") {
+						setTimeout(function () {
+							var second = syntheticLaunch(untilNow());
+							second.challenge = "second-challenge";
+							frame.contentWindow.postMessage(second, window.location.origin);
+						}, 50);
+					}
+				}
+			});
+			setTimeout(function () {
+				var problems = [];
+				if (name === "wrong-challenge") {
+					var wrong = {
+						type: RESULT_TYPE, version: VERSION,
+						challenge: "wrong-challenge", return_token: "wrong-challenge-token",
+						state: "synthetic-state"
+					};
+					if (validHostResult(syntheticLaunch(untilNow()), wrong)) {
+						problems.push("wrong challenge was accepted");
+					}
+				}
+				if (name === "expired-launch") {
+					if (results.length !== 0) {
+						problems.push("expired launch produced a result");
+					}
+					var doc = frame.contentDocument;
+					var box = doc ? doc.getElementById("dokobit-identity") : null;
+					if (box && box.textContent !== "") {
+						problems.push("expired launch left widget content");
+					}
+				} else {
+					if (results.length !== 1) {
+						problems.push("result count " + results.length);
+					} else if (!validHostResult(launch, results[0])) {
+						problems.push("result did not match the launch");
+					}
+					if (name === "replay" && results.length > 0 &&
+						results[0].return_token === "replayed-return-token") {
+						problems.push("replayed token was posted");
+					}
+				}
+				output.textContent = problems.length === 0 ?
+					"PASS all checks passed" : "FAIL " + problems.join("; ");
+			}, 500);
+		});
+	}
+
+	function untilNow() {
+		return Math.floor(Date.now() / 1000) + 60;
+	}
+
+	runTop();
+})();
+</script>
+</body>
+</html>

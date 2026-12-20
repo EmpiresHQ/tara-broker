@@ -890,15 +890,14 @@ func (rt *loginRuntime) landedOnPortal() bool {
 
 // JSON performs one declared portal operation of the attempt (contracts
 // section 6): key names a portal route only, nil input sends no body, and out
-// receives the decoded answer. An ordinary authentication answer is bounded by
-// the small JSON limit whatever its content type says; only a route declared in
-// FrameRoutes gets the frame allowance. A non-2xx answer is refused.
+// receives the decoded answer. A nil out is status-only: the request is sent,
+// a 2xx answer is required, its body is read and discarded within the small
+// JSON limit, and nothing is decoded. An ordinary authentication answer is
+// bounded by the small JSON limit whatever its content type says; only a route
+// declared in FrameRoutes gets the frame allowance. A non-2xx answer is refused.
 func (rt *loginRuntime) JSON(ctx context.Context, key string, in, out any) error {
 	if rt == nil {
 		return errLoginRuntimeArgs
-	}
-	if out == nil {
-		return errLoginRuntimeRequest
 	}
 	route, ok := rt.portal[key]
 	if key == "" || !ok {
@@ -943,7 +942,7 @@ func (rt *loginRuntime) JSON(ctx context.Context, key string, in, out any) error
 		return berr
 	}
 	limit := int64(loginSmallJSONBodyLimit)
-	if rt.frame[key] {
+	if out != nil && rt.frame[key] {
 		limit = loginFrameJSONBodyLimit
 	}
 	answer, prefix, err := readRuntimeBody(resp, limit)
@@ -958,6 +957,9 @@ func (rt *loginRuntime) JSON(ctx context.Context, key string, in, out any) error
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return errLoginRuntimeStatus
+	}
+	if out == nil {
+		return nil
 	}
 	if err := json.Unmarshal(answer, out); err != nil {
 		return errLoginRuntimeDecode
