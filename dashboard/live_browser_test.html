@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live viewer synthetic browser harness</title>
+</head>
+<body>
+<h1>Live viewer synthetic browser harness</h1>
+<p>Serve the dashboard directory over loopback HTTP and open this page. It uses only synthetic data and no remote host.</p>
+<div id="root"></div>
+<script>
+(function () {
+	"use strict";
+	var query = new URLSearchParams(window.location.search);
+	var role = query.get("role");
+
+	if (role === "frame" || (!role && window.parent !== window)) {
+		runFrame();
+		return;
+	}
+	if (role === "host") {
+		runHost(query.get("case"));
+		return;
+	}
+	runTop();
+
+	function runFrame() {
+		var parentOrigin = window.location.origin;
+		var hostileOrigin = "https:" + String.fromCharCode(47, 47) + "evil.example";
+		var expiredView = window.name === "expired-view";
+		window.addEventListener("message", function (event) {
+			if (event.origin !== parentOrigin || event.source !== window.parent) {
+				return;
+			}
+			var data = event.data;
+			if (!data || data.type !== "tara-widget-launch" || data.version !== 1) {
+				return;
+			}
+			if (data.challenge !== "synthetic-challenge" ||
+				data.session_token !== "synthetic-session-token" ||
+				data.state !== "synthetic-state") {
+				return;
+			}
+			if (expiredView) {
+				// Keep the frame pending until the viewer's status answers 404.
+				return;
+			}
+			// A hostile origin with a valid-looking result must be ignored.
+			window.parent.dispatchEvent(new MessageEvent("message", {
+				origin: hostileOrigin,
+				source: window,
+				data: {
+					type: "tara-widget-result",
+					version: 1,
+					challenge: data.challenge,
+					return_token: "evil-return-token",
+					state: data.state
+				}
+			}));
+			// A valid origin with the wrong challenge must be ignored.
+			window.parent.postMessage({
+				type: "tara-widget-result",
+				version: 1,
+				challenge: "wrong-challenge",
+				return_token: "wrong-challenge-token",
+				state: data.state
+			}, parentOrigin);
+			// The same valid result twice must reach the handler once.
+			var result = {
+				type: "tara-widget-result",
+				version: 1,
+				challenge: data.challenge,
+				return_token: "synthetic-return-token",
+				state: data.state
+			};
+			window.parent.postMessage(result, parentOrigin);
+			window.parent.postMessage(result, parentOrigin);
+		});
+		window.parent.postMessage({
+			type: "tara-widget-ready",
+			version: 1
+		}, parentOrigin);
+	}
+
+	function runTop() {
+		var root = document.getElementById("root");
+		var cases = ["hostile-frame", "replay", "expired-view", "expired-launch"];
+		cases.forEach(function (name) {
+			var row = document.createElement("section");
+			row.setAttribute("data-case", name);
+			var title = document.createElement("h2");
+			title.textContent = name;
+			var output = document.createElement("pre");
+			output.textContent = "waiting";
+			row.appendChild(title);
+			row.appendChild(output);
+			root.appendChild(row);
+			var frame = document.createElement("iframe");
+			frame.src = window.location.pathname + "?role=host&case=" + encodeURIComponent(name);
+			frame.sandbox = "allow-scripts allow-same-origin";
+			frame.width = "640";
+			frame.height = "300";
+			row.appendChild(frame);
+			window.addEventListener("message", function (event) {
+				if (event.origin !== window.location.origin || event.source !== frame.contentWindow) {
+					return;
+				}
+				var data = event.data;
+				if (!data || data.harness !== "tara-live-browser-test" || data.name !== name) {
+					return;
+				}
+				output.textContent = (data.pass ? "PASS " : "FAIL ") + data.detail;
+			});
+		});
+	}
+
+	function runHost(name) {
+		document.body.innerHTML =
+			'<img class="qr" alt="">' +
+			'<p class="control-code" hidden>Code: <span class="code"></span></p>' +
+			'<div data-status-url="/status">' +
+			'<p class="state"></p>' +
+			'<iframe class="widget-frame" name="' + name + '" data-frame-origin="' + window.location.origin + '" ' +
+			'data-frame-path="' + window.location.pathname + '" ' +
+			'data-claim-url="/claim" data-result-url="/result" data-nonce="synthetic-nonce" ' +
+			'sandbox="allow-scripts allow-forms allow-same-origin" referrerpolicy="no-referrer" hidden></iframe>' +
+			'</div>';
+		var counts = {claim: 0, status: 0, result: 0};
+		var bodies = [];
+		function jsonResponse(status, value) {
+			return {
+				ok: status >= 200 && status < 300,
+				status: status,
+				json: function () { return Promise.resolve(value); }
+			};
+		}
+		window.fetch = function (url, options) {
+			if (url === "/status") {
+				counts.status++;
+				if ((name === "expired-view" || name === "expired-launch") && counts.status > 1) {
+					return Promise.resolve(jsonResponse(404, {}));
+				}
+				return Promise.resolve(jsonResponse(200, {state: "pending"}));
+			}
+			if (url === "/claim") {
+				counts.claim++;
+				var claim = JSON.parse(options.body);
+				if (!claim || claim.nonce !== "synthetic-nonce") {
+					return Promise.resolve(jsonResponse(404, {}));
+				}
+				var until = Math.floor(Date.now() / 1000) + 60;
+				if (name === "expired-launch") {
+					until = Math.floor(Date.now() / 1000) - 10;
+				}
+				return Promise.resolve(jsonResponse(200, {
+					origin: window.location.origin,
+					path: window.location.pathname,
+					session_token: "synthetic-session-token",
+					state: "synthetic-state",
+					challenge: "synthetic-challenge",
+					method: "smartid-code",
+					until: until
+				}));
+			}
+			if (url === "/result") {
+				counts.result++;
+				bodies.push(JSON.parse(options.body));
+				return Promise.resolve(jsonResponse(204, null));
+			}
+			return Promise.resolve(jsonResponse(404, {}));
+		};
+		var script = document.createElement("script");
+		script.src = "static/live.js";
+		script.onload = function () {
+			setTimeout(function () {
+				var problems = [];
+				if (counts.claim !== 1) {
+					problems.push("claim count " + counts.claim);
+				}
+				if (name === "expired-view" || name === "expired-launch") {
+					if (counts.result !== 0) {
+						problems.push("expired result count " + counts.result);
+					}
+					if (document.querySelector("iframe.widget-frame") !== null) {
+						problems.push("expired frame is still attached");
+					}
+					var state = document.querySelector("[data-status-url] .state");
+					if (!state || state.textContent.indexOf("not available") === -1) {
+						problems.push("expired state was not shown");
+					}
+				} else {
+					if (counts.result !== 1) {
+						problems.push("result count " + counts.result);
+					}
+					var body = bodies[0];
+					if (!body || body.nonce !== "synthetic-nonce" ||
+						body.challenge !== "synthetic-challenge" ||
+						body.return_token !== "synthetic-return-token" ||
+						body.state !== "synthetic-state") {
+						problems.push("unexpected result body");
+					}
+					if (body && (body.return_token === "evil-return-token" ||
+						body.return_token === "wrong-challenge-token")) {
+						problems.push("hostile result was posted");
+					}
+				}
+				var detail = problems.length === 0 ? "all checks passed" : problems.join("; ");
+				window.parent.postMessage({
+					harness: "tara-live-browser-test",
+					name: name,
+					pass: problems.length === 0,
+					detail: detail
+				}, window.location.origin);
+			}, 2500);
+		};
+		document.body.appendChild(script);
+	}
+})();
+</script>
+</body>
+</html>

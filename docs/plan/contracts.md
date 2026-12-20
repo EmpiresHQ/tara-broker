@@ -48,6 +48,7 @@ Third-party modules, exact versions:
 | `github.com/skip2/go-qrcode` | v0.0.0-20200617195104-da1b6568686e | `internal/loginqr`, legacy `dashboard` and `cmd/tara-brokerd` during migration |
 | `github.com/ebfe/scard` | v0.0.0-20241214075232-7af069cabc25 | `cmd/tara-cardsign` (E17) |
 | `golang.org/x/term` | v0.49.0 | `cmd/tara-brokerd` (reading a password without echo) |
+| `golang.org/x/net` | v0.57.0 | `dashboard` (E22-T2b public suffix validation) |
 
 ## 2. Time
 
@@ -1299,6 +1300,8 @@ func (m *Manager) View(id, secret string) (View, error)
 func (m *Manager) Claim(id, secret, nonce string) (authn.BrowserLaunch, error)
 func (m *Manager) Submit(id, secret, nonce string, result authn.BrowserResult) error
 func (m *Manager) Close()
+// dashboard, E22-T2b
+func (d *Dashboard) ConfigureLiveFrame(origin, path string) error
 ```
 
 Add Live to router.Options as interface { IssueAgent(string,string,int64) (string,error); Invalidate(string) }. Dashboard.Options.Live and daemon control use *liveqr.Manager. Inject one instance. Base is the first validated dashboard ExtraHosts entry or actual dashboard listener, direct scheme and port, IPv6 bracketed. No inbound Host or forwarded inference. Tickets and viewer secrets each use 32 fresh random bytes, raw base64url, digest storage only. Bind to attempt, offer, source, service, starter, issuer, pinned principal and earlier of attempt end or five minutes. Cap at 1024 total ticket/view entries, 16 per attempt. Clean expired entries on access. Invalidate immediately on end, replacement, disable, revocation, restart or shutdown.

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -43,6 +44,8 @@ type fakeLive struct {
 	viewErr     error
 	launch      authn.BrowserLaunch
 	base        string
+	frameOrigin string
+	framePath   string
 	claimErr    error
 	submitErr   error
 	lastResult  authn.BrowserResult
@@ -55,14 +58,27 @@ type fakeLive struct {
 
 func newFakeLive() *fakeLive {
 	return &fakeLive{
-		tickets: make(map[string]liveqr.Viewer),
-		views:   make(map[string]liveqr.View),
-		base:    "http://" + testHost,
+		tickets:     make(map[string]liveqr.Viewer),
+		views:       make(map[string]liveqr.View),
+		base:        "http://" + testHost,
+		frameOrigin: "https://id.dokobit.com",
 	}
 }
 
 func (f *fakeLive) Base() string {
 	return f.base
+}
+
+func (f *fakeLive) FrameOrigin() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.frameOrigin
+}
+
+func (f *fakeLive) FramePath() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.framePath
 }
 
 func (f *fakeLive) addTicket(ticket string, v liveqr.Viewer) {
@@ -949,6 +965,7 @@ func livePostJSONHost(t *testing.T, h http.Handler, host, target string, cookies
 // and that the exact configured Origin reaches the route.
 func TestForeignOrigin(t *testing.T) {
 	fake := newFakeLive()
+	fake.framePath = "/auth/synthetic"
 	d, _, _ := newLiveFakeDashboard(t, fake)
 	const (
 		viewID     = "viewOrigin1"
@@ -1046,6 +1063,7 @@ func TestForeignOrigin(t *testing.T) {
 // comparison surface does not.
 func TestLiveManualChooserNeedsAdmin(t *testing.T) {
 	fake := newFakeLive()
+	fake.framePath = "/auth/chooser"
 	d, _, _ := newLiveFakeDashboard(t, fake)
 	const (
 		viewID     = "viewAdmin1"
@@ -1103,6 +1121,7 @@ func TestLiveManualChooserNeedsAdmin(t *testing.T) {
 
 	// A non-manual agent comparison surface does not require an admin session.
 	fake2 := newFakeLive()
+	fake2.framePath = "/auth/push"
 	d2, _, _ := newLiveFakeDashboard(t, fake2)
 	fake2.setView(viewID, viewSecret, liveqr.View{
 		State: "pending", Surface: string(authn.SurfaceCompare), Nonce: viewNonce,
@@ -1126,6 +1145,7 @@ func TestLivePostBaseOrigin(t *testing.T) {
 	const secondaryHost = "secondary.local:8788"
 	fake := newFakeLive()
 	fake.base = "http://" + testHost
+	fake.framePath = "/auth/synthetic"
 	s := openStore(t)
 	if err := s.SetAdminHash(testAdminHash, testStart.Unix(), nil); err != nil {
 		t.Fatal("SetAdminHash failed")
@@ -1183,6 +1203,7 @@ func TestLivePostBaseOrigin(t *testing.T) {
 // refused before decoding both controller requests.
 func TestLiveStrictJSONBody(t *testing.T) {
 	fake := newFakeLive()
+	fake.framePath = "/auth/synthetic"
 	d, _, _ := newLiveFakeDashboard(t, fake)
 	const (
 		viewID     = "viewJSON1"
@@ -1228,5 +1249,492 @@ func TestLiveStrictJSONBody(t *testing.T) {
 	rec := livePostJSONHost(t, h, testHost, resultPath, cookie, []string{ownOrigin}, valid)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("valid result body: status %d, want 204", rec.Code)
+	}
+}
+
+// TestNoAdminCookieForwarded proves that a widget viewer never receives admin
+// credentials or launch proof in its HTML or URL, and that its frame starts
+// without a credential-bearing src.
+func TestNoAdminCookieForwarded(t *testing.T) {
+	fake := newFakeLive()
+	fake.frameOrigin = "https://approved.example"
+	fake.framePath = "/bridge"
+	d, s, _ := newLiveFakeDashboard(t, fake)
+	const (
+		viewID       = "viewNoLeak1"
+		viewSecret   = "viewer-secret-no-leak"
+		viewNonce    = "viewer-nonce-no-leak"
+		launchToken  = "launch-session-token-marker"
+		launchState  = "launch-state-marker"
+		launchProof  = "launch-challenge-marker"
+		returnToken  = "return-token-marker"
+		personalCode = testIDCode
+		phone        = testPhone
+	)
+	current, err := s.OwnerContact()
+	if err != nil {
+		t.Fatal("the store did not return the owner contact")
+	}
+	if err := s.SaveOwnerContact(store.OwnerContact{
+		IDCode:   personalCode,
+		Phone:    phone,
+		Revision: current.Revision,
+	}, testStart.Unix()); err != nil {
+		t.Fatal("the store refused the saved owner contact")
+	}
+	sess, _, err := d.auth.open()
+	if err != nil || sess.id == "" {
+		t.Fatal("the test could not open an admin session")
+	}
+	adminCookie := &http.Cookie{Name: adminCookieName, Value: sess.id}
+	viewerCookie := &http.Cookie{Name: testLiveCookieName, Value: viewSecret}
+	fake.setView(viewID, viewSecret, liveqr.View{
+		State:   "pending",
+		Surface: string(authn.SurfaceWidget),
+		Nonce:   viewNonce,
+	})
+	fake.setLaunch(authn.BrowserLaunch{
+		Origin:       "https://approved.example",
+		Path:         "/bridge",
+		SessionToken: launchToken,
+		State:        launchState,
+		Challenge:    launchProof,
+		Method:       authn.MethodSmartIDCode,
+		Until:        testStart.Add(time.Minute),
+	})
+	h := d.Handler()
+	pagePath := "/live/view/" + viewID + "/"
+	rec := liveDo(t, h, http.MethodGet, pagePath, "", []*http.Cookie{viewerCookie, adminCookie}, "", false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET the widget live page: status %d, want 200", rec.Code)
+	}
+	res := rec.Result()
+	if loc := res.Header.Get("Location"); loc != "" {
+		t.Fatalf("GET the widget live page redirected to %q", loc)
+	}
+	if got := res.Header.Get("Content-Security-Policy"); got != testLiveCSP+"; frame-src https://approved.example" {
+		t.Errorf("the widget page CSP is %q, want the viewer policy with only the approved frame", got)
+	}
+	page := body(t, rec)
+	for _, want := range []string{
+		`<iframe`,
+		`class="widget-frame"`,
+		`data-frame-origin="https://approved.example"`,
+		`data-frame-path="/bridge"`,
+		`data-claim-url="` + pagePath + `claim"`,
+		`data-result-url="` + pagePath + `result"`,
+		`data-nonce="` + viewNonce + `"`,
+		`sandbox="allow-scripts allow-forms allow-same-origin"`,
+		`referrerpolicy="no-referrer"`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the widget live page does not contain %q", want)
+		}
+	}
+	if start := strings.Index(page, "<iframe"); start >= 0 {
+		end := strings.Index(page[start:], ">")
+		if end < 0 {
+			t.Fatal("the widget iframe tag is not closed")
+		}
+		tag := page[start : start+end+1]
+		if strings.Contains(tag, "src=") {
+			t.Errorf("the widget iframe starts with a src attribute: %s", tag)
+		}
+		if strings.Contains(tag, launchToken) || strings.Contains(tag, returnToken) {
+			t.Error("the widget iframe tag carries launch or return proof")
+		}
+	}
+	for _, forbidden := range []struct {
+		name  string
+		value string
+	}{
+		{"admin cookie", sess.id},
+		{"admin csrf", sess.csrf},
+		{"personal code", personalCode},
+		{"phone", phone},
+		{"launch session token", launchToken},
+		{"launch state", launchState},
+		{"launch challenge", launchProof},
+		{"return token", returnToken},
+		{"admin layout", "tara-brokerd"},
+		{"logout", "Log out"},
+	} {
+		if strings.Contains(page, forbidden.value) {
+			t.Errorf("the widget live page leaks %s", forbidden.name)
+		}
+	}
+	if strings.Contains(pagePath, launchToken) || strings.Contains(pagePath, viewSecret) ||
+		strings.Contains(pagePath, viewNonce) || strings.Contains(pagePath, personalCode) {
+		t.Error("the viewer URL carries a credential or proof")
+	}
+
+	// The claim answer may carry the browser launch only, never the admin
+	// cookie, admin CSRF, contact details or a return token.
+	rec = livePostJSON(t, h, pagePath+"claim", []*http.Cookie{viewerCookie, adminCookie},
+		[]string{"http://" + testHost}, `{"nonce":"`+viewNonce+`"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST claim from the widget viewer: status %d, want 200", rec.Code)
+	}
+	claimBody := body(t, rec)
+	for _, forbidden := range []struct {
+		name  string
+		value string
+	}{
+		{"admin cookie", sess.id},
+		{"admin csrf", sess.csrf},
+		{"personal code", personalCode},
+		{"phone", phone},
+		{"return token", returnToken},
+	} {
+		if strings.Contains(claimBody, forbidden.value) {
+			t.Errorf("the claim answer leaks %s", forbidden.name)
+		}
+	}
+
+	// A launch path other than the approved wrapper path, especially one
+	// carrying the session token, never reaches the browser or the frame.
+	fake.setLaunch(authn.BrowserLaunch{
+		Origin:       "https://approved.example",
+		Path:         "/bridge/" + launchToken,
+		SessionToken: launchToken,
+		State:        launchState,
+		Challenge:    launchProof,
+		Method:       authn.MethodSmartIDCode,
+		Until:        testStart.Add(time.Minute),
+	})
+	rec = livePostJSON(t, h, pagePath+"claim", []*http.Cookie{viewerCookie, adminCookie},
+		[]string{"http://" + testHost}, `{"nonce":"`+viewNonce+`"}`)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("POST claim with a credential-bearing path: status %d, want 404", rec.Code)
+	}
+	if strings.Contains(body(t, rec), launchToken) {
+		t.Error("the refused claim answer carries the session token")
+	}
+}
+
+// TestWidgetCSP proves that only the selected preapproved HTTPS frame origin
+// reaches the viewer policy, invalid origins are refused and the admin policy
+// stays unchanged.
+func TestWidgetCSP(t *testing.T) {
+	fake := newFakeLive()
+	fake.frameOrigin = "https://approved.example"
+	fake.framePath = "/bridge"
+	d, _, _ := newLiveFakeDashboard(t, fake)
+	const (
+		viewID     = "viewCSP1"
+		viewSecret = "viewer-secret-csp"
+		viewNonce  = "viewer-nonce-csp"
+	)
+	h := d.Handler()
+	cookie := []*http.Cookie{{Name: testLiveCookieName, Value: viewSecret}}
+	pagePath := "/live/view/" + viewID + "/"
+	fake.setView(viewID, viewSecret, liveqr.View{
+		State: "pending", Surface: string(authn.SurfaceWidget), Nonce: viewNonce,
+	})
+	rec := liveDo(t, h, http.MethodGet, pagePath, "", cookie, "", false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET the widget live page: status %d, want 200", rec.Code)
+	}
+	res := rec.Result()
+	wantCSP := testLiveCSP + "; frame-src https://approved.example"
+	if got := res.Header.Get("Content-Security-Policy"); got != wantCSP {
+		t.Errorf("the widget viewer CSP is %q, want %q", got, wantCSP)
+	}
+	if got := res.Header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("the widget viewer Cache-Control is %q, want no-store", got)
+	}
+	if got := res.Header.Get("Referrer-Policy"); got != "no-referrer" {
+		t.Errorf("the widget viewer Referrer-Policy is %q, want no-referrer", got)
+	}
+	if got := res.Header.Get("X-Frame-Options"); got != "DENY" {
+		t.Errorf("the widget viewer X-Frame-Options is %q, want DENY", got)
+	}
+	for _, forbidden := range []string{"frame-src *", "frame-src https: ", "frame-src http:", "unsafe-inline", "unsafe-eval"} {
+		if strings.Contains(wantCSP, forbidden) {
+			t.Errorf("the widget viewer CSP contains forbidden %q", forbidden)
+		}
+	}
+
+	// A non-widget viewer never gains the widget frame origin.
+	fake.setView("viewCSP2", viewSecret, liveqr.View{State: "pending", Surface: "qr-link"})
+	rec = liveDo(t, h, http.MethodGet, "/live/view/viewCSP2/", "", cookie, "", false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET the QR live page: status %d, want 200", rec.Code)
+	}
+	if got := rec.Result().Header.Get("Content-Security-Policy"); got != testLiveCSP {
+		t.Errorf("the QR viewer CSP is %q, want %q without a frame origin", got, testLiveCSP)
+	}
+	if strings.Contains(body(t, rec), "<iframe") {
+		t.Error("the QR live page contains a widget frame")
+	}
+
+	// Invalid, non-HTTPS, wildcard or shared-host frame origins are refused.
+	for _, tc := range []struct {
+		name   string
+		origin string
+	}{
+		{"empty", ""},
+		{"http scheme", "http://approved.example"},
+		{"path", "https://approved.example/path"},
+		{"query", "https://approved.example?x=1"},
+		{"fragment", "https://approved.example#frag"},
+		{"userinfo", "https://user@approved.example"},
+		{"wildcard", "https://*.example"},
+		{"dashboard host", "https://" + testHost},
+		{"same site sibling", "https://widget.dashboard.local"},
+	} {
+		fake.mu.Lock()
+		fake.frameOrigin = tc.origin
+		fake.mu.Unlock()
+		fake.setView(viewID, viewSecret, liveqr.View{
+			State: "pending", Surface: string(authn.SurfaceWidget), Nonce: viewNonce,
+		})
+		rec := liveDo(t, h, http.MethodGet, pagePath, "", cookie, "", false)
+		if rec.Code != http.StatusOK {
+			t.Errorf("%s: GET the widget live page: status %d, want 200", tc.name, rec.Code)
+			continue
+		}
+		if got := rec.Result().Header.Get("Content-Security-Policy"); got != testLiveCSP {
+			t.Errorf("%s: CSP is %q, want the base viewer policy without any frame origin", tc.name, got)
+		}
+		page := body(t, rec)
+		if strings.Contains(page, `<iframe`) {
+			t.Errorf("%s: the widget page contains a frame despite the invalid origin", tc.name)
+		}
+		if tc.origin != "" && strings.Contains(page, tc.origin) {
+			t.Errorf("%s: the widget page contains the rejected origin", tc.name)
+		}
+	}
+
+	// A sibling under the same registrable site shares cookies with the
+	// dashboard and is refused even when the host name differs.
+	for _, tc := range []struct {
+		name, frame, base string
+	}{
+		{"example.com siblings", "https://widget.example.com", "http://admin.example.com:8788"},
+		{"co.uk siblings", "https://widget.example.co.uk", "http://admin.example.co.uk:8788"},
+		{"co.ee siblings", "https://widget.co.ee", "http://admin.co.ee:8788"},
+		{"net.ee siblings", "https://widget.net.ee", "http://admin.net.ee:8788"},
+		{"subdomain", "https://widget.admin.example.com", "http://admin.example.com:8788"},
+		{"canonical ipv6", "https://[::1]", "http://[0:0:0:0:0:0:0:1]:8788"},
+		{"canonical mapped ipv4", "https://[::ffff:127.0.0.1]", "http://127.0.0.1:8788"},
+	} {
+		if got, ok := approvedLiveFrameOrigin(tc.frame, tc.base); ok || got != "" {
+			t.Errorf("%s: approvedLiveFrameOrigin accepted same-site sibling %q as %q", tc.name, tc.frame, got)
+		}
+	}
+	if got, ok := approvedLiveFrameOrigin("https://widget.other.example", "http://admin.example.com:8788"); !ok || got != "https://widget.other.example" {
+		t.Errorf("approvedLiveFrameOrigin refused a cross-site origin: got %q, ok %v", got, ok)
+	}
+	if got, ok := approvedLiveFrameOrigin("https://[::2]", "http://[::1]:8788"); !ok || got != "https://[::2]" {
+		t.Errorf("approvedLiveFrameOrigin refused a different canonical IP: got %q, ok %v", got, ok)
+	}
+
+	// The admin policy is exactly the existing one and never gains the frame.
+	rec = liveDo(t, h, http.MethodGet, "/static/style.css", "", nil, "", false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET the admin static file: status %d, want 200", rec.Code)
+	}
+	adminCSP := rec.Result().Header.Get("Content-Security-Policy")
+	if adminCSP != contentSecurityPolicy {
+		t.Errorf("the admin CSP is %q, want the unchanged %q", adminCSP, contentSecurityPolicy)
+	}
+	if strings.Contains(adminCSP, "frame-src") || strings.Contains(adminCSP, "approved.example") {
+		t.Errorf("the admin CSP gained a frame policy: %q", adminCSP)
+	}
+}
+
+// TestLiveFrameConfiguration proves the real live manager has a configuration
+// path for the approved wrapper and that missing approval refuses a claim
+// before the controller is consumed.
+func TestLiveFrameConfiguration(t *testing.T) {
+	// Real *liveqr.Manager can be configured through the dashboard.
+	clock := fakeportal.NewFakeClock(testStart)
+	broker := taratest.NewFakeBroker(loginService())
+	s := openStore(t)
+	if err := s.SetAdminHash(testAdminHash, testStart.Unix(), nil); err != nil {
+		t.Fatalf("SetAdminHash returned an error: %v", err)
+	}
+	mgr, err := liveqr.New(clock, broker, s, "http://"+testHost)
+	if err != nil {
+		t.Fatal("liveqr.New returned an error")
+	}
+	t.Cleanup(mgr.Close)
+	d, err := New(Options{
+		Broker:             broker,
+		Store:              s,
+		Clock:              clock,
+		Hosts:              []string{testHost},
+		Live:               mgr,
+		PasswordIterations: testPasswordIterations,
+	})
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	if got := d.liveFrameOrigin(); got != "" {
+		t.Fatalf("an unconfigured real manager exposed frame origin %q", got)
+	}
+	if err := d.ConfigureLiveFrame("https://widget.example", "/wrapper"); err != nil {
+		t.Fatalf("ConfigureLiveFrame rejected an approved cross-site origin: %v", err)
+	}
+	if got := d.liveFrameOrigin(); got != "https://widget.example" {
+		t.Errorf("configured real manager frame origin is %q, want https://widget.example", got)
+	}
+	if got := d.liveFramePath(); got != "/wrapper" {
+		t.Errorf("configured real manager frame path is %q, want /wrapper", got)
+	}
+	if err := d.ConfigureLiveFrame("https://widget.dashboard.local", "/wrapper"); err == nil {
+		t.Error("ConfigureLiveFrame accepted a same-site sibling origin")
+	}
+	if err := d.ConfigureLiveFrame("https://widget.example", "/wrapper?token=x"); err == nil {
+		t.Error("ConfigureLiveFrame accepted a credential-bearing wrapper path")
+	}
+	if got := d.liveFrameOrigin(); got != "https://widget.example" {
+		t.Errorf("a refused configuration changed the frame origin to %q", got)
+	}
+
+	// Without approval no claim reaches the viewer at all: the controller is
+	// not reserved and the broker is never asked for a launch.
+	fake := newFakeLive()
+	fake.frameOrigin = ""
+	fake.framePath = ""
+	d2, _, _ := newLiveFakeDashboard(t, fake)
+	const (
+		viewID     = "viewConfig1"
+		viewSecret = "viewer-secret-config"
+		viewNonce  = "viewer-nonce-config"
+	)
+	fake.setView(viewID, viewSecret, liveqr.View{
+		State: "pending", Surface: string(authn.SurfaceCompare), Nonce: viewNonce,
+	})
+	fake.setLaunch(authn.BrowserLaunch{
+		Origin: "https://approved.example", Path: "/bridge",
+		SessionToken: "synthetic-session-token", State: "synthetic-state",
+		Challenge: "synthetic-challenge", Method: authn.MethodSmartIDCode,
+		Until: testStart.Add(time.Minute),
+	})
+	h := d2.Handler()
+	cookie := []*http.Cookie{{Name: testLiveCookieName, Value: viewSecret}}
+	rec := livePostJSON(t, h, "/live/view/"+viewID+"/claim", cookie,
+		[]string{"http://" + testHost}, `{"nonce":"`+viewNonce+`"}`)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("POST claim without approved frame approval: status %d, want 404", rec.Code)
+	}
+	if claim, submit := fake.controllerCounts(); claim != 0 || submit != 0 {
+		t.Fatalf("an unapproved claim reached the controller: claim %d, submit %d, want none", claim, submit)
+	}
+	if err := d2.ConfigureLiveFrame("https://approved.example", "/bridge"); err != nil {
+		t.Fatalf("ConfigureLiveFrame on the fake failed: %v", err)
+	}
+	rec = livePostJSON(t, h, "/live/view/"+viewID+"/claim", cookie,
+		[]string{"http://" + testHost}, `{"nonce":"`+viewNonce+`"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST claim after approval: status %d, want 200", rec.Code)
+	}
+}
+
+// TestBrowserHarness checks the local synthetic browser harness and viewer
+// assets for the hostile frame, replay and expired view cases exercised in T9.
+func TestBrowserHarness(t *testing.T) {
+	harnessBytes, err := os.ReadFile("live_browser_test.html")
+	if err != nil {
+		t.Fatalf("the local browser harness is missing: %v", err)
+	}
+	harness := string(harnessBytes)
+	for _, want := range []string{
+		"hostile-frame",
+		"replay",
+		"expired-view",
+		"static/live.js",
+		"tara-widget-ready",
+		"tara-widget-launch",
+		"tara-widget-result",
+		"challenge",
+		"evil-return-token",
+		"wrong-challenge-token",
+		"result count",
+		"expired frame is still attached",
+		"expired result count",
+		`<div data-status-url="/status">' +`,
+		`'<p class="state"></p>'`,
+		`window.name === "expired-view"`,
+		`<iframe class="widget-frame" name="' + name + '" data-frame-origin="`,
+		"PASS",
+		"FAIL",
+	} {
+		if !strings.Contains(harness, want) {
+			t.Errorf("the browser harness does not cover %q", want)
+		}
+	}
+	for _, forbidden := range []string{
+		"id.dokobit.com", "perearst24", "http://", "https://", `"*"`, `'*'`, "document.referrer",
+		"widgetFrame.name = name",
+	} {
+		if strings.Contains(harness, forbidden) {
+			t.Errorf("the browser harness contains forbidden remote or wildcard marker %q", forbidden)
+		}
+	}
+
+	scriptBytes, err := os.ReadFile("static/live.js")
+	if err != nil {
+		t.Fatalf("the live viewer script is missing: %v", err)
+	}
+	script := string(scriptBytes)
+	for _, want := range []string{
+		"event.origin !== frameOrigin",
+		"function expired()",
+		"if (expired())",
+		"armExpiry()",
+		"expiryTimer = setTimeout",
+		"launch.until * 1000 <= Date.now()",
+		"data-frame-path",
+		"value.path !== framePath",
+		"event.source !== frame.contentWindow",
+		`data.challenge !== launch.challenge`,
+		`data.state !== launch.state`,
+		`phase !== "loading"`,
+		`phase !== "launch" || resultPosted`,
+		"exactSchema",
+		"data-claim-url",
+		"data-result-url",
+		"data-frame-origin",
+		"tara-widget-ready",
+		"tara-widget-launch",
+		"tara-widget-result",
+		"frame.contentWindow.postMessage",
+		"resultPosted = true",
+		"frame.parentNode.removeChild(frame)",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("the live viewer script does not check or use %q", want)
+		}
+	}
+	for _, forbidden := range []string{
+		`"*"`, `'*'`, "id.dokobit", "document.cookie",
+		"localStorage", "sessionStorage", "window.location", "eval(",
+	} {
+		if strings.Contains(script, forbidden) {
+			t.Errorf("the live viewer script contains forbidden %q", forbidden)
+		}
+	}
+
+	tmplBytes, err := os.ReadFile("templates/login_live.html")
+	if err != nil {
+		t.Fatalf("the live viewer template is missing: %v", err)
+	}
+	tmpl := string(tmplBytes)
+	for _, want := range []string{
+		`sandbox="allow-scripts allow-forms allow-same-origin"`,
+		`referrerpolicy="no-referrer"`,
+		`{{if .FrameOrigin}}`,
+		`class="widget-frame"`,
+		`<script src="/static/live.js" defer></script>`,
+	} {
+		if !strings.Contains(tmpl, want) {
+			t.Errorf("the live viewer template does not contain %q", want)
+		}
+	}
+	if strings.Contains(tmpl, "https://") || strings.Contains(tmpl, "http://") {
+		t.Error("the live viewer template embeds a remote URL")
 	}
 }

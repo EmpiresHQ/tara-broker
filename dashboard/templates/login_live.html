@@ -14,6 +14,7 @@
 <p class="state">{{.StateText}}</p>
 <p><img class="qr" alt="Login QR code" width="320" height="320"{{if .QR}} src="{{.QR}}"{{end}}></p>
 <p class="control-code"{{if not .ControlCode}} hidden{{end}}>Code: <span class="code">{{.ControlCode}}</span></p>
+{{if .FrameOrigin}}<iframe class="widget-frame" title="Login widget" data-frame-origin="{{.FrameOrigin}}" data-frame-path="{{.FramePath}}" data-claim-url="{{.ClaimURL}}" data-result-url="{{.ResultURL}}" data-nonce="{{.Nonce}}" sandbox="allow-scripts allow-forms allow-same-origin" referrerpolicy="no-referrer" hidden></iframe>{{end}}
 </section>
 </main>
 <script src="/static/live.js" defer></script>

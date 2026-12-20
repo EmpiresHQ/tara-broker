@@ -8,9 +8,12 @@ import (
 	"html/template"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"unicode/utf8"
+
+	"golang.org/x/net/publicsuffix"
 
 	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/internal/liveqr"
@@ -39,6 +42,26 @@ type liveViewer interface {
 	Claim(id, secret, nonce string) (authn.BrowserLaunch, error)
 	Submit(id, secret, nonce string, result authn.BrowserResult) error
 }
+
+// liveFrameProvider is the optional seam of a configured, separately approved
+// cross-site browser integration site including its exact wrapper path. A
+// viewer supplies no frame unless this is present and valid, so an unapproved
+// integration stays hidden.
+type liveFrameProvider interface {
+	FrameOrigin() string
+	FramePath() string
+}
+
+// liveFrameConfig wraps any live viewer, including the real *liveqr.Manager,
+// with the approved integration origin and wrapper path.
+type liveFrameConfig struct {
+	liveViewer
+	origin string
+	path   string
+}
+
+func (c *liveFrameConfig) FrameOrigin() string { return c.origin }
+func (c *liveFrameConfig) FramePath() string   { return c.path }
 
 type liveClaimRequest struct {
 	Nonce string `json:"nonce"`
@@ -76,6 +99,14 @@ type livePageData struct {
 	StateText   string
 	QR          template.URL
 	ControlCode string
+	// The widget fields are present only for a manual chooser with a valid
+	// preapproved HTTPS frame origin. The frame has no src until the browser
+	// has claimed the controller and verified the frame's ready message.
+	FrameOrigin string
+	FramePath   string
+	ClaimURL    string
+	ResultURL   string
+	Nonce       string
 }
 
 type liveRouteKind uint8
@@ -407,12 +438,17 @@ func (d *Dashboard) handleLiveClaim(w http.ResponseWriter, r *http.Request, id s
 	if !ok {
 		return
 	}
+	approvedOrigin, approvedPath := d.liveFrameOrigin(), d.liveFramePath()
+	if approvedOrigin == "" || approvedPath == "" {
+		writeText(w, http.StatusNotFound, notFoundText)
+		return
+	}
 	var req liveClaimRequest
 	if !decodeLiveRequest(w, r, &req) {
 		return
 	}
 	launch, err := d.live.Claim(id, secret, req.Nonce)
-	if err != nil {
+	if err != nil || !validLiveLaunch(launch, approvedOrigin, approvedPath) {
 		writeText(w, http.StatusNotFound, notFoundText)
 		return
 	}
@@ -446,6 +482,231 @@ func (d *Dashboard) handleLiveResult(w http.ResponseWriter, r *http.Request, id 
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// liveCSPWithFrame returns the viewer policy with exactly one approved HTTPS
+// frame origin. The origin is validated before it reaches this function.
+func liveCSPWithFrame(origin string) string {
+	if origin == "" {
+		return liveCSP
+	}
+	return liveCSP + "; frame-src " + origin
+}
+
+// approvedLiveFrameOrigin accepts only one canonical HTTPS origin for a site
+// separate from the dashboard host. Any path, query, fragment, userinfo,
+// wildcard, non-HTTPS scheme, shared host or same-site sibling domain is
+// refused, because a sibling could share cookies with the dashboard.
+func approvedLiveFrameOrigin(raw, base string) (string, bool) {
+	if raw == "" || len(raw) > 512 || strings.TrimSpace(raw) != raw {
+		return "", false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Opaque != "" || u.Host == "" || u.Hostname() == "" ||
+		u.User != nil || u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery ||
+		u.Fragment != "" || u.RawFragment != "" || strings.Contains(raw, "*") ||
+		strings.HasSuffix(u.Hostname(), ".") {
+		return "", false
+	}
+	host := strings.ToLower(u.Hostname())
+	if addr, ok := canonicalIP(host); ok {
+		host = addr.String()
+	}
+	port := u.Port()
+	if port == "443" {
+		port = ""
+	}
+	if host == "" {
+		return "", false
+	}
+	if b, err := url.Parse(base); err == nil && b.Hostname() != "" {
+		if sameSite(host, b.Hostname()) {
+			return "", false
+		}
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		host += ":" + port
+	}
+	return "https://" + host, true
+}
+
+// canonicalIP parses an IP literal into its canonical unmapped form without
+// a zone, so equivalent IPv6 spellings and IPv4 mappings compare equal.
+func canonicalIP(host string) (netip.Addr, bool) {
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap().WithZone(""), true
+}
+
+// registrableSite returns the canonical IP or the public-suffix eTLD+1 of a
+// host. A host that yields no eTLD+1 is its own site.
+func registrableSite(host string) string {
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == "" {
+		return ""
+	}
+	if addr, ok := canonicalIP(host); ok {
+		return addr.String()
+	}
+	site, err := publicsuffix.EffectiveTLDPlusOne(host)
+	if err != nil {
+		return host
+	}
+	return site
+}
+
+// sameSite reports whether two hosts share a canonical IP address or a
+// registrable site under the public suffix list.
+func sameSite(a, b string) bool {
+	a = strings.TrimSuffix(strings.ToLower(a), ".")
+	b = strings.TrimSuffix(strings.ToLower(b), ".")
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	addrA, okA := canonicalIP(a)
+	addrB, okB := canonicalIP(b)
+	if okA || okB {
+		return okA && okB && addrA == addrB
+	}
+	return registrableSite(a) == registrableSite(b)
+}
+
+// liveFrameOrigin returns the configured approved frame origin, or "" when
+// the viewer has none.
+func (d *Dashboard) liveFrameOrigin() string {
+	if d.live == nil {
+		return ""
+	}
+	p, ok := d.live.(liveFrameProvider)
+	if !ok {
+		return ""
+	}
+	origin, ok := approvedLiveFrameOrigin(p.FrameOrigin(), d.live.Base())
+	if !ok {
+		return ""
+	}
+	return origin
+}
+
+// liveFramePath returns the configured approved wrapper path, or "" when the
+// viewer has none.
+func (d *Dashboard) liveFramePath() string {
+	if d.live == nil {
+		return ""
+	}
+	p, ok := d.live.(liveFrameProvider)
+	if !ok {
+		return ""
+	}
+	path, ok := approvedLiveWrapperPath(p.FramePath())
+	if !ok {
+		return ""
+	}
+	return path
+}
+
+// ConfigureLiveFrame configures the separately approved cross-site wrapper
+// origin and exact wrapper path for the dashboard's live viewer, including the
+// real *liveqr.Manager. Invalid input leaves the previous configuration.
+func (d *Dashboard) ConfigureLiveFrame(origin, path string) error {
+	if d == nil || d.live == nil {
+		return errors.New("dashboard: live viewer is not configured")
+	}
+	underlying := d.live
+	if cfg, ok := underlying.(*liveFrameConfig); ok {
+		underlying = cfg.liveViewer
+	}
+	normalizedOrigin, ok := approvedLiveFrameOrigin(origin, underlying.Base())
+	if !ok {
+		return errors.New("dashboard: invalid live frame origin")
+	}
+	normalizedPath, ok := approvedLiveWrapperPath(path)
+	if !ok {
+		return errors.New("dashboard: invalid live frame path")
+	}
+	d.live = &liveFrameConfig{liveViewer: underlying, origin: normalizedOrigin, path: normalizedPath}
+	return nil
+}
+
+// liveWidgetFrame reports the approved frame origin and wrapper path for a
+// manual chooser view. Other surfaces never receive a frame.
+func (d *Dashboard) liveWidgetFrame(view liveqr.View) (origin, path string, ok bool) {
+	if !liveManualChooser(view) || view.Nonce == "" {
+		return "", "", false
+	}
+	origin = d.liveFrameOrigin()
+	path = d.liveFramePath()
+	if origin == "" || path == "" {
+		return "", "", false
+	}
+	return origin, path, true
+}
+
+// validLiveLaunchPath bounds the wrapper path a claimed launch may load. The
+// path is relative and carries no query, fragment, traversal or encoding.
+func validLiveLaunchPath(p string) bool {
+	if p == "" || len(p) > 2048 || !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") {
+		return false
+	}
+	if strings.ContainsAny(p, "?#\\%@:") || strings.Contains(p, "//") {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] <= 0x20 || p[i] == 0x7f {
+			return false
+		}
+	}
+	for _, segment := range strings.Split(p, "/") {
+		if segment == "." || segment == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+// approvedLiveWrapperPath validates the configured wrapper path itself.
+func approvedLiveWrapperPath(p string) (string, bool) {
+	if !validLiveLaunchPath(p) {
+		return "", false
+	}
+	return p, true
+}
+
+// validLiveLaunch bounds a browser launch before the viewer receives it: the
+// exact approved origin and wrapper path, no credential in the URL and bounded
+// launch values.
+func validLiveLaunch(launch authn.BrowserLaunch, approvedOrigin, approvedPath string) bool {
+	if approvedOrigin == "" || approvedPath == "" || launch.Origin != approvedOrigin ||
+		launch.Path != approvedPath || !validLiveLaunchPath(launch.Path) {
+		return false
+	}
+	if launch.SessionToken == "" || len(launch.SessionToken) > 4096 ||
+		launch.Challenge == "" || len(launch.Challenge) > 4096 ||
+		len(launch.State) > 4096 {
+		return false
+	}
+	for _, value := range []string{launch.SessionToken, launch.Challenge, launch.State} {
+		for i := 0; i < len(value); i++ {
+			if value[i] < 0x20 || value[i] == 0x7f {
+				return false
+			}
+		}
+	}
+	for _, secret := range []string{launch.SessionToken, launch.Challenge, launch.State} {
+		if secret != "" && strings.Contains(launch.Path, secret) {
+			return false
+		}
+	}
+	return true
 }
 
 // projectLive turns the internal viewer view into the only fields a viewer
@@ -505,6 +766,16 @@ func (d *Dashboard) renderLivePage(w http.ResponseWriter, id string, view liveqr
 		StateText:   liveStateText(st.State),
 		QR:          template.URL(st.QR),
 		ControlCode: st.ControlCode,
+	}
+	if origin, path, ok := d.liveWidgetFrame(view); ok {
+		w.Header().Set("Content-Security-Policy", liveCSPWithFrame(origin))
+		data.FrameOrigin = origin
+		data.FramePath = path
+		data.ClaimURL = liveViewPath(id) + "claim"
+		data.ResultURL = liveViewPath(id) + "result"
+		data.Nonce = view.Nonce
+	} else {
+		w.Header().Set("Content-Security-Policy", liveCSP)
 	}
 	var buf bytes.Buffer
 	if err := d.livePage.Execute(&buf, data); err != nil {
