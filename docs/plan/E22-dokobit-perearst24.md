@@ -360,3 +360,8 @@ These changes override the matching rows. Use E19 Additions and contracts §§4,
 The contract is `services/health/providers/perearst24/README.md` and `providers/dokobit/README.md`, with fixtures in `services/health/providers/perearst24/testdata/`. Only headless classic Smart-ID is proven; the README's open items gate the rows they name.
 - E22-T6's fake accepts a mint with no body or with `{}` (the plan says both; the binding row decides what the client sends). It rotates `CERTIFIC_SESSION_ID` at finish, the stricter case, so the client must take the cookie from the finish answer.
 - E22-T6's fake models write outcomes from `writes.json` `fake_outcomes` only; real delivery responses stay open until E22-T9.
+
+## Additions (senior, 2026-12-20): E22-T4a status-only finish
+
+- Dokobit's successful finish is an empty HTTP 200, so `PortalIO.JSON` gains a status-only form: nil output means send, require 2xx, read and discard the body within the small JSON limit, decode nothing (contracts §6 amended in this commit). Transport and status errors stay as today.
+- Add `tara/login_runtime.go`, `tara/login_runtime_test.go` and `authn/authn.go` (doc comment only) to E22-T4a's files for that change, with an empty-200 regression test in `tara/login_runtime_test.go` and the finish test in `providers/dokobit`.
