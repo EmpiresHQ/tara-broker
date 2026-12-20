@@ -60,6 +60,10 @@ func TestOnlyDeclaredEndpoints(t *testing.T) {
 			Name: "inquiry-complete", Method: "POST", Path: "/api/prm/patient/actions/{actionId}/inquiry/complete",
 			StateChanging: true, AgentWriteTool: "answer_question", SendOrigin: true,
 		},
+		{
+			Name: "fallback", Method: "POST", Path: "/api/prm/patient/e-contacts/fallback",
+			StateChanging: true, AgentWriteTool: "new_conversation", SendOrigin: true,
+		},
 	}
 	got := svc.Endpoints()
 	if len(got) != len(want) {
@@ -84,7 +88,7 @@ func TestOnlyDeclaredEndpoints(t *testing.T) {
 		for _, forbidden := range []string{
 			"/api/prm/clinic", "/api/prm/misp", "/api/persons", "/api/ws-prm",
 			"/api/prm/public/clinic", "/api/login/dokobit/redirect",
-			"/api/prm/patient/e-contacts/fallback",
+			"/api/prm/patient/questionnaire", "/api/prm/patient/ai-questionnaire",
 		} {
 			if strings.Contains(ep.Path, forbidden) {
 				t.Errorf("endpoint %q names a forbidden or out-of-scope route", ep.Name)
@@ -104,6 +108,9 @@ func TestOnlyDeclaredEndpoints(t *testing.T) {
 			if ep.Name == "inquiry-complete" {
 				wantTool = "answer_question"
 			}
+			if ep.Name == "fallback" {
+				wantTool = "new_conversation"
+			}
 			if ep.AgentWriteTool != wantTool {
 				t.Errorf("state-changing endpoint %q is not bound to the exact %s tool", ep.Name, wantTool)
 			}
@@ -115,11 +122,46 @@ func TestOnlyDeclaredEndpoints(t *testing.T) {
 				t.Errorf("inquiry-complete path = %q, want the exact measured completion route", ep.Path)
 			}
 		}
+		if ep.Name == "fallback" {
+			if ep.Path != "/api/prm/patient/e-contacts/fallback" {
+				t.Errorf("fallback path = %q, want the exact measured fallback route", ep.Path)
+			}
+		}
 		if ep.Method != "POST" {
 			continue
 		}
 		if ep.ValidateBody == nil {
 			t.Errorf("POST endpoint %q has no exact body validator", ep.Name)
+			continue
+		}
+		if ep.Name == "fallback" {
+			if err := ep.ValidateBody([]byte(`{"eContactType":"OTHER_PROBLEM","patientPersonId":800002,"clinicId":7001,"text":"Synthetic text","fileIds":[],"aiQuestionnaireId":null,"sickLeaveType":null}`)); err != nil {
+				t.Errorf("endpoint %q refused the exact fallback body", ep.Name)
+			}
+			for _, bad := range []string{
+				`{"eContactType":"OTHER_PROBLEM","patientPersonId":800002,"clinicId":7001,"text":"Synthetic text","fileIds":[],"aiQuestionnaireId":null}`,
+				`{"eContactType":"OTHER_PROBLEM","patientPersonId":800002,"clinicId":7001,"text":"Synthetic text","aiQuestionnaireId":null,"sickLeaveType":null}`,
+				`{"eContactType":"OTHER_PROBLEM","patientPersonId":"800002","clinicId":7001,"text":"Synthetic text","fileIds":[],"aiQuestionnaireId":null,"sickLeaveType":null}`,
+				`{"eContactType":"OTHER_PROBLEM","patientPersonId":0,"clinicId":7001,"text":"Synthetic text","fileIds":[],"aiQuestionnaireId":null,"sickLeaveType":null}`,
+				`{"eContactType":"OTHER_PROBLEM","patientPersonId":800002,"clinicId":"7001","text":"Synthetic text","fileIds":[],"aiQuestionnaireId":null,"sickLeaveType":null}`,
+				`{"eContactType":"OTHER_PROBLEM","patientPersonId":800002,"clinicId":0,"text":"Synthetic text","fileIds":[],"aiQuestionnaireId":null,"sickLeaveType":null}`,
+				`{"eContactType":"","patientPersonId":800002,"clinicId":7001,"text":"Synthetic text","fileIds":[],"aiQuestionnaireId":null,"sickLeaveType":null}`,
+				`{"eContactType":" OTHER_PROBLEM ","patientPersonId":800002,"clinicId":7001,"text":"Synthetic text","fileIds":[],"aiQuestionnaireId":null,"sickLeaveType":null}`,
+				`{"eContactType":"OTHER_PROBLEM","patientPersonId":800002,"clinicId":7001,"text":"   ","fileIds":[],"aiQuestionnaireId":null,"sickLeaveType":null}`,
+				`{"eContactType":"OTHER_PROBLEM","patientPersonId":800002,"clinicId":7001,"text":"Synthetic text","fileIds":[1],"aiQuestionnaireId":null,"sickLeaveType":null}`,
+				`{"eContactType":"OTHER_PROBLEM","patientPersonId":800002,"clinicId":7001,"text":"Synthetic text","fileIds":null,"aiQuestionnaireId":null,"sickLeaveType":null}`,
+				`{"eContactType":"OTHER_PROBLEM","patientPersonId":800002,"clinicId":7001,"text":"Synthetic text","fileIds":[],"aiQuestionnaireId":1,"sickLeaveType":null}`,
+				`{"eContactType":"OTHER_PROBLEM","patientPersonId":800002,"clinicId":7001,"text":"Synthetic text","fileIds":[],"aiQuestionnaireId":null,"sickLeaveType":"X"}`,
+				`{"eContactType":"OTHER_PROBLEM","patientPersonId":800002,"clinicId":7001,"text":"Synthetic text","fileIds":[],"aiQuestionnaireId":null,"sickLeaveType":null,"extra":1}`,
+				`{"eContactType":"OTHER_PROBLEM","patientPersonId":800002,"clinicId":7001,"text":"Synthetic text","text":"Synthetic text","fileIds":[],"aiQuestionnaireId":null,"sickLeaveType":null}`,
+				"{\"eContactType\":\"OTHER_PROBLEM\",\"patientPersonId\":800002,\"clinicId\":7001,\"text\":\"bad\xff\",\"fileIds\":[],\"aiQuestionnaireId\":null,\"sickLeaveType\":null}",
+				`{"infoText":"Synthetic text","infoFileIds":[]}`,
+				`not json`,
+			} {
+				if err := ep.ValidateBody([]byte(bad)); err == nil {
+					t.Errorf("endpoint %q accepted a body that is not the exact fallback shape", ep.Name)
+				}
+			}
 			continue
 		}
 		if ep.Name == "inquiry-complete" {

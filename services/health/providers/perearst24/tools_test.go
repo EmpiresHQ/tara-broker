@@ -547,9 +547,44 @@ func TestNoGenericResource(t *testing.T) {
 		t.Error("answer_question tool has no output schema")
 	}
 
+	newTool := findServiceTool(t, svc, "new_conversation")
+	if !newTool.Write {
+		t.Error("new_conversation is not declared as a write tool")
+	}
+	if newTool.Effect != "" {
+		t.Error("new_conversation declares an effect")
+	}
+	var newSchema struct {
+		Type                 string                     `json:"type"`
+		Properties           map[string]json.RawMessage `json:"properties"`
+		Required             []string                   `json:"required"`
+		AdditionalProperties *bool                      `json:"additionalProperties"`
+	}
+	if err := json.Unmarshal(newTool.InputSchema, &newSchema); err != nil {
+		t.Fatal("new_conversation input schema is not JSON")
+	}
+	if newSchema.Type != "object" || newSchema.AdditionalProperties == nil ||
+		*newSchema.AdditionalProperties {
+		t.Fatal("new_conversation input schema is not a closed object")
+	}
+	if len(newSchema.Properties) != 3 {
+		t.Fatalf("new_conversation schema has %d properties, want only clinic_id, e_contact_type and text", len(newSchema.Properties))
+	}
+	for _, key := range []string{"clinic_id", "e_contact_type", "text"} {
+		if _, ok := newSchema.Properties[key]; !ok {
+			t.Errorf("new_conversation schema is missing %q", key)
+		}
+	}
+	if len(newSchema.Required) != 3 {
+		t.Error("new_conversation schema does not require clinic_id, e_contact_type and text")
+	}
+	if len(newTool.OutputSchema) == 0 {
+		t.Error("new_conversation tool has no output schema")
+	}
+
 	eps := svc.Endpoints()
-	if len(eps) != 8 {
-		t.Fatalf("service declares %d endpoint(s), want the five reads plus the info, reopen and inquiry completion writes", len(eps))
+	if len(eps) != 9 {
+		t.Fatalf("service declares %d endpoint(s), want the five reads plus the info, reopen, inquiry completion and fallback writes", len(eps))
 	}
 	for _, ep := range eps {
 		switch ep.Name {
@@ -572,6 +607,11 @@ func TestNoGenericResource(t *testing.T) {
 				ep.AgentWriteTool != "answer_question" || ep.AgentReadable {
 				t.Error("inquiry-complete endpoint is not the exact answer_question write route")
 			}
+		case "fallback":
+			if ep.Path != "/api/prm/patient/e-contacts/fallback" || !ep.StateChanging ||
+				ep.AgentWriteTool != "new_conversation" || ep.AgentReadable {
+				t.Error("fallback endpoint is not the exact new_conversation write route")
+			}
 		case "clinics":
 			if ep.Path != "/api/prm/patient/clinics" {
 				t.Errorf("clinics endpoint path = %q, want the exact member clinics path", ep.Path)
@@ -589,7 +629,7 @@ func TestNoGenericResource(t *testing.T) {
 		}
 		for _, forbidden := range []string{
 			"/api/persons", "/api/prm/clinic", "/api/prm/misp",
-			"/api/prm/patient/e-contacts/fallback", "/api/prm/patient/unknown",
+			"/api/prm/patient/questionnaire", "/api/prm/patient/unknown",
 		} {
 			if strings.Contains(ep.Path, forbidden) {
 				t.Errorf("endpoint %q exposes a forbidden or generic path", ep.Name)
@@ -748,6 +788,36 @@ func TestNoGenericResource(t *testing.T) {
 		Body: []byte(`{"infoText":"Synthetic text","infoFileIds":[]}`),
 	}); err == nil || err.Error() != "bad_request: endpoint not available to tools" {
 		t.Errorf("an answer_question authority was allowed to call the info write (code %q)", tara.CodeOf(err))
+	}
+	fallbackBody := []byte(`{"eContactType":"OTHER_PROBLEM","patientPersonId":800002,"clinicId":7001,"text":"Synthetic text","fileIds":[],"aiQuestionnaireId":null,"sickLeaveType":null}`)
+	newAuthority := tara.Authority{Agent: true, ToolName: "new_conversation", Write: true}
+	if ep, path, err := tara.CheckAuthorized(eps, newAuthority, tara.Request{
+		Endpoint: "fallback", Body: fallbackBody,
+	}); err != nil {
+		t.Errorf("the named new_conversation authority was refused the fallback write (code %q)", tara.CodeOf(err))
+	} else if ep.Method != http.MethodPost || path != "/api/prm/patient/e-contacts/fallback" {
+		t.Error("fallback write did not resolve to the exact measured route")
+	}
+	if _, _, err := tara.CheckAuthorized(eps, newAuthority, tara.Request{
+		Endpoint: "fallback", Query: url.Values{"patientPersonId": []string{"800102"}}, Body: fallbackBody,
+	}); err == nil || err.Error() != "bad_request: query parameter not declared" {
+		t.Errorf("fallback write accepted an undeclared patient override query (code %q)", tara.CodeOf(err))
+	}
+	if _, _, err := tara.CheckAuthorized(eps, writeAuthority, tara.Request{
+		Endpoint: "fallback", Body: fallbackBody,
+	}); err == nil || err.Error() != "bad_request: endpoint not available to tools" {
+		t.Errorf("a send_message authority was allowed to call the fallback write (code %q)", tara.CodeOf(err))
+	}
+	if _, _, err := tara.CheckAuthorized(eps, answerAuthority, tara.Request{
+		Endpoint: "fallback", Body: fallbackBody,
+	}); err == nil || err.Error() != "bad_request: endpoint not available to tools" {
+		t.Errorf("an answer_question authority was allowed to call the fallback write (code %q)", tara.CodeOf(err))
+	}
+	if _, _, err := tara.CheckAuthorized(eps, newAuthority, tara.Request{
+		Endpoint: "info", PathArgs: map[string]string{"id": "5003"},
+		Body: []byte(`{"infoText":"Synthetic text","infoFileIds":[]}`),
+	}); err == nil || err.Error() != "bad_request: endpoint not available to tools" {
+		t.Errorf("a new_conversation authority was allowed to call the info write (code %q)", tara.CodeOf(err))
 	}
 }
 

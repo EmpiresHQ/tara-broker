@@ -64,4 +64,9 @@ var endpoints = []tara.Endpoint{
 		StateChanging: true, AgentWriteTool: "answer_question", SendOrigin: true,
 		ValidateBody: validateAnswerWriteBody,
 	},
+	{
+		Name: fallbackEndpoint, Method: "POST", Path: contactsPath + "/fallback",
+		StateChanging: true, AgentWriteTool: "new_conversation", SendOrigin: true,
+		ValidateBody: validateFallbackWriteBody,
+	},
 }

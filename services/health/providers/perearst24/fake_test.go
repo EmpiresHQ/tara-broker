@@ -314,6 +314,88 @@ func fakeAnswerWritePath(path string) bool {
 	return len(parts) == 3 && fakeNumericID(parts[0]) && parts[1] == "inquiry" && parts[2] == "complete"
 }
 
+// fakeFallbackBodyValid verifies the exact fallback write shape independently
+// of the production validator: the seven exact keys, positive integer ids,
+// nonblank preserved text, an empty fileIds array and both explicit nulls. A
+// malformed body is refused with 400.
+func fakeFallbackBodyValid(body []byte) bool {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(body, &doc); err != nil || len(doc) != 7 {
+		return false
+	}
+	var contactType string
+	if raw, ok := doc["eContactType"]; !ok {
+		return false
+	} else if err := json.Unmarshal(raw, &contactType); err != nil || strings.TrimSpace(contactType) == "" ||
+		strings.TrimSpace(contactType) != contactType {
+		return false
+	}
+	for _, key := range []string{"patientPersonId", "clinicId"} {
+		raw, ok := doc[key]
+		if !ok {
+			return false
+		}
+		value, ok := decodeJSONInteger(raw)
+		if !ok || value <= 0 {
+			return false
+		}
+	}
+	var text string
+	if raw, ok := doc["text"]; !ok {
+		return false
+	} else if err := json.Unmarshal(raw, &text); err != nil || strings.TrimSpace(text) == "" {
+		return false
+	}
+	filesRaw, ok := doc["fileIds"]
+	if !ok {
+		return false
+	}
+	var files []json.RawMessage
+	if err := json.Unmarshal(filesRaw, &files); err != nil || files == nil || len(files) != 0 {
+		return false
+	}
+	for _, key := range []string{"aiQuestionnaireId", "sickLeaveType"} {
+		raw, ok := doc[key]
+		if !ok || !isJSONNull(raw) {
+			return false
+		}
+	}
+	return true
+}
+
+// fakeFallbackWritePath reports whether path is the one simple fallback write
+// route.
+func fakeFallbackWritePath(path string) bool {
+	return path == contactsPath+"/fallback"
+}
+
+// fallbackAttempts counts the POST requests the fake received on the fallback
+// route. Every attempt is counted, including a refused or lost one.
+func (f *fakePortal) fallbackAttempts() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, r := range f.requests {
+		if r.Method == http.MethodPost && fakeFallbackWritePath(r.Path) {
+			n++
+		}
+	}
+	return n
+}
+
+// fallbackWriteRequests returns the recorded fallback write attempts in order.
+func (f *fakePortal) fallbackWriteRequests() []fakeRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []fakeRequest
+	for _, r := range f.requests {
+		if r.Method == http.MethodPost && fakeFallbackWritePath(r.Path) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // answerWriteRequests returns the recorded inquiry completion write attempts in
 // order.
 func (f *fakePortal) answerWriteRequests() []fakeRequest {
@@ -549,6 +631,9 @@ func (f *fakePortal) serve(r *http.Request, body []byte) (*http.Response, error)
 	case "/api/prm/patient/e-contacts/fallback":
 		if r.Method != http.MethodPost {
 			return fakeResponse(r, http.StatusMethodNotAllowed, nil), nil
+		}
+		if !fakeFallbackBodyValid(body) {
+			return fakeResponse(r, http.StatusBadRequest, nil), nil
 		}
 		return f.writeAnswerLocked(r, body)
 	case "/api/prm/patient/clinics":

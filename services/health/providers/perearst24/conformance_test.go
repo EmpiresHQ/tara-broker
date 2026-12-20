@@ -154,6 +154,18 @@ func conformanceCases(t *testing.T, cur *conformanceCurrent) []taratest.ToolCase
 			SubjectID: fakeOwnerCode,
 		},
 		{
+			Name: "new conversation",
+			Tool: "new_conversation",
+			Args: `{"clinic_id":"7001","e_contact_type":"OTHER_PROBLEM","text":"SYNTHETIC-BODY-MARKER-CONFORMANCE-NEW"}`,
+			Responses: map[string]string{
+				"clinics":         fakeClinicsFixture(t, "clinics"),
+				"e-contact-types": fakeClinicsFixture(t, "types"),
+				"fallback":        `{}`,
+			},
+			Script:    script,
+			SubjectID: fakeOwnerCode,
+		},
+		{
 			Name: "answer question",
 			Tool: "answer_question",
 			Args: `{"conversation_id":"5002","action_id":"6004","text":"SYNTHETIC-BODY-MARKER-CONFORMANCE-ANSWER"}`,

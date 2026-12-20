@@ -176,7 +176,7 @@ type conversationsResult struct {
 func (s *Service) Tools() []service.Tool {
 	return []service.Tool{
 		s.conversationsTool(), s.conversationTool(), s.clinicsTool(),
-		s.sendMessageTool(), s.answerQuestionTool(),
+		s.sendMessageTool(), s.answerQuestionTool(), s.newConversationTool(),
 	}
 }
 
