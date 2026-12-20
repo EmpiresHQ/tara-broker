@@ -399,6 +399,43 @@ func groupPeople(connected []grantService) []personChoice {
 	return people
 }
 
+// agentsUpdateSkills rewrites the tara-broker skill of the detected agents
+// (or only the named ones) and touches nothing else: after a release the
+// skill changes, while each agent keeps its token and its grants.
+func agentsUpdateSkills(names []string, stdout, stderr io.Writer, env agents.Env) int {
+	want := make(map[string]bool, len(names))
+	for _, n := range names {
+		want[n] = true
+	}
+	updated, failed := 0, false
+	for _, a := range agents.All() {
+		if len(want) > 0 && !want[a.Name] {
+			continue
+		}
+		delete(want, a.Name)
+		if !a.Detected(env) {
+			continue
+		}
+		if err := a.InstallSkill(env); err != nil {
+			fmt.Fprintf(stdout, "%s: failed: %s\n", a.Name, oneLine(err.Error()))
+			failed = true
+			continue
+		}
+		fmt.Fprintf(stdout, "%s: skill updated\n", a.Name)
+		updated++
+	}
+	for n := range want {
+		return fail(stderr, fmt.Errorf("unknown agent %q", n))
+	}
+	if updated == 0 && !failed {
+		return fail(stderr, errors.New("no supported agents found on this machine"))
+	}
+	if failed {
+		return 1
+	}
+	return 0
+}
+
 // agentsInstall implements "tara-brokerd agents install". Questions and
 // prompts go to stderr, results to stdout; stdin and the password reader are
 // injected so tests need no terminal.
@@ -409,6 +446,7 @@ func agentsInstall(args []string, stdin io.Reader, stdout, stderr io.Writer, env
 	stateDir := fs.String("state-dir", "", "state directory of the daemon (default: the user's state directory)")
 	dryRun := fs.Bool("dry-run", false, "show what would be done without creating tokens or changing files")
 	everyone := fs.Bool("everyone", false, "grant every person without asking")
+	skillsOnly := fs.Bool("skills-only", false, "only update the tara-broker skill of the installed agents; no password, no new tokens")
 	var agentFlags stringList
 	fs.Var(&agentFlags, "agent", "connect only this agent; repeatable")
 	if err := fs.Parse(args); err != nil {
@@ -417,6 +455,10 @@ func agentsInstall(args []string, stdin io.Reader, stdout, stderr io.Writer, env
 	if fs.NArg() != 0 {
 		usage(stderr)
 		return 2
+	}
+
+	if *skillsOnly {
+		return agentsUpdateSkills(agentFlags, stdout, stderr, env)
 	}
 
 	addr := strings.TrimSpace(*dashboardFlag)

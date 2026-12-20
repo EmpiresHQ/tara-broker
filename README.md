@@ -77,6 +77,14 @@ On Linux the binary installed by `service install` is `~/.local/bin/tara-brokerd
 
 It asks for each person found in the connected portals whether the assistants may read their data (`-everyone` answers yes to all without asking). On its first start the daemon listens on `127.0.0.1:8787` and `127.0.0.1:8788` (or the next free port by twos if one is already in use) and saves the addresses it actually bound in `addresses.json` in its state directory; later starts reuse them, and `agents install` reads the dashboard address from that file (use `-state-dir` if the daemon uses another state directory). If another program already uses a saved or flagged port, start the daemon with `-mcp-addr` and `-dashboard-addr`, and give the dashboard address to `agents install -dashboard`. If `addresses.json` is damaged, remove it or start with both flags. A Tailscale address or a loopback address other than `127.0.0.1` or `[::1]` is not saved in `addresses.json`; give those binds with the flags on every start.
 
+After an update, refresh the assistants' tara-broker skill without new tokens or the password:
+
+```sh
+tara-brokerd agents install -skills-only
+```
+
+Each assistant keeps its token and the access you gave it.
+
 For an assistant on another machine, see [skills/tara-broker/INSTALL.md](skills/tara-broker/INSTALL.md).
 
 ## Log in from the terminal

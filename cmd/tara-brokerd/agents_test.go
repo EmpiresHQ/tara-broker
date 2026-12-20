@@ -1598,3 +1598,33 @@ func TestInstallDashboardFlagWins(t *testing.T) {
 		t.Errorf("agents install changed addresses.json = %q, want it unchanged %q", string(after), string(before))
 	}
 }
+
+// TestAgentsInstallSkillsOnly checks that -skills-only rewrites the skill of
+// the detected agents without asking for the password, contacting the
+// dashboard, creating a token or running any agent program.
+func TestAgentsInstallSkillsOnly(t *testing.T) {
+	runner := &agentRunner{}
+	env := newFakeEnv(t, runner, "pi", "hermes")
+	passwords := &scriptedPasswords{}
+	res := runInstallWithPasswords(t, env, []string{"-skills-only", "-dashboard", "http://127.0.0.1:1"}, "", passwords)
+	if res.code != 0 {
+		t.Fatalf("exit %d: %s", res.code, res.combined())
+	}
+	if passwords.calls != 0 {
+		t.Error("-skills-only asked for the password")
+	}
+	if len(runner.snapshot()) != 0 {
+		t.Error("-skills-only ran an agent program")
+	}
+	if !strings.Contains(res.stdout, "pi: skill updated") || !strings.Contains(res.stdout, "hermes: skill updated") {
+		t.Errorf("missing update lines: %q", res.stdout)
+	}
+	for _, p := range []string{".pi/agent/skills/tara-broker/SKILL.md", ".hermes/skills/productivity/tara-broker/SKILL.md"} {
+		if _, err := os.Stat(filepath.Join(env.Home, p)); err != nil {
+			t.Errorf("skill not written at %s", p)
+		}
+	}
+	if res := runInstallWithPasswords(t, env, []string{"-skills-only", "-agent", "nope"}, "", &scriptedPasswords{}); res.code == 0 {
+		t.Error("-skills-only accepted an unknown agent")
+	}
+}

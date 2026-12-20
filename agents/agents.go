@@ -81,6 +81,15 @@ func (a Agent) Install(ctx context.Context, env Env, mcpURL, token string) error
 	return nil
 }
 
+// InstallSkill rewrites only the tara-broker skill for the agent: no MCP
+// registration and no token, so an update keeps the agent's existing token.
+func (a Agent) InstallSkill(env Env) error {
+	if env.Home == "" || a.skillDir == nil {
+		return errors.New("agents: unknown agent or empty home directory")
+	}
+	return writeSkill(env, a.skillDir(env))
+}
+
 // run runs one agent program and wraps its error with the program's name
 // only: neither arguments nor stdin are ever part of the error.
 func run(ctx context.Context, env Env, stdin, name string, args ...string) error {
