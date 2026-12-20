@@ -316,7 +316,8 @@ func parseContact(raw json.RawMessage) (contact, error) {
 	if ct.Flow, ok = requiredJSONString(doc, "flow"); !ok || strings.TrimSpace(ct.Flow) == "" {
 		return contact{}, errUnreadableAnswer
 	}
-	waiting, ok := optionalNullableString(doc, "waitingFor")
+	// Only a closed conversation may omit waitingFor (live 2026-12-20).
+	waiting, ok := nullableStringOptionalIf(doc, "waitingFor", ct.Status == "COMPLETED")
 	if !ok {
 		return contact{}, errUnreadableAnswer
 	}
@@ -381,7 +382,8 @@ func parseContactAction(raw json.RawMessage) (contactAction, bool) {
 	if !ok || strings.TrimSpace(party) == "" {
 		return contactAction{}, false
 	}
-	question, ok := optionalNullableString(doc, "question")
+	// Only an INFO action may omit question (live 2026-12-20).
+	question, ok := nullableStringOptionalIf(doc, "question", actionType == "INFO")
 	if !ok {
 		return contactAction{}, false
 	}
@@ -462,11 +464,11 @@ func requiredJSONInteger(doc map[string]json.RawMessage, key string) (int64, boo
 
 // requiredNullableString distinguishes an absent key from an explicit null and
 // keeps a present string value.
-// optionalNullableString is requiredNullableString for a key the live portal
-// omits instead of sending null (waitingFor on closed conversations, question
-// on INFO actions; measured 2026-12-20).
-func optionalNullableString(doc map[string]json.RawMessage, key string) (*string, bool) {
-	if _, ok := doc[key]; !ok {
+// nullableStringOptionalIf is requiredNullableString, except that the key may
+// be absent (read as null) when omittable holds: the live portal omits
+// waitingFor on closed conversations and question on INFO actions.
+func nullableStringOptionalIf(doc map[string]json.RawMessage, key string, omittable bool) (*string, bool) {
+	if _, ok := doc[key]; !ok && omittable {
 		return nil, true
 	}
 	return requiredNullableString(doc, key)

@@ -391,11 +391,11 @@ func TestLiveOmittedFields(t *testing.T) {
 	body := editedContactsFixture(t, func(entries []any) {
 		for _, e := range entries {
 			ct := e.(map[string]any)
-			if ct["waitingFor"] == nil {
+			if ct["status"] == "COMPLETED" {
 				delete(ct, "waitingFor")
 			}
 			for _, a := range ct["actions"].([]any) {
-				if a.(map[string]any)["question"] == nil {
+				if a.(map[string]any)["type"] == "INFO" {
 					delete(a.(map[string]any), "question")
 				}
 			}
@@ -412,6 +412,31 @@ func TestLiveOmittedFields(t *testing.T) {
 	}
 	if _, err := parseContactsPage([]byte(strings.Replace(body, `"feedbackNeeded"`, `"feedbackNeededX"`, 1)), 20); err == nil {
 		t.Error("a missing required field is still refused")
+	}
+	// An open conversation and a non-INFO action keep the strict rule.
+	strict := editedContactsFixture(t, func(entries []any) {
+		for _, e := range entries {
+			if ct := e.(map[string]any); ct["status"] == "SUBMITTED" {
+				delete(ct, "waitingFor")
+			}
+		}
+	})
+	if _, err := parseContactsPage([]byte(strict), 20); err == nil {
+		t.Error("a SUBMITTED conversation without waitingFor was accepted")
+	}
+	inquiry := editedContactsFixture(t, func(entries []any) {
+		for _, e := range entries {
+			for _, a := range e.(map[string]any)["actions"].([]any) {
+				if a.(map[string]any)["type"] != "INFO" {
+					delete(a.(map[string]any), "question")
+				}
+			}
+		}
+	})
+	if inquiry != editedContactsFixture(t, func([]any) {}) {
+		if _, err := parseContactsPage([]byte(inquiry), 20); err == nil {
+			t.Error("a non-INFO action without question was accepted")
+		}
 	}
 
 	tl := editedTimelineFixture(t, "waiting_inquiry", func(doc map[string]any) {

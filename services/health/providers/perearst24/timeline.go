@@ -235,7 +235,7 @@ func parseTimelineContact(raw json.RawMessage) (timelineContact, error) {
 	if out.ClinicName, ok = requiredJSONString(doc, "clinicName"); !ok {
 		return timelineContact{}, errUnreadableAnswer
 	}
-	if out.WaitingFor, ok = optionalNullableString(doc, "waitingFor"); !ok {
+	if out.WaitingFor, ok = nullableStringOptionalIf(doc, "waitingFor", out.Status == "COMPLETED"); !ok {
 		return timelineContact{}, errUnreadableAnswer
 	}
 	if out.WaitingFor != nil && *out.WaitingFor != "PATIENT" {
