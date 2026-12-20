@@ -125,6 +125,7 @@ type serviceView struct {
 	NotConnected      bool
 	Connected         bool
 	QuickQR           *loginOfferView
+	QuickCode         *loginOfferView // stored Smart-ID push with a comparison code
 	Favorite          bool
 	Granted           int
 	GrantsUnavailable bool
@@ -813,6 +814,12 @@ func newServiceView(st tara.Status, now time.Time) serviceView {
 		for _, offer := range st.Offers {
 			if isSmartIDQR(offer) {
 				v.QuickQR = &loginOfferView{Binding: offer.Binding, Method: string(offer.Method)}
+				break
+			}
+		}
+		for _, offer := range st.Offers {
+			if v.QuickQR == nil && isStoredSmartIDPush(offer) {
+				v.QuickCode = &loginOfferView{Binding: offer.Binding, Method: string(offer.Method)}
 				break
 			}
 		}

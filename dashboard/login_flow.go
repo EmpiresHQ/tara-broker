@@ -416,6 +416,13 @@ func isSmartIDQR(offer authn.Offer) bool {
 		(offer.Surface == authn.SurfaceQRLink || offer.Surface == authn.SurfaceQRPNG)
 }
 
+// isStoredSmartIDPush reports a classic Smart-ID push to the stored personal
+// code whose comparison code the owner checks on the phone.
+func isStoredSmartIDPush(offer authn.Offer) bool {
+	return !offer.LocalCard && offer.Method == tara.LoginSmartIDCode && offer.StoredPush &&
+		offer.Input == authn.InputPersonalCode && offer.Surface == authn.SurfaceCompare
+}
+
 // isLocalCardOffer reports the one well-formed owner-only ID card offer.
 func isLocalCardOffer(offer authn.Offer) bool {
 	return offer.LocalCard && offer.Method == authn.MethodIDCard &&

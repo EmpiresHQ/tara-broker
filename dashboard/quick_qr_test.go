@@ -165,3 +165,39 @@ func TestQuickQRDialogSuccess(t *testing.T) {
 		t.Fatal("browser did not show the QR, close the dialog and refresh the connected card")
 	}
 }
+
+// TestQuickCodeVisibility checks that a service whose only quick offer is a
+// stored Smart-ID push gets the comparison-code button, and that a QR offer
+// takes precedence over it.
+func TestQuickCodeVisibility(t *testing.T) {
+	code := loginOffers()[1]
+	for _, tc := range []struct {
+		name   string
+		state  tara.State
+		offers []authn.Offer
+		want   bool
+	}{
+		{"stored push", tara.StateNotConnected, []authn.Offer{code}, true},
+		{"qr wins", tara.StateNotConnected, []authn.Offer{loginOffers()[0], code}, false},
+		{"mobile-id only", tara.StateNotConnected, []authn.Offer{loginOffers()[2]}, false},
+		{"connected", tara.StateConnected, []authn.Offer{code}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newServicesFixture(t, loginService(tc.offers...))
+			fx.setHealthStatus(tc.state, func(st *tara.Status) {
+				st.Offers = tc.offers
+				if tc.state == tara.StateConnected {
+					st.ExpiresAt = testStart.Add(time.Hour)
+				}
+			})
+			page := fx.getServicesPage(t)
+			if strings.Contains(page, `class="quick-code"`) != tc.want ||
+				strings.Contains(page, `/static/quick-code.js`) != tc.want {
+				t.Error("unexpected push code shortcut visibility")
+			}
+			if fx.called("BeginLogin", "health") != 0 {
+				t.Error("loading Services started a login")
+			}
+		})
+	}
+}

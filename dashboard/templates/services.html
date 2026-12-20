@@ -18,7 +18,7 @@
 <button type="button" id="copy-token" data-copy-source="next-step-command" data-copy-status="copy-status" hidden>Copy command</button>
 <span role="status" id="copy-status"></span>
 </section>
-{{end}}{{$hasQR := false}}{{if .Data.Groups}}
+{{end}}{{$hasQR := false}}{{$hasCode := false}}{{if .Data.Groups}}
 <div class="list-tools">
 <label class="filter"><span class="visually-hidden">Search your services</span><input type="search" data-service-search placeholder="Search your services" autocomplete="off"></label>
 <form class="order" method="post" action="/services/sort" aria-label="Sort services">
@@ -50,6 +50,12 @@
 <input type="hidden" name="binding" value="{{.QuickQR.Binding}}">
 <input type="hidden" name="method" value="{{.QuickQR.Method}}">
 <button type="submit" class="qr-button" title="Scan with Smart-ID" aria-label="Connect {{.Title}} with Smart-ID QR" aria-haspopup="dialog">{{template "qr-icon"}}</button>
+</form>
+{{end}}{{if .QuickCode}}{{$hasCode = true}}<form class="quick-code" method="post" action="/services/{{.Name}}/login" hidden>
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+<input type="hidden" name="binding" value="{{.QuickCode.Binding}}">
+<input type="hidden" name="method" value="{{.QuickCode.Method}}">
+<button type="submit" class="code-button" title="Send a Smart-ID push" aria-label="Connect {{.Title}} with a Smart-ID push"><span class="control-code"><span class="code" role="status"></span></span></button>
 </form>
 {{end}}{{end}}</div>
 <div class="service-details" id="details-{{.Name}}" hidden>
@@ -123,8 +129,9 @@
 <button type="button" class="qr-button" title="Retry Smart-ID QR" aria-label="Retry Smart-ID QR">{{template "qr-icon"}}</button>
 </div>
 </dialog>
-<script src="/static/login.js" defer></script>
 <script src="/static/quick-qr.js" defer></script>
+{{end}}{{if or $hasQR $hasCode}}<script src="/static/login.js" defer></script>
+{{end}}{{if $hasCode}}<script src="/static/quick-code.js" defer></script>
 {{end}}{{if not .Data.Groups}}{{if not .Data.Catalog.Show}}<p class="empty">No services available.</p>
 {{end}}{{end}}{{if .Data.Catalog.Show}}
 <div class="catalog" id="add-portal">

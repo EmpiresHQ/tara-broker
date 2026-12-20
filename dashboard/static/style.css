@@ -160,6 +160,12 @@ section, .empty { padding: 24px; }
 .service .actions :is(button,.connect), .service-details button { padding: 6px 11px; font-size: 13px; }
 .service .actions .qr-button { width: 34px; height: 34px; padding: 0; }
 .service .actions .qr-button svg { width: 18px; }
+.service .actions .code-button { min-width: 64px; height: 34px; padding: 0 10px; color: #d3cbff; border-color: #a795ff48; background: #9784ff19; font: 600 15px/1 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 3px; }
+.code-button .code:empty::before { content: "····"; opacity: .55; }
+.quick-code.pending .code:empty::before { animation: code-wait 1.2s ease-in-out infinite; }
+.quick-code.failed .code-button { border-color: #ff7a9a66; color: #ffb3c4; }
+@keyframes code-wait { 50% { opacity: .15; } }
+@media (prefers-reduced-motion: reduce) { .quick-code.pending .code:empty::before { animation: none; } }
 .service-details { grid-column: 1 / -1; margin: 10px 0 6px 52px; }
 .service-details > * { margin: 12px 0 0; }
 .service-details .details { margin-top: 0; }
