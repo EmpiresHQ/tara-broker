@@ -4,7 +4,6 @@ package agents
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -73,18 +72,13 @@ func (a Agent) Install(ctx context.Context, env Env, mcpURL, token string) error
 	case a.install == nil || a.skillDir == nil:
 		return errors.New("agents: unknown agent")
 	}
-	// The skill is staged before the MCP registration changes: a skill that
-	// cannot be written leaves the agent's registration and token untouched,
-	// and a failed registration leaves no skill behind.
-	st, err := stageSkill(env.Home, a.skillDir(env))
-	if err != nil {
-		return err
-	}
 	if err := a.install(ctx, env, mcpURL, token); err != nil {
-		st.abort()
 		return redact(err, token)
 	}
-	return st.commit()
+	if err := writeSkill(env, a.skillDir(env)); err != nil {
+		return redact(err, token)
+	}
+	return nil
 }
 
 // InstallSkill rewrites only the tara-broker skill for the agent: no MCP
@@ -110,113 +104,13 @@ func run(ctx context.Context, env Env, stdin, name string, args ...string) error
 
 // writeSkill creates <skillDir>/tara-broker and writes SKILL.md in it.
 func writeSkill(env Env, skillDir string) error {
-	st, err := stageSkill(env.Home, skillDir)
-	if err != nil {
-		return err
-	}
-	return st.commit()
-}
-
-// stagedSkill is a SKILL.md written to a temporary name inside the opened
-// skill directory, not yet in place.
-type stagedSkill struct {
-	home    string
-	root    *os.Root
-	tmp     string
-	created []string // directories made for it, relative to home, in order
-}
-
-// stageSkill walks to <skillDir>/tara-broker one component at a time through
-// os.Root, creating missing directories, refusing links and checking that each
-// directory opened is the one just inspected, and writes the skill to a fresh
-// temporary file there. No link, planted before or during the walk, can
-// redirect the write.
-func stageSkill(home, skillDir string) (*stagedSkill, error) {
-	st := &stagedSkill{home: home}
-	if err := st.open(filepath.Join(skillDir, ServerName)); err != nil {
-		st.abort()
-		return nil, err
-	}
-	st.tmp = ".SKILL-" + rand.Text() + ".md"
-	f, err := st.root.OpenFile(st.tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-	if err != nil {
-		st.tmp = ""
-		st.abort()
-		return nil, fmt.Errorf("skill file: %w", err)
-	}
-	_, werr := f.WriteString(skills.TaraBroker)
-	if cerr := f.Close(); werr == nil {
-		werr = cerr
-	}
-	if werr != nil {
-		st.abort()
-		return nil, fmt.Errorf("skill file: %w", werr)
-	}
-	return st, nil
-}
-
-// commit puts the staged file in place as SKILL.md by rename inside the
-// skill directory: a link at SKILL.md is replaced, never followed.
-func (st *stagedSkill) commit() error {
-	defer st.root.Close()
-	if err := st.root.Rename(st.tmp, "SKILL.md"); err != nil {
-		st.root.Remove(st.tmp)
-		return fmt.Errorf("skill file: %w", err)
-	}
-	return nil
-}
-
-// abort removes the staged file and the directories made for it.
-func (st *stagedSkill) abort() {
-	if st.root != nil {
-		if st.tmp != "" {
-			st.root.Remove(st.tmp)
-		}
-		st.root.Close()
-	}
-	for i := len(st.created) - 1; i >= 0; i-- {
-		os.Remove(filepath.Join(st.home, st.created[i])) // empty directories only
-	}
-}
-
-// open walks from home to dir and keeps the final directory as st.root.
-func (st *stagedSkill) open(dir string) error {
-	errLinked := errors.New("skill directory: not a plain directory")
-	rel, err := filepath.Rel(st.home, dir)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return errors.New("skill directory: outside the home directory")
-	}
-	root, err := os.OpenRoot(st.home)
-	if err != nil {
+	dir := filepath.Join(skillDir, ServerName)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("skill directory: %w", err)
 	}
-	walked := ""
-	for _, part := range strings.Split(rel, string(filepath.Separator)) {
-		walked = filepath.Join(walked, part)
-		if err := root.Mkdir(part, 0o755); err == nil {
-			st.created = append(st.created, walked)
-		} else if !errors.Is(err, fs.ErrExist) {
-			root.Close()
-			return fmt.Errorf("skill directory: %w", err)
-		}
-		seen, err := root.Lstat(part)
-		if err != nil || !seen.IsDir() {
-			root.Close()
-			return errLinked
-		}
-		sub, err := root.OpenRoot(part)
-		root.Close()
-		if err != nil {
-			return errLinked
-		}
-		opened, err := sub.Stat(".")
-		if err != nil || !os.SameFile(seen, opened) {
-			sub.Close()
-			return errLinked
-		}
-		root = sub
+	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(skills.TaraBroker), 0o644); err != nil {
+		return fmt.Errorf("skill file: %w", err)
 	}
-	st.root = root
 	return nil
 }
 
