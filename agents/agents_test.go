@@ -555,3 +555,23 @@ func TestWriteSkillRefusesLinkedParent(t *testing.T) {
 		t.Error("another agent's skill was overwritten")
 	}
 }
+
+// TestInstallRefusedSkillKeepsRegistration checks that a linked skill path is
+// refused before the agent's MCP registration is touched.
+func TestInstallRefusedSkillKeepsRegistration(t *testing.T) {
+	home := t.TempDir()
+	env := Env{Home: home}
+	agentDir := filepath.Join(home, ".pi", "agent")
+	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(agentDir, "skills")); err != nil {
+		t.Fatal(err)
+	}
+	if err := piAgent().Install(context.Background(), env, "http://127.0.0.1:8787/mcp", "tok"); err == nil {
+		t.Fatal("install accepted a linked skill directory")
+	}
+	if _, err := os.Lstat(filepath.Join(agentDir, "mcp.json")); err == nil {
+		t.Error("install wrote the MCP registration before refusing the skill path")
+	}
+}

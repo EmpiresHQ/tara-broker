@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/EmpiresHQ/tara-broker/skills"
 )
@@ -72,6 +73,13 @@ func (a Agent) Install(ctx context.Context, env Env, mcpURL, token string) error
 	case a.install == nil || a.skillDir == nil:
 		return errors.New("agents: unknown agent")
 	}
+	// A refused skill path must leave the agent's existing MCP registration
+	// and token untouched, so the path is checked before anything is written.
+	if root, err := openSkillDir(env.Home, filepath.Join(a.skillDir(env), ServerName), false); err != nil {
+		return err
+	} else if root != nil {
+		root.Close()
+	}
 	if err := a.install(ctx, env, mcpURL, token); err != nil {
 		return redact(err, token)
 	}
@@ -102,64 +110,79 @@ func run(ctx context.Context, env Env, stdin, name string, args ...string) error
 	return nil
 }
 
-// writeSkill creates <skillDir>/tara-broker and writes SKILL.md in it.
-// The skill directory must be a real directory, not a link, and SKILL.md is
-// replaced by rename from a fresh file in that directory, so a planted link
-// can never redirect the write to another file.
+// writeSkill creates <skillDir>/tara-broker and writes SKILL.md in it. Every
+// directory below home is created or opened one component at a time through
+// os.Root, refusing links and checking that the directory opened is the one
+// just inspected, and SKILL.md is replaced by rename inside that directory:
+// no link, planted before or during the write, can redirect it.
 func writeSkill(env Env, skillDir string) error {
-	dir := filepath.Join(skillDir, ServerName)
-	if err := noLinkedDirs(env.Home, dir); err != nil {
+	root, err := openSkillDir(env.Home, filepath.Join(skillDir, ServerName), true)
+	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("skill directory: %w", err)
-	}
-	// Checked again after MkdirAll: nothing it created may be a link either.
-	if err := noLinkedDirs(env.Home, dir); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".SKILL-*.md")
+	defer root.Close()
+	tmp := fmt.Sprintf(".SKILL-%d.md", time.Now().UnixNano())
+	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return fmt.Errorf("skill file: %w", err)
 	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.WriteString(skills.TaraBroker); err != nil {
-		tmp.Close()
+	defer root.Remove(tmp)
+	if _, err := f.WriteString(skills.TaraBroker); err != nil {
+		f.Close()
 		return fmt.Errorf("skill file: %w", err)
 	}
-	if err := tmp.Chmod(0o644); err != nil {
-		tmp.Close()
+	if err := f.Close(); err != nil {
 		return fmt.Errorf("skill file: %w", err)
 	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("skill file: %w", err)
-	}
-	if err := os.Rename(tmp.Name(), filepath.Join(dir, "SKILL.md")); err != nil {
+	if err := root.Rename(tmp, "SKILL.md"); err != nil {
 		return fmt.Errorf("skill file: %w", err)
 	}
 	return nil
 }
 
-// noLinkedDirs refuses a skill directory any of whose existing components
-// below home is a link or not a directory, so one agent's skill path can never
-// be redirected into another agent's tree or elsewhere.
-func noLinkedDirs(home, dir string) error {
+// openSkillDir walks from home to dir and returns the final directory as an
+// os.Root. A component that is a link, not a directory, or swapped between
+// inspection and opening is refused. With create, missing directories are
+// made; without it, the walk stops at the first missing one and returns nil.
+func openSkillDir(home, dir string, create bool) (*os.Root, error) {
+	errLinked := errors.New("skill directory: not a plain directory")
 	rel, err := filepath.Rel(home, dir)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return errors.New("skill directory: outside the home directory")
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, errors.New("skill directory: outside the home directory")
 	}
-	cur := home
+	root, err := os.OpenRoot(home)
+	if err != nil {
+		return nil, fmt.Errorf("skill directory: %w", err)
+	}
 	for _, part := range strings.Split(rel, string(filepath.Separator)) {
-		cur = filepath.Join(cur, part)
-		fi, err := os.Lstat(cur)
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
+		if create {
+			if err := root.Mkdir(part, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+				root.Close()
+				return nil, fmt.Errorf("skill directory: %w", err)
+			}
 		}
-		if err != nil || !fi.IsDir() {
-			return errors.New("skill directory: not a plain directory")
+		seen, err := root.Lstat(part)
+		if !create && errors.Is(err, fs.ErrNotExist) {
+			root.Close()
+			return nil, nil
 		}
+		if err != nil || !seen.IsDir() {
+			root.Close()
+			return nil, errLinked
+		}
+		sub, err := root.OpenRoot(part)
+		root.Close()
+		if err != nil {
+			return nil, errLinked
+		}
+		opened, err := sub.Stat(".")
+		if err != nil || !os.SameFile(seen, opened) {
+			sub.Close()
+			return nil, errLinked
+		}
+		root = sub
 	}
-	return nil
+	return root, nil
 }
 
 // redact keeps the token out of an error message. When the token has to be
