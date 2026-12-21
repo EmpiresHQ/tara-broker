@@ -1,14 +1,13 @@
 ---
 name: tara-broker
-description: Use when the owner asks about their own or their children's data in Estonian state portals (health records, prescriptions, referrals, vaccinations, appointments, certificates from Terviseportaal). Reads through the tara-broker MCP server; read-only.
+description: Use when the owner asks about their own or their children's data in Estonian state portals (health records, prescriptions, referrals, vaccinations, appointments, certificates from Terviseportaal). Reads through the tara-broker MCP server and books appointments when the owner agrees.
 ---
 
 # tara-broker
 
 `tara-broker` is an MCP server on the owner's machine. It holds sessions with
 Estonian state portals that the owner opened with Smart-ID or Mobile-ID, and
-lets you read through them. It is read-only: no tool submits a form or moves
-money.
+lets you read through them and book appointments. No tool moves money.
 
 ## Connecting
 
@@ -78,6 +77,19 @@ not that something failed.
   `validFrom`/`validUntil`, `isExpired` and `isBookableReferral`. Whether a
   visit happened comes from the appointment and visit tools, never from the
   referral. If the fields do not settle it, say so instead of guessing.
+
+## Booking an appointment
+
+- Find the referral with `referrals` and pass its `id` as `referral_id` to
+  `slots`; times that need a referral are bookable only with it.
+- Always tell the owner the time, place and doctor before booking, and book
+  only after the owner agrees.
+- Book with `book` using the `slot_id` and `service` from `slots` and the
+  payor (`ORG` for a referral-funded time, `PAT` for a paid time; a paid time
+  needs no referral).
+- If `book` says the booking e-mail is missing, ask the owner to set it on
+  the dashboard's Contacts page and give them the dashboard address (also
+  printed by `tara-brokerd url dashboard`). Do not ask for the e-mail in chat.
 
 ## Handling what you read
 
