@@ -96,8 +96,8 @@ func TestV5DefaultsOff(t *testing.T) {
 	}
 	defer s.Close()
 
-	if v := metaValue(t, s, "schema_version"); v != "8" {
-		t.Errorf("schema_version is %q after the upgrade, want \"8\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "9" {
+		t.Errorf("schema_version is %q after the upgrade, want \"9\"", v)
 	}
 	if n := rowCount(t, s, `SELECT count(*) FROM pragma_table_info('tokens') WHERE name = 'may_login'`); n != 1 {
 		t.Errorf("tokens has %d may_login columns after the upgrade, want 1", n)
@@ -247,8 +247,8 @@ func TestIdentityMigrationRollback(t *testing.T) {
 		t.Fatalf("Open after removing the conflict: %v", err)
 	}
 	defer s.Close()
-	if v := metaValue(t, s, "schema_version"); v != "8" {
-		t.Errorf("schema_version is %q after the retried upgrade, want \"8\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "9" {
+		t.Errorf("schema_version is %q after the retried upgrade, want \"9\"", v)
 	}
 	byCode := identitiesByCode(t, s)
 	owner, ok := byCode[code]

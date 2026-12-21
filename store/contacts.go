@@ -27,9 +27,9 @@ const (
 // optional confirmed phone a stored push may use, together with the revision
 // that guards against stale edits.
 type OwnerContact struct {
-	IDCode, Phone      string
-	PersonID, Revision int64
-	Mode               string
+	IDCode, Phone, Email string
+	PersonID, Revision   int64
+	Mode                 string
 }
 
 // ContactForm is the internal view model of the owner contact settings page:
@@ -48,6 +48,7 @@ type ownerContactRow struct {
 	personID   int64
 	manualCode string
 	phone      string
+	email      string
 	hintPerson int64
 	hintPhone  string
 	revision   int64
@@ -58,9 +59,9 @@ func readOwnerContactRow(tx identityTx) (ownerContactRow, error) {
 	var row ownerContactRow
 	var personID, hintPerson sql.NullInt64
 	err := tx.QueryRowContext(context.Background(),
-		`SELECT mode, person_id, manual_code, phone, hint_person_id, phone_hint, revision
+		`SELECT mode, person_id, manual_code, phone, email, hint_person_id, phone_hint, revision
 		 FROM owner_contact WHERE id = 1`).
-		Scan(&row.mode, &personID, &row.manualCode, &row.phone, &hintPerson, &row.hintPhone, &row.revision)
+		Scan(&row.mode, &personID, &row.manualCode, &row.phone, &row.email, &hintPerson, &row.hintPhone, &row.revision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ownerContactRow{}, ErrNotFound
 	}
@@ -170,6 +171,7 @@ type ownerContactState struct {
 	personID     int64
 	manualCode   string
 	phone        string
+	email        string
 	candidateIDs string
 	autoOwner    int64
 	displayed    string
@@ -198,6 +200,7 @@ func readOwnerContactState(tx identityTx) (ownerContactState, int64, error) {
 		personID:     row.personID,
 		manualCode:   row.manualCode,
 		phone:        row.phone,
+		email:        row.email,
 		candidateIDs: strings.Join(parts, ","),
 	}
 	if len(ids) == 1 {
@@ -258,6 +261,7 @@ func resolvedContacts(tx identityTx) (OwnerContact, []KnownIdentity, string, err
 		}
 	case contactModeSelected:
 		contact.Phone = row.phone
+		contact.Email = row.email
 		if row.personID != 0 {
 			code := ""
 			for _, identity := range identities {
@@ -365,6 +369,9 @@ func (s *Store) SaveOwnerContact(c OwnerContact, at int64) error {
 	if c.Phone != "" && !validPhone(c.Phone) {
 		return userError(errors.New("owner contact phone is not an E.164 number"))
 	}
+	if c.Email != "" && !validEmail(c.Email) {
+		return userError(errors.New("owner contact e-mail is not valid"))
+	}
 	return s.write(func(tx *sql.Tx) error {
 		if err := requireAdminSetup(tx); err != nil {
 			return err
@@ -399,9 +406,9 @@ func (s *Store) SaveOwnerContact(c OwnerContact, at int64) error {
 		}
 		res, err := tx.Exec(
 			`UPDATE owner_contact
-			 SET mode = 'selected', person_id = ?, manual_code = ?, phone = ?, revision = revision + 1
+			 SET mode = 'selected', person_id = ?, manual_code = ?, phone = ?, email = ?, revision = revision + 1
 			 WHERE id = 1 AND revision = ?`,
-			personID, manualCode, c.Phone, c.Revision)
+			personID, manualCode, c.Phone, c.Email, c.Revision)
 		if err != nil {
 			return err
 		}
@@ -436,7 +443,7 @@ func (s *Store) ClearOwnerContact(revision, at int64) error {
 		}
 		res, err := tx.Exec(
 			`UPDATE owner_contact
-			 SET mode = 'cleared', person_id = NULL, manual_code = '', phone = '',
+			 SET mode = 'cleared', person_id = NULL, manual_code = '', phone = '', email = '',
 			     hint_person_id = NULL, phone_hint = '', revision = revision + 1
 			 WHERE id = 1 AND revision = ?`, revision)
 		if err != nil {

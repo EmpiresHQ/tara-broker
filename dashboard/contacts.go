@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
+	"unicode"
 
 	"github.com/EmpiresHQ/tara-broker/store"
 )
@@ -80,6 +82,9 @@ type contactPage struct {
 	// the confirmed phone or else the suggestion, never copied into a hidden
 	// field, and never a personal code.
 	PhoneValue string
+	// EmailValue is the stored booking e-mail, prefilled in the visible email
+	// input and never copied into a hidden field.
+	EmailValue string
 	Revision   int64
 	Cleared    bool
 	// ManualChecked is true when no candidate owner radio is preselected, so
@@ -128,6 +133,7 @@ func newContactPage(form store.ContactForm, identities []store.KnownIdentity) co
 	contact := form.Contact
 	page := contactPage{
 		PhoneSuggestion: form.PhoneHint,
+		EmailValue:      contact.Email,
 		Revision:        contact.Revision,
 		Cleared:         contact.Mode == "cleared",
 		SaveButton:      "Save login details",
@@ -329,6 +335,29 @@ func validContactPhone(phone string) bool {
 	return true
 }
 
+// validContactEmail reports whether email is empty or an acceptable booking
+// address: at most 254 bytes, exactly one @ with a non-empty local part and a
+// domain that contains a dot, and no spaces or control characters.
+func validContactEmail(email string) bool {
+	if email == "" {
+		return true
+	}
+	if len(email) > 254 {
+		return false
+	}
+	for _, r := range email {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	if strings.Count(email, "@") != 1 {
+		return false
+	}
+	at := strings.IndexByte(email, '@')
+	local, domain := email[:at], email[at+1:]
+	return local != "" && strings.Contains(domain, ".")
+}
+
 // postLoginDetails handles the save and clear actions of the login details
 // page. The admin session, Origin and CSRF token are checked by the guards in
 // front of the mux; this handler checks everything else, writes through the
@@ -406,7 +435,7 @@ func (d *Dashboard) clearLoginDetails(w http.ResponseWriter, r *http.Request, fo
 func (d *Dashboard) saveLoginDetails(w http.ResponseWriter, r *http.Request, form url.Values, rev int64) {
 	if !contactFormKeysAllowed(form, map[string]bool{
 		"csrf": true, "revision": true, "action": true,
-		"person_id": true, "id_code": true, "phone": true,
+		"person_id": true, "id_code": true, "phone": true, "email": true,
 		"confirm_phone": true, "confirm_owner_phone": true,
 	}) {
 		d.contactInvalid(w, r)
@@ -428,6 +457,11 @@ func (d *Dashboard) saveLoginDetails(w http.ResponseWriter, r *http.Request, for
 	}
 	phone := form.Get("phone")
 	if phone != "" && !validContactPhone(phone) {
+		d.contactInvalid(w, r)
+		return
+	}
+	email := form.Get("email")
+	if email != "" && !validContactEmail(email) {
 		d.contactInvalid(w, r)
 		return
 	}
@@ -499,6 +533,7 @@ func (d *Dashboard) saveLoginDetails(w http.ResponseWriter, r *http.Request, for
 	}
 
 	target.Phone = resolvedPhone
+	target.Email = email
 	target.Revision = rev
 	if err := d.store.SaveOwnerContact(target, d.clock.Now().Unix()); err != nil {
 		d.contactWriteFailed(w, r)

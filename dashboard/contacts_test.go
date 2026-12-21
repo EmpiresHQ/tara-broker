@@ -27,6 +27,7 @@ const (
 	contactPhoneOne   = "+37250000101"
 	contactPhoneTwo   = "+37250000102"
 	contactHintPhone  = "+37250000103"
+	contactEmailOne   = "owner@example.test"
 
 	// wantContactInvalidText is the fixed sentence of an invalid submission.
 	wantContactInvalidText = "The login details are invalid. Nothing was changed."
@@ -196,6 +197,9 @@ func assertOwner(t *testing.T, what string, got, want store.OwnerContact) {
 	}
 	if got.Phone != want.Phone {
 		t.Errorf("%s: the resolved phone does not match", what)
+	}
+	if got.Email != want.Email {
+		t.Errorf("%s: the resolved e-mail does not match", what)
 	}
 	if got.PersonID != want.PersonID {
 		t.Errorf("%s: person reference is %d, want %d", what, got.PersonID, want.PersonID)
@@ -1352,4 +1356,60 @@ func TestNoPublicContactEcho(t *testing.T) {
 		assertNoMarkers(t, "an audit row", line, markers...)
 	}
 	assertNoMarkers(t, "the dashboard access log", fx.logs.String(), markers...)
+}
+
+// TestContactsEmail checks the booking e-mail field of the Contacts page: a
+// form round trip stores and shows it, and an invalid value shows the fixed
+// error while keeping the old value.
+func TestContactsEmail(t *testing.T) {
+	fx := newContactFixture(t, contactSeed{
+		Service: "health", Code: contactOwnerCodeA, Name: contactOwnerName,
+	})
+	idA := fx.personID(t, contactOwnerCodeA)
+	before := fx.owner(t)
+
+	page := fx.getDetails(t)
+	if !strings.Contains(page, "used to confirm appointment bookings") {
+		t.Error("the page does not say what the booking e-mail is used for")
+	}
+	if got := inputValue(t, page, "email"); got != "" {
+		t.Error("the email input is prefilled without a stored e-mail")
+	}
+	csrf := csrfOfPage(t, page)
+
+	form := savedContactForm(csrf, before.Revision, idA, "", contactPhoneOne, "")
+	form.Set("email", contactEmailOne)
+	rec := fx.saveOnDetails(t, form)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("saving a booking e-mail: status %d, want 303", rec.Code)
+	}
+	saved := fx.owner(t)
+	if saved.Email != contactEmailOne {
+		t.Error("the booking e-mail was not stored")
+	}
+	if saved.Phone != contactPhoneOne {
+		t.Error("saving the booking e-mail dropped the phone")
+	}
+	assertOwner(t, "after saving the booking e-mail", saved, store.OwnerContact{
+		Mode: "selected", IDCode: contactOwnerCodeA, Phone: contactPhoneOne, Email: contactEmailOne,
+		PersonID: idA, Revision: before.Revision + 1,
+	})
+
+	page = fx.getDetails(t)
+	if got := inputValue(t, page, "email"); got != contactEmailOne {
+		t.Error("the stored booking e-mail is not prefilled in the email input")
+	}
+
+	// An invalid e-mail shows the fixed error, reflects nothing and keeps the
+	// old value.
+	badEmail := "not-an-email-marker"
+	csrf = csrfOfPage(t, page)
+	badForm := savedContactForm(csrf, saved.Revision, idA, "", contactPhoneOne, "")
+	badForm.Set("email", badEmail)
+	rec = fx.saveOnDetails(t, badForm)
+	assertFixedInvalid(t, "invalid booking e-mail", rec, badEmail)
+	assertOwner(t, "after an invalid booking e-mail", fx.owner(t), saved)
+	if got := inputValue(t, fx.getDetails(t), "email"); got != contactEmailOne {
+		t.Error("the old booking e-mail is not kept after an invalid submission")
+	}
 }

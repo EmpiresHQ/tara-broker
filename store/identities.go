@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -139,6 +140,29 @@ func validPhone(phone string) bool {
 		}
 	}
 	return true
+}
+
+// validEmail reports whether email is empty or a valid booking address: at
+// most 254 bytes, exactly one @ with a non-empty local part and a domain that
+// contains a dot, and no spaces or control characters.
+func validEmail(email string) bool {
+	if email == "" {
+		return true
+	}
+	if len(email) > 254 {
+		return false
+	}
+	for _, r := range email {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	if strings.Count(email, "@") != 1 {
+		return false
+	}
+	at := strings.IndexByte(email, '@')
+	local, domain := email[:at], email[at+1:]
+	return local != "" && strings.Contains(domain, ".")
 }
 
 // seedKnownIdentities fills the registry from the identities the earlier

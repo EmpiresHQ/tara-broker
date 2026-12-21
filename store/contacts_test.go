@@ -106,8 +106,8 @@ func TestContactMigration(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Open of a version-%d database: %v", version, err)
 			}
-			if v := metaValue(t, s, "schema_version"); v != "8" {
-				t.Fatalf("schema_version is %q after the upgrade, want \"8\"", v)
+			if v := metaValue(t, s, "schema_version"); v != "9" {
+				t.Fatalf("schema_version is %q after the upgrade, want \"9\"", v)
 			}
 			for _, name := range []string{
 				"meta", "services", "principals", "sessions", "actors", "tokens",
@@ -210,8 +210,8 @@ func TestContactMigration(t *testing.T) {
 				t.Fatalf("reopen: %v", err)
 			}
 			defer s2.Close()
-			if v := metaValue(t, s2, "schema_version"); v != "8" {
-				t.Errorf("schema_version is %q after a reopen, want \"8\"", v)
+			if v := metaValue(t, s2, "schema_version"); v != "9" {
+				t.Errorf("schema_version is %q after a reopen, want \"9\"", v)
 			}
 			var gotRevision int64
 			if err := queryOne(s2, []any{&gotRevision}, `SELECT revision FROM owner_contact WHERE id = 1`); err != nil {
@@ -700,5 +700,204 @@ func TestContactSyncErrorRollsBack(t *testing.T) {
 	expectOwnerContact(t, "after the rolled back write", after, before)
 	if n := auditRows(t, s); n != 1 {
 		t.Errorf("audit holds %d rows after one unrelated write and one rolled back write, want 1", n)
+	}
+}
+
+// TestOwnerContactEmail checks that the booking e-mail is stored, read back,
+// protected by the revision guard and removed by a clear.
+func TestOwnerContactEmail(t *testing.T) {
+	const (
+		email       = "owner@example.test"
+		otherEmail  = "other@example.test"
+		phoneMarker = "+37250000021"
+	)
+	s := openTest(t)
+	seedAdminSetup(t, s)
+	seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
+
+	owner, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact: %v", err)
+	}
+	if owner.Mode != "auto" || owner.PersonID <= 0 {
+		t.Fatal("the verified owner was not resolved as the automatic owner")
+	}
+	if err := s.SaveOwnerContact(OwnerContact{
+		PersonID: owner.PersonID, Phone: phoneMarker, Email: email, Revision: owner.Revision,
+	}, 110); err != nil {
+		t.Fatal("SaveOwnerContact rejected a valid e-mail")
+	}
+	saved, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact after saving an e-mail: %v", err)
+	}
+	if saved.Email != email {
+		t.Error("the saved booking e-mail was not read back")
+	}
+	if saved.Phone != phoneMarker {
+		t.Error("saving the e-mail dropped the confirmed phone")
+	}
+	if saved.Revision != owner.Revision+1 {
+		t.Errorf("revision is %d after saving an e-mail, want %d", saved.Revision, owner.Revision+1)
+	}
+
+	// A stale revision cannot replace the stored e-mail.
+	staleErr := s.SaveOwnerContact(OwnerContact{
+		PersonID: owner.PersonID, Phone: phoneMarker, Email: otherEmail, Revision: owner.Revision,
+	}, 120)
+	if staleErr == nil {
+		t.Fatal("a stale SaveOwnerContact replaced the booking e-mail")
+	}
+	if strings.Contains(staleErr.Error(), otherEmail) {
+		t.Error("the stale-revision error contains the rejected e-mail")
+	}
+	afterStale, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact after a stale save: %v", err)
+	}
+	if afterStale.Email != email || afterStale.Revision != saved.Revision {
+		t.Error("a stale save changed the stored booking e-mail or revision")
+	}
+
+	// A blank e-mail removes the e-mail while keeping the phone.
+	if err := s.SaveOwnerContact(OwnerContact{
+		PersonID: owner.PersonID, Phone: phoneMarker, Email: "", Revision: saved.Revision,
+	}, 130); err != nil {
+		t.Fatal("SaveOwnerContact rejected clearing the e-mail with a blank value")
+	}
+	blank, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact after clearing the e-mail: %v", err)
+	}
+	if blank.Email != "" {
+		t.Error("a blank e-mail did not remove the stored booking e-mail")
+	}
+
+	// Setting it again and clearing the contact removes the e-mail too.
+	if err := s.SaveOwnerContact(OwnerContact{
+		PersonID: owner.PersonID, Phone: phoneMarker, Email: email, Revision: blank.Revision,
+	}, 140); err != nil {
+		t.Fatal("SaveOwnerContact rejected setting the e-mail again")
+	}
+	restored, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact after restoring the e-mail: %v", err)
+	}
+	if err := s.ClearOwnerContact(restored.Revision, 150); err != nil {
+		t.Fatalf("ClearOwnerContact: %v", err)
+	}
+	cleared, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact after clear: %v", err)
+	}
+	if cleared.Mode != "cleared" || cleared.Email != "" || cleared.Phone != "" {
+		t.Error("ClearOwnerContact left the booking e-mail or phone behind")
+	}
+	var storedEmail string
+	if err := queryOne(s, []any{&storedEmail}, `SELECT email FROM owner_contact WHERE id = 1`); err != nil {
+		t.Fatalf("reading the stored email column: %v", err)
+	}
+	if storedEmail != "" {
+		t.Error("ClearOwnerContact left the email column non-empty")
+	}
+}
+
+// TestOwnerContactEmailInvalid checks the table of malformed booking e-mail
+// addresses: every one is refused without echoing it and leaves the contact
+// alone.
+func TestOwnerContactEmailInvalid(t *testing.T) {
+	const goodEmail = "owner@example.test"
+	cases := []struct {
+		name  string
+		email string
+	}{
+		{"no at", "plainaddress"},
+		{"two ats", "a@b@c.test"},
+		{"empty local part", "@example.test"},
+		{"empty domain", "owner@"},
+		{"domain without dot", "owner@localhost"},
+		{"space in local part", "own er@example.test"},
+		{"space in domain", "owner@exam ple.test"},
+		{"newline control", "owner@example.test\n"},
+		{"nul control", "owner\x00@example.test"},
+		{"too long", strings.Repeat("a", 250) + "@example.test"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openTest(t)
+			seedAdminSetup(t, s)
+			seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
+			owner, err := s.OwnerContact()
+			if err != nil {
+				t.Fatalf("OwnerContact: %v", err)
+			}
+			if err := s.SaveOwnerContact(OwnerContact{
+				PersonID: owner.PersonID, Email: goodEmail, Revision: owner.Revision,
+			}, 110); err != nil {
+				t.Fatal("SaveOwnerContact rejected the baseline e-mail")
+			}
+			before, err := s.OwnerContact()
+			if err != nil {
+				t.Fatalf("OwnerContact after baseline save: %v", err)
+			}
+			err = s.SaveOwnerContact(OwnerContact{
+				PersonID: owner.PersonID, Email: tc.email, Revision: before.Revision,
+			}, 120)
+			if err == nil {
+				t.Fatal("SaveOwnerContact accepted an invalid e-mail")
+			}
+			if tc.email != "" && strings.Contains(err.Error(), tc.email) {
+				t.Error("the error contains the rejected e-mail")
+			}
+			if !s.Healthy() {
+				t.Error("a refused e-mail cleared the healthy flag")
+			}
+			after, err := s.OwnerContact()
+			if err != nil {
+				t.Fatalf("OwnerContact after rejected e-mail: %v", err)
+			}
+			if after.Email != goodEmail || after.Revision != before.Revision {
+				t.Error("a rejected e-mail changed the stored value or revision")
+			}
+		})
+	}
+}
+
+// TestMigrateV8ToV9 upgrades an existing version-8 database: it keeps the
+// stored owner contact and gains an empty booking e-mail column.
+func TestMigrateV8ToV9(t *testing.T) {
+	const (
+		manualCode = identityOwnerCode
+		phone      = "+37250000022"
+		revision   = int64(5)
+	)
+	dir := legacyDir(t, 8, func(db *sql.DB) {
+		if _, err := db.Exec(
+			`UPDATE owner_contact SET mode = 'selected', person_id = NULL, manual_code = ?,
+			 phone = ?, revision = ? WHERE id = 1`, manualCode, phone, revision); err != nil {
+			t.Fatalf("seeding the version-8 owner contact: %v", err)
+		}
+	})
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open of a version-8 database: %v", err)
+	}
+	defer s.Close()
+	if v := metaValue(t, s, "schema_version"); v != "9" {
+		t.Errorf("schema_version is %q after the upgrade, want \"9\"", v)
+	}
+	var email string
+	if err := queryOne(s, []any{&email}, `SELECT email FROM owner_contact WHERE id = 1`); err != nil {
+		t.Fatalf("reading the new email column: %v", err)
+	}
+	if email != "" {
+		t.Error("the migrated owner contact does not have an empty e-mail")
+	}
+	got, err := s.OwnerContact()
+	if err != nil {
+		t.Fatalf("OwnerContact after the upgrade: %v", err)
+	}
+	if got.Mode != "selected" || got.IDCode != manualCode || got.Phone != phone || got.Email != "" || got.Revision != revision {
+		t.Error("the version-8 owner contact was not preserved with an empty e-mail")
 	}
 }

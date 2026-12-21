@@ -24,6 +24,8 @@
 <p class="manual-code"><label>Personal code <input type="text" name="id_code" value="" autocomplete="off" inputmode="numeric" maxlength="11"></label></p>
 <p><label>Mobile-ID phone <input type="tel" name="phone" value="{{.Data.PhoneValue}}" autocomplete="off"></label></p>
 <p class="meta hint-under">Leave blank to remove the phone.</p>
+<p><label>Booking e-mail <input type="email" name="email" value="{{.Data.EmailValue}}" autocomplete="off"></label></p>
+<p class="meta hint-under">This address is used to confirm appointment bookings. Leave blank to remove the e-mail.</p>
 <p><label class="check"><input type="checkbox" name="confirm_owner_phone" value="yes"> Confirm this phone for a newly chosen owner</label></p>
 {{if .Data.PhoneSuggestion}}<p><label class="check"><input type="checkbox" name="confirm_phone" value="yes"> Use the suggested phone for Mobile-ID</label></p>
 {{end}}<p><button type="submit">{{.Data.SaveButton}}</button></p>

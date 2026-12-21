@@ -244,3 +244,10 @@ ALTER TABLE services ADD COLUMN card_state TEXT NOT NULL DEFAULT 'off'
     CHECK(card_state IN ('off','enrolled','eligible','suspended'));
 ALTER TABLE services ADD COLUMN card_stop TEXT NOT NULL DEFAULT '';
 `
+
+// schemaV9 stores the owner's booking e-mail on the singleton contact row, as
+// the whole step from version 8 to version 9. Existing rows start with an empty
+// e-mail.
+const schemaV9 = `
+ALTER TABLE owner_contact ADD COLUMN email TEXT NOT NULL DEFAULT '';
+`
