@@ -48,7 +48,7 @@ func conformanceCases() []taratest.ToolCase {
 			Name: "referrals",
 			Tool: "referrals",
 			Responses: map[string]string{
-				"referrals": `{"result":[{"id":"referral-1","displayName":"Cardiology"}]}`,
+				"referrals": `{"result":[{"idRoot":"1.2.3","idExtension":"777","displayName":"Cardiology"}]}`,
 			},
 		},
 		{

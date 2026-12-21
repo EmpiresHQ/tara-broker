@@ -327,16 +327,28 @@ func handleReferrals(ctx context.Context, op *tara.Op, args json.RawMessage) (an
 }
 
 // addReferralID adds id, the "<idRoot>_<idExtension>" value that the slots and
-// book tools take unchanged, to one projected referral.
-func addReferralID(item any) any {
+// book tools take unchanged, to one projected referral. A missing, null or
+// non-string part, an empty part or a combined id outside the referral_id form
+// slots accepts is an unreadable answer.
+func addReferralID(item any) (any, error) {
+	root, err := requiredString(item, "idRoot")
+	if err != nil {
+		return nil, err
+	}
+	extension, err := requiredString(item, "idExtension")
+	if err != nil {
+		return nil, err
+	}
+	id := root + "_" + extension
+	if root == "" || extension == "" || !validReferralID(id) {
+		return nil, errUnreadableAnswer()
+	}
 	object, ok := item.(map[string]any)
 	if !ok {
-		return item
+		return nil, errUnreadableAnswer()
 	}
-	root, _ := object["idRoot"].(string)
-	extension, _ := object["idExtension"].(string)
-	object["id"] = root + "_" + extension
-	return object
+	object["id"] = id
+	return object, nil
 }
 
 // handlePrescriptions lists the prescriptions of the operation's subject over
@@ -371,8 +383,8 @@ func handlePrescriptions(ctx context.Context, op *tara.Op, args json.RawMessage)
 // fetchList reads a list endpoint as the operation's subject and returns its
 // envelope. Every item is narrowed to paths, exactly as docs/plan/E4-projections.md
 // lists them; with no paths the portal's objects are returned as they are. An
-// each function, when given, adjusts every projected item.
-func fetchList(ctx context.Context, op *tara.Op, endpoint string, q url.Values, offset int, paths []string, each func(any) any) (any, error) {
+// each function, when given, adjusts every projected item and may reject it.
+func fetchList(ctx context.Context, op *tara.Op, endpoint string, q url.Values, offset int, paths []string, each func(any) (any, error)) (any, error) {
 	if offset < 0 {
 		// The offset is ours to check: there is no list to read it against
 		// before the request, and a negative one can never be honoured.
@@ -391,7 +403,11 @@ func fetchList(ctx context.Context, op *tara.Op, endpoint string, q url.Values, 
 			projected = pick(item, paths...)
 		}
 		if each != nil {
-			projected = each(projected)
+			adjusted, err := each(projected)
+			if err != nil {
+				return nil, err
+			}
+			projected = adjusted
 		}
 		items[i] = projected
 	}

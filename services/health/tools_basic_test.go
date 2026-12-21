@@ -781,6 +781,43 @@ func TestReferralsProjectID(t *testing.T) {
 	}
 }
 
+// TestReferralsMalformedID checks that a referral whose idRoot or idExtension
+// is missing, null, not a string or empty, or whose combined id is not a valid
+// referral id, is an unreadable answer instead of an id like "root_" or "_ext".
+func TestReferralsMalformedID(t *testing.T) {
+	cases := []struct {
+		name string
+		item string
+	}{
+		{name: "missing root", item: `{"idExtension":"777","displayName":"Cardiology"}`},
+		{name: "missing extension", item: `{"idRoot":"1.2.3","displayName":"Cardiology"}`},
+		{name: "null root", item: `{"idRoot":null,"idExtension":"777"}`},
+		{name: "null extension", item: `{"idRoot":"1.2.3","idExtension":null}`},
+		{name: "number root", item: `{"idRoot":1,"idExtension":"777"}`},
+		{name: "bool extension", item: `{"idRoot":"1.2.3","idExtension":true}`},
+		{name: "empty root", item: `{"idRoot":"","idExtension":"777"}`},
+		{name: "empty extension", item: `{"idRoot":"1.2.3","idExtension":""}`},
+		{name: "item not object", item: `"1.2.3_777"`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := newToolClient(t)
+			fc.On("referrals", 200, `{"result":[`+tc.item+`]}`)
+			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+			got, err := callTool(t, op, "referrals", "")
+			if tara.CodeOf(err) != tara.CodeUpstream {
+				t.Fatalf("referrals returned code %q, want %q", tara.CodeOf(err), tara.CodeUpstream)
+			}
+			if want := "upstream_failure: unreadable answer"; err.Error() != want {
+				t.Errorf("referrals error text = %q, want %q", err.Error(), want)
+			}
+			if got != nil {
+				t.Errorf("referrals returned a result together with an error")
+			}
+		})
+	}
+}
+
 func TestPrescriptionsMatchesExpected(t *testing.T) {
 	requireMatchesExpected(t, "prescriptions", "prescriptions.json", `{"months":12,"offset":0}`)
 }
