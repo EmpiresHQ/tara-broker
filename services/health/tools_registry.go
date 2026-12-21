@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/EmpiresHQ/tara-broker/service"
@@ -56,6 +57,10 @@ const (
 			"service": {
 				"type": "string",
 				"description": "The code of a service from the services tool, for example AOF001."
+			},
+			"referral_id": {
+				"type": "string",
+				"description": "The id of a referral from the referrals tool, in <root>_<extension> form; times that need a referral are bookable only when it is given."
 			},
 			"from": {
 				"type": "string",
@@ -125,6 +130,8 @@ const (
 	slotsDefaultWindowMonths = 4
 	// slotsMaxFilterValues is how many counties or providers a search may name.
 	slotsMaxFilterValues = 20
+	// referralIDMaxBytes is the longest referral id a search may pass on.
+	referralIDMaxBytes = 128
 )
 
 // The forms the registry arguments must have.
@@ -151,6 +158,7 @@ type providersArgs struct {
 // from a value that happens to be the zero value.
 type slotsArgs struct {
 	Service      string   `json:"service"`
+	ReferralID   *string  `json:"referral_id"`
 	From         *string  `json:"from"`
 	To           *string  `json:"to"`
 	Counties     []string `json:"counties"`
@@ -193,10 +201,10 @@ func slotsTool() service.Tool {
 	return service.Tool{
 		Name: "slots",
 		Description: "Finds free appointment times in the national registry for a service, optionally " +
-			"narrowed by county, provider, time of day and weekday. result_type other than " +
-			"ORIGINAL_QUERY means the portal found nothing for the filter and answered something " +
-			"wider; payor ORG is free of charge and PAT is paid by the patient. This tool searches " +
-			"and cannot book.",
+			"narrowed by county, provider, time of day and weekday. Times that need a referral are " +
+			"bookable only when referral_id is given, the id of a referral from the referrals tool. " +
+			"result_type other than ORIGINAL_QUERY means the portal widened the filter; " +
+			"payor ORG is free and PAT is paid. This tool only searches.",
 		InputSchema:  json.RawMessage(slotsSchema),
 		OutputSchema: json.RawMessage(slotsOutputSchema),
 		Handler:      handleSlots,
@@ -351,6 +359,7 @@ type slotsPageable struct {
 // and not in a personal-code header.
 type slotsSearchBody struct {
 	PersonalCode string        `json:"personalCode"`
+	ReferralID   *string       `json:"referralId,omitempty"`
 	Filter       slotsFilter   `json:"filter"`
 	Pageable     slotsPageable `json:"pageable"`
 }
@@ -384,6 +393,13 @@ func handleSlots(ctx context.Context, op *tara.Op, args json.RawMessage) (any, e
 	}
 	if !registryServiceCode.MatchString(in.Service) {
 		return nil, errBadServiceCode()
+	}
+	var referralID *string
+	if in.ReferralID != nil {
+		if !validReferralID(*in.ReferralID) {
+			return nil, errBadReferralID()
+		}
+		referralID = in.ReferralID
 	}
 
 	today := op.Now.Format(dateLayout)
@@ -488,6 +504,7 @@ func handleSlots(ctx context.Context, op *tara.Op, args json.RawMessage) (any, e
 	}
 	body, err := json.Marshal(slotsSearchBody{
 		PersonalCode: op.Subject.ID,
+		ReferralID:   referralID,
 		Filter: slotsFilter{
 			ProviderRegCodes:  providers,
 			PractitionerNames: []string{},
@@ -578,17 +595,27 @@ func postSlots(ctx context.Context, op *tara.Op, body []byte) (*slotsResponse, e
 	return &answer, nil
 }
 
-// projectSlot keeps the time, the practitioner, the provider, the place, the
-// payor and whether the time can be booked. Neither the slot id nor the
-// practitioner id is kept. A missing or non-boolean isBookable is an
-// unreadable answer: treating it as false would hide a bookable time.
+// projectSlot keeps the id, the time, the practitioner, the provider, the
+// place, the payor, the service and whether the time can be booked. The slot
+// id is kept so that a booking can name it; the practitioner id is not kept.
+// A missing or non-string id part or a missing or non-boolean isBookable is an
+// unreadable answer: treating isBookable as false would hide a bookable time.
 func projectSlot(item any) (any, error) {
+	root, err := requiredString(item, "id", "root")
+	if err != nil {
+		return nil, err
+	}
+	extension, err := requiredString(item, "id", "extension")
+	if err != nil {
+		return nil, err
+	}
 	bookable, err := requiredBool(item, "isBookable")
 	if err != nil {
 		return nil, err
 	}
 	cost, _ := lookupPath(item, "payor", "cost")
 	return map[string]any{
+		"id":   root + "_" + extension,
 		"time": stringAt(item, "effectiveTime"),
 		"practitioner": joinName(
 			stringAt(item, "practitioner", "givenName"),
@@ -601,6 +628,7 @@ func projectSlot(item any) (any, error) {
 		"place":    stringAt(item, "location", "displayName"),
 		"payor":    stringAt(item, "payor", "code"),
 		"cost":     cost,
+		"service":  stringAt(item, "service", "code"),
 		"bookable": bookable,
 	}, nil
 }
@@ -691,6 +719,36 @@ func requiredBool(v any, keys ...string) (bool, error) {
 	return b, nil
 }
 
+// requiredString returns the string at a path of keys inside v. A path that
+// is missing, null or not a string is an unreadable answer.
+func requiredString(v any, keys ...string) (string, error) {
+	value, ok := lookupPath(v, keys...)
+	if !ok {
+		return "", errUnreadableAnswer()
+	}
+	s, ok := value.(string)
+	if !ok {
+		return "", errUnreadableAnswer()
+	}
+	return s, nil
+}
+
+// validReferralID reports whether s has the "<root>_<extension>" form of a
+// referral id, with both parts non-empty, at most 128 bytes and no control
+// characters.
+func validReferralID(s string) bool {
+	if len(s) > referralIDMaxBytes {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	root, extension, found := strings.Cut(s, "_")
+	return found && root != "" && extension != ""
+}
+
 // isWeekday reports whether s is one of the uppercase weekday names the slot
 // search accepts.
 func isWeekday(s string) bool {
@@ -706,6 +764,12 @@ func isWeekday(s string) bool {
 // form.
 func errBadServiceCode() error {
 	return tara.Errf(tara.CodeBadRequest, "service must be 3 to 12 capital letters or digits")
+}
+
+// errBadReferralID is the answer to a referral id outside the registry's form.
+func errBadReferralID() error {
+	return tara.Errf(tara.CodeBadRequest,
+		"referral_id must be <root>_<extension>, at most 128 bytes and without control characters")
 }
 
 // errBadCounties is the answer to a county list that is too long or holds a

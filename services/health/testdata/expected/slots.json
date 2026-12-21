@@ -1,6 +1,7 @@
 {
   "items": [
     {
+      "id": "1.3.6.1.4.1.28284.1.956.2.19_AB100001",
       "time": "2026-12-15T08:30:00",
       "practitioner": "MARI MAASIKAS",
       "provider": {
@@ -13,9 +14,11 @@
         "currency": "EUR",
         "value": "100"
       },
-      "bookable": true
+      "bookable": true,
+      "service": "AOF001"
     },
     {
+      "id": "1.3.6.1.4.1.28284.1.956.2.19_AB100002",
       "time": "2026-12-15T09:00:00",
       "practitioner": "JAAN TAMM",
       "provider": {
@@ -28,9 +31,11 @@
         "currency": "EUR",
         "value": "75"
       },
-      "bookable": true
+      "bookable": true,
+      "service": "AOF001"
     },
     {
+      "id": "1.3.6.1.4.1.28284.1.956.2.19_AB100003",
       "time": "2027-01-20T13:15:00",
       "practitioner": "MARI MAASIKAS",
       "provider": {
@@ -40,7 +45,8 @@
       "place": "Harju maakond, Tallinn, Näidise tn 1",
       "payor": "ORG",
       "cost": null,
-      "bookable": true
+      "bookable": true,
+      "service": "AOF001"
     }
   ],
   "total": 250,

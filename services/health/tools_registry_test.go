@@ -409,8 +409,7 @@ func TestSlotsAllArguments(t *testing.T) {
 	}
 }
 
-// TestSlotsProjection checks the exact result for the slots fixture and that
-// neither the slot id nor the practitioner id is returned.
+// TestSlotsProjection checks the exact result for the slots fixture.
 func TestSlotsProjection(t *testing.T) {
 	fc := newToolClient(t)
 	on(t, fc, "digital-registry-slots", 200, taratest.Testdata(t, "digital-registry-slots.json"))
@@ -422,8 +421,197 @@ func TestSlotsProjection(t *testing.T) {
 		t.Fatalf("slots returned an error (code %q)", tara.CodeOf(err))
 	}
 	requireMatchesExpectedFile(t, "slots", got, "expected/slots.json")
-	if containsKey(got, "id") {
-		t.Errorf("the slots result contains an id")
+}
+
+// TestSlotsReferralBody checks that the slot search sends referral_id as the
+// top-level referralId exactly when it is given, and that the slots description
+// says times that need a referral are bookable only when it is given.
+func TestSlotsReferralBody(t *testing.T) {
+	longExtension := strings.Repeat("x", 128-len("1.2.3_"))
+	cases := []struct {
+		name         string
+		args         string
+		wantGiven    bool
+		wantReferral string
+	}{
+		{
+			name: "absent",
+			args: `{"service":"AOF001"}`,
+		},
+		{
+			name:         "given",
+			args:         `{"service":"AOF001","referral_id":"1.3.6.1.4.1.28284.8.8934.6.6.9_88765485.R09876"}`,
+			wantGiven:    true,
+			wantReferral: "1.3.6.1.4.1.28284.8.8934.6.6.9_88765485.R09876",
+		},
+		{
+			name:         "128 bytes",
+			args:         `{"service":"AOF001","referral_id":"1.2.3_` + longExtension + `"}`,
+			wantGiven:    true,
+			wantReferral: "1.2.3_" + longExtension,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := newToolClient(t)
+			on(t, fc, "digital-registry-slots", 200, `{"result":[],"pageable":{"hasNext":false,`+
+				`"pageNumber":1,"pageSize":100,"totalSize":0},"resultType":"ORIGINAL_QUERY"}`)
+			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+			op.Now = time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+			if _, err := callTool(t, op, "slots", tc.args); err != nil {
+				t.Fatalf("slots returned an error (code %q)", tara.CodeOf(err))
+			}
+			reqs := fc.Requests()
+			if len(reqs) != 1 {
+				t.Fatalf("slots made %d request(s), want 1", len(reqs))
+			}
+			var body map[string]any
+			if err := json.Unmarshal(reqs[0].Body, &body); err != nil {
+				t.Fatalf("the slot search body is not a JSON object")
+			}
+			value, present := body["referralId"]
+			if tc.wantGiven {
+				if !present {
+					t.Errorf("the slot search body has no referralId")
+				} else if got, _ := value.(string); got != tc.wantReferral {
+					t.Errorf("the slot search referralId does not match the referral_id argument")
+				}
+			} else if present {
+				t.Errorf("the slot search body sent referralId without a referral_id argument")
+			}
+		})
+	}
+	desc := taratest.ToolNamed(t, newTestService(), "slots").Description
+	if !strings.Contains(desc, "referral_id") {
+		t.Errorf("the slots description does not mention referral_id")
+	}
+	if !strings.Contains(desc, "referral") || !strings.Contains(desc, "bookable") {
+		t.Errorf("the slots description does not say that times needing a referral are bookable only with referral_id")
+	}
+}
+
+// TestSlotsReferralInvalid checks every rule of the referral_id argument: a
+// refused value is answered bad_request with our message and nothing is sent.
+func TestSlotsReferralInvalid(t *testing.T) {
+	tooLong := "1.2.3_" + strings.Repeat("x", 129-len("1.2.3_"))
+	cases := []struct {
+		name  string
+		value string
+	}{
+		{name: "empty", value: ""},
+		{name: "no underscore", value: "1.2.3"},
+		{name: "empty root", value: "_777"},
+		{name: "empty extension", value: "1.2.3_"},
+		{name: "129 bytes", value: tooLong},
+		{name: "newline", value: "1.2.3_77\n7"},
+		{name: "tab", value: "1.2.3_77\t7"},
+		{name: "nul", value: "1.2.3_77\x007"},
+		{name: "del", value: "1.2.3_77\x7f7"},
+	}
+	const want = "bad_request: referral_id must be <root>_<extension>, at most 128 bytes and without control characters"
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			encoded, err := json.Marshal(tc.value)
+			if err != nil {
+				t.Fatalf("could not encode the referral_id argument")
+			}
+			fc := newToolClient(t)
+			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+			op.Now = time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+			got, err := callTool(t, op, "slots",
+				`{"service":"AOF001","referral_id":`+string(encoded)+`}`)
+			if tara.CodeOf(err) != tara.CodeBadRequest {
+				t.Fatalf("slots returned code %q, want %q", tara.CodeOf(err), tara.CodeBadRequest)
+			}
+			if err.Error() != want {
+				t.Errorf("slots error text = %q, want %q", err.Error(), want)
+			}
+			if got != nil {
+				t.Errorf("slots returned a result together with an error")
+			}
+			if n := len(fc.Requests()); n != 0 {
+				t.Errorf("slots sent %d request(s), want 0", n)
+			}
+			if n := len(fc.Refused()); n != 0 {
+				t.Errorf("slots attempted %d refused request(s), want 0", n)
+			}
+		})
+	}
+}
+
+// TestSlotsProjectsID checks that each projected slot carries id and service,
+// and that a missing or non-string id part is an unreadable answer.
+func TestSlotsProjectsID(t *testing.T) {
+	t.Run("projected", func(t *testing.T) {
+		fc := newToolClient(t)
+		on(t, fc, "digital-registry-slots", 200, taratest.Testdata(t, "digital-registry-slots.json"))
+		op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+		op.Now = time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		got, err := callTool(t, op, "slots", `{"service":"AOF001"}`)
+		if err != nil {
+			t.Fatalf("slots returned an error (code %q)", tara.CodeOf(err))
+		}
+		requireMatchesExpectedFile(t, "slots", got, "expected/slots.json")
+		result, ok := got.(map[string]any)
+		if !ok {
+			t.Fatalf("slots returned a result that is not an object")
+		}
+		items, ok := result["items"].([]any)
+		if !ok || len(items) != 3 {
+			t.Fatalf("slots returned %d item(s), want 3", len(items))
+		}
+		wantIDs := []string{
+			"1.3.6.1.4.1.28284.1.956.2.19_AB100001",
+			"1.3.6.1.4.1.28284.1.956.2.19_AB100002",
+			"1.3.6.1.4.1.28284.1.956.2.19_AB100003",
+		}
+		for i, wantID := range wantIDs {
+			item, ok := items[i].(map[string]any)
+			if !ok {
+				t.Fatalf("slot %d is not an object", i)
+			}
+			if got, _ := item["id"].(string); got != wantID {
+				t.Errorf("slot %d id does not match the portal id", i)
+			}
+			if got, _ := item["service"].(string); got != "AOF001" {
+				t.Errorf("slot %d service = %q, want %q", i, got, "AOF001")
+			}
+		}
+	})
+
+	const metadata = `,"pageable":{"hasNext":false,"pageNumber":1,"pageSize":100,` +
+		`"totalSize":1},"resultType":"ORIGINAL_QUERY"`
+	cases := []struct {
+		name string
+		id   string
+	}{
+		{name: "missing id", id: ""},
+		{name: "id not object", id: `"1.2.3"`},
+		{name: "missing root", id: `{"extension":"AB1"}`},
+		{name: "missing extension", id: `{"root":"1.2.3"}`},
+		{name: "null root", id: `{"root":null,"extension":"AB1"}`},
+		{name: "null extension", id: `{"root":"1.2.3","extension":null}`},
+		{name: "number root", id: `{"root":1,"extension":"AB1"}`},
+		{name: "bool extension", id: `{"root":"1.2.3","extension":true}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := newToolClient(t)
+			body := slotsAnswerWith(`[`+slotItemBodyWithID(tc.id, `,"isBookable":true`)+`]`, metadata)
+			on(t, fc, "digital-registry-slots", 200, body)
+			op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+			op.Now = time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+			got, err := callTool(t, op, "slots", `{"service":"AOF001"}`)
+			if tara.CodeOf(err) != tara.CodeUpstream {
+				t.Fatalf("slots returned code %q, want %q", tara.CodeOf(err), tara.CodeUpstream)
+			}
+			if want := "upstream_failure: unreadable answer"; err.Error() != want {
+				t.Errorf("slots error text = %q, want %q", err.Error(), want)
+			}
+			if got != nil {
+				t.Errorf("slots returned a result together with an error")
+			}
+		})
 	}
 }
 
@@ -821,7 +1009,18 @@ func TestProvidersNegativeOffset(t *testing.T) {
 // slotItemBody builds one slot result whose isBookable flag is flag, which is
 // the empty string when the flag is missing.
 func slotItemBody(flag string) string {
-	return `{"effectiveTime":"2026-12-15T08:30:00",` +
+	return slotItemBodyWithID(`{"root":"1.2.3","extension":"AB1"}`, flag)
+}
+
+// slotItemBodyWithID builds one slot result around the given JSON id value;
+// an empty id leaves the id key out.
+func slotItemBodyWithID(id string, flag string) string {
+	idPart := ""
+	if id != "" {
+		idPart = `"id":` + id + `,`
+	}
+	return `{` + idPart + `"service":{"code":"AOF001","displayName":"silmaarsti vastuvõtt"},` +
+		`"effectiveTime":"2026-12-15T08:30:00",` +
 		`"practitioner":{"givenName":"MARI","familyName":"MAASIKAS"},` +
 		`"organization":{"regCode":"90000001","name":"Näidishaigla SA"},` +
 		`"payor":{"code":"ORG","cost":null},` +

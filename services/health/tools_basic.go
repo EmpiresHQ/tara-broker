@@ -171,7 +171,8 @@ func referralsTool() service.Tool {
 		Description: "Lists the referrals (saatekirjad) written for the person the call is made as, " +
 			"with the service and how long the referral is valid. " +
 			"status is the state of the referral document (completed means issued), not of a visit; " +
-			"use validUntil, isExpired and isBookableReferral to tell whether it can still be used.",
+			"use validUntil, isExpired and isBookableReferral to tell whether it can still be used. " +
+			"Each item has id; pass it to the slots and book tools unchanged.",
 		InputSchema:  json.RawMessage(referralsSchema),
 		OutputSchema: json.RawMessage(listOutputSchema),
 		Handler:      handleReferrals,
@@ -322,7 +323,20 @@ func handleReferrals(ctx context.Context, op *tara.Op, args json.RawMessage) (an
 	if err := service.DecodeArgs(args, &in); err != nil {
 		return nil, err
 	}
-	return fetchList(ctx, op, "referrals", nil, in.offsetOrZero(), referralPaths)
+	return fetchList(ctx, op, "referrals", nil, in.offsetOrZero(), referralPaths, addReferralID)
+}
+
+// addReferralID adds id, the "<idRoot>_<idExtension>" value that the slots and
+// book tools take unchanged, to one projected referral.
+func addReferralID(item any) any {
+	object, ok := item.(map[string]any)
+	if !ok {
+		return item
+	}
+	root, _ := object["idRoot"].(string)
+	extension, _ := object["idExtension"].(string)
+	object["id"] = root + "_" + extension
+	return object
 }
 
 // handlePrescriptions lists the prescriptions of the operation's subject over
@@ -351,14 +365,14 @@ func handlePrescriptions(ctx context.Context, op *tara.Op, args json.RawMessage)
 	if in.Offset != nil {
 		offset = *in.Offset
 	}
-	return fetchList(ctx, op, "prescriptions", q, offset, prescriptionPaths)
+	return fetchList(ctx, op, "prescriptions", q, offset, prescriptionPaths, nil)
 }
 
 // fetchList reads a list endpoint as the operation's subject and returns its
 // envelope. Every item is narrowed to paths, exactly as docs/plan/E4-projections.md
-// lists them; with no paths the portal's objects are returned as they are
-// (appointments are kept whole until one has been seen).
-func fetchList(ctx context.Context, op *tara.Op, endpoint string, q url.Values, offset int, paths []string) (any, error) {
+// lists them; with no paths the portal's objects are returned as they are. An
+// each function, when given, adjusts every projected item.
+func fetchList(ctx context.Context, op *tara.Op, endpoint string, q url.Values, offset int, paths []string, each func(any) any) (any, error) {
 	if offset < 0 {
 		// The offset is ours to check: there is no list to read it against
 		// before the request, and a negative one can never be honoured.
@@ -370,12 +384,16 @@ func fetchList(ctx context.Context, op *tara.Op, endpoint string, q url.Values, 
 	if err := fetch(ctx, op, endpoint, nil, q, &answer); err != nil {
 		return nil, err
 	}
-	items := answer.Result
-	if len(paths) > 0 {
-		items = make([]any, len(answer.Result))
-		for i, item := range answer.Result {
-			items[i] = pick(item, paths...)
+	items := make([]any, len(answer.Result))
+	for i, item := range answer.Result {
+		var projected any = item
+		if len(paths) > 0 {
+			projected = pick(item, paths...)
 		}
+		if each != nil {
+			projected = each(projected)
+		}
+		items[i] = projected
 	}
 	return listResult(items, offset, listLimit)
 }

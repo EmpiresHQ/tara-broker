@@ -244,8 +244,9 @@ func TestReferrals(t *testing.T) {
 	if err != nil {
 		t.Fatalf("referrals returned an error (code %q)", tara.CodeOf(err))
 	}
-	taratest.RequireJSON(t, "referrals", got, `{"items":[{"idRoot":"1.2.3","idExtension":"777",`+
-		`"displayName":"Cardiology","validFrom":"2026-01-05","validUntil":"2026-07-05"}],`+
+	taratest.RequireJSON(t, "referrals", got, `{"items":[{"id":"1.2.3_777","idRoot":"1.2.3",`+
+		`"idExtension":"777","displayName":"Cardiology","validFrom":"2026-01-05",`+
+		`"validUntil":"2026-07-05"}],`+
 		`"total":1,"offset":0,"complete":true}`)
 
 	reqs := fc.Requests()
@@ -734,6 +735,50 @@ func TestAppointmentsRejects(t *testing.T) {
 
 func TestReferralsMatchesExpected(t *testing.T) {
 	requireMatchesExpected(t, "referrals", "referrals.json", "")
+}
+
+// TestReferralsProjectID checks that every referral carries id, the
+// "<idRoot>_<idExtension>" value slots and book accept unchanged, and that the
+// referrals description tells an agent to pass it on.
+func TestReferralsProjectID(t *testing.T) {
+	fc := newToolClient(t)
+	fc.On("referrals", 200, `{"result":[{"idRoot":"1.2.3","idExtension":"777",`+
+		`"displayName":"Cardiology"},{"idRoot":"1.3.6.1.4.1.28284.8.8934.6.6.9",`+
+		`"idExtension":"88765485.R09876","displayName":"Radiology"}]}`)
+
+	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+	got, err := callTool(t, op, "referrals", "")
+	if err != nil {
+		t.Fatalf("referrals returned an error (code %q)", tara.CodeOf(err))
+	}
+	result, ok := got.(map[string]any)
+	if !ok {
+		t.Fatalf("referrals returned a result that is not an object")
+	}
+	items, ok := result["items"].([]any)
+	if !ok || len(items) != 2 {
+		t.Fatalf("referrals returned %d item(s), want 2", len(items))
+	}
+	wantIDs := []string{
+		"1.2.3_777",
+		"1.3.6.1.4.1.28284.8.8934.6.6.9_88765485.R09876",
+	}
+	for i, wantID := range wantIDs {
+		item, ok := items[i].(map[string]any)
+		if !ok {
+			t.Fatalf("referral %d is not an object", i)
+		}
+		if got, _ := item["id"].(string); got != wantID {
+			t.Errorf("referral %d id does not match idRoot_idExtension", i)
+		}
+	}
+	if got, _ := items[0].(map[string]any)["idRoot"].(string); got != "1.2.3" {
+		t.Errorf("referral 0 idRoot = %q, want %q", got, "1.2.3")
+	}
+	desc := taratest.ToolNamed(t, newTestService(), "referrals").Description
+	if !strings.Contains(desc, "id") || !strings.Contains(desc, "slots") || !strings.Contains(desc, "book") {
+		t.Errorf("the referrals description does not tell an agent to pass id to slots and book")
+	}
 }
 
 func TestPrescriptionsMatchesExpected(t *testing.T) {
