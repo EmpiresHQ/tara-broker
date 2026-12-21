@@ -541,6 +541,26 @@ func TestRun(t *testing.T) {
 		}
 	})
 
+	t.Run("carries the client's owner contact", func(t *testing.T) {
+		contact := tara.OwnerContact{Phone: "+37255550123", Email: "owner@example.test"}
+		client := NewFakeClient(stubDef(), true).SetContact(contact)
+		svc := connectedHealth()
+		svc.Client = client
+		b := NewFakeBroker(svc)
+		var got tara.OwnerContact
+		_, _, err := b.Run(context.Background(), "health", "", tara.RunHooks{},
+			func(ctx context.Context, op *tara.Op) (any, error) {
+				got = op.Contact
+				return nil, nil
+			})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if got != contact {
+			t.Fatalf("Op.Contact = %+v, want the contact set with SetContact", got)
+		}
+	})
+
 	t.Run("empty actor id means the principal", func(t *testing.T) {
 		b := NewFakeBroker(svc)
 		var opSubject tara.Actor

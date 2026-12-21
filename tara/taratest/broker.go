@@ -775,16 +775,20 @@ func (b *FakeBroker) Run(ctx context.Context, service, actorID string, hooks tar
 		subject = tara.Actor{}
 	} else {
 		opClient := client
+		var contact tara.OwnerContact
 		var closeClient func()
 		if fc, ok := client.(*FakeClient); ok && fc != nil {
 			authority := tara.Authority{Agent: true, ToolName: hooks.ToolName, Write: hooks.Write}
 			fc = fc.forkWithAuthority(&authority)
+			fc.mu.Lock()
+			contact = fc.contact
+			fc.mu.Unlock()
 			opClient = fc
 			closeClient = fc.Close
 		}
 		opCtx, cancel := context.WithTimeout(context.Background(), opTimeout)
 		defer cancel()
-		op := &tara.Op{Client: opClient, Subject: subject, Principal: principal, Now: fakeNow}
+		op := &tara.Op{Client: opClient, Subject: subject, Principal: principal, Now: fakeNow, Contact: contact}
 		func() {
 			if closeClient != nil {
 				defer closeClient()
