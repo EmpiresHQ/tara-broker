@@ -18,7 +18,7 @@ Owner, 2026-12-21: the broker books appointments in the digital registry of Terv
 
 **Goal** — The owner contact gets an e-mail, edited on the dashboard's Contacts page.
 
-**Files:** `store/schema.go`, `store/store.go`, `store/contacts.go`, `store/contacts_test.go`, `store/identities.go`, `dashboard/contacts.go`, `dashboard/contacts_test.go`, `dashboard/templates/contacts.html`.
+**Files:** `store/schema.go`, `store/store.go`, `store/contacts.go`, `store/contacts_test.go`, `store/identities.go`, `dashboard/contacts.go`, `dashboard/contacts_test.go`, `dashboard/templates/contacts.html`, and the schema-version assertions in `store/schema_test.go`, `store/service_list_test.go` and `store/store_test.go`.
 
 **Do**
 

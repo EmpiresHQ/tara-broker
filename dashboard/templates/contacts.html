@@ -3,7 +3,7 @@
 <section class="panel contacts">
 <h1>Login details</h1>
 {{if .Data.Error}}<p class="failure" role="alert">{{.Data.Error}}</p>
-{{end}}<p class="meta">These details are used only for push logins the owner starts. They are never shown to agents.</p>
+{{end}}<p class="meta">The personal code and phone are used for push logins the owner starts; the phone and e-mail are also sent to the portal to confirm appointment bookings. They are never shown to agents.</p>
 <h2>Saved owner</h2>
 {{if .Data.Resolution.Set}}<p class="contact-owner">{{if .Data.Resolution.Name}}<span class="who">{{.Data.Resolution.Name}}</span> {{end}}<code>{{.Data.Resolution.Code}}</code></p>
 {{if .Data.Resolution.Sources}}<div class="svcs">
