@@ -575,3 +575,28 @@ func TestInstallRefusedSkillKeepsRegistration(t *testing.T) {
 		t.Error("install wrote the MCP registration before refusing the skill path")
 	}
 }
+
+// TestInstallUnwritableSkillKeepsRegistration checks that a skill directory
+// that refuses new files fails the install before the MCP registration
+// changes.
+func TestInstallUnwritableSkillKeepsRegistration(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("directory permissions do not bind root")
+	}
+	home := t.TempDir()
+	env := Env{Home: home}
+	dir := filepath.Join(home, ".pi", "agent", "skills", ServerName)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+	if err := piAgent().Install(context.Background(), env, "http://127.0.0.1:8787/mcp", "tok"); err == nil {
+		t.Fatal("install succeeded with an unwritable skill directory")
+	}
+	if _, err := os.Lstat(filepath.Join(home, ".pi", "agent", "mcp.json")); err == nil {
+		t.Error("install changed the MCP registration before the skill was staged")
+	}
+}
