@@ -1199,3 +1199,81 @@ func TestDeliveryUnknownIsFixed(t *testing.T) {
 		}
 	})
 }
+
+// TestOpCarriesOwnerContact checks that every operation's Op carries the
+// owner's booking phone and e-mail read from the store when the operation
+// starts, and that an unset contact or an unreadable store leaves both empty.
+func TestOpCarriesOwnerContact(t *testing.T) {
+	const (
+		phone = "+37250000021"
+		email = "owner@example.test"
+	)
+	t.Run("set", func(t *testing.T) {
+		f := newExecTest(t)
+		if err := f.st.SetAdminHash("test-hash", 10, nil); err != nil {
+			t.Fatalf("SetAdminHash returned an error")
+		}
+		initial, err := f.st.OwnerContact()
+		if err != nil {
+			t.Fatalf("OwnerContact returned an error")
+		}
+		if err := f.st.SaveOwnerContact(store.OwnerContact{
+			IDCode: "01010112345", Phone: phone, Email: email, Revision: initial.Revision,
+		}, 20); err != nil {
+			t.Fatalf("SaveOwnerContact returned an error")
+		}
+		var got OwnerContact
+		_, _, err = f.c.Run(context.Background(), runService, "", RunHooks{},
+			func(_ context.Context, op *Op) (any, error) {
+				got = op.Contact
+				return "ok", nil
+			})
+		if err != nil {
+			t.Fatalf("Run returned an error, want none")
+		}
+		if got != (OwnerContact{Phone: phone, Email: email}) {
+			t.Errorf("Op.Contact is not the owner's stored booking contact")
+		}
+	})
+
+	t.Run("unset", func(t *testing.T) {
+		f := newExecTest(t)
+		var got OwnerContact
+		_, _, err := f.c.Run(context.Background(), runService, "", RunHooks{},
+			func(_ context.Context, op *Op) (any, error) {
+				got = op.Contact
+				return "ok", nil
+			})
+		if err != nil {
+			t.Fatalf("Run returned an error, want none")
+		}
+		if got != (OwnerContact{}) {
+			t.Errorf("an operation with no stored owner contact carried one")
+		}
+	})
+
+	t.Run("store error", func(t *testing.T) {
+		p := fakeportal.New(t)
+		rs := openRecoveryStore(t)
+		recoverySession(t, rs.Store, p, p.Clock.Now().Add(time.Hour), time.Time{})
+		rs.rawSQL(t, `DELETE FROM owner_contact`)
+		if _, err := rs.Store.OwnerContact(); err == nil {
+			t.Fatalf("the store did not fail to read the deleted owner contact")
+		}
+		c := newTestCore(t, rs.Store, p, newTestService(p))
+		fakeportal.Eventually(t, func() bool { return stateOf(testSvc(t, c)) == StateConnected })
+
+		var got OwnerContact
+		_, _, err := c.Run(context.Background(), runService, "", RunHooks{},
+			func(_ context.Context, op *Op) (any, error) {
+				got = op.Contact
+				return "ok", nil
+			})
+		if err != nil {
+			t.Fatalf("Run returned an error with an unreadable owner contact, want none")
+		}
+		if got != (OwnerContact{}) {
+			t.Errorf("an operation with an unreadable owner contact carried one")
+		}
+	})
+}

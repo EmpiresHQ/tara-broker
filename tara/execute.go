@@ -218,8 +218,22 @@ func (c *Core) handle(s *svc, sess *session, gen uint64, j *job, opCtx context.C
 	} else {
 		cl.practice = c.bindPracticeTarget(s, sess, gen, principal, subject, wasUnsettled)
 	}
-	result, err = j.fn(opCtx, &Op{Client: cl, Subject: subject, Principal: principal, Now: now, refusal: st})
+	result, err = j.fn(opCtx, &Op{Client: cl, Subject: subject, Principal: principal, Now: now, Contact: c.ownerContact(), refusal: st})
 	return subject, cl, result, err
+}
+
+// ownerContact snapshots the owner's booking contact for one operation. An
+// unset or unreadable contact supplies empty strings: reading it never fails
+// the operation.
+func (c *Core) ownerContact() OwnerContact {
+	if c == nil || c.opts.Store == nil {
+		return OwnerContact{}
+	}
+	contact, err := c.opts.Store.OwnerContact()
+	if err != nil {
+		return OwnerContact{}
+	}
+	return OwnerContact{Phone: contact.Phone, Email: contact.Email}
 }
 
 // shapeError turns what a handler returned into an error an agent may see. An

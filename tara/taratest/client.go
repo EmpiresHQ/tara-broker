@@ -67,6 +67,7 @@ type FakeClient struct {
 	practiceSubject  string                  // verified person id the matched target is bound to
 	practiceBound    bool                    // NewOp bound an operation for that same verified subject
 	practiceEvidence []tara.PracticeEvidence // practice evidence reported in this operation
+	contact          tara.OwnerContact       // owner booking contact NewOp puts in an Op
 	closed           bool                    // Close was called: the operation is over
 	parent           *FakeClient             // original client when this is an operation clone
 }
@@ -330,6 +331,7 @@ func (c *FakeClient) forkWithAuthority(a *tara.Authority) *FakeClient {
 		practiceSubject:  c.practiceSubject,
 		practiceBound:    c.practiceBound,
 		practiceEvidence: append([]tara.PracticeEvidence(nil), c.practiceEvidence...),
+		contact:          c.contact,
 		closed:           c.closed,
 	}
 	if a != nil {
@@ -794,6 +796,15 @@ func (c *FakeClient) set(endpoint string, answer answerFunc) {
 	delete(c.broken, endpoint)
 }
 
+// SetContact sets the owner booking contact that NewOp puts in each Op it
+// builds, standing in for the store's owner contact a real operation reads.
+func (c *FakeClient) SetContact(contact tara.OwnerContact) *FakeClient {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.contact = contact
+	return c
+}
+
 // NewOp builds the Op a tool handler receives. It panics if c is not an
 // agent-mode client, because a handler must only ever get one of those.
 func NewOp(c *FakeClient, subject, principal tara.Actor) *tara.Op {
@@ -811,8 +822,9 @@ func NewOp(c *FakeClient, subject, principal tara.Actor) *tara.Op {
 		subject.ID == c.practiceSubject && principal.ID != ""
 	c.practiceEvidence = nil
 	c.requestCount = 0
+	contact := c.contact
 	c.mu.Unlock()
-	return &tara.Op{Client: c, Subject: subject, Principal: principal, Now: fakeNow}
+	return &tara.Op{Client: c, Subject: subject, Principal: principal, Now: fakeNow, Contact: contact}
 }
 
 // copyRequest returns a copy of req that shares nothing with it, so that the

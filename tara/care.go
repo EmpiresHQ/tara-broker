@@ -698,7 +698,7 @@ func (c *Core) careWorkerCheck(s *svc, gen uint64, actorID string) (retErr error
 		principal: principal, subject: subject,
 	}
 	st.cl = cl
-	data, err := careRead(opCtx, cs, &Op{Client: cl, Subject: subject, Principal: principal, Now: now, refusal: st})
+	data, err := careRead(opCtx, cs, &Op{Client: cl, Subject: subject, Principal: principal, Now: now, Contact: c.ownerContact(), refusal: st})
 	if err != nil {
 		wasExpiry := errors.Is(err, ErrMaybeExpired) || errors.Is(err, ErrExpired)
 		retErr = c.careWorkerError(opCtx, st, err)

@@ -181,12 +181,17 @@ const (
 	SwitchAmbiguous                     // anything else: the outcome is unknown
 )
 
+// OwnerContact is the owner's booking contact as an operation sees it: the
+// stored phone and e-mail, each empty when unset or unreadable.
+type OwnerContact struct{ Phone, Email string }
+
 // Op is what a tool handler receives.
 type Op struct {
 	Client    Client // agent mode
 	Subject   Actor  // verified: the portal resolves the session to this identity
 	Principal Actor
 	Now       time.Time
+	Contact   OwnerContact
 	refusal   *refusalState // core, service and generation of this operation
 }
 

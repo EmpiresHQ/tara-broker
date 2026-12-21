@@ -638,7 +638,9 @@ type Op struct {
 	Subject   Actor  // verified: the portal resolves the session to this identity
 	Principal Actor
 	Now       time.Time
+	Contact   OwnerContact // the stored booking phone and e-mail when the operation started; each empty when unset or unreadable
 }
+type OwnerContact struct{ Phone, Email string }
 func (op *Op) Refusal(ctx context.Context, err error) error // classify a mid-handler refusal; the session check runs at most once per operation
 ```
 
