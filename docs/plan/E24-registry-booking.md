@@ -73,13 +73,13 @@ The senior books the owner's own appointment with the owner's go-ahead, by the t
 
 **Goal** — An agent with write access books a free or paid time.
 
-**Files:** `services/health/tools_booking.go`, `services/health/tools_booking_test.go`, `services/health/tools.go`, `services/health/endpoints.go`, `services/health/endpoints_test.go`, `services/health/testdata/booking/`.
+**Files:** `services/health/tools_booking.go`, `services/health/tools_booking_test.go`, `services/health/tools.go`, `services/health/tools_registry.go` (shared helpers only), `services/health/endpoints.go`, `services/health/endpoints_test.go`, `services/health/testdata/booking/`.
 
 **Do**
 
 1. Endpoints `dr-create-held` and `dr-create`, `POST`, `StateChanging: true`, `AgentWriteTool: "book"`, `SendOrigin: true`.
 2. Tool `book`, write: arguments `slot_id` (required, as from `slots`), `service` (required), `payor` (`ORG` or `PAT`, required), `referral_id` (optional, as from `referrals`). Acts as `op.Subject`.
-3. Before any call: `op.Contact.Email` empty → refusal with the text "set the booking e-mail on the dashboard's Contacts page"; `op.Contact.Phone` empty → the same for the phone. The phone is split into `mobileCountryCode` `+372` and the rest only when it starts with `+372`; any other prefix is refused (other codes are not measured).
+3. Contact for the booking, as the portal's own form fills it: read `GET /api/settings/patients/lookup` (header `x-upp-personal-code`; its `result.contacts` is a list of `{type, value}`, types `PHONE` and `EMAIL`; new endpoint `patient-lookup`, read-only, not agent-readable). Phone: the first `PHONE` there, else `op.Contact.Phone`. E-mail: the first `EMAIL` there, else `op.Contact.Email`. Neither → refusal before any booking call, with the text "set the booking e-mail (or phone) on the dashboard's Contacts page". The contact values never reach the agent or the logs. The phone is split into `mobileCountryCode` `+372` and the rest only when it starts with `+372`; any other prefix is refused (other codes are not measured).
 4. `create-held`, then `create` with the same slot, service and payor, `referralId` only for `ORG`, `telecom` from `op.Contact`. Taken time (`ORCA_520`, `FREE_SLOT_NOT_FOUND`) is its own error code "the time is taken, search again". The result is the appointment id, time, place and practitioner from the answer, per T4's shapes.
 5. Never retry `create`: a failed or unreadable `create` answer is reported as "the booking may or may not exist; check the appointments tool".
 
