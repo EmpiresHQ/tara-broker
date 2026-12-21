@@ -52,7 +52,7 @@ Owner, 2026-12-21: the broker books appointments in the digital registry of Terv
 
 **Goal** — `slots` finds the times a referral makes bookable, and each time carries the id the booking needs.
 
-**Files:** `services/health/tools_registry.go`, `services/health/tools_registry_test.go`, `services/health/testdata/` (new synthetic fixtures only).
+**Files:** `services/health/tools_registry.go`, `services/health/tools_registry_test.go`, `services/health/tools_basic.go`, `services/health/tools_basic_test.go` (the `referrals` tool: item 3 and its description), `services/health/testdata/` (new synthetic fixtures and the matching `expected/` files).
 
 **Do**
 
