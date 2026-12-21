@@ -7,7 +7,8 @@ description: Use when the owner asks about their own or their children's data in
 
 `tara-broker` is an MCP server on the owner's machine. It holds sessions with
 Estonian state portals that the owner opened with Smart-ID or Mobile-ID, and
-lets you read through them and book appointments. No tool moves money.
+lets you read through them and, where `describe_service` lists a `book` tool
+and your token may write, book appointments for the owner.
 
 ## Connecting
 
@@ -65,7 +66,7 @@ not that something failed.
 | `bad_request` | Unknown service, tool or argument | Read `describe_service` again and fix the call. |
 | `queue_full`, `timeout` | The broker is busy | Wait a little and retry once. |
 | `blocked` | The portal's firewall refused the request | Wait a little and retry once. |
-| `upstream_failure` | The portal failed or answered something unexpected | Retry once, then report. |
+| `upstream_failure` | The portal failed or answered something unexpected | Retry once, then report. Never retry `book`: check `appointments` first. |
 | `storage_failed` | The broker's own storage failed | Stop and tell the owner. |
 
 ## Reading health fields
@@ -80,15 +81,21 @@ not that something failed.
 
 ## Booking an appointment
 
+Only when `describe_service` lists `book` and your token may write.
+
 - Find the referral with `referrals` and pass its `id` as `referral_id` to
-  `slots`; times that need a referral are bookable only with it.
-- Always tell the owner the time, place and doctor before booking, and book
-  only after the owner agrees.
-- Book with `book` using the `slot_id` and `service` from `slots` and the
-  payor (`ORG` for a referral-funded time, `PAT` for a paid time; a paid time
-  needs no referral).
-- If `book` says the booking e-mail is missing, ask the owner to set it on
-  the dashboard's Contacts page and give them the dashboard address (also
+  `slots`; times that need a referral are bookable only with it. Add
+  `include_paid: true` to see paid times as well.
+- Before booking, tell the owner the time, place and doctor, and for a paid
+  time (payor `PAT`) the price when `slots` gives one: a paid booking means the
+  owner pays the clinic. Book only after the owner agrees, to the cost too.
+- Book with `book`: the chosen time's `id` as `slot_id`, its service code as
+  `service`, the payor (`ORG` free of charge, `PAT` paid), and for a free time
+  by referral the referral's `id` as `referral_id`.
+- Never call `book` twice for the same wish. If an answer leaves it unclear
+  whether the booking exists, read `appointments` before anything else.
+- If `book` says the booking e-mail is missing, ask the owner to set it on the
+  dashboard's Login details page (`/login-details`; the dashboard address is
   printed by `tara-brokerd url dashboard`). Do not ask for the e-mail in chat.
 
 ## Handling what you read
