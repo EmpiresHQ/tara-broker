@@ -1,0 +1,100 @@
+# E24. Booking appointments in the national digital registry
+
+**Executor: CODER** for T1, T2, T3, T5 and T6; T4 is SENIOR with the owner. Read `contracts.md` and the assigned row. Each CODER row is one branch and one commit under the plan README rules, including all four repository checks in addition to **Accept**. Synthetic fixtures, the injected clock and local fakes only. No live traffic.
+
+Owner, 2026-12-21: the broker books appointments in the digital registry of Terviseportaal, free (by referral, payor `ORG`) and paid (payor `PAT`), and the e-mail the booking needs is a setting of the system that the skill asks the owner to fill in.
+
+## What the portal does (senior, 2026-12-21, from the portal's own front-end and a read-only live search)
+
+- Slot search is the existing `POST /api/digital-registry/slots/search` (Accept `application/vnd.health-portal.slots.search.response+json; version=5.0; charset=utf-8`). The body has an optional top-level `referralId`, the string `"<root>_<extension>"` of a referral (`idRoot`, `idExtension` of the `referrals` tool). **Without it every time that needs a referral comes back with `isBookable: false`; with it the same times are `isBookable: true`** (measured live: six times of one specialist, all false without, all true with).
+- Each found slot has `id: {root, extension}`, `effectiveTime`, `practitioner`, `organization`, `payor: {code, cost}`, `location`, `service: {code, displayName}`, `isBookable`.
+- Booking is two calls, both `POST`, JSON body, Accept `*/*`, Origin of the portal:
+  1. `/api/digital-registry/dr-appointments/create-held` with `{payorCode, serviceCode, slotId: {root, extension}, personalCode, referralId?: {root, extension}}` holds the time. Error codes in the error body's `code`: `ORCA_520` and `FREE_SLOT_NOT_FOUND` mean the time was taken.
+  2. `/api/digital-registry/dr-appointments/create` with `{personalCode, slotId: {root, extension}, serviceCode, payorCode, referralId?: {root, extension}, telecom: {mobileCountryCode, mobileNumber, mailto}}` confirms it. `slotId` is the same slot id. `referralId` is sent only for the state-funded payor `ORG`. The answer's `result.id` (`{root, extension}`) is the new appointment.
+- The portal's own form requires a phone (country code such as `+372` and the rest as digits) and an e-mail. The person's portal profile may have no e-mail, so the broker keeps one.
+- The answer shapes of `create-held` and `create` are **not measured yet**; T4 measures them on the owner's first booking. T5 waits for T4.
+
+## E24-T1. Store the owner's booking e-mail
+
+**Goal** — The owner contact gets an e-mail, edited on the dashboard's Contacts page.
+
+**Files:** `store/schema.go`, `store/store.go`, `store/contacts.go`, `store/contacts_test.go`, `store/identities.go`, `dashboard/contacts.go`, `dashboard/contacts_test.go`, `dashboard/templates/contacts.html`.
+
+**Do**
+
+1. Schema v9: `ALTER TABLE owner_contact ADD COLUMN email TEXT NOT NULL DEFAULT ''`. One more entry in `steps`, nothing else in `migrate`.
+2. `OwnerContact` gets `Email string`. `SaveOwnerContact` stores it with the same revision guard as the phone; `ClearOwnerContact` clears it. `validEmail` in `store/identities.go`: empty, or at most 254 bytes, exactly one `@` with a non-empty local part and a domain that contains a dot, no spaces or control characters.
+3. Contacts page: an e-mail field next to the phone, saved with the same form and the same invalid-input handling as the phone. The page says what it is for: "used to confirm appointment bookings".
+4. The e-mail is personal data: never in logs, audit or error text.
+
+**Tests:** `TestOwnerContactEmail` (save, read, clear, stale revision refused), `TestOwnerContactEmailInvalid` (table of bad addresses), `TestMigrateV8ToV9` (an existing v8 database keeps its contact and gets an empty e-mail), dashboard `TestContactsEmail` (form round trip, invalid value shows the error and keeps the old value).
+
+**Accept:** `GOPROXY=off go test -race -count=1 ./store ./dashboard && sh scripts/check-imports.sh`
+
+**Do not** add a new page or a new table.
+
+## E24-T2. Give service tools the owner contact
+
+**Goal** — A service tool can read the owner's booking phone and e-mail.
+
+**Files:** `tara/types.go`, `tara/execute.go`, `tara/care.go`, `tara/execute_test.go`, `tara/taratest/client.go`, `docs/plan/contracts.md` (only the `Op` block).
+
+**Do**
+
+1. `tara.Op` gets `Contact OwnerContact` with `type OwnerContact struct{ Phone, Email string }` in `tara/types.go`: the phone and e-mail of `store.OwnerContact` at the time the operation starts; empty strings when unset or when the store cannot be read (a read error is not an operation error).
+2. Fill it where `Op` is built in `execute.go` and `care.go`. `taratest` lets a test set it.
+
+**Tests:** `TestOpCarriesOwnerContact` (set, unset, store error → empty).
+
+**Accept:** `GOPROXY=off go test -race -count=1 ./tara/... && sh scripts/check-imports.sh`
+
+## E24-T3. Search times by referral and show slot ids
+
+**Goal** — `slots` finds the times a referral makes bookable, and each time carries the id the booking needs.
+
+**Files:** `services/health/tools_registry.go`, `services/health/tools_registry_test.go`, `services/health/testdata/` (new synthetic fixtures only).
+
+**Do**
+
+1. `slots` gets an optional `referral_id` argument: the `"<root>_<extension>"` of a referral from the `referrals` tool, both parts non-empty, at most 128 bytes, no control characters. Sent as the body's top-level `referralId`; left out of the body when absent.
+2. Each projected slot gets `id` (`"<root>_<extension>"` of the slot) and `service` (code). Missing or non-string id parts are an unreadable answer.
+3. `referrals` items get `id` (`"<idRoot>_<idExtension>"`) so an agent passes it on unchanged.
+4. Descriptions: `slots` says that times that need a referral are bookable only when `referral_id` is given; `referrals` says to pass `id` to `slots` and `book`.
+
+**Tests:** `TestSlotsReferralBody` (body has `referralId` exactly when given), `TestSlotsReferralInvalid`, `TestSlotsProjectsID`, `TestReferralsProjectID`.
+
+**Accept:** `GOPROXY=off go test -race -count=1 ./services/health && sh scripts/check-imports.sh`
+
+## E24-T4. First booking (SENIOR with owner)
+
+The senior books the owner's own appointment with the owner's go-ahead, by the two calls above, with the e-mail from the Contacts page, and records the sanitized answer shapes of `create-held` and `create` (key names and types only, synthetic values) in `services/health/testdata/booking/` and below in this file. The appointment is kept.
+
+## E24-T5. Book a time
+
+**Goal** — An agent with write access books a free or paid time.
+
+**Files:** `services/health/tools_booking.go`, `services/health/tools_booking_test.go`, `services/health/tools.go`, `services/health/endpoints.go`, `services/health/endpoints_test.go`, `services/health/testdata/booking/`.
+
+**Do**
+
+1. Endpoints `dr-create-held` and `dr-create`, `POST`, `StateChanging: true`, `AgentWriteTool: "book"`, `SendOrigin: true`.
+2. Tool `book`, write: arguments `slot_id` (required, as from `slots`), `service` (required), `payor` (`ORG` or `PAT`, required), `referral_id` (optional, as from `referrals`). Acts as `op.Subject`.
+3. Before any call: `op.Contact.Email` empty → refusal with the text "set the booking e-mail on the dashboard's Contacts page"; `op.Contact.Phone` empty → the same for the phone. The phone is split into `mobileCountryCode` `+372` and the rest only when it starts with `+372`; any other prefix is refused (other codes are not measured).
+4. `create-held`, then `create` with the same slot, service and payor, `referralId` only for `ORG`, `telecom` from `op.Contact`. Taken time (`ORCA_520`, `FREE_SLOT_NOT_FOUND`) is its own error code "the time is taken, search again". The result is the appointment id, time, place and practitioner from the answer, per T4's shapes.
+5. Never retry `create`: a failed or unreadable `create` answer is reported as "the booking may or may not exist; check the appointments tool".
+
+**Tests:** `TestBookFreeWithReferral`, `TestBookPaid` (no `referralId`), `TestBookNoEmail` and `TestBookForeignPhone` (no portal call), `TestBookTaken`, `TestBookCreateFailsOnce` (exactly one `create`), `TestBookNeedsWrite`.
+
+**Accept:** `GOPROXY=off go test -race -count=1 ./services/health && sh scripts/check-imports.sh`
+
+## E24-T6. Teach the skill to book
+
+**Files:** `skills/tara-broker/SKILL.md`.
+
+**Do** — Add a short booking section: find the referral (`referrals`), search with its `id` as `referral_id` (`slots`), book with `book`; paid times use payor `PAT` and need no referral. Before the first booking, if `book` answers that the e-mail is missing, ask the owner to set it on the dashboard's Contacts page and give the dashboard address; do not ask for the e-mail in chat. Always tell the owner the time, place and doctor before booking and book only after they agree.
+
+**Accept:** `GOPROXY=off go test -race -count=1 ./skills ./agents && sh scripts/check-imports.sh`
+
+## Later
+
+Cancel (`/api/appointments/cancel`) and change (`/api/digital-registry/dr-appointments/change`) are not in this epic.
