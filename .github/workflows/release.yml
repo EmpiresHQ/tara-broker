@@ -12,6 +12,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: release notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          # The annotated tag's message is the release notes: a bare tag fails here, before any build.
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          notes=$(git tag -l --format='%(contents)' "$TAG" | sed '/^-----BEGIN PGP SIGNATURE-----/,$d')
+          if [ "$(printf '%s\n' "$notes" | grep -c '[^[:space:]]')" -lt 3 ]; then
+            echo "tag $TAG has no release notes: tag with git tag -a $TAG -F notes.md"
+            exit 1
+          fi
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -137,7 +148,9 @@ jobs:
         run: |
           flags=""
           case "$TAG" in *-*) flags="--prerelease" ;; esac
-          gh release create "$TAG" dist/* --title "$TAG" --generate-notes --verify-tag $flags
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          git tag -l --format='%(contents)' "$TAG" | sed '/^-----BEGIN PGP SIGNATURE-----/,$d' > "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" dist/* --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" --verify-tag $flags
 
   formula:
     needs: release
