@@ -1,0 +1,93 @@
+# Handoff: moving development to a new machine (2026-12-22)
+
+This page is for the next lead agent. It covers where the work stands, what to do next and how the work is run. Read `docs/plan/README.md` and `docs/architecture.md` next. This page does not repeat them.
+
+## Where things stand
+
+- `master` is at `52c07cb`, which is pushed to GitHub. The last release is **v0.3.11**.
+- Merged on master but not yet released:
+  - CI now takes the release notes from the annotated tag, and refuses a tag with fewer than 3 non-blank lines (`.github/workflows/release.yml`);
+  - the E24 plan and tasks T1, T2, T3 and T6 (see the table below).
+- No branch, worktree or stash holds unmerged work.
+
+## Open work, in order
+
+| Item | State | Waits on |
+| --- | --- | --- |
+| **E24-T4**: first live booking (SENIOR + owner) | Not started. The owner has authorized one specific appointment; the details are in the owner's private notes. **Never cancel it**: the owner needs it. | The owner sets the booking e-mail on the dashboard's Login details page (`/login-details`). |
+| **E24-T5**: `book` tool (CODER) | Fully specified in `docs/plan/E24-registry-booking.md`. | T4, because the answer shapes from T4 go into `services/health/testdata/booking/`. |
+| E24 "Later": cancel and change an appointment | Not planned in detail. | T5 |
+| **E21** e-Perearstikeskus | Blocked on open item O1. | A HAR file of the owner's login from the browser: DevTools, Network, Preserve log, log in by QR, then Save all as HAR. |
+| **E22-T9**: first live doctor message | Done in code. | The owner sends the first message in person. Never send a test message alone. |
+| E17-T4, E21-T8a/T8b (ID card) | Deferred. | The owner gets an ID card. |
+| E8 e-MTA; E23 settings and eID Easy | Later. | — |
+| Small chores | `golang.org/x/net` is marked `// indirect` in `go.mod`; possibly auto-refresh skills after `brew upgrade` (an offer to the owner, not a decision). | — |
+
+## How the work is run
+
+- **Roles.**
+  - The lead agent (SENIOR) plans and reviews, and does the live and judgement tasks.
+  - CODER rows go to `pi` with model `opencode-go/deepseek-v4.1-flash`, one fresh session per task (prompt starts with `/new`).
+  - Every CODER commit is reviewed by Codex `gpt-6.3-astra`, reasoning effort medium.
+  - On the old box these ran in herdr panes. The setup is the owner's to recreate; do not change their pane layout.
+- **Isolation.** Each task runs in its own worktree. Example: `git worktree add -b task/E24-T5 ../tara-broker-e24t5 master`. Merge to master locally after review, then remove the worktree and branch.
+- **The review prompt always says:**
+  - out of scope: symlink, TOCTOU and race hardening of files written in the user's home;
+  - out of scope: races between the owner's own simultaneous dashboard actions.
+
+  The owner rejected these findings.
+- **Autonomy.** The owner's standing instruction is to run the pipeline without asking for each task. Push and release tags only when the owner asks.
+- **Rule 10 questions.** If a coder stops on a rule-10 question (for example, a needed file is missing from Files), fix the plan in a `Plan:` commit and rerun the task.
+- **`go test` guard.** Concurrent `go test -race ./...` runs from several agents took the old box down. Install the same wrapper as `/usr/local/bin/go`, in front of the real `go`, and never bypass it:
+
+```sh
+#!/bin/sh
+REAL=/usr/sbin/go   # the real go binary
+case "$1" in
+  test)
+    export GOMAXPROCS="${GOMAXPROCS:-2}" GOFLAGS="${GOFLAGS:+$GOFLAGS }-p=2"
+    exec 9>>/tmp/go-test.lock
+    flock -n 9 || { echo "go test: waiting for another go test on this machine" >&2; flock 9; }
+    exec "$REAL" "$@" ;;
+  *) exec "$REAL" "$@" ;;
+esac
+```
+
+- **Gates.** Run these before a merge or release:
+  - `gofmt -l .`
+  - `go vet ./...`
+  - `sh scripts/check-imports.sh` (no `time.Now` in packages; use the injected clock)
+  - `GOOS=darwin GOARCH=arm64 go build ./...`
+  - `go run ./internal/portalgen generate -check -release`
+  - one full `go test -race -count=1 ./...`
+
+  Run the full suite once, not in parallel; the reviewer usually runs it.
+
+## Release
+
+1. Run the gates.
+2. Write the notes in English: what changed for the user, the update command (`brew upgrade tara-broker`), and any step needed after the update, such as `tara-brokerd agents install -skills-only`.
+3. Tag and push: `git tag -a vX.Y.Z -F notes.md`, then `git push origin master vX.Y.Z`.
+4. Watch CI. CI commits the Homebrew formula to master, so rebase the local master onto origin afterwards.
+
+## Live daemon (Linux, systemd user unit)
+
+- **Unit and binary.** The unit `~/.config/systemd/user/tara-brokerd.service` runs `~/.local/bin/tara-brokerd run`. A drop-in sets `TARA_BROKERD_MCP_ADDR`, `TARA_BROKERD_DASHBOARD_ADDR` and `TARA_BROKERD_EXTRA_HOSTS` to the machine's Tailscale address and name.
+- **State.** All state is one SQLite database: `~/.local/state/tara-brokerd/broker.db`. It holds portal sessions, tokens, contacts and grants.
+  - To move it: stop the daemon on the old box, copy the state directory, install the binary, then start the daemon on the new box.
+  - If the Tailscale address changes, fix the drop-in and run `tara-brokerd agents install` again, so agents get the new MCP address.
+- **Dev builds.** Build with:
+
+  `CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=dev-$(git rev-parse --short HEAD)" -o tara-brokerd ./cmd/tara-brokerd`
+
+  Then stop the unit, `install -m 755` the binary over the old one, and start the unit. `dev-*` builds skip auto-update.
+- **Reading the live database.** Copy `broker.db*` aside and read the copy. Opening the live file read-only hits locks or misses the WAL.
+- **Legacy unit.** `tara-keepalive.service` on the old box is the old MVP keepalive. Do not carry it over.
+
+## Rules that never relax
+
+- Never print or log tokens, cookies, personal codes or portal response bodies. Fixtures are synthetic or sanitized shapes.
+- **PIN1:** never in logs, audit or the dashboard, and only one attempt.
+- **PIN2:** never stored.
+- No live portal calls from CODER tasks. Live writes (bookings, messages) happen only with the owner's explicit consent for that specific action.
+- Never call a booking `create` twice. If it fails, check `appointments` before anything else.
