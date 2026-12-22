@@ -1542,6 +1542,9 @@ func TestReopenClearAndRestore(t *testing.T) {
 	e.enable(e2eService)
 	e.loginQR(e2eService, e2eOwnerCode)
 	waitCachedActor(t, e.st, e2eService, e2eOwnerCode, e2eChildCode)
+	// The connect-time care pass records both people again; let it finish, so
+	// that it cannot change the learned identities compared around the clear.
+	fakeportal.Eventually(t, func() bool { return careAuditCount(t, e.st) >= 2 })
 	owner := waitKnownSources(t, e.st, e2eOwnerCode, 1)
 	waitKnownSources(t, e.st, e2eChildCode, 1)
 	e.enable("second")
@@ -1560,14 +1563,22 @@ func TestReopenClearAndRestore(t *testing.T) {
 
 	// Start a Mobile-ID push on the second portal, then clear the owner
 	// details while it is pending: the push must end with the fixed details
-	// changed message and send no further request.
+	// changed message and send no further request. A poll sent before the clear
+	// cannot be taken back, so one is held at the portal across the clear: it
+	// is logged before the reset, and every poll logged later is a new one.
+	releasePoll := p.Hold(http.MethodGet, "/auth/mid/poll")
+	defer releasePoll()
 	e.startMobile("second")
+	p.Clock.AdvanceUntil(t, tara.LoginPoll, func() bool {
+		return identityCountRequests(p, http.MethodGet, "/auth/mid/poll") > 0
+	})
 	beforeClear, err := e.st.KnownIdentities()
 	if err != nil {
 		t.Fatalf("KnownIdentities before clear: %v", err)
 	}
 	p.ResetRequests()
 	e.clearContact()
+	releasePoll()
 	p.Clock.AdvanceUntil(t, tara.LoginPoll, func() bool {
 		return e.d.loginStatusFor("second").State == "failed"
 	})
