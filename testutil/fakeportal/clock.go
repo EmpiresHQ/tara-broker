@@ -157,3 +157,27 @@ func (c *FakeClock) WaitWaiters(t testing.TB, n int) {
 		}
 	}
 }
+
+// WaitTimer blocks until a timer that fires at from, at to or between them is
+// waiting on the clock, and returns the earliest such time. Use it before a
+// large Advance: a goroutine that has read the time but not yet set its timer
+// would otherwise set it too late by the whole jump. It never moves the clock.
+// After 2 s of real time it calls t.Fatalf.
+func (c *FakeClock) WaitTimer(t testing.TB, from, to time.Time) time.Time {
+	t.Helper()
+	var at time.Time
+	Eventually(t, func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		for _, w := range c.waiters {
+			if w.at.Before(from) || w.at.After(to) {
+				continue
+			}
+			if at.IsZero() || w.at.Before(at) {
+				at = w.at
+			}
+		}
+		return !at.IsZero()
+	})
+	return at
+}

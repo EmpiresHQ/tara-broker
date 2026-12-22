@@ -315,3 +315,25 @@ func TestWaitWaitersWaitsForRegistration(t *testing.T) {
 		}
 	})
 }
+
+// TestWaitTimerWaitsForDeadline checks that WaitTimer ignores timers outside
+// its window, waits for one inside it and never moves the clock.
+func TestWaitTimerWaitsForDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := NewFakeClock(start)
+		c.After(time.Hour)
+		c.After(30 * time.Hour)
+		go func() {
+			time.Sleep(5 * time.Millisecond)
+			c.After(24 * time.Hour)
+		}()
+
+		want := start.Add(24 * time.Hour)
+		if got := c.WaitTimer(t, want.Add(-time.Minute), want); !got.Equal(want) {
+			t.Errorf("WaitTimer = %v, want %v", got, want)
+		}
+		if got := c.Now(); !got.Equal(start) {
+			t.Errorf("WaitTimer moved the clock to %v, want %v", got, start)
+		}
+	})
+}

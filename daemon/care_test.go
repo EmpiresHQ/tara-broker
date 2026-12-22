@@ -568,9 +568,16 @@ func TestCareRouteEndToEnd(t *testing.T) {
 	}
 	p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
 	p.Clock.AdvanceUntil(t, tara.LoginPoll, func() bool { return d.loginStatus().QR != "" })
+	// The connect pass starts as soon as the login is stored, while the loop
+	// below may still move the clock. Hold its reads until the clock stands
+	// still, so that both people are checked at the same time.
+	releaseCare := p.Hold(http.MethodGet, "/api/settings/practitioner")
+	defer releaseCare()
+	confirmedAt := p.Clock.Now()
 	p.LoginAs(careOwnerCode)
 	p.Confirm()
 	p.Clock.AdvanceUntil(t, tara.LoginPoll, func() bool { return d.loginStatus().State == e2eStateDone })
+	releaseCare()
 
 	ownerPerson := carePersonID(t, st, careOwnerCode)
 	childPerson := carePersonID(t, st, careChildCode)
@@ -601,7 +608,9 @@ func TestCareRouteEndToEnd(t *testing.T) {
 	if childRec.LastCheckedAt != passAt {
 		t.Fatal("the connect pass stored different check times for the adult and child")
 	}
-	due := time.Unix(passAt, 0).Add(24 * time.Hour)
+	// The pass is anchored at its start, which lies between the confirmation and
+	// the reads. Its timer must be set before the clock jumps close to it.
+	due := p.Clock.WaitTimer(t, confirmedAt.Add(24*time.Hour), time.Unix(passAt, 0).Add(24*time.Hour))
 	if target := due.Add(-10 * time.Second); target.After(p.Clock.Now()) {
 		p.Clock.Advance(target.Sub(p.Clock.Now()))
 	}
