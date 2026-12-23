@@ -1,6 +1,6 @@
 # E16. Terminal login, agent login and one-time live pages
 
-**Executor: CODER**. T1 and T2 merged (`bd75279`, `b5e7ca4`). The old T3 is withdrawn. Assign T3a–T3h in order after E19. Read `contracts.md` and the assigned row. Each CODER row is one branch and one commit under the plan README rules, including Red, Green, Refactor and all four repository checks in addition to **Accept**. Use only synthetic fixtures, the injected clock and local fakes. A listed test file may be created. No live traffic.
+**Executor: CODER**. T1 and T2 merged (`0c1f7c2`, `b14be3b`). The old T3 is withdrawn. Assign T3a–T3h in order after E19. Read `contracts.md` and the assigned row. Each CODER row is one branch and one commit under the plan README rules, including Red, Green, Refactor and all four repository checks in addition to **Accept**. Use only synthetic fixtures, the injected clock and local fakes. A listed test file may be created. No live traffic.
 
 ## Decisions (owner, 2026-12-16)
 

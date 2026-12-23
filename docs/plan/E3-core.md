@@ -793,7 +793,7 @@ In `execute` step 6.1 call `ensureSubject`; on error skip `fn` (the error goes t
 
 **Files:** `tara/login.go`, `tara/login_chain.go`, `tara/login_test.go`, `tara/core.go` (remove three stubs; `Disable` already cancels the attempt).
 
-Reference (read from history, the files are no longer in the tree): `git show 52c62b3:mvp/internal/tara/flow.go` and the bottom of `git show 52c62b3:mvp/internal/tara/client.go`. Copy the expressions `formCSRFRe`, `metaCSRFRe`, `anyCSRFRe`, `controlCodeRe` and the function `extractCSRF` verbatim into `tara/login_chain.go`.
+Reference (read from history, the files are no longer in the tree): `git show 7354c51:mvp/internal/tara/flow.go` and the bottom of `git show 7354c51:mvp/internal/tara/client.go`. Copy the expressions `formCSRFRe`, `metaCSRFRe`, `anyCSRFRe`, `controlCodeRe` and the function `extractCSRF` verbatim into `tara/login_chain.go`.
 
 **Do**
 1. `BeginLogin(service, opt)`, everything under `s.mu`:

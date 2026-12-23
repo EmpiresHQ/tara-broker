@@ -1,6 +1,6 @@
 # E8. e-MTA
 
-**Executor: SENIOR first.** This epic cannot be given to the CODER yet: how e-MTA logs in and selects a company today is not known. The MVP's e-MTA code (`mvp/internal/tara/services.go`; after E7-T8 removed it: `git show 965cb79:internal/tara/services.go`) is a clue, not a measurement — its login page has since become a JavaScript application.
+**Executor: SENIOR first.** This epic cannot be given to the CODER yet: how e-MTA logs in and selects a company today is not known. The MVP's e-MTA code (`mvp/internal/tara/services.go`; after E7-T8 removed it: `git show e80ce96:internal/tara/services.go`) is a clue, not a measurement — its login page has since become a JavaScript application.
 
 The purpose of this epic is twofold: a second service, and the first real test of the service contract against a portal it was not designed around.
 

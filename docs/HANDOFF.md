@@ -4,7 +4,7 @@ This page is for the next lead agent. It covers where the work stands, what to d
 
 ## Where things stand
 
-- `master` is at `52c07cb`, which is pushed to GitHub. The last release is **v0.3.11**.
+- `master` is at `e3c66fd`, which is pushed to GitHub. The last release is **v0.3.11**.
 - Merged on master but not yet released:
   - CI now takes the release notes from the annotated tag, and refuses a tag with fewer than 3 non-blank lines (`.github/workflows/release.yml`);
   - the E24 plan and tasks T1, T2, T3 and T6 (see the table below).

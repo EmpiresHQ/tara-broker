@@ -47,7 +47,7 @@ Some parts of the portal are left out on purpose: bank accounts, consents and de
 
 Works, as a plugin behind the [plugin contract](../../docs/service-contract.md). Plan: [E4](../../docs/plan/E4-health.md).
 
-Everything in the table above was already read successfully by the earlier command-line version of tara-broker (last commit with its code: `52c62b3`, directory `mvp/internal/health/`). The facts below were measured with it.
+Everything in the table above was already read successfully by the earlier command-line version of tara-broker (last commit with its code: `7354c51`, directory `mvp/internal/health/`). The facts below were measured with it.
 
 ## What is known about the portal (measured, not guessed)
 

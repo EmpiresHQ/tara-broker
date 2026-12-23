@@ -180,7 +180,7 @@ Rollback before step 6: stop the daemon first, wait until it has exited, then st
 
 ## E7-T8. Final documentation (CODER, after the sign-off)
 
-The old code was already removed from the tree (owner's decision, after E2; last commit with it: `52c62b3`).
+The old code was already removed from the tree (owner's decision, after E2; last commit with it: `7354c51`).
 
 **Files:** `README.md`; `HANDOFF.md`; `scripts/check-imports.sh`.
 
