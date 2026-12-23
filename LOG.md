@@ -14,8 +14,8 @@ first source; EMTA (person + companies by registry code) and Transpordiamet
 (company owns the vehicles) plug into the same interface.
 
 Measured while testing: the representatives list is **relative to the active
-subject**. As MARI it returns LIIS/TIIA/ANNA (`CHILD1`); as ANNA the
-same call returns KATI TAMM (`MOTHER1`) and MARI MAASIKAS (`FATHER1`) —
+subject**. As the owner it returns three children (`CHILD1`); as a child the
+same call returns one adult (`MOTHER1`) and the owner (`FATHER1`) —
 her parents, not her siblings.
 
 Relations are not permissions: `PUT` back to the mother answers **404**
@@ -35,8 +35,8 @@ the call, which is now the remembered actor rather than always self.
 `health.Client.As` switches the session, runs the tool and switches back under a
 process-wide mutex; every `health_*` reading tool now takes an optional
 `person` argument (isikukood). Verified live: `health_overview{person:
-00000000002}` returned ANNA MAASIKAS (`FREE_CHILD`), and the next
-`health_whoami` without `person` was MARI again — the session is back on the
+<child code>}` returned the child (`FREE_CHILD`), and the next
+`health_whoami` without `person` was the owner again — the session is back on the
 owner, not left on the child.
 
 Restore failures are surfaced as `restoring <code>: …` rather than swallowed:
@@ -58,22 +58,22 @@ Request that works (and the only one):
 PUT /api/auth/current-user
 Content-Type: application/vnd.health-portal.current-user.put-request+json;version=1.0;charset=utf-8
 
-{"id":{"root":"1.3.6.1.4.1.28284.6.2.2.1","extension":"00000000003"}}
+{"id":{"root":"1.3.6.1.4.1.28284.6.2.2.1","extension":"<child code>"}}
 ```
 
 - `application/json` → **415**; `{"personalCode":…}` / `"…"` / `{"idCode":…}` → **400**.
 - After 200 every `/api` call resolves to the child, including from other
-  processes using the same cookie jar (our CLI immediately saw LIIS MAASIKAS,
+  processes using the same cookie jar (our CLI immediately saw the child,
   `representationTypes:["CHILD1"]`). Switching back = same PUT with the adult's
   own isikukood.
 - The dashboard's switcher lists `GET /api/auth/representatives` — three children
-  here (LIIS 00000000003, TIIA 00000000004, ANNA 00000000002, all CHILD1).
+  here (all `CHILD1`).
 
 Implemented: `health.Client.Switch` (typed PUT via the new `tara.Client.Do`),
 MCP `health_representatives` and `health_switch`, unit test pinning the media
-type + body shape. Verified live: switch to TIIA → overview shows
-`benefitLevel: FREE_CHILD`, doctor D00000, insured until 2040-01-01; switch back
-→ the owner's own balance.
+type + body shape. Verified live: switch to a child → overview shows
+`benefitLevel: FREE_CHILD`, the child's doctor and insurance; switch back
+→ the owner and their own balance.
 
 ---
 
@@ -148,10 +148,10 @@ raw CDP and either intercepting with `Fetch.requestPaused` or injecting a
 
 ```
 GET /api/appointments
-  x-upp-personal-code: 00000000001
+  x-upp-personal-code: <personal code>
   accept: */*
 GET /api/prescriptions?…
-  x-upp-personal-code: 00000000001
+  x-upp-personal-code: <personal code>
   accept: application/vnd.health-portal.prescription.list+json; version=4.0; charset=utf-8
 ```
 
@@ -251,7 +251,7 @@ $ tara-broker status health
 health: alive=true final=https://minu.terviseportaal.ee/toolaud/et/
 
 $ tara-broker get health https://minu.terviseportaal.ee/api/auth/current-user
-{"idCode":"00000000001","name":"MARI MAASIKAS","permissions":["FULL_ACCESS"],...}
+{"idCode":"<personal code>","name":"<name>","permissions":["FULL_ACCESS"],...}
 ```
 
 The dashboard also renders live data when the jar is loaded into a browser

@@ -104,7 +104,7 @@ The portal keeps the active person **server-side**, per session. The dashboard's
 PUT /api/auth/current-user
 Content-Type: application/vnd.health-portal.current-user.put-request+json;version=1.0;charset=utf-8
 
-{"id":{"root":"1.3.6.1.4.1.28284.6.2.2.1","extension":"00000000003"}}
+{"id":{"root":"1.3.6.1.4.1.28284.6.2.2.1","extension":"<child code>"}}
 ```
 
 A plain `application/json` body is answered `415`, and a bare `personalCode`

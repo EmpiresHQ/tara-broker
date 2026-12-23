@@ -51,7 +51,7 @@ State lives in `~/.local/state/tara-broker/` (`0700`, files `0600`):
   --mode link|qr`), poll is GET-only (`?sessionToken=…`; POST → 403 and kills
   the session), then `POST /auth/accept` stores cookies.
 - Health session alive and self-renewing; `/api/auth/current-user` →
-  `MARI MAASIKAS`, `FULL_ACCESS`.
+  the owner, `FULL_ACCESS`.
 - 30 portal endpoints mapped in `docs/health-portal.md`, 18 `health_*` tools
   cover them (appointments, referrals, prescriptions, history + per-kind record
   documents, immunizations, work ability/incapacity, dental, certificates,
