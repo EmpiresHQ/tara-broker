@@ -1,0 +1,25 @@
+{
+  "result": {
+    "id": "patient-1",
+    "personalCode": "00000000000",
+    "firstName": "MARI",
+    "lastName": "MAASIKAS",
+    "contacts": [
+      {
+        "type": "PHONE",
+        "value": "+3725550001"
+      }
+    ],
+    "address": {
+      "street": "Street 1",
+      "city": "Tallinn",
+      "smallPlace": null,
+      "state": "Harju maakond",
+      "postalCode": "10000",
+      "country": "EE",
+      "region": null,
+      "text": "Street 1, Tallinn"
+    },
+    "deceasedDateTime": null
+  }
+}

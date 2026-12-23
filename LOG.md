@@ -5,6 +5,14 @@ the code against the live portals; nothing is copied from documentation.
 
 ---
 
+## 2026-12-23 — First live booking in the digital registry (E24-T4)
+
+One free time was booked with a referral: `create-held`, then `create`, each sent
+once and each answered 200. The hold gets a new booking id, stays valid for about
+5 minutes and carries the clinic's terms; `create` returns only that id, and
+`/api/appointments` lists the booking under it at once. Details and what is still
+not measured: `docs/plan/E24-registry-booking.md`, "Measured by T4".
+
 ## 2026-12-13 15:55 — Generic actor layer: the agent owns "act as"
 
 Extracted `internal/actors`: a `Source` per service (`Actors`/`Activate`/`Active`),

@@ -1,0 +1,59 @@
+{
+  "result": {
+    "id": {
+      "root": "1.2.3.4.5",
+      "extension": "BOOKING-1"
+    },
+    "bookingStatusCode": "HELD",
+    "bookingDateTime": "2026-04-01T09:00:00",
+    "bookingValidUntil": "2026-03-02T12:05:00",
+    "description": {
+      "defaultValue": null,
+      "et": "Kliiniku tingimused",
+      "en": "",
+      "ru": ""
+    },
+    "location": {
+      "additionalLocator": {
+        "defaultValue": null,
+        "en": null,
+        "et": null,
+        "ru": null
+      },
+      "direction": {
+        "defaultValue": null,
+        "en": null,
+        "et": null,
+        "ru": null
+      },
+      "city": "Tallinn",
+      "country": "EE",
+      "county": "Harju maakond",
+      "houseNumber": "1",
+      "houseNumberNumeric": null,
+      "postalCode": "10000",
+      "precinct": "Kesklinn",
+      "state": null,
+      "streetAddressLine": "Street 1",
+      "streetName": "Street",
+      "telecom": null,
+      "unitId": "1",
+      "unitType": null
+    },
+    "payor": {
+      "code": "ORG",
+      "familyName": null,
+      "givenName": null,
+      "id": {
+        "root": "1.2.3.4.6",
+        "extension": "PAYOR-1"
+      },
+      "name": null,
+      "telecom": null
+    },
+    "amount": null,
+    "bankAccountsInfo": null,
+    "paymentInstructions": null,
+    "referenceNumber": null
+  }
+}

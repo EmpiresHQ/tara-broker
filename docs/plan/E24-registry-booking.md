@@ -12,7 +12,7 @@ Owner, 2026-12-21: the broker books appointments in the digital registry of Terv
   1. `/api/digital-registry/dr-appointments/create-held` with `{payorCode, serviceCode, slotId: {root, extension}, personalCode, referralId?: {root, extension}}` holds the time. Error codes in the error body's `code`: `ORCA_520` and `FREE_SLOT_NOT_FOUND` mean the time was taken.
   2. `/api/digital-registry/dr-appointments/create` with `{personalCode, slotId: {root, extension}, serviceCode, payorCode, referralId?: {root, extension}, telecom: {mobileCountryCode, mobileNumber, mailto}}` confirms it. `slotId` is the same slot id. `referralId` is sent only for the state-funded payor `ORG`. The answer's `result.id` (`{root, extension}`) is the new appointment.
 - The portal's own form requires a phone (country code such as `+372` and the rest as digits) and an e-mail. The person's portal profile may have no e-mail, so the broker keeps one.
-- The answer shapes of `create-held` and `create` are **not measured yet**; T4 measures them on the owner's first booking. T5 waits for T4.
+- The answer shapes of `create-held` and `create` were measured by T4 on 2026-12-23; see "Measured by T4" below.
 
 ## E24-T1. Store the owner's booking e-mail
 
@@ -68,6 +68,24 @@ Owner, 2026-12-21: the broker books appointments in the digital registry of Terv
 ## E24-T4. First booking (SENIOR with owner)
 
 The senior books the owner's own appointment with the owner's go-ahead, by the two calls above, with the e-mail from the Contacts page, and records the sanitized answer shapes of `create-held` and `create` (key names and types only, synthetic values) in `services/health/testdata/booking/` and below in this file. The appointment is kept.
+
+### Measured by T4 (2026-12-23, one free booking with a referral, payor `ORG`)
+
+Synthetic copies of the answers are in `services/health/testdata/booking/`.
+
+- `GET /api/settings/patients/lookup` with `x-upp-personal-code` and no query: 200. `result.contacts` held a `PHONE` and no `EMAIL`, so the dashboard e-mail was needed.
+- `create-held`: 200, `application/json`. `result.bookingStatusCode` is `HELD`. `bookingDateTime` is the appointment time. `bookingValidUntil`, in local time without a zone, was about 5 minutes after the request, so `create` must follow at once.
+- `result.id` of `create-held` is a **new** booking id, not the slot id; its root differs too. `create` still takes the original slot id and answered 200 with only `result.id`, the same id as the hold.
+- `GET /api/appointments` lists the booking at once, with `idRoot` and `idExtension` equal to that id, `status: "new"` and `isUpdatable: true`.
+- `create` returns no time, place or practitioner. T5 takes them from `/api/appointments` by that id.
+- `result.description` (`et`, `en`, `ru`; only `et` was filled) holds the clinic's binding terms: arrival, lateness, the cancellation deadline and the fee for a missed visit. T5 must return it, and the agent must tell the owner.
+- For this free time `amount`, `paymentInstructions`, `bankAccountsInfo` and `referenceNumber` were null. A paid time (`PAT`), the error answers and the lifetime of an abandoned hold are **not measured**.
+
+Open for T5:
+
+- The conformance suite allows a write tool one named write request, and `book` needs two. Its rules must be extended for a hold followed by a confirmation.
+- `TestNoBookingEndpoints` forbids booking paths and has to change with the tool.
+- The `appointments` tool returns `/api/appointments` items whole, `patientId` (the personal code) included. The list was empty until now; it needs a projection.
 
 ## E24-T5. Book a time
 
