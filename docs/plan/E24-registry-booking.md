@@ -112,4 +112,11 @@ The three questions T4 left open are settled in T5: `ToolCase.Hold` in the confo
 
 ## Later
 
-Cancel (`/api/appointments/cancel`) and change (`/api/digital-registry/dr-appointments/change`) are not in this epic.
+Change (`POST /api/digital-registry/dr-appointments/change`) and cancel are not in this epic.
+
+Cancel, read from the portal's own front-end on 2026-12-24 and **not yet measured live**:
+
+- `POST /api/digital-registry/appointments/cancel` with `{personalCode, appointmentId}`, where `appointmentId` is the string `"<root>_<extension>"` that `book` and `appointments` return as `id`.
+- `GET /api/digital-registry/appointments/{id}` with query `statusCode` and header `x-upp-personal-code` returns one appointment.
+- The portal offers cancelling only while the appointment is `isUpdatable`, and not less than 24 hours before it. Error codes: `IS_NO_LONGER_EDITABLE`, `APPOINTMENT_NOT_EDITABLE` (only the clinic can cancel) and `RECURRING_APPOINTMENT_NOT_EDITABLE`.
+- Cancelling a paid time says nothing about a refund: the clinic's terms decide.

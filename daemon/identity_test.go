@@ -1327,7 +1327,7 @@ func TestIdentityBoundaries(t *testing.T) {
 	if err := json.Unmarshal([]byte(describeText), &described); err != nil {
 		t.Fatalf("describe_service answered something that is not JSON: %v", err)
 	}
-	wantTools := e2eProviderTools(t, e.providers, e2eService)
+	wantTools := e2eReadTools(t, e.providers, e2eService)
 	if described.Name != e2eService || described.Title != "Terviseportaal" {
 		t.Error("describe_service does not name the health portal")
 	}

@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -89,6 +90,15 @@ func newCareTargetPlugin(inner *health.Service, name, title string, claims tara.
 
 func (p *careTargetPlugin) Name() string  { return p.name }
 func (p *careTargetPlugin) Title() string { return p.title }
+
+// Endpoints leaves out the health endpoints that belong to one named tool: this
+// plugin has its own tool list, and such an endpoint must name a declared tool.
+func (p *careTargetPlugin) Endpoints() []tara.Endpoint {
+	return slices.DeleteFunc(p.Service.Endpoints(), func(ep tara.Endpoint) bool {
+		return ep.OnlyTool != "" || ep.AgentWriteTool != ""
+	})
+}
+
 func (p *careTargetPlugin) Tools() []service.Tool {
 	return append([]service.Tool(nil), p.tools...)
 }

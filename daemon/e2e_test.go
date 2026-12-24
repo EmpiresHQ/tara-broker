@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -388,6 +389,24 @@ func e2eProviderTools(t *testing.T, providers []service.Provider, name string) [
 	return nil
 }
 
+// e2eReadTools is the tool list describe_service shows a token without write
+// access: the provider's own list without the tools that write.
+func e2eReadTools(t *testing.T, providers []service.Provider, name string) []string {
+	t.Helper()
+	names := e2eProviderTools(t, providers, name)
+	for _, provider := range providers {
+		if provider.Name() != name {
+			continue
+		}
+		for _, tool := range provider.Tools() {
+			if tool.Write {
+				names = slices.DeleteFunc(names, func(n string) bool { return n == tool.Name })
+			}
+		}
+	}
+	return names
+}
+
 // TestEndToEnd joins the real core, the real router and the real dashboard
 // against the fake portal: the owner logs in, connects the service with
 // Smart-ID, issues two tokens, and the tokens' calls show up in the audit. It
@@ -509,7 +528,7 @@ func TestEndToEnd(t *testing.T) {
 	// The expectation is the provider's own list and not a copy of today's
 	// names: a tool the plugin gains later is expected here without this test
 	// changing, while a tool the router leaves out is still caught.
-	wantTools := e2eProviderTools(t, testDeps(p).services(), e2eService)
+	wantTools := e2eReadTools(t, testDeps(p).services(), e2eService)
 	if described.Name != e2eService {
 		t.Errorf("describe_service names the service %q, want %q", described.Name, e2eService)
 	}
@@ -996,6 +1015,7 @@ func TestFourthPortalNoWiring(t *testing.T) {
 	if described.Name != "second" {
 		t.Errorf("describe_service names the service %q, want %q", described.Name, "second")
 	}
+	wantTools = e2eReadTools(t, d.services(), "second") // the token only reads
 	if len(described.Tools) != len(wantTools) {
 		t.Fatalf("describe_service lists %d tools, want %d", len(described.Tools), len(wantTools))
 	}

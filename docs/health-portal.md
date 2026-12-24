@@ -173,8 +173,8 @@ double-encodes the search term of the services request: it applies
 `silma%20arst` as the value of `searchTerm`. Besides the
 slot search the broker declares two booking requests, `create-held` and
 `create`, for the `book` tool alone (see
-[E24](plan/E24-registry-booking.md)). `change` and `appointments/cancel` are not
-declared and no tool can reach them.
+[E24](plan/E24-registry-booking.md)). `dr-appointments/change` and
+`appointments/cancel` are not declared and no tool can reach them.
 
 ## Blocked / not implemented
 
