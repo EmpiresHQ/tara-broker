@@ -112,7 +112,7 @@ The three questions T4 left open are settled in T5: `ToolCase.Hold` in the confo
 
 ## Later
 
-Change (`POST /api/digital-registry/dr-appointments/change`) and cancel are not in this epic.
+Change (`POST /api/digital-registry/dr-appointments/change`) and cancel is not in this epic.
 
 Cancel, read from the portal's own front-end on 2026-12-24 and **not yet measured live**:
 

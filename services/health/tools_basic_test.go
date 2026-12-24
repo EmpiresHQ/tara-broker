@@ -63,7 +63,7 @@ func TestToolsInFixedOrder(t *testing.T) {
 		"whoami", "appointments", "referrals", "prescriptions",
 		"history", "record", "immunizations", "benefits", "dental", "work",
 		"profile", "certificates", "overview", "services", "providers", "slots",
-		"book", "care_team",
+		"book", "cancel_appointment", "care_team",
 	}
 	tools := newTestService().Tools()
 	if len(tools) < len(want) {

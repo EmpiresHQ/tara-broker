@@ -99,6 +99,10 @@ var endpoints = []tara.Endpoint{
 		Name: createName, Method: "POST", Path: "/api/digital-registry/dr-appointments/create",
 		StateChanging: true, AgentWriteTool: bookTool, SendOrigin: true,
 	},
+	{
+		Name: cancelName, Method: "POST", Path: "/api/digital-registry/appointments/cancel",
+		StateChanging: true, AgentWriteTool: cancelTool, SendOrigin: true,
+	},
 }
 
 // Vendor media types. The portal negotiates strictly: a wrong Accept header is
@@ -152,4 +156,5 @@ var acceptHeaders = map[string]string{
 	patientLookupName:               acceptAny,
 	createHeldName:                  acceptAny,
 	createName:                      acceptAny,
+	cancelName:                      acceptAny,
 }

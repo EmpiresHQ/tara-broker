@@ -41,9 +41,13 @@ const (
 // conversation instead of prescribing another send.
 const deliveryUnknownMessage = "delivery unknown, check the conversation before sending again"
 
-// BookingUnknownMessage is the one other text a lost write may carry: a booking
-// has no conversation, the appointments tool shows whether it exists.
+// BookingUnknownMessage and CancelUnknownMessage are the only other texts a lost
+// write may carry: an appointment has no conversation, the appointments tool
+// shows whether it exists.
 const BookingUnknownMessage = "the booking may or may not exist; check the appointments tool, do not book again"
+
+// CancelUnknownMessage is the answer of a cancellation whose result was lost.
+const CancelUnknownMessage = "the appointment may or may not be cancelled; check the appointments tool"
 
 // deliveryUnknownError is the fixed answer of a named clinical write whose
 // result was lost after dispatch: the portal may already have carried it out.
@@ -120,7 +124,11 @@ type errorKey struct {
 // safeMessages is the explicit mapping of known safe messages. A plugin error
 // carrying any other text cannot leak it to an agent or a log line.
 var safeMessages = map[errorKey]bool{
-	// The book tool of services/health.
+	// The book and cancel_appointment tools of services/health.
+	{code: CodeDeliveryUnknown, msg: CancelUnknownMessage}:                                                                  true,
+	{code: CodeBadRequest, msg: "appointment_id must be the id of an appointment from the appointments tool"}:               true,
+	{code: CodeBadRequest, msg: "no such appointment; nothing was cancelled"}:                                               true,
+	{code: CodeBadRequest, msg: "this appointment can only be cancelled through the clinic; nothing was cancelled"}:         true,
 	{code: CodeDeliveryUnknown, msg: BookingUnknownMessage}:                                                                 true,
 	{code: CodeBadRequest, msg: "slot_id must be the id of a time from the slots tool"}:                                     true,
 	{code: CodeBadRequest, msg: "payor must be ORG or PAT"}:                                                                 true,

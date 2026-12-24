@@ -283,6 +283,17 @@ func conformanceCases() []taratest.ToolCase {
 			},
 		},
 		{
+			Name:    "cancel",
+			Tool:    "cancel_appointment",
+			Args:    cancelArgs,
+			Unknown: tara.CancelUnknownMessage,
+			Responses: map[string]string{
+				"appointments": cancelListed,
+				"dr-cancel":    `{}`,
+			},
+			Script: func(fc *taratest.FakeClient) { scriptCancel(fc, cancelGone) },
+		},
+		{
 			Name:      "care-team",
 			Tool:      "care_team",
 			Args:      `{"before":7,"limit":3}`,

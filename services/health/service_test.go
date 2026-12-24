@@ -200,6 +200,11 @@ func TestEndpointsValid(t *testing.T) {
 			Path:          "/api/digital-registry/dr-appointments/create",
 			StateChanging: true, AgentWriteTool: "book", SendOrigin: true,
 		},
+		{
+			Name: "dr-cancel", Method: "POST",
+			Path:          "/api/digital-registry/appointments/cancel",
+			StateChanging: true, AgentWriteTool: "cancel_appointment", SendOrigin: true,
+		},
 	}
 
 	got := svc.Endpoints()
@@ -244,6 +249,7 @@ func TestEndpointsValid(t *testing.T) {
 		"patient-lookup":                "*/*",
 		"dr-create-held":                "*/*",
 		"dr-create":                     "*/*",
+		"dr-cancel":                     "*/*",
 	}
 	if len(acceptHeaders) != len(wantAccept) {
 		t.Fatalf("acceptHeaders has %d entries, want %d", len(acceptHeaders), len(wantAccept))

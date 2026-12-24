@@ -34,6 +34,7 @@ These are the commands this plugin exports. The core does not list them: an assi
 | `providers` | where one of those services is offered |
 | `slots` | free appointment times for a service |
 | `book` | books one of those times, free by referral or paid; only for a token with write access |
+| `cancel_appointment` | cancels one booked appointment, at least 24 hours before it; only for a token with write access |
 | `profile` | family doctor, contact details, European health insurance card |
 
 ## Reading for someone else
@@ -42,7 +43,7 @@ The portal lets a parent see a child's records. The core lists the people you ma
 
 ## What it never touches
 
-Some parts of the portal are left out on purpose: bank accounts, consents and declarations of intent, the settings for who may see your data, and looking up other patients. Apart from `book`, nothing is submitted, and nothing can change or cancel an appointment.
+Some parts of the portal are left out on purpose: bank accounts, consents and declarations of intent, the settings for who may see your data, and looking up other patients. Apart from `book` and `cancel_appointment`, nothing is submitted.
 
 ## State
 

@@ -329,6 +329,10 @@ func TestDocumentedSafeMessagesPreserved(t *testing.T) {
 		{"set the booking phone on the dashboard's Login details page", CodeBadRequest},
 		{"the booking phone must be an Estonian number starting with +372", CodeBadRequest},
 		{"the time is taken, search again", CodeBadRequest},
+		{"appointment_id must be the id of an appointment from the appointments tool", CodeBadRequest},
+		{"no such appointment; nothing was cancelled", CodeBadRequest},
+		{"this appointment can only be cancelled through the clinic; nothing was cancelled", CodeBadRequest},
+		{"the appointment may or may not be cancelled; check the appointments tool", CodeDeliveryUnknown},
 		{"the time could not be held; nothing was booked", CodeUpstream},
 		{"the booking may or may not exist; check the appointments tool, do not book again", CodeDeliveryUnknown},
 	}

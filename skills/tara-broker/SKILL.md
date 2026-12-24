@@ -57,9 +57,9 @@ not that something failed.
 
 ## Errors
 
-**A tool that writes (`book`, a message to the doctor) is never retried**,
+**A tool that writes (`book`, `cancel_appointment`, a message to the doctor) is never retried**,
 whatever the code: a `timeout` or a storage error can hide a write that went
-through. Look first: `appointments` after `book`, the conversation after a
+through. Look first: `appointments` after `book` or `cancel_appointment`, the conversation after a
 message. Only `book` answering "nothing was booked" or "the time is taken" is
 sure that there is no booking. The table below is for reading.
 
@@ -104,6 +104,10 @@ Only when `describe_service` lists `book` and your token may write.
   missed visit. For a paid time add `payment`; what it lists
   as `not_shown` the owner has to read on the portal. If the result is `incomplete`,
   the booking exists; read the rest from `appointments`.
+- To cancel, take the `id` from `appointments`, tell the owner which time,
+  place and doctor it is, and call `cancel_appointment` only after they agree to
+  cancel exactly that one. It cannot be undone, a free time may be gone and the
+  referral may have expired. Within 24 hours only the clinic can cancel.
 - Never call `book` twice for the same wish. If an answer leaves it unclear
   whether the booking exists, read `appointments` before anything else.
 - If `book` says the booking e-mail is missing, ask the owner to set it on the

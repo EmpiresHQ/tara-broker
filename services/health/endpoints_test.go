@@ -32,9 +32,11 @@ func TestHealthEndpointsUseAllowedHeaders(t *testing.T) {
 		"digital-registry-slots": contentTypeJSON,
 		"dr-create-held":         contentTypeJSON,
 		"dr-create":              contentTypeJSON,
+		"dr-cancel":              contentTypeJSON,
 	}
 	originEndpoints := map[string]bool{
 		"switch": true, "digital-registry-slots": true, "dr-create-held": true, "dr-create": true,
+		"dr-cancel": true,
 	}
 	for _, ep := range endpoints {
 		req := tara.Request{
@@ -56,7 +58,7 @@ func TestHealthEndpointsUseAllowedHeaders(t *testing.T) {
 		if ep.Name == "switch" {
 			req.Body = []byte(`{"id":{"root":"1.3.6.1.4.1.28284.6.2.2.1","extension":"00000000000"}}`)
 		}
-		if ep.Name == "dr-create-held" || ep.Name == "dr-create" {
+		if ep.AgentWriteTool != "" {
 			req.Body = []byte(`{"personalCode":"00000000000"}`)
 		}
 		if ep.Name == "digital-registry-slots" {

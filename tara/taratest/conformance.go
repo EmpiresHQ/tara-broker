@@ -63,6 +63,9 @@ type ToolCase struct {
 	// it lapses by itself, so its failure means nothing was booked. The tool
 	// must then return a service.Booking and send its other write once.
 	Hold string
+	// Unknown is the text a lost write must carry instead of the default one;
+	// it must be a text the core lets through.
+	Unknown string
 }
 
 // IdentityCase lets the suite exercise the service methods. Responses hold
@@ -846,6 +849,9 @@ func (s *suite) checkAmbiguousWriteOutcome(r *findings, c ToolCase, client *Fake
 	message := "delivery unknown, check the conversation before sending again"
 	if c.Hold != "" {
 		message = tara.BookingUnknownMessage
+	}
+	if c.Unknown != "" {
+		message = c.Unknown
 	}
 	r.want(err != nil && err.Error() == "delivery_unknown: "+message,
 		"%s did not use the fixed delivery unknown message", what)

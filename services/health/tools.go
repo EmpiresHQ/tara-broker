@@ -50,6 +50,7 @@ func (s *Service) Tools() []service.Tool {
 		providersTool(),
 		slotsTool(),
 		bookingTool(),
+		cancelAppointmentTool(),
 		careTeamTool(),
 	}
 }

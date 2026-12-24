@@ -784,15 +784,17 @@ func TestSlotsPortal500(t *testing.T) {
 }
 
 // TestBookingEndpoints checks that the slot search and the two booking requests
-// are the only POST endpoints, that booking belongs to the book tool alone and
-// that nothing can change or cancel an appointment.
+// and the cancellation are the only POST endpoints, that each belongs to its own
+// tool alone and that nothing can change an appointment.
 func TestBookingEndpoints(t *testing.T) {
 	var posts []string
 	for _, ep := range newTestService().Endpoints() {
-		for _, forbidden := range []string{"change", "cancel"} {
-			if strings.Contains(ep.Path, forbidden) {
-				t.Errorf("endpoint %q changes or cancels an appointment", ep.Name)
-			}
+		if strings.Contains(ep.Path, "change") {
+			t.Errorf("endpoint %q changes an appointment", ep.Name)
+		}
+		if strings.Contains(ep.Path, "cancel") &&
+			(ep.AgentWriteTool != "cancel_appointment" || !ep.StateChanging || ep.AgentReadable) {
+			t.Errorf("endpoint %q cancels and does not belong to its tool alone", ep.Name)
 		}
 		if strings.Contains(ep.Path, "create") && (ep.AgentWriteTool != "book" || !ep.StateChanging || ep.AgentReadable) {
 			t.Errorf("endpoint %q books and does not belong to the book tool alone", ep.Name)
@@ -801,7 +803,7 @@ func TestBookingEndpoints(t *testing.T) {
 			posts = append(posts, ep.Name)
 		}
 	}
-	if got := strings.Join(posts, " "); got != "digital-registry-slots dr-create-held dr-create" {
+	if got := strings.Join(posts, " "); got != "digital-registry-slots dr-create-held dr-create dr-cancel" {
 		t.Errorf("POST endpoints = %s", got)
 	}
 

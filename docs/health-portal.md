@@ -172,13 +172,13 @@ double-encodes the search term of the services request: it applies
 `encodeURIComponent` and then encodes the query, so `silma arst` is sent as
 `silma%20arst` as the value of `searchTerm`. Besides the
 slot search the broker declares two booking requests, `create-held` and
-`create`, for the `book` tool alone (see
-[E24](plan/E24-registry-booking.md)). `dr-appointments/change` and
-`appointments/cancel` are not declared and no tool can reach them.
+`create`, for the `book` tool alone, and `appointments/cancel` for
+`cancel_appointment` alone (see [E24](plan/E24-registry-booking.md)).
+`dr-appointments/change` is not declared and no tool can reach it.
 
 ## Blocked / not implemented
 
-- Changing or cancelling a registry appointment is not implemented.
+- Changing a registry appointment is not implemented.
 - `mailbox` is a separate host (`terviseportaal.pk2-client.eesti.ee`).
 - There are POST endpoints behind the settings pages (consents, contact e-mail,
   representatives) — deliberately not implemented.
