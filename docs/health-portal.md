@@ -170,14 +170,15 @@ The portal answers `400` when a slot-search filter lacks `timeRange`,
 `RANGE_ALL`, `RANGE_7_12`, `RANGE_12_17` or `RANGE_17_22`. The portal's page
 double-encodes the search term of the services request: it applies
 `encodeURIComponent` and then encodes the query, so `silma arst` is sent as
-`silma%20arst` as the value of `searchTerm`. The slot search is the only POST
-the broker declares; booking endpoints (`create`, `create-held`, `change`,
-`appointments/cancel`) are not declared and no tool can reach them.
+`silma%20arst` as the value of `searchTerm`. Besides the
+slot search the broker declares two booking requests, `create-held` and
+`create`, for the `book` tool alone (see
+[E24](plan/E24-registry-booking.md)). `change` and `appointments/cancel` are not
+declared and no tool can reach them.
 
 ## Blocked / not implemented
 
-- Booking through the digital registry (`/digiregistratuur`) is out of scope —
-  the broker is read-only.
+- Changing or cancelling a registry appointment is not implemented.
 - `mailbox` is a separate host (`terviseportaal.pk2-client.eesti.ee`).
 - There are POST endpoints behind the settings pages (consents, contact e-mail,
   representatives) — deliberately not implemented.

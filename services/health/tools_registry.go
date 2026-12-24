@@ -657,7 +657,8 @@ func projectAppointment(item any) any {
 	out := projectRegistryAppointment(item).(map[string]any)
 	out["id"] = appointmentID(item)
 	out["payor"] = stringAt(item, "payorCode")
-	out["amount"], _ = lookupPath(item, "amount")
+	amount, _ := lookupPath(item, "amount")
+	out["amount"] = scalarOrNil(amount) // any other shape is not measured
 	return out
 }
 

@@ -57,6 +57,12 @@ not that something failed.
 
 ## Errors
 
+**A tool that writes (`book`, a message to the doctor) is never retried**,
+whatever the code: a `timeout` or a storage error can hide a write that went
+through. Look first: `appointments` after `book`, the conversation after a
+message. Only `book` answering "nothing was booked" or "the time is taken" is
+sure that there is no booking. The table below is for reading.
+
 | Code | Meaning | What to do |
 |------|---------|------------|
 | `not_connected` | No live session with the portal | Ask the owner to log in on the dashboard. You cannot log in yourself. |
@@ -66,7 +72,8 @@ not that something failed.
 | `bad_request` | Unknown service, tool or argument | Read `describe_service` again and fix the call. |
 | `queue_full`, `timeout` | The broker is busy | Wait a little and retry once. |
 | `blocked` | The portal's firewall refused the request | Wait a little and retry once. |
-| `upstream_failure` | The portal failed or answered something unexpected | Retry once, then report. Never retry `book`: check `appointments` first. |
+| `upstream_failure` | The portal failed or answered something unexpected | Retry once, then report. |
+| `delivery_unknown` | A write was sent and its result was lost | Check whether it went through; do not send again. |
 | `storage_failed` | The broker's own storage failed | Stop and tell the owner. |
 
 ## Reading health fields
@@ -94,7 +101,8 @@ Only when `describe_service` lists `book` and your token may write.
   by referral the referral's `id` as `referral_id`.
 - After booking, give the owner the time, place and doctor again and the
   clinic's `terms`: when to arrive, how late cancelling is free, the fee for a
-  missed visit. For a paid time add `payment`. If the result is `incomplete`,
+  missed visit. For a paid time add `payment`; what it lists
+  as `not_shown` the owner has to read on the portal. If the result is `incomplete`,
   the booking exists; read the rest from `appointments`.
 - Never call `book` twice for the same wish. If an answer leaves it unclear
   whether the booking exists, read `appointments` before anything else.

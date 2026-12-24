@@ -157,8 +157,12 @@ func handleBook(ctx context.Context, op *tara.Op, args json.RawMessage) (any, er
 	if err != nil {
 		return nil, errBookUnknown
 	}
-	id := portalIDAt(decodeBooking(created), "result", "id")
-	if id == "" {
+	// The hold carries the same id, so an answer that names any status is not
+	// the measured confirmation, which names only the id.
+	answer := decodeBooking(created)
+	id := portalIDAt(answer, "result", "id")
+	status, _ := lookupPath(answer, "result", "bookingStatusCode")
+	if id == "" || status != nil {
 		return nil, errBookUnknown
 	}
 	return bookingReceipt(ctx, op, id, hold), nil
@@ -176,25 +180,9 @@ func bookingReceipt(ctx context.Context, op *tara.Op, id string, hold any) servi
 	}
 	street, city := stringAt(hold, "result", "location", "streetAddressLine"), stringAt(hold, "result", "location", "city")
 	receipt.Address = registryAddress(map[string]any{"address": map[string]any{"streetAddressLine": street, "city": city}})
-	for _, language := range []string{"et", "en", "ru", "defaultValue"} {
-		if text := stringAt(hold, "result", "description", language); text != "" {
-			if receipt.Terms == nil {
-				receipt.Terms = map[string]string{}
-			}
-			receipt.Terms[language] = text
-		}
-	}
-	for key, name := range map[string]string{
-		"amount": "amount", "referenceNumber": "reference_number",
-		"paymentInstructions": "instructions", "bankAccountsInfo": "bank_accounts",
-	} {
-		if value, _ := lookupPath(hold, "result", key); value != nil {
-			if receipt.Payment == nil {
-				receipt.Payment = map[string]any{}
-			}
-			receipt.Payment[name] = value
-		}
-	}
+	description, _ := lookupPath(hold, "result", "description")
+	receipt.Terms = localizedTexts(description)
+	receipt.Payment = bookingPayment(hold)
 
 	if value, _, err := fetchResult(ctx, op, "appointments", nil); err == nil {
 		list, _ := value.([]any)
@@ -211,7 +199,7 @@ func bookingReceipt(ctx context.Context, op *tara.Op, id string, hold any) servi
 			if address := registryAddress(item); address != "" {
 				receipt.Address = address
 			}
-			receipt.Incomplete = false
+			receipt.Incomplete = receipt.Time == "" || receipt.Practitioner == "" || receipt.Place == ""
 			break
 		}
 	}
@@ -220,6 +208,57 @@ func bookingReceipt(ctx context.Context, op *tara.Op, id string, hold any) servi
 		return service.Booking{Status: receipt.Status, ID: id, Incomplete: true}
 	}
 	return receipt
+}
+
+// bookingPayment is what the hold says about paying, or nil. Only text, numbers
+// and texts by language are kept: other shapes are not measured and could name
+// a person, so not_shown only tells the owner to look on the portal.
+func bookingPayment(hold any) map[string]any {
+	payment := map[string]any{}
+	var notShown []string
+	for _, field := range [][2]string{
+		{"amount", "amount"}, {"referenceNumber", "reference_number"},
+		{"paymentInstructions", "instructions"}, {"bankAccountsInfo", "bank_accounts"},
+	} {
+		value, _ := lookupPath(hold, "result", field[0])
+		if texts := localizedTexts(value); texts != nil {
+			payment[field[1]] = texts
+		} else if plain := scalarOrNil(value); plain != nil {
+			payment[field[1]] = plain
+		} else if value != nil {
+			notShown = append(notShown, field[1])
+		}
+	}
+	if notShown != nil {
+		payment["not_shown"] = notShown
+	}
+	if len(payment) == 0 {
+		return nil
+	}
+	return payment
+}
+
+// localizedTexts returns the filled languages of a portal text, or nil.
+func localizedTexts(v any) map[string]string {
+	var texts map[string]string
+	for _, language := range []string{"et", "en", "ru", "defaultValue"} {
+		if text := stringAt(v, language); text != "" {
+			if texts == nil {
+				texts = map[string]string{}
+			}
+			texts[language] = text
+		}
+	}
+	return texts
+}
+
+// scalarOrNil returns a string, number or bool as it is and nil for the rest.
+func scalarOrNil(v any) any {
+	switch v.(type) {
+	case map[string]any, []any:
+		return nil
+	}
+	return v
 }
 
 // decodeBooking returns the JSON object of a 2xx answer, or nil.

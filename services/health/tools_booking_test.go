@@ -107,6 +107,25 @@ func TestBookPaid(t *testing.T) {
 	taratest.RequireJSON(t, "book", got, bookReceiptWant+`,"payment":{"amount":45.5,"reference_number":"REF-1"}}`)
 }
 
+// TestBookPaymentShapes checks that payment data of a shape nobody measured is
+// named and never passed on, and that a bare list entry stays incomplete.
+func TestBookPaymentShapes(t *testing.T) {
+	fc := bookClient(t, true)
+	on(t, fc, "dr-create-held", 200, `{"result":{"bookingStatusCode":"HELD","amount":{"payer":"SECRET"},`+
+		`"paymentInstructions":{"et":"Maksa kohapeal","payer":"SECRET"},"bankAccountsInfo":[{"name":"SECRET"}]}}`)
+	on(t, fc, "appointments", 200,
+		`{"result":[{"idRoot":"1.2.3.4.5","idExtension":"BOOKING-1","amount":{"payer":"SECRET"}}]}`)
+	got, err := runBook(t, fc, bookPaid)
+	if err != nil {
+		t.Fatalf("book failed: %v", err)
+	}
+	taratest.RequireJSON(t, "book", got, `{"status":"booked","id":"1.2.3.4.5_BOOKING-1","incomplete":true,`+
+		`"payment":{"instructions":{"et":"Maksa kohapeal"},"not_shown":["amount","bank_accounts"]}}`)
+	if item := projectAppointment(map[string]any{"amount": map[string]any{"payer": "SECRET"}}); item.(map[string]any)["amount"] != nil {
+		t.Error("an amount that is an object reached the appointments list")
+	}
+}
+
 // TestBookReceiptSurvives checks that a confirmed booking is reported as booked
 // whatever happens to the read that describes it.
 func TestBookReceiptSurvives(t *testing.T) {
@@ -236,9 +255,12 @@ func TestBookTaken(t *testing.T) {
 // the outcome open and that create is never sent twice.
 func TestBookCreateFailsOnce(t *testing.T) {
 	for name, spoil := range map[string]func(*taratest.FakeClient){
-		"refused":  func(fc *taratest.FakeClient) { fc.On("dr-create", 400, `{"code":"ORCA_520"}`) },
-		"expired":  func(fc *taratest.FakeClient) { fc.On("dr-create", 401, "") },
-		"no id":    func(fc *taratest.FakeClient) { fc.On("dr-create", 200, `{"result":{}}`) },
+		"refused": func(fc *taratest.FakeClient) { fc.On("dr-create", 400, `{"code":"ORCA_520"}`) },
+		"expired": func(fc *taratest.FakeClient) { fc.On("dr-create", 401, "") },
+		"no id":   func(fc *taratest.FakeClient) { fc.On("dr-create", 200, `{"result":{}}`) },
+		"held": func(fc *taratest.FakeClient) {
+			fc.On("dr-create", 200, taratest.Testdata(t, "booking/create-held.json"))
+		},
 		"half id":  func(fc *taratest.FakeClient) { fc.On("dr-create", 200, `{"result":{"id":{"root":"1"}}}`) },
 		"not json": func(fc *taratest.FakeClient) { fc.On("dr-create", 200, "x") },
 		"lost":     func(fc *taratest.FakeClient) { fc.FailTransport("dr-create") },
