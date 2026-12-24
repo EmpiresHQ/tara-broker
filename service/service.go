@@ -39,6 +39,24 @@ type Delivery struct {
 	Completion     string `json:"completion,omitempty"` // "completed", "rejected", "unknown"
 }
 
+// Booking is the receipt of a confirmed appointment (contracts section 7).
+// Status is always "booked". Terms are the clinic's own conditions by language
+// (arrival, cancellation deadline, fee for a missed visit); Payment is what the
+// portal said about paying. Incomplete means the booking is confirmed but some
+// of its details could not be read; the appointments tool has them.
+type Booking struct {
+	Status       string            `json:"status"`
+	ID           string            `json:"id"`
+	Time         string            `json:"time,omitempty"`
+	Practitioner string            `json:"practitioner,omitempty"`
+	Place        string            `json:"place,omitempty"`
+	Address      string            `json:"address,omitempty"`
+	Service      string            `json:"service,omitempty"`
+	Terms        map[string]string `json:"terms,omitempty"`
+	Payment      map[string]any    `json:"payment,omitempty"`
+	Incomplete   bool              `json:"incomplete,omitempty"`
+}
+
 // CareQuery is the closed query of the stored care_team read. Before is an
 // exclusive history cursor (zero means no older route) and Limit is the page
 // size, defaulted and bounded by the handler.

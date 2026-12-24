@@ -297,13 +297,14 @@ func handleAppointments(ctx context.Context, op *tara.Op, args json.RawMessage) 
 }
 
 // collectAppointments reads both appointment lists of the operation's subject
-// and returns one object with one key per endpoint. The classical appointments
-// are returned as the portal sent them; the registry bookings are projected.
+// and returns one object with one key per endpoint. Both lists are projected:
+// the portal's items also hold the personal code.
 func collectAppointments(ctx context.Context, op *tara.Op, from, to string) (any, error) {
 	return collectResults(ctx, op,
 		portalCall{
 			endpoint: "appointments",
 			shape:    shapeList,
+			perItem:  projectAppointment,
 		},
 		portalCall{
 			endpoint: "digital-registry-appointments",

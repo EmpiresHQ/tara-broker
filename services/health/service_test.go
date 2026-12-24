@@ -186,6 +186,20 @@ func TestEndpointsValid(t *testing.T) {
 			Path:  "/api/digital-registry/appointments",
 			Query: []string{"dateFrom", "dateTo"}, AgentReadable: true,
 		},
+		{
+			Name: "patient-lookup", Method: "GET", Path: "/api/settings/patients/lookup",
+			AgentReadable: true, OnlyTool: "book",
+		},
+		{
+			Name: "dr-create-held", Method: "POST",
+			Path:          "/api/digital-registry/dr-appointments/create-held",
+			StateChanging: true, AgentWriteTool: "book", SendOrigin: true,
+		},
+		{
+			Name: "dr-create", Method: "POST",
+			Path:          "/api/digital-registry/dr-appointments/create",
+			StateChanging: true, AgentWriteTool: "book", SendOrigin: true,
+		},
 	}
 
 	got := svc.Endpoints()
@@ -227,6 +241,9 @@ func TestEndpointsValid(t *testing.T) {
 		"digital-registry-providers":    "*/*",
 		"digital-registry-slots":        "application/vnd.health-portal.slots.search.response+json; version=5.0; charset=utf-8",
 		"digital-registry-appointments": "application/vnd.health-portal.digital-registry.appointments-history+json; version=1.0; charset=utf-8",
+		"patient-lookup":                "*/*",
+		"dr-create-held":                "*/*",
+		"dr-create":                     "*/*",
 	}
 	if len(acceptHeaders) != len(wantAccept) {
 		t.Fatalf("acceptHeaders has %d entries, want %d", len(acceptHeaders), len(wantAccept))

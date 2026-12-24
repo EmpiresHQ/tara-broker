@@ -136,6 +136,7 @@ func handleOverview(ctx context.Context, op *tara.Op, args json.RawMessage) (any
 		portalCall{
 			endpoint: "appointments",
 			shape:    shapeList,
+			perItem:  projectAppointment,
 		},
 		portalCall{
 			endpoint: "referrals",

@@ -14,8 +14,8 @@ This page is for the next lead agent. It covers where the work stands, what to d
 
 | Item | State | Waits on |
 | --- | --- | --- |
-| **E24-T4**: first live booking (SENIOR + owner) | Not started. The owner has authorized one specific appointment; the details are in the owner's private notes. **Never cancel it**: the owner needs it. | The owner sets the booking e-mail on the dashboard's Login details page (`/login-details`). |
-| **E24-T5**: `book` tool (CODER) | Fully specified in `docs/plan/E24-registry-booking.md`. | T4, because the answer shapes from T4 go into `services/health/testdata/booking/`. |
+| **E24-T4**: first live booking (SENIOR + owner) | Done on 2026-12-23, see "Measured by T4" in `docs/plan/E24-registry-booking.md`. **Never cancel the booked appointment**: the owner needs it. | — |
+| **E24-T5**: `book` tool (CODER) | Done, not yet used live: paid times and the portal's error answers are not measured. | The next real booking, with the owner's consent. |
 | E24 "Later": cancel and change an appointment | Not planned in detail. | T5 |
 | **E21** e-Perearstikeskus | Blocked on open item O1. | A HAR file of the owner's login from the browser: DevTools, Network, Preserve log, log in by QR, then Save all as HAR. |
 | **E22-T9**: first live doctor message | Done in code. | The owner sends the first message in person. Never send a test message alone. |

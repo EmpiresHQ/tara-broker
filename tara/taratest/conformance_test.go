@@ -2150,3 +2150,74 @@ func TestWritePostDispatchAnswers(t *testing.T) {
 		return service.Delivery{Status: "sent", MessageID: "SYN-MSG-1"}, nil
 	}, "cases/writer/write-500")
 }
+
+// bookingProvider is a compliant two-step booking, or a broken one when its
+// handler is replaced: "hold" reserves and "save" confirms.
+type bookingProvider struct {
+	namedWriteProvider
+	broken string
+}
+
+func (bookingProvider) Endpoints() []tara.Endpoint {
+	return append(namedWriteProvider{}.Endpoints(), tara.Endpoint{
+		Name: "hold", Method: "POST", Path: "/api/hold", StateChanging: true, AgentWriteTool: "writer",
+	})
+}
+
+func (p bookingProvider) Tools() []service.Tool {
+	return []service.Tool{recordTool(), namedWriterToolWith(func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		var in struct{}
+		if err := service.DecodeArgs(args, &in); err != nil {
+			return nil, err
+		}
+		if _, err := namedWriteStep(ctx, op.Client, "context", nil); err != nil {
+			return nil, err
+		}
+		unknown := tara.Errf(tara.CodeDeliveryUnknown, "%s", tara.BookingUnknownMessage)
+		if _, err := namedWriteStep(ctx, op.Client, "hold", nil); err != nil && p.broken != "ignores hold" {
+			if p.broken == "hold unknown" {
+				return nil, unknown
+			}
+			return nil, tara.Errf(tara.CodeUpstream, "not held")
+		}
+		_, err := namedWriteStep(ctx, op.Client, "save", []byte(`{"mode":"save"}`))
+		if err != nil && p.broken == "replays" {
+			_, err = namedWriteStep(ctx, op.Client, "save", []byte(`{"mode":"save"}`))
+		}
+		if err != nil {
+			return nil, unknown
+		}
+		if p.broken == "delivery" {
+			return service.Delivery{Status: "sent"}, nil
+		}
+		return service.Booking{Status: "booked", ID: "SYN-1"}, nil
+	})}
+}
+
+// TestBookingConformance checks the rules of a case with a Hold: a compliant
+// tool passes, and each way to book twice or to misreport fails its row.
+func TestBookingConformance(t *testing.T) {
+	cases := namedWriteCases()
+	cases[len(cases)-1].Hold = "hold"
+	cases[len(cases)-1].Responses["hold"] = `{"hold":true}`
+	for broken, wantSubtest := range map[string]string{
+		"":             "",
+		"delivery":     "cases/writer/ok",
+		"hold unknown": "cases/writer/write-lost",
+		"ignores hold": "cases/writer/write-500",
+		"replays":      "cases/writer/write-malformed",
+	} {
+		t.Run("broken: "+broken, func(t *testing.T) {
+			found := false
+			for _, f := range check(bookingProvider{broken: broken}, cases, goodIdentity()) {
+				found = found || f.Subtest == wantSubtest
+				if broken == "" {
+					t.Errorf("a compliant booking failed %q: %s", f.Subtest, f.Msg)
+				}
+			}
+			if broken != "" && !found {
+				t.Errorf("the broken booking did not fail %s", wantSubtest)
+			}
+		})
+	}
+}

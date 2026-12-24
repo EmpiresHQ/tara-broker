@@ -87,6 +87,18 @@ var endpoints = []tara.Endpoint{
 		Path:  "/api/digital-registry/appointments",
 		Query: []string{"dateFrom", "dateTo"}, AgentReadable: true,
 	},
+	{
+		Name: patientLookupName, Method: "GET", Path: "/api/settings/patients/lookup",
+		AgentReadable: true, OnlyTool: bookTool,
+	},
+	{
+		Name: createHeldName, Method: "POST", Path: "/api/digital-registry/dr-appointments/create-held",
+		StateChanging: true, AgentWriteTool: bookTool, SendOrigin: true,
+	},
+	{
+		Name: createName, Method: "POST", Path: "/api/digital-registry/dr-appointments/create",
+		StateChanging: true, AgentWriteTool: bookTool, SendOrigin: true,
+	},
 }
 
 // Vendor media types. The portal negotiates strictly: a wrong Accept header is
@@ -137,4 +149,7 @@ var acceptHeaders = map[string]string{
 	"digital-registry-providers":    acceptAny,
 	"digital-registry-slots":        acceptRegistrySlots,
 	"digital-registry-appointments": acceptRegistryAppointments,
+	patientLookupName:               acceptAny,
+	createHeldName:                  acceptAny,
+	createName:                      acceptAny,
 }

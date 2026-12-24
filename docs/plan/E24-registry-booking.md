@@ -81,11 +81,7 @@ Synthetic copies of the answers are in `services/health/testdata/booking/`.
 - `result.description` (`et`, `en`, `ru`; only `et` was filled) holds the clinic's binding terms: arrival, lateness, the cancellation deadline and the fee for a missed visit. T5 must return it, and the agent must tell the owner.
 - For this free time `amount`, `paymentInstructions`, `bankAccountsInfo` and `referenceNumber` were null. A paid time (`PAT`), the error answers and the lifetime of an abandoned hold are **not measured**.
 
-Open for T5:
-
-- The conformance suite allows a write tool one named write request, and `book` needs two. Its rules must be extended for a hold followed by a confirmation.
-- `TestNoBookingEndpoints` forbids booking paths and has to change with the tool.
-- The `appointments` tool returns `/api/appointments` items whole, `patientId` (the personal code) included. The list was empty until now; it needs a projection.
+The three questions T4 left open are settled in T5: `ToolCase.Hold` in the conformance suite, `TestBookingEndpoints`, and a projection of `/api/appointments` without `patientId`.
 
 ## E24-T5. Book a time
 
@@ -97,9 +93,10 @@ Open for T5:
 
 1. Endpoints `dr-create-held` and `dr-create`, `POST`, `StateChanging: true`, `AgentWriteTool: "book"`, `SendOrigin: true`.
 2. Tool `book`, write: arguments `slot_id` (required, as from `slots`), `service` (required), `payor` (`ORG` or `PAT`, required), `referral_id` (optional, as from `referrals`). Acts as `op.Subject`.
-3. Contact for the booking, as the portal's own form fills it: read `GET /api/settings/patients/lookup` (header `x-upp-personal-code`; its `result.contacts` is a list of `{type, value}`, types `PHONE` and `EMAIL`; new endpoint `patient-lookup`, read-only, not agent-readable). Phone: the first `PHONE` there, else `op.Contact.Phone`. E-mail: the first `EMAIL` there, else `op.Contact.Email`. Neither → refusal before any booking call, with the text "set the booking e-mail (or phone) on the dashboard's Contacts page". The contact values never reach the agent or the logs. The phone is split into `mobileCountryCode` `+372` and the rest only when it starts with `+372`; any other prefix is refused (other codes are not measured).
-4. `create-held`, then `create` with the same slot, service and payor, `referralId` only for `ORG`, `telecom` from `op.Contact`. Taken time (`ORCA_520`, `FREE_SLOT_NOT_FOUND`) is its own error code "the time is taken, search again". The result is the appointment id, time, place and practitioner from the answer, per T4's shapes.
-5. Never retry `create`: a failed or unreadable `create` answer is reported as "the booking may or may not exist; check the appointments tool".
+3. Contact for the booking, as the portal's own form fills it: read `GET /api/settings/patients/lookup` (header `x-upp-personal-code`; its `result.contacts` is a list of `{type, value}`, types `PHONE` and `EMAIL`; new endpoint `patient-lookup`, read-only, for `book` alone). Phone: the first `PHONE` there, else `op.Contact.Phone`. E-mail: the first `EMAIL` there, else `op.Contact.Email`. Neither → refusal before any booking call, with the text "set the booking e-mail (or phone) on the dashboard's Login details page". The contact values never reach the agent or the logs. The phone is split into `mobileCountryCode` `+372` and the rest only when it starts with `+372`; any other prefix is refused (other codes are not measured).
+4. `create-held`, then `create` with the same slot, service and payor, `referralId` only for `ORG`. A taken time (`ORCA_520`, `FREE_SLOT_NOT_FOUND`) is "the time is taken, search again"; any other failed hold is "the time could not be held; nothing was booked". `create` returns only an id, so the result takes the time, place and practitioner from `/api/appointments` by that id, and the clinic's terms and payment details from the hold. A failure of that last read never hides the booking: the result is marked `incomplete`.
+5. Never retry `create`: a failed or unreadable `create` answer is reported as "the booking may or may not exist; check the appointments tool, do not book again".
+6. The fixed error texts are listed in `tara/errors.go`; an unlisted text would reach the agent as "invalid request".
 
 **Tests:** `TestBookFreeWithReferral`, `TestBookPaid` (no `referralId`), `TestBookNoEmail` and `TestBookForeignPhone` (no portal call), `TestBookTaken`, `TestBookCreateFailsOnce` (exactly one `create`), `TestBookNeedsWrite`.
 

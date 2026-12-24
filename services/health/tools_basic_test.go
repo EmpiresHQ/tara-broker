@@ -63,7 +63,7 @@ func TestToolsInFixedOrder(t *testing.T) {
 		"whoami", "appointments", "referrals", "prescriptions",
 		"history", "record", "immunizations", "benefits", "dental", "work",
 		"profile", "certificates", "overview", "services", "providers", "slots",
-		"care_team",
+		"book", "care_team",
 	}
 	tools := newTestService().Tools()
 	if len(tools) < len(want) {
@@ -172,7 +172,9 @@ func TestWhoami(t *testing.T) {
 
 func TestAppointments(t *testing.T) {
 	fc := newToolClient(t)
-	fc.On("appointments", 200, `{"result":[{"id":"appointment-1","time":"2026-04-01T09:00:00"}]}`)
+	// The portal's item holds the personal code; the exact comparison below
+	// proves that it is dropped.
+	fc.On("appointments", 200, `{"result":[{"idRoot":"1.2.5","idExtension":"booking-1","patientId":"SECRET-CODE","effectiveTime":"2026-04-01T09:00:00","performerNameGiven":"MARI","performerNameFamily":"MAASIKAS","locationName":"Clinic","address":{"streetAddressLine":"Street 1","city":null},"serviceDefinition":"Visit","payorCode":"ORG","amount":null,"status":"new","isUpdatable":true}]}`)
 	on(t, fc, "digital-registry-appointments", 200,
 		`{"result":[{"idRoot":"Dropped","idExtension":"Dropped",`+
 			`"patientId":{"root":"r","extension":"c"},`+
@@ -188,7 +190,7 @@ func TestAppointments(t *testing.T) {
 		t.Fatalf("appointments returned an error (code %q)", tara.CodeOf(err))
 	}
 	taratest.RequireJSON(t, "appointments", got,
-		`{"appointments":[{"id":"appointment-1","time":"2026-04-01T09:00:00"}],`+
+		`{"appointments":[{"id":"1.2.5_booking-1","time":"2026-04-01T09:00:00","practitioner":"MARI MAASIKAS","place":"Clinic","address":"Street 1","service":"Visit","payor":"ORG","amount":null,"status":"new"}],`+
 			`"digital-registry-appointments":[{"time":"2026-04-01T09:00:00",`+
 			`"practitioner":"MARI MAASIKAS","place":"Clinic",`+
 			`"address":"Näidise tn 1, Tallinn","service":"silmaarsti vastuvõtt",`+
@@ -219,7 +221,7 @@ func TestLargeNumbersPreserved(t *testing.T) {
 	const id = "9007199254740993"
 
 	fc := newToolClient(t)
-	fc.On("appointments", 200, `{"result":[{"id":`+id+`}]}`)
+	fc.On("appointments", 200, `{"result":[{"amount":`+id+`}]}`)
 	on(t, fc, "digital-registry-appointments", 200, `{"result":[]}`)
 
 	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
@@ -228,7 +230,8 @@ func TestLargeNumbersPreserved(t *testing.T) {
 		t.Fatalf("appointments returned an error (code %q)", tara.CodeOf(err))
 	}
 	taratest.RequireJSON(t, "appointments", got,
-		`{"appointments":[{"id":`+id+`}],"digital-registry-appointments":[]}`)
+		`{"appointments":[{"id":"","time":"","practitioner":"","place":"","address":"","service":"","payor":"",`+
+			`"status":"","amount":`+id+`}],"digital-registry-appointments":[]}`)
 }
 
 func TestReferrals(t *testing.T) {

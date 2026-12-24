@@ -2,7 +2,7 @@
 
 **Lets an AI assistant read your records on Terviseportaal, the Estonian health portal (`minu.terviseportaal.ee`).**
 
-This is a plugin of [tara-broker](../../README.md). The core logs you in and keeps the session; this plugin knows where things are on the health portal and returns them in a short, useful form. It only reads.
+This is a plugin of [tara-broker](../../README.md). The core logs you in and keeps the session; this plugin knows where things are on the health portal and returns them in a short, useful form. It reads, and it books an appointment when you allow it.
 
 ```mermaid
 flowchart LR
@@ -33,6 +33,7 @@ These are the commands this plugin exports. The core does not list them: an assi
 | `services` | services that can be booked through digiregistratuur |
 | `providers` | where one of those services is offered |
 | `slots` | free appointment times for a service |
+| `book` | books one of those times, free by referral or paid; only for a token with write access |
 | `profile` | family doctor, contact details, European health insurance card |
 
 ## Reading for someone else
@@ -41,7 +42,7 @@ The portal lets a parent see a child's records. The core lists the people you ma
 
 ## What it never touches
 
-Some parts of the portal are left out on purpose: bank accounts, consents and declarations of intent, the settings for who may see your data, and looking up other patients. Nothing is ever submitted or changed.
+Some parts of the portal are left out on purpose: bank accounts, consents and declarations of intent, the settings for who may see your data, and looking up other patients. Apart from `book`, nothing is submitted, and nothing can change or cancel an appointment.
 
 ## State
 

@@ -74,15 +74,16 @@ const overviewDentalBenefitBody = `{"result":{"insurance":true,` +
 const overviewDentalBenefitWant = `{"insurance":true,"benefitLevel":"NORMAL",` +
 	`"balance":18.4,"validFrom":"2026-01-01","validUntil":"2026-12-31"}`
 
-// overviewAppointmentsBody holds one appointment. Appointments are kept as the
-// portal sent them, so even a field E4-S1 has not named yet is kept.
-const overviewAppointmentsBody = `{"result":[{"id":"appointment-1",` +
-	`"time":"2026-04-01T09:00:00","clinic":"Clinic","Dropped":"x"}]}`
+// overviewAppointmentsBody holds one appointment with the personal code and
+// another field overview leaves out.
+const overviewAppointmentsBody = `{"result":[{"idRoot":"1.2.5","idExtension":"booking-1",` +
+	`"effectiveTime":"2026-04-01T09:00:00","locationName":"Clinic","status":"new",` +
+	`"patientId":"Dropped","Dropped":"x"}]}`
 
 // overviewAppointmentsWant is exactly what overview must make of
 // overviewAppointmentsBody.
-const overviewAppointmentsWant = `[{"id":"appointment-1",` +
-	`"time":"2026-04-01T09:00:00","clinic":"Clinic","Dropped":"x"}]`
+const overviewAppointmentsWant = `[{"id":"1.2.5_booking-1","time":"2026-04-01T09:00:00",` +
+	`"practitioner":"","place":"Clinic","address":"","service":"","payor":"","amount":null,"status":"new"}]`
 
 // overviewReferralsBody is a referrals answer with a field overview leaves out.
 const overviewReferralsBody = `{"result":[{"idRoot":"1.2.3",` +

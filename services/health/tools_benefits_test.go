@@ -377,7 +377,7 @@ func TestCollectToolsPortalErrors(t *testing.T) {
 				{
 					name:     "appointments",
 					body:     overviewAppointmentsBody,
-					tooLarge: `{"result":[{"note":"` + big + `"}]}`,
+					tooLarge: `{"result":[{"locationName":"` + big + `"}]}`,
 				},
 				{
 					name:     "referrals",

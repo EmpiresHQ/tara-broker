@@ -59,6 +59,10 @@ type ToolCase struct {
 	// SubjectID, when non-empty, is a self-only fixture's supplied subject used
 	// in both roles (subject and principal). Empty keeps the distinct principal.
 	SubjectID string
+	// Hold names the write endpoint of a two-step booking that only reserves:
+	// it lapses by itself, so its failure means nothing was booked. The tool
+	// must then return a service.Booking and send its other write once.
+	Hold string
 }
 
 // IdentityCase lets the suite exercise the service methods. Responses hold
@@ -689,7 +693,7 @@ func (s *suite) runOKAs(c ToolCase, h service.Handler, subject, principal tara.A
 		}
 	}
 	if tool, ok := s.caseTool(c); ok && tool.Write {
-		s.checkWriteOK(r, tool, result, client)
+		s.checkWriteOK(r, c, tool, result, client)
 	}
 	return r.msgs, client
 }
@@ -704,13 +708,22 @@ func endpointMap(endpoints []tara.Endpoint) map[string]tara.Endpoint {
 }
 
 // checkWriteOK checks the write rows of one successful case: it must return a
-// service.Delivery with status "sent", and every state-changing request it
-// dispatched must go to an endpoint whose AgentWriteTool is this exact tool.
-func (s *suite) checkWriteOK(r *findings, tool service.Tool, result any, client *FakeClient) {
-	delivery, ok := result.(service.Delivery)
-	r.want(ok, "write tool %q returned %T, want service.Delivery", tool.Name, result)
-	if ok {
-		r.want(delivery.Status == "sent",
+// service.Delivery with status "sent" (a booking with a hold: a service.Booking
+// with status "booked"), and every state-changing request it dispatched must go
+// to an endpoint whose AgentWriteTool is this exact tool.
+func (s *suite) checkWriteOK(r *findings, c ToolCase, tool service.Tool, result any, client *FakeClient) {
+	if c.Hold != "" {
+		booking, ok := result.(service.Booking)
+		r.want(ok, "booking tool %q returned %T, want service.Booking", tool.Name, result)
+		r.want(!ok || booking.Status == "booked",
+			"booking tool %q returned a booking with a status other than booked", tool.Name)
+		holds, writes := s.namedWrites(c, client)
+		r.want(holds == 1 && writes == 1,
+			"booking tool %q sent %d hold(s) and %d confirmation(s), want one of each", tool.Name, holds, writes)
+	} else {
+		delivery, ok := result.(service.Delivery)
+		r.want(ok, "write tool %q returned %T, want service.Delivery", tool.Name, result)
+		r.want(!ok || delivery.Status == "sent",
 			"write tool %q returned a delivery with a status other than sent, want sent", tool.Name)
 	}
 	endpoints := endpointMap(s.p.Endpoints())
@@ -790,29 +803,78 @@ func (s *suite) namedWriteDispatched(client *FakeClient) bool {
 	return false
 }
 
+// namedWrites counts the dispatched named write requests: those to the case's
+// hold endpoint and all others.
+func (s *suite) namedWrites(c ToolCase, client *FakeClient) (holds, writes int) {
+	endpoints := endpointMap(s.p.Endpoints())
+	for _, req := range client.Requests() {
+		ep := endpoints[req.Endpoint]
+		switch {
+		case !ep.StateChanging || ep.AgentWriteTool == "":
+		case c.Hold != "" && ep.Name == c.Hold:
+			holds++
+		default:
+			writes++
+		}
+	}
+	return holds, writes
+}
+
 // checkAmbiguousWriteOutcome requires the fixed delivery_unknown answer with no
 // result, no portal text, and exactly one dispatched named write request (no
-// replay) for a write whose answer was ambiguous after dispatch.
-func (s *suite) checkAmbiguousWriteOutcome(r *findings, client *FakeClient, result any, err error, what string) {
+// replay) for a write whose answer was ambiguous after dispatch. When only the
+// hold of a booking was dispatched nothing was booked, and the answer must be a
+// plain upstream failure instead.
+func (s *suite) checkAmbiguousWriteOutcome(r *findings, c ToolCase, client *FakeClient, result any, err error, what string) {
 	r.want(result == nil, "%s returned a result, want none", what)
-	var te *tara.Error
-	r.want(errors.As(err, &te) && te.Code == tara.CodeDeliveryUnknown,
-		"%s did not become code %q (got %q)", what, tara.CodeDeliveryUnknown, tara.CodeOf(err))
-	r.want(err != nil && err.Error() == "delivery_unknown: delivery unknown, check the conversation before sending again",
-		"%s did not use the fixed delivery unknown message", what)
 	if err != nil {
 		r.want(!strings.Contains(err.Error(), conformanceMarkerPrefix),
 			"%s repeats a portal body", what)
 	}
-	endpoints := endpointMap(s.p.Endpoints())
-	writeRequests := 0
-	for _, req := range client.Requests() {
-		ep := endpoints[req.Endpoint]
-		if ep.StateChanging && ep.AgentWriteTool != "" {
-			writeRequests++
+	holds, writes := s.namedWrites(c, client)
+	var te *tara.Error
+	if c.Hold != "" {
+		r.want(holds == 1, "%s dispatched %d hold(s), want exactly 1", what, holds)
+		if writes == 0 {
+			r.want(errors.As(err, &te) && te.Code == tara.CodeUpstream,
+				"%s at the hold did not become code %q (got %q)", what, tara.CodeUpstream, tara.CodeOf(err))
+			return
 		}
 	}
-	r.want(writeRequests == 1, "%s dispatched %d named write request(s), want exactly 1", what, writeRequests)
+	r.want(errors.As(err, &te) && te.Code == tara.CodeDeliveryUnknown,
+		"%s did not become code %q (got %q)", what, tara.CodeDeliveryUnknown, tara.CodeOf(err))
+	message := "delivery unknown, check the conversation before sending again"
+	if c.Hold != "" {
+		message = tara.BookingUnknownMessage
+	}
+	r.want(err != nil && err.Error() == "delivery_unknown: "+message,
+		"%s did not use the fixed delivery unknown message", what)
+	r.want(writes == 1, "%s dispatched %d named write request(s), want exactly 1", what, writes)
+}
+
+// checkBadWriteAnswer breaks the named write endpoints of a case with spoil and
+// checks the outcome. The hold of a booking is broken in a run of its own: it
+// must end before the confirmation, which a broken hold would otherwise hide.
+func (s *suite) checkBadWriteAnswer(r *findings, c ToolCase, tool service.Tool, h service.Handler, what string, spoil func(*FakeClient, string)) {
+	run := func(broken func(endpoint string) bool, wantWrites int) {
+		client := s.caseClient(c)
+		for _, ep := range s.p.Endpoints() {
+			if ep.StateChanging && ep.AgentWriteTool == tool.Name && broken(ep.Name) {
+				spoil(client, ep.Name)
+			}
+		}
+		subject, principal := caseActors(c)
+		result, err := runToolCase(h, client, subject, principal, c.Args)
+		s.checkAmbiguousWriteOutcome(r, c, client, result, err, what)
+		if c.Hold != "" {
+			_, writes := s.namedWrites(c, client)
+			r.want(writes == wantWrites, "%s led to %d confirmation(s), want %d", what, writes, wantWrites)
+		}
+	}
+	run(func(endpoint string) bool { return c.Hold == "" || endpoint != c.Hold }, 1)
+	if c.Hold != "" {
+		run(func(endpoint string) bool { return endpoint == c.Hold }, 0)
+	}
 }
 
 // checkCaseWriteLost loses the answer of every named write endpoint after the
@@ -825,15 +887,8 @@ func (s *suite) checkCaseWriteLost(c ToolCase, tool service.Tool) []string {
 	if !ok {
 		return r.msgs
 	}
-	client := s.caseClient(c)
-	for _, ep := range s.p.Endpoints() {
-		if ep.AgentWriteTool == tool.Name {
-			client.FailTransport(ep.Name)
-		}
-	}
-	subject, principal := caseActors(c)
-	result, err := runToolCase(h, client, subject, principal, c.Args)
-	s.checkAmbiguousWriteOutcome(r, client, result, err, "a lost named write answer")
+	s.checkBadWriteAnswer(r, c, tool, h, "a lost named write answer",
+		func(client *FakeClient, endpoint string) { client.FailTransport(endpoint) })
 	return r.msgs
 }
 
@@ -848,15 +903,8 @@ func (s *suite) checkCaseWritePostDispatch(c ToolCase, tool service.Tool, status
 	if !ok {
 		return r.msgs
 	}
-	client := s.caseClient(c)
-	for _, ep := range s.p.Endpoints() {
-		if ep.StateChanging && ep.AgentWriteTool == tool.Name {
-			client.On(ep.Name, status, body)
-		}
-	}
-	subject, principal := caseActors(c)
-	result, err := runToolCase(h, client, subject, principal, c.Args)
-	s.checkAmbiguousWriteOutcome(r, client, result, err, what)
+	s.checkBadWriteAnswer(r, c, tool, h, what,
+		func(client *FakeClient, endpoint string) { client.On(endpoint, status, body) })
 	return r.msgs
 }
 
@@ -926,7 +974,7 @@ func (s *suite) checkCaseServerError(c ToolCase) []string {
 	subject, principal := caseActors(c)
 	result, err := runToolCase(h, client, subject, principal, c.Args)
 	if s.namedWriteDispatched(client) {
-		s.checkAmbiguousWriteOutcome(r, client, result, err, "a 500 answer after a named write")
+		s.checkAmbiguousWriteOutcome(r, c, client, result, err, "a 500 answer after a named write")
 		return r.msgs
 	}
 	if err == nil {
@@ -955,7 +1003,7 @@ func (s *suite) checkCaseTransport(c ToolCase) []string {
 	subject, principal := caseActors(c)
 	result, err := runToolCase(h, client, subject, principal, c.Args)
 	if s.namedWriteDispatched(client) {
-		s.checkAmbiguousWriteOutcome(r, client, result, err, "a lost named write answer")
+		s.checkAmbiguousWriteOutcome(r, c, client, result, err, "a lost named write answer")
 		return r.msgs
 	}
 	r.want(errors.Is(err, tara.ErrTransport),
@@ -974,7 +1022,7 @@ func (s *suite) checkCaseGarbage(c ToolCase) []string {
 	subject, principal := caseActors(c)
 	result, err := runToolCase(h, client, subject, principal, c.Args)
 	if s.namedWriteDispatched(client) {
-		s.checkAmbiguousWriteOutcome(r, client, result, err, "a 200 malformed answer after a named write")
+		s.checkAmbiguousWriteOutcome(r, c, client, result, err, "a 200 malformed answer after a named write")
 		return r.msgs
 	}
 	var te *tara.Error

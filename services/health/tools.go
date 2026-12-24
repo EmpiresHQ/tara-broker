@@ -49,6 +49,7 @@ func (s *Service) Tools() []service.Tool {
 		servicesTool(),
 		providersTool(),
 		slotsTool(),
+		bookingTool(),
 		careTeamTool(),
 	}
 }

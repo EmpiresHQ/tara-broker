@@ -668,6 +668,8 @@ type Delivery struct {
 }
 ```
 
+A booking returns `service.Booking` instead (E24-T5): status `booked`, the appointment id, time, practitioner, place, the clinic's `terms`, `payment`, and `incomplete` when details could not be read after the confirmation. A booking takes two named writes, a hold that lapses by itself and one confirmation. A failed hold is `upstream_failure`: nothing was booked. A failed or unreadable confirmation is `delivery_unknown` with `tara.BookingUnknownMessage`. The conformance case names the hold in `ToolCase.Hold`.
+
 A confirmed write returns a Delivery value. Partial means an accepted first send with a failed or uncertain second step. Preserve the receipt and audit partial. A known refusal yields a safe fixed error. A lost or ambiguous first result yields CodeDeliveryUnknown with “delivery unknown, check the conversation before sending again”. No portal, transport, core, agent guidance or test may prescribe automatic resend. Finish audits the outcome before releasing results. Requests never include actor overrides, attachments or user-controlled routes. No message subject, text, receipt or response payload enters audit. CheckProvider exercises each write with a named fake client, denied sibling, exact route and secret markers.
 
 ```go

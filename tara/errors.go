@@ -41,6 +41,10 @@ const (
 // conversation instead of prescribing another send.
 const deliveryUnknownMessage = "delivery unknown, check the conversation before sending again"
 
+// BookingUnknownMessage is the one other text a lost write may carry: a booking
+// has no conversation, the appointments tool shows whether it exists.
+const BookingUnknownMessage = "the booking may or may not exist; check the appointments tool, do not book again"
+
 // deliveryUnknownError is the fixed answer of a named clinical write whose
 // result was lost after dispatch: the portal may already have carried it out.
 func deliveryUnknownError() error {
@@ -116,6 +120,18 @@ type errorKey struct {
 // safeMessages is the explicit mapping of known safe messages. A plugin error
 // carrying any other text cannot leak it to an agent or a log line.
 var safeMessages = map[errorKey]bool{
+	// The book tool of services/health.
+	{code: CodeDeliveryUnknown, msg: BookingUnknownMessage}:                                                                 true,
+	{code: CodeBadRequest, msg: "slot_id must be the id of a time from the slots tool"}:                                     true,
+	{code: CodeBadRequest, msg: "payor must be ORG or PAT"}:                                                                 true,
+	{code: CodeBadRequest, msg: "a paid time takes no referral_id"}:                                                         true,
+	{code: CodeBadRequest, msg: "referral_id must be <root>_<extension>, at most 128 bytes and without control characters"}: true,
+	{code: CodeBadRequest, msg: "set the booking e-mail on the dashboard's Login details page"}:                             true,
+	{code: CodeBadRequest, msg: "set the booking phone on the dashboard's Login details page"}:                              true,
+	{code: CodeBadRequest, msg: "the booking phone must be an Estonian number starting with +372"}:                          true,
+	{code: CodeBadRequest, msg: "the time is taken, search again"}:                                                          true,
+	{code: CodeUpstream, msg: "the time could not be held; nothing was booked"}:                                             true,
+
 	{code: CodeDenied, msg: "the token may not do this"}:                                                                  true,
 	{code: CodeUpstream, msg: "service declares two identity strategies"}:                                                 true,
 	{code: CodeActorRefused, msg: "the actor is not a person"}:                                                            true,
@@ -412,7 +428,7 @@ func canonicalOwn(own *Error) *Error {
 	if !knownCode(code) {
 		code = CodeUpstream
 	}
-	if code == CodeDeliveryUnknown {
+	if code == CodeDeliveryUnknown && !safeMessage(code, own.Msg) {
 		return &Error{Code: CodeDeliveryUnknown, Msg: deliveryUnknownMessage}
 	}
 	if knownCode(own.Code) && safeMessage(code, own.Msg) {

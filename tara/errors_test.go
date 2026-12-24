@@ -321,6 +321,16 @@ func TestDocumentedSafeMessagesPreserved(t *testing.T) {
 		{"the portal refused this fine: CANNOT_SERVE", CodeBadRequest},
 		{"the portal refused this search", CodeBadRequest},
 		{"unknown id: pass record_id of a history item unchanged", CodeBadRequest},
+		{"slot_id must be the id of a time from the slots tool", CodeBadRequest},
+		{"payor must be ORG or PAT", CodeBadRequest},
+		{"a paid time takes no referral_id", CodeBadRequest},
+		{"referral_id must be <root>_<extension>, at most 128 bytes and without control characters", CodeBadRequest},
+		{"set the booking e-mail on the dashboard's Login details page", CodeBadRequest},
+		{"set the booking phone on the dashboard's Login details page", CodeBadRequest},
+		{"the booking phone must be an Estonian number starting with +372", CodeBadRequest},
+		{"the time is taken, search again", CodeBadRequest},
+		{"the time could not be held; nothing was booked", CodeUpstream},
+		{"the booking may or may not exist; check the appointments tool, do not book again", CodeDeliveryUnknown},
 	}
 	for _, tc := range cases {
 		got := shapeError(Errf(tc.code, "%s", tc.msg))

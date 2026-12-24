@@ -92,6 +92,10 @@ Only when `describe_service` lists `book` and your token may write.
 - Book with `book`: the chosen time's `id` as `slot_id`, its service code as
   `service`, the payor (`ORG` free of charge, `PAT` paid), and for a free time
   by referral the referral's `id` as `referral_id`.
+- After booking, give the owner the time, place and doctor again and the
+  clinic's `terms`: when to arrive, how late cancelling is free, the fee for a
+  missed visit. For a paid time add `payment`. If the result is `incomplete`,
+  the booking exists; read the rest from `appointments`.
 - Never call `book` twice for the same wish. If an answer leaves it unclear
   whether the booking exists, read `appointments` before anything else.
 - If `book` says the booking e-mail is missing, ask the owner to set it on the

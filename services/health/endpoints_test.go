@@ -25,13 +25,17 @@ func TestHealthEndpointsUseAllowedHeaders(t *testing.T) {
 		"work-incapacity": true, "work-ability": true, "dental": true,
 		"dental-visits": true, "health-certificate": true,
 		"digital-registry-services": true, "digital-registry-providers": true,
-		"digital-registry-appointments": true,
+		"digital-registry-appointments": true, "patient-lookup": true,
 	}
 	contentTypeEndpoints := map[string]string{
 		"switch":                 contentTypeSwitchCurrentUser,
 		"digital-registry-slots": contentTypeJSON,
+		"dr-create-held":         contentTypeJSON,
+		"dr-create":              contentTypeJSON,
 	}
-	originEndpoints := map[string]bool{"switch": true, "digital-registry-slots": true}
+	originEndpoints := map[string]bool{
+		"switch": true, "digital-registry-slots": true, "dr-create-held": true, "dr-create": true,
+	}
 	for _, ep := range endpoints {
 		req := tara.Request{
 			Endpoint: ep.Name,
@@ -52,13 +56,27 @@ func TestHealthEndpointsUseAllowedHeaders(t *testing.T) {
 		if ep.Name == "switch" {
 			req.Body = []byte(`{"id":{"root":"1.3.6.1.4.1.28284.6.2.2.1","extension":"00000000000"}}`)
 		}
+		if ep.Name == "dr-create-held" || ep.Name == "dr-create" {
+			req.Body = []byte(`{"personalCode":"00000000000"}`)
+		}
 		if ep.Name == "digital-registry-slots" {
 			req.Body = []byte(`{"personalCode":"00000000000","filter":{},"pageable":{"pageNumber":1,"pageSize":100}}`)
 		}
-		if _, _, err := tara.CheckRequest(endpoints, false, req); err != nil {
-			t.Errorf("endpoint %q is refused by CheckRequest: %v", ep.Name, err)
+		if ep.AgentWriteTool == "" {
+			if _, _, err := tara.CheckRequest(endpoints, false, req); err != nil {
+				t.Errorf("endpoint %q is refused by CheckRequest: %v", ep.Name, err)
+			}
 		}
-		if ep.AgentReadable {
+		if only := ep.OnlyTool + ep.AgentWriteTool; only != "" {
+			own := tara.Authority{Agent: true, ToolName: only, Write: true}
+			if _, _, err := tara.CheckAuthorized(endpoints, own, req); err != nil {
+				t.Errorf("endpoint %q is refused for its own tool: %v", ep.Name, err)
+			}
+			other := tara.Authority{Agent: true, ToolName: "slots", Write: true}
+			if _, _, err := tara.CheckAuthorized(endpoints, other, req); err == nil {
+				t.Errorf("endpoint %q is allowed for another tool", ep.Name)
+			}
+		} else if ep.AgentReadable {
 			if _, _, err := tara.CheckRequest(endpoints, true, req); err != nil {
 				t.Errorf("agent-readable endpoint %q is refused by CheckRequest: %v", ep.Name, err)
 			}

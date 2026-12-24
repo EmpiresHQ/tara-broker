@@ -34,7 +34,7 @@ func conformanceCases() []taratest.ToolCase {
 			Name: "appointments",
 			Tool: "appointments",
 			Responses: map[string]string{
-				"appointments": `{"result":[{"id":"appointment-1","time":"2026-04-01T09:00:00"}]}`,
+				"appointments": `{"result":[{"idRoot":"1.2.5","idExtension":"booking-1","effectiveTime":"2026-04-01T09:00:00"}]}`,
 				"digital-registry-appointments": `{"result":[{"idRoot":"Dropped",` +
 					`"idExtension":"Dropped","patientId":null,` +
 					`"effectiveTime":"2026-04-01T09:00:00",` +
@@ -268,6 +268,18 @@ func conformanceCases() []taratest.ToolCase {
 					`"pageable":{"hasNext":false,"pageNumber":1,` +
 					`"pageSize":100,"totalSize":1},"resultType":` +
 					`"ORIGINAL_QUERY"}`,
+			},
+		},
+		{
+			Name: "book",
+			Tool: "book",
+			Args: bookFree,
+			Hold: "dr-create-held",
+			Responses: map[string]string{
+				"patient-lookup": bookLookupFull,
+				"dr-create-held": `{"result":{"bookingStatusCode":"HELD","bookingDateTime":"2026-04-01T09:00:00"}}`,
+				"dr-create":      `{"result":{"id":{"root":"1.2.5","extension":"booking-1"}}}`,
+				"appointments":   `{"result":[]}`,
 			},
 		},
 		{

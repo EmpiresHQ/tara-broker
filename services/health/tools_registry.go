@@ -650,6 +650,23 @@ func projectRegistryAppointment(item any) any {
 	}
 }
 
+// projectAppointment is projectRegistryAppointment plus what the classical list
+// adds: the id that book returns, the payor and the amount. The personal code
+// in patientId is not kept.
+func projectAppointment(item any) any {
+	out := projectRegistryAppointment(item).(map[string]any)
+	out["id"] = appointmentID(item)
+	out["payor"] = stringAt(item, "payorCode")
+	out["amount"], _ = lookupPath(item, "amount")
+	return out
+}
+
+// appointmentID is the "<root>_<extension>" id of one booked appointment, or ""
+// when the item names none.
+func appointmentID(item any) string {
+	return joinPortalID(stringAt(item, "idRoot"), stringAt(item, "idExtension"))
+}
+
 // registryAddress joins the street line and the city, leaving out the parts
 // that are null or empty.
 func registryAddress(item any) string {

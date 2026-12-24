@@ -783,22 +783,26 @@ func TestSlotsPortal500(t *testing.T) {
 	}
 }
 
-// TestNoBookingEndpoints checks that the service declares no booking endpoint
-// and that the slot search is the only POST endpoint.
-func TestNoBookingEndpoints(t *testing.T) {
+// TestBookingEndpoints checks that the slot search and the two booking requests
+// are the only POST endpoints, that booking belongs to the book tool alone and
+// that nothing can change or cancel an appointment.
+func TestBookingEndpoints(t *testing.T) {
 	var posts []string
 	for _, ep := range newTestService().Endpoints() {
-		for _, forbidden := range []string{"create", "change", "cancel"} {
+		for _, forbidden := range []string{"change", "cancel"} {
 			if strings.Contains(ep.Path, forbidden) {
-				t.Errorf("endpoint %q has a booking path", ep.Name)
+				t.Errorf("endpoint %q changes or cancels an appointment", ep.Name)
 			}
+		}
+		if strings.Contains(ep.Path, "create") && (ep.AgentWriteTool != "book" || !ep.StateChanging || ep.AgentReadable) {
+			t.Errorf("endpoint %q books and does not belong to the book tool alone", ep.Name)
 		}
 		if ep.Method == "POST" {
 			posts = append(posts, ep.Name)
 		}
 	}
-	if len(posts) != 1 || posts[0] != "digital-registry-slots" {
-		t.Errorf("POST endpoints = %v, want only digital-registry-slots", posts)
+	if got := strings.Join(posts, " "); got != "digital-registry-slots dr-create-held dr-create" {
+		t.Errorf("POST endpoints = %s", got)
 	}
 
 	want := map[string]bool{
