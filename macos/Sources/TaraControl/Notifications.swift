@@ -15,6 +15,54 @@ public protocol NotifiedStateStore {
     func save(_ state: NotifiedState)
 }
 
+public struct UserDefaultsNotifiedStateStore: NotifiedStateStore {
+    private let defaults: UserDefaults
+    private let key: String
+
+    public init(defaults: UserDefaults = .standard, key: String = "tara.notified") {
+        self.defaults = defaults
+        self.key = key
+    }
+
+    public func load() -> NotifiedState {
+        guard let data = defaults.data(forKey: key),
+              let stored = try? JSONDecoder().decode(Stored.self, from: data) else {
+            return NotifiedState()
+        }
+        return NotifiedState(
+            endedServices: Set(stored.endedServices),
+            versions: Set(stored.versions)
+        )
+    }
+
+    public func save(_ state: NotifiedState) {
+        let stored = Stored(
+            endedServices: state.endedServices.sorted(),
+            versions: state.versions.sorted()
+        )
+        guard let data = try? JSONEncoder().encode(stored) else {
+            return
+        }
+        defaults.set(data, forKey: key)
+    }
+
+    private struct Stored: Codable {
+        let endedServices: [String]
+        let versions: [String]
+    }
+}
+
+public enum NotificationCenterError: Error, Equatable, Sendable {
+    case unavailable
+}
+
+public protocol NotificationCenterClient: Sendable {
+    func requestAuthorization() async -> Bool
+    func currentAuthorization() async -> Bool
+    func deliver(_ notification: AppNotification) async throws
+    func setOnClick(_ handler: (@Sendable (AppNotification.Kind) -> Void)?)
+}
+
 public struct AppNotification: Equatable, Sendable {
     public enum Kind: Equatable, Sendable {
         case loginEnded
@@ -30,22 +78,135 @@ public struct AppNotification: Equatable, Sendable {
     }
 }
 
+struct PendingAlert: Equatable, Sendable {
+    let notification: AppNotification
+    let services: [String]
+    let version: String?
+}
+
+private struct PendingLogin {
+    let service: String
+    let title: String
+}
+
 public final class NotificationModel {
     private let store: NotifiedStateStore
     private var state: NotifiedState
+    private var pendingLogins: [PendingLogin] = []
+    private var pendingVersions: [String] = []
+    private var loginInFlight = false
+    private var versionInFlight: String?
 
     public init(store: NotifiedStateStore) {
         self.store = store
         self.state = store.load()
     }
 
+    func observe(services: [ServiceStatus]?, about: About?) {
+        observeServices(services)
+        observeAbout(about)
+    }
+
+    func takePendingAlerts() -> [PendingAlert] {
+        var alerts: [PendingAlert] = []
+        if !loginInFlight, !pendingLogins.isEmpty {
+            loginInFlight = true
+            alerts.append(loginAlert())
+        }
+        if versionInFlight == nil, let version = pendingVersions.first {
+            versionInFlight = version
+            alerts.append(versionAlert(version))
+        }
+        return alerts
+    }
+
+    func revalidate(_ alert: PendingAlert) -> PendingAlert? {
+        switch alert.notification.kind {
+        case .loginEnded:
+            guard loginInFlight else {
+                return nil
+            }
+            guard !pendingLogins.isEmpty else {
+                loginInFlight = false
+                return nil
+            }
+            return loginAlert()
+        case .versionAvailable:
+            guard let version = alert.version, versionInFlight == version else {
+                return nil
+            }
+            if state.versions.contains(version) || !pendingVersions.contains(version) {
+                versionInFlight = nil
+                return nil
+            }
+            return versionAlert(version)
+        }
+    }
+
+    func accept(_ alert: PendingAlert) {
+        switch alert.notification.kind {
+        case .loginEnded:
+            let stillPending = Set(pendingLogins.map(\.service))
+            let accepted = Set(alert.services).intersection(stillPending)
+            pendingLogins.removeAll { accepted.contains($0.service) }
+            if !accepted.isEmpty {
+                state.endedServices.formUnion(accepted)
+                store.save(state)
+            }
+            loginInFlight = false
+        case .versionAvailable:
+            guard let version = alert.version else {
+                return
+            }
+            pendingVersions.removeAll { $0 == version }
+            if !state.versions.contains(version) {
+                state.versions.insert(version)
+                store.save(state)
+            }
+            if versionInFlight == version {
+                versionInFlight = nil
+            }
+        }
+    }
+
+    func release(_ alert: PendingAlert) {
+        switch alert.notification.kind {
+        case .loginEnded:
+            loginInFlight = false
+        case .versionAvailable:
+            if versionInFlight == alert.version {
+                versionInFlight = nil
+            }
+        }
+    }
+
     @discardableResult
     public func servicesUpdated(_ services: [ServiceStatus]?) -> [AppNotification] {
-        guard let services else {
+        observeServices(services)
+        guard !pendingLogins.isEmpty else {
             return []
         }
+        let alert = loginAlert()
+        accept(alert)
+        return [alert.notification]
+    }
+
+    @discardableResult
+    public func aboutUpdated(_ about: About?) -> [AppNotification] {
+        observeAbout(about)
+        guard let version = pendingVersions.first else {
+            return []
+        }
+        let alert = versionAlert(version)
+        accept(alert)
+        return [alert.notification]
+    }
+
+    private func observeServices(_ services: [ServiceStatus]?) {
+        guard let services else {
+            return
+        }
         var changed = false
-        var newlyEnded: [String] = []
         for status in services {
             guard let kind = ServiceRows.kind(for: status) else {
                 continue
@@ -55,11 +216,14 @@ public final class NotificationModel {
                 if state.endedServices.remove(status.service) != nil {
                     changed = true
                 }
+                pendingLogins.removeAll { $0.service == status.service }
             case .loginEnded:
-                if !state.endedServices.contains(status.service) {
-                    state.endedServices.insert(status.service)
-                    changed = true
-                    newlyEnded.append(status.title.isEmpty ? status.service : status.title)
+                if state.endedServices.contains(status.service) {
+                    continue
+                }
+                if !pendingLogins.contains(where: { $0.service == status.service }) {
+                    let title = status.title.isEmpty ? status.service : status.title
+                    pendingLogins.append(PendingLogin(service: status.service, title: title))
                 }
             case .recovering, .loggingIn, .notConnected:
                 break
@@ -68,32 +232,39 @@ public final class NotificationModel {
         if changed {
             store.save(state)
         }
-        guard !newlyEnded.isEmpty else {
-            return []
-        }
-        return [
-            AppNotification(
-                kind: .loginEnded,
-                message: "Login ended: \(newlyEnded.joined(separator: ", "))"
-            )
-        ]
     }
 
-    @discardableResult
-    public func aboutUpdated(_ about: About?) -> [AppNotification] {
+    private func observeAbout(_ about: About?) {
         guard let about, about.newer, !about.latest.isEmpty else {
-            return []
+            return
         }
-        if state.versions.contains(about.latest) {
-            return []
+        if state.versions.contains(about.latest) || pendingVersions.contains(about.latest) {
+            return
         }
-        state.versions.insert(about.latest)
-        store.save(state)
-        return [
-            AppNotification(
+        pendingVersions.append(about.latest)
+    }
+
+    private func loginAlert() -> PendingAlert {
+        let services = pendingLogins.map(\.service)
+        let titles = pendingLogins.map(\.title)
+        return PendingAlert(
+            notification: AppNotification(
+                kind: .loginEnded,
+                message: "Login ended: \(titles.joined(separator: ", "))"
+            ),
+            services: services,
+            version: nil
+        )
+    }
+
+    private func versionAlert(_ version: String) -> PendingAlert {
+        PendingAlert(
+            notification: AppNotification(
                 kind: .versionAvailable,
-                message: "New version available: \(about.latest)"
-            )
-        ]
+                message: "New version available: \(version)"
+            ),
+            services: [],
+            version: version
+        )
     }
 }

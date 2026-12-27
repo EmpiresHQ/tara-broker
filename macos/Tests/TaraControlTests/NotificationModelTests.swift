@@ -134,6 +134,34 @@ struct NotificationModelTests {
         #expect(model.servicesUpdated([expired]).isEmpty)
     }
 
+    @Test func userDefaultsStoreRemembersAcrossRestart() {
+        let suite = "tara-notified-test-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            Issue.record("could not open test defaults")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let expired = makeService(
+            service: "health",
+            title: "Terviseportaal",
+            state: "not_connected",
+            reason: "expired"
+        )
+        let about = makeAbout(latest: "v1.1.0", newer: true)
+        let store = UserDefaultsNotifiedStateStore(defaults: defaults, key: "test.notified")
+        let first = NotificationModel(store: store)
+
+        #expect(first.servicesUpdated([expired]).count == 1)
+        #expect(first.aboutUpdated(about).count == 1)
+        #expect(store.load().endedServices == Set(["health"]))
+        #expect(store.load().versions == Set(["v1.1.0"]))
+
+        let restartedStore = UserDefaultsNotifiedStateStore(defaults: defaults, key: "test.notified")
+        let restarted = NotificationModel(store: restartedStore)
+        #expect(restarted.servicesUpdated([expired]).isEmpty)
+        #expect(restarted.aboutUpdated(about).isEmpty)
+    }
+
     @Test func newVersionNotifiesOnceForEachLatestValue() {
         let store = MemoryNotifiedStore()
         let model = NotificationModel(store: store)

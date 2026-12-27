@@ -17,14 +17,21 @@ public final class MenuBarViewModel: @unchecked Sendable {
     private let pollInterval: TimeInterval
     private let fileExists: @Sendable (String) -> Bool
     private let loginController: LoginAttemptController
+    private let notificationCenter: (any NotificationCenterClient)?
+    private let notificationModel: NotificationModel?
     private let lock = NSLock()
 
     private var _rows: [ServiceRow] = []
     private var _brokerRunning = false
     private var _statusMessage: String?
     private var _dashboardBaseURL: URL?
+    private var _availableVersion: String?
+    private var _notificationsAllowed: Bool?
     private var _restartError: String?
     private var _onChange: (@Sendable () -> Void)?
+    private var _onOpenWindow: (@Sendable () -> Void)?
+    private var _authorizationRequest: Task<Bool, Never>?
+    private var _authorizationCompleted = false
     private var _pollTask: Task<Void, Never>?
     private var _nextRefreshSequence = 0
     private var _lastAppliedRefreshSequence = 0
@@ -37,7 +44,9 @@ public final class MenuBarViewModel: @unchecked Sendable {
         pollInterval: TimeInterval = MenuBarViewModel.defaultPollInterval,
         fileExists: @escaping @Sendable (String) -> Bool = {
             FileManager.default.fileExists(atPath: $0)
-        }
+        },
+        notificationCenter: (any NotificationCenterClient)? = nil,
+        notifiedStore: (any NotifiedStateStore)? = nil
     ) {
         self.client = client
         self.opener = opener
@@ -45,6 +54,14 @@ public final class MenuBarViewModel: @unchecked Sendable {
         self.stateDirectory = stateDirectory
         self.pollInterval = pollInterval
         self.fileExists = fileExists
+        self.notificationCenter = notificationCenter
+        if notificationCenter != nil {
+            self.notificationModel = NotificationModel(
+                store: notifiedStore ?? UserDefaultsNotifiedStateStore()
+            )
+        } else {
+            self.notificationModel = nil
+        }
         let controller = LoginAttemptController(client: client)
         self.loginController = controller
         controller.setOnChange { [weak self] snapshot in
@@ -53,11 +70,20 @@ public final class MenuBarViewModel: @unchecked Sendable {
         controller.setOnCancelFinished { [weak self] in
             self?.cancelFinished()
         }
+        notificationCenter?.setOnClick { [weak self] _ in
+            self?.notificationClicked()
+        }
     }
 
     public func setOnChange(_ handler: (@Sendable () -> Void)?) {
         withLock {
             _onChange = handler
+        }
+    }
+
+    public func setOnOpenWindow(_ handler: (@Sendable () -> Void)?) {
+        withLock {
+            _onOpenWindow = handler
         }
     }
 
@@ -75,6 +101,37 @@ public final class MenuBarViewModel: @unchecked Sendable {
 
     public var restartError: String? {
         withLock { _restartError }
+    }
+
+    public var availableVersion: String? {
+        withLock { _availableVersion }
+    }
+
+    public var notificationsAllowed: Bool? {
+        withLock { _notificationsAllowed }
+    }
+
+    @discardableResult
+    public func requestNotificationPermission() async -> Bool {
+        await ensureNotificationPermission()
+    }
+
+    public func refreshNotificationPermission() async {
+        guard let center = self.notificationCenter else {
+            return
+        }
+        let inFlight = withLock { () -> Task<Bool, Never>? in
+            guard let request = _authorizationRequest, !_authorizationCompleted else {
+                return nil
+            }
+            return request
+        }
+        if let inFlight {
+            _ = await inFlight.value
+            return
+        }
+        let allowed = await center.currentAuthorization()
+        setNotificationsAllowed(allowed)
     }
 
     public var iconState: IconState {
@@ -110,8 +167,10 @@ public final class MenuBarViewModel: @unchecked Sendable {
             let statuses = try await client.services()
             let rows = ServiceRows.make(from: statuses)
             var aboutBase: URL?
+            var about: About?
             do {
-                if let about = try await client.about(),
+                about = try await client.about()
+                if let about,
                    !about.dashboardURL.isEmpty,
                    let url = URL(string: about.dashboardURL) {
                     aboutBase = url
@@ -119,19 +178,58 @@ public final class MenuBarViewModel: @unchecked Sendable {
             } catch {
                 // An older broker has no about route; the addresses file is the fallback.
             }
-            let applied = withLock { () -> Bool in
+            let result = withLock { () -> (applied: Bool, alerts: [PendingAlert]) in
                 guard sequence > _lastAppliedRefreshSequence else {
-                    return false
+                    return (false, [])
                 }
                 _lastAppliedRefreshSequence = sequence
                 _brokerRunning = true
                 _rows = rows
                 _statusMessage = nil
                 _dashboardBaseURL = aboutBase
-                return true
+                _availableVersion = Self.availableVersion(from: about)
+                guard let model = self.notificationModel else {
+                    return (true, [])
+                }
+                model.observe(services: statuses, about: about)
+                return (true, model.takePendingAlerts())
             }
-            if applied {
-                notifyChange()
+            guard result.applied else {
+                return
+            }
+            notifyChange()
+            guard !result.alerts.isEmpty else {
+                return
+            }
+            let allowed = await ensureNotificationPermission()
+            guard allowed else {
+                withLock {
+                    for alert in result.alerts {
+                        notificationModel?.release(alert)
+                    }
+                }
+                return
+            }
+            let alerts = withLock { () -> [PendingAlert] in
+                guard let model = self.notificationModel else {
+                    return []
+                }
+                return result.alerts.compactMap { model.revalidate($0) }
+            }
+            guard let center = self.notificationCenter else {
+                return
+            }
+            for alert in alerts {
+                do {
+                    try await center.deliver(alert.notification)
+                    withLock {
+                        notificationModel?.accept(alert)
+                    }
+                } catch {
+                    withLock {
+                        notificationModel?.release(alert)
+                    }
+                }
             }
         } catch {
             let applied = withLock { () -> Bool in
@@ -152,6 +250,7 @@ public final class MenuBarViewModel: @unchecked Sendable {
 
     public func windowDidOpen() {
         Task { [weak self] in
+            await self?.refreshNotificationPermission()
             await self?.refreshStatus()
         }
     }
@@ -332,9 +431,69 @@ public final class MenuBarViewModel: @unchecked Sendable {
         }
     }
 
+    private func notificationClicked() {
+        let handler = withLock { _onOpenWindow }
+        handler?()
+    }
+
+    private func ensureNotificationPermission() async -> Bool {
+        guard let center = self.notificationCenter else {
+            return false
+        }
+        let existing = withLock { () -> (task: Task<Bool, Never>?, allowed: Bool) in
+            if let task = _authorizationRequest, !_authorizationCompleted {
+                return (task, false)
+            }
+            if _authorizationCompleted, let allowed = _notificationsAllowed {
+                return (nil, allowed)
+            }
+            let created = Task { [weak self] in
+                let allowed = await center.requestAuthorization()
+                self?.finishAuthorizationRequest(allowed)
+                return allowed
+            }
+            _authorizationRequest = created
+            return (created, false)
+        }
+        if let task = existing.task {
+            return await task.value
+        }
+        return existing.allowed
+    }
+
+    private func finishAuthorizationRequest(_ allowed: Bool) {
+        let changed = withLock { () -> Bool in
+            let previous = _notificationsAllowed
+            _notificationsAllowed = allowed
+            _authorizationCompleted = true
+            return previous != allowed
+        }
+        if changed {
+            notifyChange()
+        }
+    }
+
+    private func setNotificationsAllowed(_ allowed: Bool) {
+        let changed = withLock { () -> Bool in
+            let previous = _notificationsAllowed
+            _notificationsAllowed = allowed
+            return previous != allowed
+        }
+        if changed {
+            notifyChange()
+        }
+    }
+
     private func notifyChange() {
         let handler = withLock { _onChange }
         handler?()
+    }
+
+    private static func availableVersion(from about: About?) -> String? {
+        guard let about, about.newer, !about.latest.isEmpty else {
+            return nil
+        }
+        return about.latest
     }
 
     private func withLock<T>(_ body: () -> T) -> T {
