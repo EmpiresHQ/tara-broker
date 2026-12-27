@@ -318,9 +318,16 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	if authority := strings.TrimPrefix(liveBase, "http://"); authority != liveBase && authority != "" {
 		dashHosts = append(dashHosts, authority)
 	}
-	// The updater is built below; the dashboard reads its status through this
-	// closure so that it always sees the latest check.
+	// The updater is built below; the dashboard and control socket read its
+	// status through this closure so that they always see the latest check.
 	var up *updater
+	statusOf := func() UpdateStatus {
+		st := UpdateStatus{Current: cfg.Version}
+		if up != nil {
+			st = up.Status()
+		}
+		return st
+	}
 	box, err := dashboard.New(dashboard.Options{
 		Broker:   core,
 		Store:    st,
@@ -331,15 +338,11 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 		Live:     live,
 		Logger:   logger,
 		Update: func() dashboard.UpdateStatus {
-			st := UpdateStatus{Current: cfg.Version}
-			if up != nil {
-				st = up.Status()
-			}
 			goos := d.updates.goos
 			if goos == "" {
 				goos = runtime.GOOS
 			}
-			return st.dashboardStatus(goos)
+			return statusOf().dashboardStatus(goos)
 		},
 	})
 	if err != nil {
@@ -408,7 +411,10 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	var ctrlSrv *http.Server
 	if ctrlLn != nil {
 		ctrlSrv = &http.Server{
-			Handler:           gate.wrap(newControl(core, st, d.clock, live, logger)),
+			Handler: gate.wrap(newControlWith(core, st, d.clock, live, logger, controlSettings{
+				update:        statusOf,
+				dashboardAddr: dashLn.Addr().String(),
+			})),
 			ReadHeaderTimeout: 10 * time.Second,
 			BaseContext:       func(net.Listener) context.Context { return controlCtx },
 		}
