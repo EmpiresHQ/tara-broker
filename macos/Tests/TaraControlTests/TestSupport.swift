@@ -1,0 +1,319 @@
+import Foundation
+import TaraControl
+
+func makeOffer(
+    binding: String = "govsso",
+    provider: String = "govsso",
+    method: String,
+    input: String = "none",
+    surface: String,
+    storedPush: Bool = false
+) -> [String: Any] {
+    var offer: [String: Any] = [
+        "binding": binding,
+        "provider": provider,
+        "method": method,
+        "input": input,
+        "surface": surface,
+    ]
+    if storedPush {
+        offer["stored_push"] = true
+    }
+    return offer
+}
+
+func makeService(
+    service: String,
+    title: String,
+    state: String,
+    expiresAt: String = "",
+    lastError: String = "",
+    reason: String = "",
+    offers: [[String: Any]] = []
+) -> ServiceStatus {
+    let object: [String: Any] = [
+        "service": service,
+        "title": title,
+        "state": state,
+        "expires_at": expiresAt,
+        "last_error": lastError,
+        "reason": reason,
+        "offers": offers,
+    ]
+    let data = try! JSONSerialization.data(withJSONObject: object)
+    return try! JSONDecoder().decode(ServiceStatus.self, from: data)
+}
+
+func makeAbout(
+    version: String = "v1.0.0",
+    latest: String,
+    newer: Bool,
+    dashboardURL: String = "http://127.0.0.1:8788/"
+) -> About {
+    let object: [String: Any] = [
+        "version": version,
+        "latest": latest,
+        "newer": newer,
+        "dashboard_url": dashboardURL,
+    ]
+    let data = try! JSONSerialization.data(withJSONObject: object)
+    return try! JSONDecoder().decode(About.self, from: data)
+}
+
+func makeEvent(
+    attemptID: String? = nil,
+    state: String,
+    surface: String? = nil,
+    deviceLink: String? = nil,
+    qrPNG: String? = nil,
+    controlCode: String? = nil,
+    browserRequired: Bool? = nil,
+    frameUntil: String? = nil,
+    deadline: String? = nil,
+    error: String? = nil
+) -> LoginEvent {
+    var object: [String: Any] = ["state": state]
+    if let attemptID {
+        object["attempt_id"] = attemptID
+    }
+    if let surface {
+        object["surface"] = surface
+    }
+    if let deviceLink {
+        object["device_link"] = deviceLink
+    }
+    if let qrPNG {
+        object["qr_png"] = qrPNG
+    }
+    if let controlCode {
+        object["control_code"] = controlCode
+    }
+    if let browserRequired {
+        object["browser_required"] = browserRequired
+    }
+    if let frameUntil {
+        object["frame_until"] = frameUntil
+    }
+    if let deadline {
+        object["deadline"] = deadline
+    }
+    if let error {
+        object["error"] = error
+    }
+    let data = try! JSONSerialization.data(withJSONObject: object)
+    return try! JSONDecoder().decode(LoginEvent.self, from: data)
+}
+
+func rfc3339(_ date: Date) -> String {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime]
+    return formatter.string(from: date)
+}
+
+final class MemoryNotifiedStore: NotifiedStateStore {
+    private let lock = NSLock()
+    private var state: NotifiedState
+
+    init(_ state: NotifiedState = NotifiedState()) {
+        self.state = state
+    }
+
+    func load() -> NotifiedState {
+        lock.lock()
+        defer { lock.unlock() }
+        return state
+    }
+
+    func save(_ state: NotifiedState) {
+        lock.lock()
+        self.state = state
+        lock.unlock()
+    }
+
+    var snapshot: NotifiedState {
+        load()
+    }
+}
+
+final class TestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Date
+
+    init(_ date: Date) {
+        self.value = date
+    }
+
+    var now: Date {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ date: Date) {
+        lock.lock()
+        value = date
+        lock.unlock()
+    }
+}
+
+final class AsyncGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var opened = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            self.lock.lock()
+            if self.opened {
+                self.lock.unlock()
+                continuation.resume()
+            } else {
+                self.waiters.append(continuation)
+                self.lock.unlock()
+            }
+        }
+    }
+
+    func open() {
+        lock.lock()
+        if opened {
+            lock.unlock()
+            return
+        }
+        opened = true
+        let pending = waiters
+        waiters.removeAll()
+        lock.unlock()
+        for continuation in pending {
+            continuation.resume()
+        }
+    }
+}
+
+final class EventFeed: @unchecked Sendable {
+    let stream: AsyncThrowingStream<LoginEvent, Error>
+    private let lock = NSLock()
+    private var continuation: AsyncThrowingStream<LoginEvent, Error>.Continuation?
+
+    init() {
+        var captured: AsyncThrowingStream<LoginEvent, Error>.Continuation? = nil
+        self.stream = AsyncThrowingStream<LoginEvent, Error> { continuation in
+            captured = continuation
+        }
+        self.continuation = captured
+    }
+
+    func send(_ event: LoginEvent) {
+        lock.lock()
+        let current = continuation
+        lock.unlock()
+        _ = current?.yield(event)
+    }
+
+    func finish() {
+        lock.lock()
+        let current = continuation
+        continuation = nil
+        lock.unlock()
+        current?.finish()
+    }
+
+    func finish(throwing error: Error) {
+        lock.lock()
+        let current = continuation
+        continuation = nil
+        lock.unlock()
+        current?.finish(throwing: error)
+    }
+}
+
+struct BeginCall: Equatable, Sendable {
+    let service: String
+    let method: String?
+    let binding: String?
+}
+
+struct CancelCall: Equatable, Sendable {
+    let service: String
+    let attemptID: String
+}
+
+struct EventCall: Equatable, Sendable {
+    let service: String
+    let attemptID: String?
+}
+
+final class FakeLoginClient: LoginClient, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _begins: [BeginCall] = []
+    private var _cancels: [CancelCall] = []
+    private var _eventCalls: [EventCall] = []
+    private let beginHandler: @Sendable (String, String?, String?) async throws -> String
+    private let eventsHandler: @Sendable (String, String?) -> AsyncThrowingStream<LoginEvent, Error>
+    private let cancelHandler: @Sendable (String, String) async throws -> Void
+
+    init(
+        begin: @escaping @Sendable (String, String?, String?) async throws -> String = { _, _, _ in "attempt-1" },
+        events: @escaping @Sendable (String, String?) -> AsyncThrowingStream<LoginEvent, Error> = { _, _ in
+            AsyncThrowingStream<LoginEvent, Error> { continuation in
+                continuation.finish()
+            }
+        },
+        cancel: @escaping @Sendable (String, String) async throws -> Void = { _, _ in }
+    ) {
+        self.beginHandler = begin
+        self.eventsHandler = events
+        self.cancelHandler = cancel
+    }
+
+    var begins: [BeginCall] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _begins
+    }
+
+    var cancels: [CancelCall] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _cancels
+    }
+
+    var eventCalls: [EventCall] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _eventCalls
+    }
+
+    func beginLogin(service: String, method: String?, binding: String?) async throws -> String {
+        lock.lock()
+        _begins.append(BeginCall(service: service, method: method, binding: binding))
+        lock.unlock()
+        return try await beginHandler(service, method, binding)
+    }
+
+    func events(service: String, attemptID: String?) -> AsyncThrowingStream<LoginEvent, Error> {
+        lock.lock()
+        _eventCalls.append(EventCall(service: service, attemptID: attemptID))
+        lock.unlock()
+        return eventsHandler(service, attemptID)
+    }
+
+    func cancelLogin(service: String, attemptID: String) async throws {
+        lock.lock()
+        _cancels.append(CancelCall(service: service, attemptID: attemptID))
+        lock.unlock()
+        try await cancelHandler(service, attemptID)
+    }
+}
+
+@discardableResult
+func waitFor(timeout: TimeInterval = 2.0, _ condition: @escaping () -> Bool) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if condition() {
+            return true
+        }
+        try? await Task.sleep(nanoseconds: 5_000_000)
+    }
+    return condition()
+}
