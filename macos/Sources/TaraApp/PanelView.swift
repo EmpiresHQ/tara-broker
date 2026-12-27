@@ -48,6 +48,7 @@ struct PanelView: View {
                     Text(message)
                         .font(.caption)
                         .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     Button("Open Notification Settings") {
                         model.openNotificationSettings()
                     }
