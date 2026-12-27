@@ -127,6 +127,19 @@ func Never(t testing.TB, cond func() bool) {
 	}
 }
 
+// HasWaiter reports whether a timer that comes due exactly at the given moment is
+// waiting on the clock.
+func (c *FakeClock) HasWaiter(at time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, w := range c.waiters {
+		if w.at.Equal(at) {
+			return true
+		}
+	}
+	return false
+}
+
 // WaitWaiters blocks until at least n timers are waiting on the clock. It never
 // moves the clock. After 2 s of real time it calls t.Fatalf.
 func (c *FakeClock) WaitWaiters(t testing.TB, n int) {

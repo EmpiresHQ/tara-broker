@@ -337,3 +337,23 @@ func TestWaitTimerWaitsForDeadline(t *testing.T) {
 		}
 	})
 }
+
+func TestFakeClockHasWaiter(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	c := NewFakeClock(start)
+	at := start.Add(time.Minute)
+	if c.HasWaiter(at) {
+		t.Fatal("a clock without timers reports a waiter")
+	}
+	c.After(time.Minute)
+	if !c.HasWaiter(at) {
+		t.Fatal("the registered timer is not reported")
+	}
+	if c.HasWaiter(at.Add(time.Second)) {
+		t.Fatal("a timer is reported at a moment it does not come due")
+	}
+	c.Advance(time.Minute)
+	if c.HasWaiter(at) {
+		t.Fatal("a fired timer is still reported")
+	}
+}

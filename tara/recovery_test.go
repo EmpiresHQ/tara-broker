@@ -711,7 +711,7 @@ func TestRecoverClearsRefreshBackoff(t *testing.T) {
 
 	// One failed refresh leaves the first backoff behind.
 	p.FailAlways(http.MethodGet, "/sso/refresh", http.StatusBadGateway, "")
-	advanceToRefresh(t, f, time.Minute)
+	advanceToRefresh(t, f)
 	waitRefreshFailure(t, f, RetryMin, start)
 	// The worker waits for its retry, which it asks to wait exactly RetryMin: the
 	// connected wait asks for minutes, so a registration of that wait repeated
@@ -748,7 +748,7 @@ func TestRecoverClearsRefreshBackoff(t *testing.T) {
 
 	// The first failure after the recovery waits RetryMin again, not the doubled
 	// delay it would use had the old backoff survived.
-	attempt := advanceToRefresh(t, f, time.Minute)
+	attempt := advanceToRefresh(t, f)
 	retryAt = waitRefreshFailure(t, f, RetryMin, start)
 	checkDelay(t, "the first retry after the recovery", retryAt, attempt.due, attempt.seen, RetryMin)
 	if got := stateOf(f.s); got != StateConnected {

@@ -116,25 +116,47 @@ func refreshDue(s *svc) time.Time {
 	return at
 }
 
-// advanceToRefresh moves the clock a step at a time until one more refresh
-// request has reached the portal. The clock is moved with AdvanceUntil, as the
-// plan says, so that the refresh happens because the worker's own timer came
-// due and not for any other reason.
+// refreshPatience is how much real time advanceToRefresh gives a busy machine. It
+// only bounds a hang: the clock stands still meanwhile.
+const refreshPatience = 30 * time.Second
+
+// advanceToRefresh moves the clock to the moment the next refresh is due and
+// waits until its request has reached the portal. The clock moves only once the
+// worker has a timer for exactly that moment, so the refresh happens because the
+// worker's own timer came due. It never moves past that moment: a clock that ran
+// on while the worker was slow to wake would look like a suspend to it, or like
+// the end of the session, and then no refresh would follow.
 //
-// The request is held at the portal until AdvanceUntil has returned, so that the
-// worker answers it with the clock frozen: everything it records about the
-// attempt it reads from exactly the moment returned, and no further step of the
-// polling can slip in between. A transport failure is answered before the hold
-// is waited on, which is why the tests of that case use a range instead.
-func advanceToRefresh(t *testing.T, f *execTest, step time.Duration) refreshAttempt {
+// The request is held at the portal until this function returns, so that the
+// worker answers it with the clock frozen at the moment returned. A transport
+// failure is answered before the hold is waited on.
+func advanceToRefresh(t *testing.T, f *execTest) refreshAttempt {
 	t.Helper()
-	due := refreshDue(f.s)
+	first := refreshDue(f.s)
 	want := refreshCount(f.p) + 1
 	release := f.p.Hold("GET", "/sso/refresh")
 	defer release()
 
-	f.p.Clock.AdvanceUntil(t, step, func() bool { return refreshCount(f.p) >= want })
-	return refreshAttempt{due: due, seen: f.p.Clock.Now()}
+	var moved time.Time // when the clock was moved or the worker last woken
+	deadline := time.Now().Add(refreshPatience)
+	for refreshCount(f.p) < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("no refresh request reached the portal within %v of real time", refreshPatience)
+		}
+		due, now := refreshDue(f.s), f.p.Clock.Now()
+		if due.After(now) && f.p.Clock.HasWaiter(due) {
+			f.p.Clock.Advance(due.Sub(now))
+			moved = time.Now()
+		} else if !moved.IsZero() && time.Since(moved) > 50*time.Millisecond {
+			// The timer was the one of an earlier wait: the worker read the clock
+			// before the move and set its next timer after it, so that timer is
+			// late. Let it look at the clock again.
+			f.s.signal()
+			moved = time.Now()
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return refreshAttempt{due: first, seen: f.p.Clock.Now()}
 }
 
 // checkDelay asserts that at is the delay it should be after an attempt that
@@ -186,7 +208,7 @@ func TestRefreshBeforeExpiry(t *testing.T) {
 
 	fakeportal.Never(t, func() bool { return refreshCount(f.p) > 0 })
 
-	attempt := advanceToRefresh(t, f, time.Minute)
+	attempt := advanceToRefresh(t, f)
 
 	// The refresh margin is five minutes, so the attempt may not come earlier.
 	if advanced := attempt.seen.Sub(start); advanced < refreshTTL-RefreshMargin {
@@ -258,7 +280,7 @@ func TestRefreshFailureBacksOff(t *testing.T) {
 		60 * time.Second,
 		60 * time.Second,
 	}
-	attempt := advanceToRefresh(t, f, time.Minute)
+	attempt := advanceToRefresh(t, f)
 	before := start
 	for i, delay := range want {
 		retryAt := waitRefreshFailure(t, f, delay, before)
@@ -271,7 +293,7 @@ func TestRefreshFailureBacksOff(t *testing.T) {
 		}
 		before = retryAt
 		if i+1 < len(want) {
-			attempt = advanceToRefresh(t, f, time.Second)
+			attempt = advanceToRefresh(t, f)
 		}
 	}
 	if got := refreshCount(f.p); got != len(want) {
@@ -306,7 +328,7 @@ func TestShortLifetimeDoesNotSpin(t *testing.T) {
 	f, _ := newRefreshTest(t)
 	f.p.SetTTL(4 * time.Minute)
 
-	attempt := advanceToRefresh(t, f, time.Minute)
+	attempt := advanceToRefresh(t, f)
 	// Four minutes is less than the five minute margin, so the next attempt is
 	// RetryMin away instead of immediately.
 	fakeportal.Eventually(t, func() bool {
@@ -339,7 +361,7 @@ func TestRefreshNotExtendingIsFailure(t *testing.T) {
 	f, _ := newRefreshTest(t)
 	f.p.SetTTL(30 * time.Second)
 
-	attempt := advanceToRefresh(t, f, time.Minute)
+	attempt := advanceToRefresh(t, f)
 	waitRefreshFailure(t, f, RetryMin, attempt.seen.Add(-time.Minute))
 
 	_, retryAt, lastErr := refreshTiming(f.s)
@@ -361,11 +383,11 @@ func TestRefreshRecovers(t *testing.T) {
 	f, start := newRefreshTest(t)
 	f.p.FailAlways("GET", "/sso/refresh", http.StatusBadGateway, "")
 
-	attempt := advanceToRefresh(t, f, time.Minute)
+	attempt := advanceToRefresh(t, f)
 	waitRefreshFailure(t, f, RetryMin, start)
 	f.p.ClearFailures()
 
-	attempt = advanceToRefresh(t, f, time.Second)
+	attempt = advanceToRefresh(t, f)
 	fakeportal.Eventually(t, func() bool {
 		_, _, lastErr := refreshTiming(f.s)
 		return lastErr == ""
@@ -388,7 +410,7 @@ func TestRefresh401DeadSession(t *testing.T) {
 	f, _ := newRefreshTest(t)
 	f.p.Expire(portalSession(t, f))
 
-	advanceToRefresh(t, f, time.Minute)
+	advanceToRefresh(t, f)
 	fakeportal.Eventually(t, func() bool { return stateOf(f.s) == StateNotConnected })
 
 	status, err := f.c.Status(runService)
@@ -413,7 +435,7 @@ func TestRefresh403AliveIsRetried(t *testing.T) {
 	f, start := newRefreshTest(t)
 	f.p.FailNext("GET", "/sso/refresh", http.StatusForbidden, "")
 
-	attempt := advanceToRefresh(t, f, time.Minute)
+	attempt := advanceToRefresh(t, f)
 	retryAt := waitRefreshFailure(t, f, RetryMin, start)
 	if want := attempt.seen.Add(RetryMin); !retryAt.Equal(want) {
 		t.Fatalf("a refused refresh scheduled the next one %v after it, want %v", retryAt.Sub(attempt.seen), RetryMin)
@@ -436,7 +458,7 @@ func TestRefreshRetryDelayStartsAfterTheCheck(t *testing.T) {
 	release := f.p.Hold("GET", "/sso/token-info")
 	defer release()
 
-	attempt := advanceToRefresh(t, f, time.Minute)
+	attempt := advanceToRefresh(t, f)
 	f.p.WaitRequest(t, "GET", "/sso/token-info")
 
 	// The check is in flight; time passes while the portal answers it.
@@ -462,7 +484,7 @@ func TestRefreshTransportError(t *testing.T) {
 
 	// The transport failure is answered before the hold is waited on, so the
 	// moment the worker reads the clock is only known to lie inside the attempt.
-	attempt := advanceToRefresh(t, f, time.Second)
+	attempt := advanceToRefresh(t, f)
 	retryAt := waitRefreshFailure(t, f, RetryMin, start)
 	checkDelay(t, "the retry of a refresh that never reached the portal", retryAt, attempt.due, attempt.seen, RetryMin)
 	if got := stateOf(f.s); got != StateConnected {
@@ -472,7 +494,7 @@ func TestRefreshTransportError(t *testing.T) {
 		t.Fatalf("a refresh that never reached the portal lost the stored session")
 	}
 
-	attempt = advanceToRefresh(t, f, time.Second)
+	attempt = advanceToRefresh(t, f)
 	fakeportal.Eventually(t, func() bool {
 		_, _, lastErr := refreshTiming(f.s)
 		return lastErr == ""
@@ -501,7 +523,7 @@ func TestRefreshStoreFailureKeepsSession(t *testing.T) {
 		t.Fatalf("closing the store returned an error")
 	}
 
-	attempt := advanceToRefresh(t, f, time.Minute)
+	attempt := advanceToRefresh(t, f)
 	// The answer is only in memory once the failed write has left its flags:
 	// reading them any earlier would read the attempt before its persistence.
 	fakeportal.Eventually(t, func() bool {
@@ -610,7 +632,7 @@ func TestRefreshPanicKeepsWorkerRunning(t *testing.T) {
 	start := connectForRefresh(t, c, p)
 	f := &execTest{c: c, p: p, st: st, s: testSvc(t, c), now: start}
 
-	attempt := advanceToRefresh(t, f, time.Minute)
+	attempt := advanceToRefresh(t, f)
 	retryAt := waitRefreshFailure(t, f, RetryMin, start)
 	if want := attempt.seen.Add(RetryMin); !retryAt.Equal(want) {
 		t.Fatalf("a panicking refresh scheduled the next one %v after it, want %v", retryAt.Sub(attempt.seen), RetryMin)
@@ -773,7 +795,7 @@ func TestPersistRetriedByWorker(t *testing.T) {
 		t.Fatalf("closing the store returned an error")
 	}
 
-	attempt := advanceToRefresh(t, f, time.Minute)
+	attempt := advanceToRefresh(t, f)
 	// The refresh itself succeeded, so its expiry has to be written.
 	fakeportal.Eventually(t, func() bool {
 		f.s.mu.Lock()
@@ -836,7 +858,7 @@ func TestBlockedRefreshSkipsSessionCheck(t *testing.T) {
 	f.p.FailAlways(http.MethodGet, "/sso/refresh", http.StatusForbidden, "")
 	f.p.FailAlways(http.MethodGet, "/sso/token-info", http.StatusUnauthorized, "")
 
-	attempt := advanceToRefresh(t, f, time.Minute)
+	attempt := advanceToRefresh(t, f)
 	fakeportal.Eventually(t, func() bool {
 		got, retryAt, _ := refreshTiming(f.s)
 		return stateOf(f.s) != StateConnected || (got == RetryMin && retryAt.After(start))
@@ -1212,7 +1234,7 @@ func TestNoAdvanceBackoff(t *testing.T) {
 			svc.setExp(startFrom(p).Add(refreshTTL))
 			return svc
 		})
-		attempt := advanceToRefresh(t, f, time.Minute)
+		attempt := advanceToRefresh(t, f)
 		fakeportal.Eventually(t, func() bool {
 			_, retryAt, lastErr := refreshTiming(f.s)
 			status, err := f.c.Status(runService)
@@ -1259,7 +1281,7 @@ func TestNoAdvanceBackoff(t *testing.T) {
 		// A second attempt without progress doubles the delay and still leaves
 		// the success time where it was.
 		svc.setExp(start.Add(refreshTTL))
-		second := advanceToRefresh(t, f, time.Second)
+		second := advanceToRefresh(t, f)
 		fakeportal.Eventually(t, func() bool {
 			got, _, _ := refreshTiming(f.s)
 			status, err := f.c.Status(runService)
@@ -1286,7 +1308,7 @@ func TestNoAdvanceBackoff(t *testing.T) {
 			svc.setExp(startFrom(p).Add(refreshTTL - 2*time.Minute))
 			return svc
 		})
-		advanceToRefresh(t, f, time.Minute)
+		advanceToRefresh(t, f)
 		fakeportal.Eventually(t, func() bool {
 			_, retryAt, lastErr := refreshTiming(f.s)
 			status, err := f.c.Status(runService)
@@ -1374,7 +1396,7 @@ func TestNoAdvanceBackoff(t *testing.T) {
 		start := connectForRefresh(t, c, p)
 		svc.setLiveExp(start.Add(48 * time.Hour))
 		f := &execTest{c: c, p: p, st: st, s: testSvc(t, c), now: start}
-		advanceToRefresh(t, f, time.Minute)
+		advanceToRefresh(t, f)
 		fakeportal.Eventually(t, func() bool {
 			status, err := c.Status(runService)
 			return err == nil && status.ExpiryBasis == "capped"
@@ -1712,7 +1734,7 @@ func TestTransientFailureNoExpiry(t *testing.T) {
 		f, start := newRefreshTest(t)
 		expiry := start.Add(refreshTTL)
 		f.p.TransportErrorNext("GET", "/sso/refresh")
-		advanceToRefresh(t, f, time.Minute)
+		advanceToRefresh(t, f)
 		fakeportal.Eventually(t, func() bool {
 			_, retryAt, lastErr := refreshTiming(f.s)
 			return lastErr == CodeUpstream && !retryAt.IsZero()
@@ -1751,7 +1773,8 @@ func TestTransientFailureNoExpiry(t *testing.T) {
 			t.Fatalf("a transient retry moved the expiry to %v, want %v",
 				status.ExpiresAt.Sub(start), refreshTTL)
 		}
-		f.p.Clock.AdvanceUntil(t, time.Minute, func() bool { return stateOf(f.s) == StateNotConnected })
+		// Small steps: a worker that wakes late must not take them for a suspend.
+		f.p.Clock.AdvanceUntil(t, time.Second, func() bool { return stateOf(f.s) == StateNotConnected })
 		if got := f.p.Clock.Now(); got.Before(expiry) {
 			t.Fatalf("the session stopped %v before its bound", expiry.Sub(got))
 		}

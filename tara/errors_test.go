@@ -186,7 +186,7 @@ func TestErrorMarkerNeverLogged(t *testing.T) {
 		}
 		start := connectForRefresh(t, c, p)
 		f := &execTest{c: c, p: p, st: st, s: testSvc(t, c), now: start}
-		advanceToRefresh(t, f, 5*time.Second)
+		advanceToRefresh(t, f)
 		waitFor(t, "the marker refresh was not logged", func() bool {
 			return len(sink.withMessage("refresh failed")) > 0
 		})
@@ -222,7 +222,7 @@ func TestErrorMarkerNeverLogged(t *testing.T) {
 		}
 		start := connectForRefresh(t, c, p)
 		f := &execTest{c: c, p: p, st: st, s: testSvc(t, c), now: start}
-		advanceToRefresh(t, f, 5*time.Second)
+		advanceToRefresh(t, f)
 		waitFor(t, "the marker refresh was not logged", func() bool {
 			return len(sink.withMessage("refresh failed")) > 0
 		})

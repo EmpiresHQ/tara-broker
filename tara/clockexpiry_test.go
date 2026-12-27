@@ -228,13 +228,13 @@ func TestConnectedSessionExpiresByClock(t *testing.T) {
 	expiry := start.Add(refreshTTL)
 	f.p.FailAlways("GET", "/sso/refresh", http.StatusBadGateway, "")
 
-	advanceToRefresh(t, f, 5*time.Second)
+	advanceToRefresh(t, f)
 	waitRefreshFailure(t, f, RetryMin, start)
 	if got := stateOf(f.s); got != StateConnected {
 		t.Fatalf("a failed refresh before the expiry left the service in state %q, want %q", got, StateConnected)
 	}
 
-	second := advanceToRefresh(t, f, time.Second)
+	second := advanceToRefresh(t, f)
 	waitRefreshFailure(t, f, 2*RetryMin, second.seen.Add(-time.Minute))
 	if got := refreshCount(f.p); got < 2 {
 		t.Fatalf("the portal saw %d refresh requests before the expiry, want at least 2", got)
@@ -395,7 +395,7 @@ func TestUpstreamRefreshFailureAsksLiveness(t *testing.T) {
 		f.p.Expire(portalSession(t, f))
 		f.p.FailAlways("GET", "/sso/refresh", http.StatusInternalServerError, "")
 
-		advanceToRefresh(t, f, 5*time.Second)
+		advanceToRefresh(t, f)
 		waitFor(t, "the session did not end when Liveness declared it dead", func() bool {
 			return stateOf(f.s) == StateNotConnected
 		})
@@ -431,7 +431,7 @@ func TestUpstreamRefreshFailureAsksLiveness(t *testing.T) {
 		f, start := newRefreshTest(t)
 		f.p.FailAlways("GET", "/sso/refresh", http.StatusInternalServerError, "")
 
-		attempt := advanceToRefresh(t, f, 5*time.Second)
+		attempt := advanceToRefresh(t, f)
 		retryAt := waitRefreshFailure(t, f, RetryMin, start)
 		if want := attempt.seen.Add(RetryMin); !retryAt.Equal(want) {
 			t.Fatalf("the retry after an alive session check is %v after the attempt, want %v",
@@ -451,7 +451,7 @@ func TestUpstreamRefreshFailureAsksLiveness(t *testing.T) {
 		}
 
 		// The alive answer still retries the refresh at the backoff.
-		advanceToRefresh(t, f, time.Second)
+		advanceToRefresh(t, f)
 		waitRefreshFailure(t, f, 2*RetryMin, retryAt)
 		if got := refreshCount(f.p); got != 2 {
 			t.Fatalf("the portal saw %d refresh requests, want the failed one and its retry", got)
@@ -463,7 +463,7 @@ func TestUpstreamRefreshFailureAsksLiveness(t *testing.T) {
 		f.p.FailAlways("GET", "/sso/refresh", http.StatusInternalServerError, "")
 		f.p.FailNext("GET", "/sso/token-info", http.StatusInternalServerError, "")
 
-		attempt := advanceToRefresh(t, f, 5*time.Second)
+		attempt := advanceToRefresh(t, f)
 		retryAt := waitRefreshFailure(t, f, RetryMin, start)
 		if want := attempt.seen.Add(RetryMin); !retryAt.Equal(want) {
 			t.Fatalf("the retry after an unchecked session is %v after the attempt, want %v",
@@ -480,7 +480,7 @@ func TestUpstreamRefreshFailureAsksLiveness(t *testing.T) {
 		}
 
 		f.p.ClearFailures()
-		second := advanceToRefresh(t, f, 10*time.Second)
+		second := advanceToRefresh(t, f)
 		waitFor(t, "a later working refresh did not clear the failure", func() bool {
 			_, _, lastErr := refreshTiming(f.s)
 			return lastErr == ""
@@ -513,7 +513,7 @@ func TestUpstreamRefreshFailureAsksLiveness(t *testing.T) {
 		scripted.setErr(Errf(CodeTimeout, "request timed out"))
 		f.p.FailAlways("GET", "/sso/refresh", http.StatusInternalServerError, "")
 
-		attempt := advanceToRefresh(t, f, 5*time.Second)
+		attempt := advanceToRefresh(t, f)
 		retryAt := waitRefreshFailure(t, f, RetryMin, start)
 		if want := attempt.seen.Add(RetryMin); !retryAt.Equal(want) {
 			t.Fatalf("the retry after a timed-out check is %v after the attempt, want %v",
@@ -531,7 +531,7 @@ func TestUpstreamRefreshFailureAsksLiveness(t *testing.T) {
 
 		scripted.setErr(nil)
 		f.p.ClearFailures()
-		second := advanceToRefresh(t, f, 10*time.Second)
+		second := advanceToRefresh(t, f)
 		waitFor(t, "a later working refresh did not clear the timeout failure", func() bool {
 			_, _, lastErr := refreshTiming(f.s)
 			return lastErr == ""
@@ -562,7 +562,7 @@ func TestRefreshFailureIsLogged(t *testing.T) {
 	f.p.FailAlways("GET", "/sso/refresh", http.StatusBadGateway, marker)
 	cookie := portalSession(t, f)
 
-	attempt := advanceToRefresh(t, f, 5*time.Second)
+	attempt := advanceToRefresh(t, f)
 	retryAt := waitRefreshFailure(t, f, RetryMin, start)
 	if want := attempt.seen.Add(RetryMin); !retryAt.Equal(want) {
 		t.Fatalf("the failed refresh scheduled the retry %v after the attempt, want %v",
@@ -606,11 +606,11 @@ func TestRefreshSuccessAfterFailureLogged(t *testing.T) {
 	f, start, sink := newLoggedRefreshTest(t)
 	f.p.FailAlways("GET", "/sso/refresh", http.StatusBadGateway, "")
 
-	advanceToRefresh(t, f, 5*time.Second)
+	advanceToRefresh(t, f)
 	waitRefreshFailure(t, f, RetryMin, start)
 
 	f.p.ClearFailures()
-	first := advanceToRefresh(t, f, 10*time.Second)
+	first := advanceToRefresh(t, f)
 	waitFor(t, "the successful refresh after a failure was not logged", func() bool {
 		return len(sink.withMessage("refresh succeeded")) > 0
 	})
@@ -637,7 +637,7 @@ func TestRefreshSuccessAfterFailureLogged(t *testing.T) {
 			status.ExpiresAt.Sub(first.seen), refreshTTL)
 	}
 
-	second := advanceToRefresh(t, f, 10*time.Second)
+	second := advanceToRefresh(t, f)
 	waitFor(t, "the second successful refresh did not complete", func() bool {
 		status, err := f.c.Status(runService)
 		return err == nil && status.ExpiresAt.Equal(second.seen.Add(refreshTTL))
