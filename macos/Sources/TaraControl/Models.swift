@@ -143,6 +143,7 @@ public struct About: Decodable, Equatable, Sendable {
 
 public enum ControlError: Error, Equatable, Sendable, LocalizedError {
     case brokerNotRunning
+    case timedOut
     case refused(status: Int, message: String)
     case socketPathTooLong
     case invalidResponse(String)
@@ -151,6 +152,8 @@ public enum ControlError: Error, Equatable, Sendable, LocalizedError {
         switch self {
         case .brokerNotRunning:
             return "The broker is not running."
+        case .timedOut:
+            return "The broker did not respond."
         case let .refused(status, message):
             return "The broker refused the request (HTTP \(status)): \(message)"
         case .socketPathTooLong:

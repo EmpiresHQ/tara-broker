@@ -199,6 +199,253 @@ final class FakeConnection: @unchecked Sendable {
     func endChunks() {
         write("0\r\n\r\n")
     }
+
+    func waitForPeerClose(timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 {
+                return false
+            }
+            let milliseconds = Swift.max(1, Swift.min(Int(remaining * 1000), Int(Int32.max)))
+            var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = Darwin.poll(&descriptor, 1, Int32(milliseconds))
+            if ready < 0 {
+                if errno == EINTR {
+                    continue
+                }
+                return false
+            }
+            if ready == 0 {
+                return false
+            }
+            var byte: UInt8 = 0
+            let count = Darwin.recv(fd, &byte, 1, 0)
+            if count == 0 {
+                return true
+            }
+            if count < 0 {
+                if errno == EINTR {
+                    continue
+                }
+                return true
+            }
+        }
+    }
+}
+
+final class SilentPeer: @unchecked Sendable {
+    let socketPath: String
+    private let directoryPath: String
+    private let listenFD: Int32
+    private let lock = NSLock()
+    private var acceptedFD: Int32?
+    private var stopped = false
+    private let accepted = Gate()
+    private let finished = DispatchSemaphore(value: 0)
+
+    init() throws {
+        let directory = "/tmp/tara-silent-\(getpid())-\(UUID().uuidString.prefix(8))"
+        let path = directory + "/control.sock"
+        self.directoryPath = directory
+        self.socketPath = path
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw FakeBrokerError.socketFailed
+        }
+        let pathBytes = Array(path.utf8)
+        guard pathBytes.count < 104 else {
+            Darwin.close(fd)
+            throw FakeBrokerError.pathTooLong
+        }
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        withUnsafeMutableBytes(of: &address.sun_path) { raw in
+            for (index, byte) in pathBytes.enumerated() {
+                raw[index] = byte
+            }
+            raw[pathBytes.count] = 0
+        }
+        let bound = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+                Darwin.bind(fd, socketAddress, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bound == 0 else {
+            Darwin.close(fd)
+            throw FakeBrokerError.bindFailed
+        }
+        guard Darwin.listen(fd, 16) == 0 else {
+            Darwin.close(fd)
+            throw FakeBrokerError.listenFailed
+        }
+        self.listenFD = fd
+        Thread.detachNewThread { [weak self] in
+            self?.acceptLoop()
+        }
+    }
+
+    deinit {
+        stop()
+    }
+
+    func waitForAccept(timeout: TimeInterval) -> Bool {
+        accepted.wait(timeout: timeout)
+    }
+
+    func waitForPeerClose(timeout: TimeInterval) -> Bool {
+        lock.lock()
+        let fd = acceptedFD
+        lock.unlock()
+        guard let fd else {
+            return false
+        }
+        let deadline = Date().addingTimeInterval(timeout)
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 {
+                return false
+            }
+            let milliseconds = Swift.max(1, Swift.min(Int(remaining * 1000), Int(Int32.max)))
+            var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = Darwin.poll(&descriptor, 1, Int32(milliseconds))
+            if ready < 0 {
+                if errno == EINTR {
+                    continue
+                }
+                return false
+            }
+            if ready == 0 {
+                return false
+            }
+            let count = buffer.withUnsafeMutableBytes { raw in
+                Darwin.recv(fd, raw.baseAddress!, raw.count, 0)
+            }
+            if count == 0 {
+                return true
+            }
+            if count < 0 {
+                if errno == EINTR {
+                    continue
+                }
+                return true
+            }
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        if stopped {
+            lock.unlock()
+            return
+        }
+        stopped = true
+        let fd = acceptedFD
+        acceptedFD = nil
+        lock.unlock()
+        if let fd {
+            Darwin.close(fd)
+        }
+        finished.wait()
+        try? FileManager.default.removeItem(atPath: directoryPath)
+    }
+
+    private func acceptLoop() {
+        defer {
+            Darwin.close(listenFD)
+            finished.signal()
+        }
+        while !shouldStop() {
+            var descriptor = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
+            let ready = Darwin.poll(&descriptor, 1, 20)
+            if ready <= 0 {
+                continue
+            }
+            let clientFD = Darwin.accept(listenFD, nil, nil)
+            if clientFD < 0 {
+                continue
+            }
+            lock.lock()
+            if stopped {
+                lock.unlock()
+                Darwin.close(clientFD)
+                return
+            }
+            acceptedFD = clientFD
+            lock.unlock()
+            accepted.signal()
+            return
+        }
+    }
+
+    private func shouldStop() -> Bool {
+        lock.lock()
+        defer {
+            lock.unlock()
+        }
+        return stopped
+    }
+}
+
+final class RefusingSocket: @unchecked Sendable {
+    let socketPath: String
+    private let directoryPath: String
+    private let fd: Int32
+    private let lock = NSLock()
+    private var stopped = false
+
+    init(path: String) throws {
+        self.socketPath = path
+        self.directoryPath = URL(fileURLWithPath: path).deletingLastPathComponent().path
+        try FileManager.default.createDirectory(atPath: directoryPath, withIntermediateDirectories: true)
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw FakeBrokerError.socketFailed
+        }
+        let pathBytes = Array(path.utf8)
+        guard pathBytes.count < 104 else {
+            Darwin.close(fd)
+            throw FakeBrokerError.pathTooLong
+        }
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        withUnsafeMutableBytes(of: &address.sun_path) { raw in
+            for (index, byte) in pathBytes.enumerated() {
+                raw[index] = byte
+            }
+            raw[pathBytes.count] = 0
+        }
+        let bound = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+                Darwin.bind(fd, socketAddress, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bound == 0 else {
+            Darwin.close(fd)
+            throw FakeBrokerError.bindFailed
+        }
+        self.fd = fd
+    }
+
+    deinit {
+        stop()
+    }
+
+    func stop() {
+        lock.lock()
+        if stopped {
+            lock.unlock()
+            return
+        }
+        stopped = true
+        lock.unlock()
+        Darwin.close(fd)
+        try? FileManager.default.removeItem(atPath: directoryPath)
+    }
 }
 
 final class FakeBroker: @unchecked Sendable {
