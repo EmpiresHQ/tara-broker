@@ -259,6 +259,37 @@ func TestFetchHappy(t *testing.T) {
 		}
 	})
 
+	t.Run("darwin archive with app bundle", func(t *testing.T) {
+		const appArchiveName = "tara-broker-darwin-arm64.tar.gz"
+		archive := makeArchive(t, map[string]string{
+			"tara-broker-darwin-arm64/tara-brokerd":                                   string(binary),
+			"tara-broker-darwin-arm64/Tara.app/Contents/MacOS/Tara":                   "app binary",
+			"tara-broker-darwin-arm64/Tara.app/Contents/Info.plist":                   "plist",
+			"tara-broker-darwin-arm64/Tara.app/Contents/_CodeSignature/CodeResources": "signature",
+		})
+		sums := []byte(sumsLine(appArchiveName, archive))
+		files := map[string][]byte{
+			"/download/" + tag + "/SHA256SUMS":        sums,
+			"/download/" + tag + "/SHA256SUMS.sig":    ed25519.Sign(priv, sums),
+			"/download/" + tag + "/" + appArchiveName: archive,
+		}
+		srv := serveFiles(t, files)
+		c := &Checker{
+			Download:  srv.URL + "/download",
+			Client:    srv.Client(),
+			PublicKey: pub,
+			GOOS:      "darwin",
+			GOARCH:    "arm64",
+		}
+		got, err := c.Fetch(context.Background(), tag)
+		if err != nil {
+			t.Fatalf("Fetch returned an error: %v", err)
+		}
+		if !bytes.Equal(got, binary) {
+			t.Errorf("Fetch returned %d bytes, want the %d bytes of tara-brokerd", len(got), len(binary))
+		}
+	})
+
 	t.Run("default GOOS and GOARCH", func(t *testing.T) {
 		name := "tara-broker-" + runtime.GOOS + "-" + runtime.GOARCH + ".tar.gz"
 		archive := makeArchive(t, map[string]string{"tara-brokerd": string(binary)})
@@ -1032,8 +1063,11 @@ func TestHelperPackagedForLinux(t *testing.T) {
 		if !hasMatrixItem(release, "os: linux", "arch: arm64", "runs-on: ubuntu-24.04-arm") {
 			t.Error("release.yml has no Linux arm64 build on ubuntu-24.04-arm")
 		}
-		if !hasMatrixItem(release, "os: darwin", "runs-on: ubuntu-latest") {
-			t.Error("release.yml has no macOS daemon build")
+		if !hasMatrixItem(release, "os: darwin", "arch: amd64", "runs-on: macos-26") {
+			t.Error("release.yml has no macOS amd64 build on macos-26")
+		}
+		if !hasMatrixItem(release, "os: darwin", "arch: arm64", "runs-on: macos-26") {
+			t.Error("release.yml has no macOS arm64 build on macos-26")
 		}
 		for name, workflow := range map[string]string{"build.yml": build, "release.yml": release} {
 			job := workflowJob(workflow, "build")
@@ -1092,6 +1126,43 @@ func TestHelperPackagedForLinux(t *testing.T) {
 		}
 		if strings.Contains(nonLinux, "build/${dir}/tara-cardsign") {
 			t.Error("release.yml packages tara-cardsign outside the Linux-only block")
+		}
+	})
+
+	t.Run("darwin app", func(t *testing.T) {
+		appScript := readRepoFile(t, "macos/scripts/ci-app.sh")
+		requireSubstrings(t, "macos/scripts/ci-app.sh", appScript,
+			"sw_vers",
+			"swift --version",
+			"swift build",
+			"swift test",
+			"scripts/make-app.sh",
+			"codesign --verify --strict",
+		)
+		if !hasLineWith(appScript, "make-app.sh", "\"$version\"", "\"$swift_arch\"") {
+			t.Error("macos/scripts/ci-app.sh does not build Tara.app for the requested version and architecture")
+		}
+		requireSubstrings(t, "release.yml", release,
+			"sh macos/scripts/ci-app.sh \"$TAG\" \"$ARCH\"",
+			"cp -Rp macos/.build/app/Tara.app",
+			"COPYFILE_DISABLE=1",
+			"-name '._*'",
+			`found="$(find "$tmp" -name '._*')"`,
+			`[ -n "$found" ]`,
+			"codesign --verify --strict",
+			"plutil -extract CFBundleShortVersionString",
+		)
+		if !hasLineWith(release, "cp", "Tara.app", `"build/${dir}/Tara.app"`) {
+			t.Error("release.yml does not put Tara.app next to tara-brokerd in the darwin archive")
+		}
+		if !hasLineWith(release, "COPYFILE_DISABLE=1", "tar", "dist/${dir}.tar.gz") {
+			t.Error("release.yml does not pack the darwin archive with COPYFILE_DISABLE=1")
+		}
+		if !hasLineWith(release, "test -x", "$app/Contents/MacOS/Tara") {
+			t.Error("release.yml does not check that the app's executable is executable after unpacking")
+		}
+		if !hasLineWith(release, "test -x", "$tmp/${dir}/tara-brokerd") {
+			t.Error("release.yml does not check that tara-brokerd is executable after unpacking")
 		}
 	})
 
