@@ -6,7 +6,7 @@ import Testing
 struct LoginAttemptControllerTests {
     @Test func promptsMapAndDoneClearsSecret() async throws {
         let base = Date(timeIntervalSince1970: 1_800_000_000)
-        let feed = EventFeed()
+        let feed = SignallingEventFeed()
         let fake = FakeLoginClient(
             begin: { _, _, _ in "attempt-1" },
             events: { _, _ in feed.stream }
@@ -119,13 +119,18 @@ struct LoginAttemptControllerTests {
             prompt: nil
         ))
 
+        let deliveredBefore = feed.deliveredCount
         feed.send(makeEvent(
             attemptID: "attempt-1",
             state: "pending",
             surface: "qr-link",
             deviceLink: "LATE-SECRET"
         ))
-        try? await Task.sleep(nanoseconds: 20_000_000)
+        let settled = await waitFor {
+            feed.hasConsumerEnded ||
+                (feed.deliveredCount > deliveredBefore && feed.isWaiting)
+        }
+        #expect(settled)
         #expect(controller.current.prompt == nil)
         feed.finish()
     }
@@ -386,15 +391,15 @@ struct LoginAttemptControllerTests {
         }
         #expect(ready)
 
-        feed.send(makeEvent(
+        let ended = await waitFor { feed.isTerminated }
+        #expect(ended)
+        #expect(!feed.send(makeEvent(
             attemptID: "attempt-cancel",
             state: "pending",
             surface: "qr-link",
             deviceLink: "LATE-CANCEL"
-        ))
-        try? await Task.sleep(nanoseconds: 20_000_000)
+        )))
         #expect(controller.current == .idle)
-        feed.finish()
     }
 
     @Test func cancelBeforePostAnswersDeletesLateAttempt() async throws {
@@ -527,14 +532,15 @@ struct LoginAttemptControllerTests {
         #expect(ready)
         #expect(controller.current.prompt == nil)
 
-        firstFeed.send(makeEvent(
+        let firstEnded = await waitFor { firstFeed.isTerminated }
+        #expect(firstEnded)
+        #expect(!firstFeed.send(makeEvent(
             attemptID: "attempt-alpha",
             state: "pending",
             surface: "qr-link",
             deviceLink: "LATE-ALPHA"
-        ))
+        )))
         firstFeed.finish()
-        try? await Task.sleep(nanoseconds: 20_000_000)
         #expect(controller.current.service == "beta")
         #expect(controller.current.attemptID == "attempt-beta")
         #expect(controller.current.prompt == nil)

@@ -241,8 +241,7 @@ final class SilentPeer: @unchecked Sendable {
     private let lock = NSLock()
     private var acceptedFD: Int32?
     private var stopped = false
-    private let accepted = Gate()
-    private let finished = DispatchSemaphore(value: 0)
+    private let accepted = TestFlag()
 
     init() throws {
         let directory = "/tmp/tara-silent-\(getpid())-\(UUID().uuidString.prefix(8))"
@@ -291,27 +290,32 @@ final class SilentPeer: @unchecked Sendable {
         stop()
     }
 
-    func waitForAccept(timeout: TimeInterval) -> Bool {
-        accepted.wait(timeout: timeout)
+    func waitForAccept(timeout: TimeInterval = 10.0) async -> Bool {
+        await waitFor(timeout: timeout) { self.accepted.isSet }
     }
 
-    func waitForPeerClose(timeout: TimeInterval) -> Bool {
+    func waitForPeerClose(timeout: TimeInterval = 10.0) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if peerClosed() {
+                return true
+            }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        return peerClosed()
+    }
+
+    private func peerClosed() -> Bool {
         lock.lock()
         let fd = acceptedFD
         lock.unlock()
         guard let fd else {
             return false
         }
-        let deadline = Date().addingTimeInterval(timeout)
         var buffer = [UInt8](repeating: 0, count: 64 * 1024)
         while true {
-            let remaining = deadline.timeIntervalSinceNow
-            if remaining <= 0 {
-                return false
-            }
-            let milliseconds = Swift.max(1, Swift.min(Int(remaining * 1000), Int(Int32.max)))
             var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let ready = Darwin.poll(&descriptor, 1, Int32(milliseconds))
+            let ready = Darwin.poll(&descriptor, 1, 0)
             if ready < 0 {
                 if errno == EINTR {
                     continue
@@ -322,7 +326,7 @@ final class SilentPeer: @unchecked Sendable {
                 return false
             }
             let count = buffer.withUnsafeMutableBytes { raw in
-                Darwin.recv(fd, raw.baseAddress!, raw.count, 0)
+                Darwin.recv(fd, raw.baseAddress!, raw.count, Int32(MSG_DONTWAIT))
             }
             if count == 0 {
                 return true
@@ -330,6 +334,9 @@ final class SilentPeer: @unchecked Sendable {
             if count < 0 {
                 if errno == EINTR {
                     continue
+                }
+                if errno == EAGAIN || errno == EWOULDBLOCK {
+                    return false
                 }
                 return true
             }
@@ -349,14 +356,12 @@ final class SilentPeer: @unchecked Sendable {
         if let fd {
             Darwin.close(fd)
         }
-        finished.wait()
         try? FileManager.default.removeItem(atPath: directoryPath)
     }
 
     private func acceptLoop() {
         defer {
             Darwin.close(listenFD)
-            finished.signal()
         }
         while !shouldStop() {
             var descriptor = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
@@ -376,7 +381,7 @@ final class SilentPeer: @unchecked Sendable {
             }
             acceptedFD = clientFD
             lock.unlock()
-            accepted.signal()
+            accepted.set()
             return
         }
     }
@@ -453,14 +458,18 @@ final class FakeBroker: @unchecked Sendable {
     private let directoryPath: String
     private let listenFD: Int32
     private let handler: @Sendable (FakeRequest, FakeConnection) -> Void
+    private let concurrentConnections: Bool
     private let log = RequestLog()
     private let lock = NSLock()
-    private let done = DispatchSemaphore(value: 0)
     private var stopped = false
     private var didStop = false
 
-    init(handler: @escaping @Sendable (FakeRequest, FakeConnection) -> Void) throws {
+    init(
+        concurrentConnections: Bool = false,
+        handler: @escaping @Sendable (FakeRequest, FakeConnection) -> Void
+    ) throws {
         self.handler = handler
+        self.concurrentConnections = concurrentConnections
         let directory = "/tmp/tara-\(getpid())-\(UUID().uuidString.prefix(8))"
         let path = directory + "/control.sock"
         self.directoryPath = directory
@@ -517,7 +526,6 @@ final class FakeBroker: @unchecked Sendable {
         didStop = true
         stopped = true
         lock.unlock()
-        done.wait()
         try? FileManager.default.removeItem(atPath: directoryPath)
     }
 
@@ -530,7 +538,6 @@ final class FakeBroker: @unchecked Sendable {
     private func acceptLoop() {
         defer {
             Darwin.close(listenFD)
-            done.signal()
         }
         while !shouldStop() {
             var descriptor = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
@@ -542,7 +549,13 @@ final class FakeBroker: @unchecked Sendable {
             if clientFD < 0 {
                 continue
             }
-            handleConnection(clientFD)
+            if concurrentConnections {
+                Thread.detachNewThread { [weak self] in
+                    self?.handleConnection(clientFD)
+                }
+            } else {
+                handleConnection(clientFD)
+            }
         }
     }
 

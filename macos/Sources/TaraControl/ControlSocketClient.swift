@@ -2,6 +2,12 @@ import Darwin
 import Foundation
 
 public struct ControlSocketClient: Sendable {
+    // Socket calls block, so they run on a private queue, not the Swift cooperative pool.
+    private static let ioQueue = DispatchQueue(
+        label: "tara.control.socket",
+        attributes: .concurrent
+    )
+
     public let socketPath: String
     private let requestTimeout: TimeInterval
     private let loginTimeout: TimeInterval
@@ -90,9 +96,11 @@ public struct ControlSocketClient: Sendable {
         let box = SocketBox()
 
         return AsyncThrowingStream { continuation in
-            let task = Task.detached {
+            continuation.onTermination = { _ in
+                box.cancel()
+            }
+            Self.ioQueue.async {
                 do {
-                    try Task.checkCancellation()
                     if box.isCancelled {
                         throw CancellationError()
                     }
@@ -102,7 +110,7 @@ public struct ControlSocketClient: Sendable {
                         box.detach()
                         connection.close()
                     }
-                    if Task.isCancelled || box.isCancelled {
+                    if box.isCancelled {
                         box.cancel()
                         throw CancellationError()
                     }
@@ -118,16 +126,12 @@ public struct ControlSocketClient: Sendable {
                     }
                     continuation.finish()
                 } catch {
-                    if box.isCancelled || Task.isCancelled {
+                    if box.isCancelled {
                         continuation.finish()
                     } else {
                         continuation.finish(throwing: error)
                     }
                 }
-            }
-            continuation.onTermination = { _ in
-                box.cancel()
-                task.cancel()
             }
         }
     }
@@ -171,7 +175,7 @@ public struct ControlSocketClient: Sendable {
         let box = SocketBox()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<HTTPResult, Error>) in
-                _ = Task.detached {
+                Self.ioQueue.async {
                     do {
                         let result = try ControlSocketClient.requestOnce(
                             socketPath: socketPath,

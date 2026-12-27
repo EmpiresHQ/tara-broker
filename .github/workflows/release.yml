@@ -43,6 +43,7 @@ jobs:
   build:
     needs: checks
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: linux

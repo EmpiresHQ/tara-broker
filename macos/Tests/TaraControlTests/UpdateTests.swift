@@ -1043,7 +1043,13 @@ struct UpdateTests {
     @Test func stalledSocketDeadlineClosesSocketAndKeepsRetryAvailable() async throws {
         let servicesCalls = UpdateCounter()
         let closed = UpdateCounter()
-        let broker = try makeStalledProbeBroker(servicesCalls: servicesCalls, closed: closed)
+        let stalledReached = TestFlag()
+        let broker = try makeStalledProbeBroker(
+            servicesCalls: servicesCalls,
+            closed: closed,
+            stalledReached: stalledReached,
+            peerCloseTimeout: 5.0
+        )
         defer { broker.stop() }
         let client = ControlSocketClient(
             socketPath: broker.socketPath,
@@ -1062,6 +1068,7 @@ struct UpdateTests {
         await model.refreshStatus()
         #expect(model.brokerRunning)
         await model.startUpdate()
+        #expect(stalledReached.isSet)
 
         #expect(model.updateFailure?.step == .restartBroker)
         #expect(model.updateFailure?.detail == "The broker did not respond after the restart.")
@@ -1080,11 +1087,17 @@ struct UpdateTests {
     @Test func probeTimerFiresFirstClosesSocketAndKeepsRetryAvailable() async throws {
         let servicesCalls = UpdateCounter()
         let closed = UpdateCounter()
-        let broker = try makeStalledProbeBroker(servicesCalls: servicesCalls, closed: closed)
+        let stalledReached = TestFlag()
+        let broker = try makeStalledProbeBroker(
+            servicesCalls: servicesCalls,
+            closed: closed,
+            stalledReached: stalledReached,
+            peerCloseTimeout: 8.0
+        )
         defer { broker.stop() }
         let client = ControlSocketClient(
             socketPath: broker.socketPath,
-            requestTimeout: 5.0,
+            requestTimeout: 30.0,
             loginTimeout: 1.0
         )
         let model = makeSocketUpdateModel(
@@ -1093,12 +1106,13 @@ struct UpdateTests {
                 standardUpdateResult(executable: executable, arguments: arguments)
             },
             store: MemoryUpdateStore(),
-            updateProbeTimeout: 0.15
+            updateProbeTimeout: 2.0
         )
 
         await model.refreshStatus()
         #expect(model.brokerRunning)
         await model.startUpdate()
+        #expect(stalledReached.isSet)
 
         #expect(model.updateFailure?.step == .restartBroker)
         #expect(model.updateFailure?.detail == "The broker did not respond after the restart.")
@@ -1506,7 +1520,9 @@ private func standardUpdateResult(
 
 private func makeStalledProbeBroker(
     servicesCalls: UpdateCounter,
-    closed: UpdateCounter
+    closed: UpdateCounter,
+    stalledReached: TestFlag? = nil,
+    peerCloseTimeout: TimeInterval = 5.0
 ) throws -> FakeBroker {
     let servicesBody = #"[{"service":"health","title":"Terviseportaal","state":"connected","expires_at":"2026-12-15T18:40:00Z","last_error":"","reason":"","offers":[]}]"#
     let aboutBody = #"{"version":"v1.0.0","latest":"v1.2.0","newer":true,"dashboard_url":"http://127.0.0.1:8788/"}"#
@@ -1514,7 +1530,8 @@ private func makeStalledProbeBroker(
         if request.method == "GET" && request.target == "/v1/services" {
             let call = servicesCalls.increment()
             if call == 2 {
-                if connection.waitForPeerClose(timeout: 1.5) {
+                stalledReached?.set()
+                if connection.waitForPeerClose(timeout: peerCloseTimeout) {
                     closed.increment()
                 }
                 return
