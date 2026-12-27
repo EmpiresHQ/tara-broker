@@ -45,10 +45,16 @@ struct PanelView: View {
                     .foregroundColor(.secondary)
             }
 
-            if model.notificationsAllowed == false {
-                Text("Notifications are not allowed.")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+            if let message = model.notificationsMessage {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Button("Open Notification Settings") {
+                        model.openNotificationSettings()
+                    }
+                    .controlSize(.small)
+                }
             }
 
             let snapshot = model.login

@@ -339,9 +339,10 @@ struct TestNotificationTests {
         let center = FakeNotificationCenter(authorization: true)
         center.setCurrentAuthorization(true)
 
-        let shown = await TestNotification.run(center: center)
+        let outcome = await TestNotification.run(center: center)
 
-        #expect(shown)
+        #expect(outcome == .shown)
+        #expect(outcome.failureReason == nil)
         #expect(center.currentAuthorizationCalls == 1)
         #expect(center.authorizationCalls == 0)
         #expect(center.delivered == [
@@ -353,9 +354,9 @@ struct TestNotificationTests {
         let center = FakeNotificationCenter(authorization: true)
         center.setCurrentAuthorization(false)
 
-        let shown = await TestNotification.run(center: center)
+        let outcome = await TestNotification.run(center: center)
 
-        #expect(shown)
+        #expect(outcome == .shown)
         #expect(center.currentAuthorizationCalls == 1)
         #expect(center.authorizationCalls == 1)
         #expect(center.delivered == [
@@ -367,10 +368,37 @@ struct TestNotificationTests {
         let center = FakeNotificationCenter(authorization: false)
         center.setCurrentAuthorization(false)
 
-        let shown = await TestNotification.run(center: center)
+        let outcome = await TestNotification.run(center: center)
 
-        #expect(!shown)
+        #expect(outcome == .failed(.denied))
+        #expect(outcome.failureReason ==
+            "Notifications are not allowed. Allow them in System Settings > Notifications > Tara.")
         #expect(center.authorizationCalls == 1)
+        #expect(center.delivered.isEmpty)
+    }
+
+    @Test func noAppBundleIsReportedWithoutAsking() async {
+        let center = FakeNotificationCenter(authorization: true, isAvailable: false)
+
+        let outcome = await TestNotification.run(center: center)
+
+        #expect(outcome == .failed(.noAppBundle))
+        #expect(outcome.failureReason ==
+            "Tara is not running from an app bundle, so macOS cannot show notifications.")
+        #expect(center.currentAuthorizationCalls == 0)
+        #expect(center.authorizationCalls == 0)
+        #expect(center.delivered.isEmpty)
+    }
+
+    @Test func deliveryErrorIsReported() async {
+        let center = FakeNotificationCenter(authorization: true)
+        center.setCurrentAuthorization(true)
+        center.failNextDeliveries(1)
+
+        let outcome = await TestNotification.run(center: center)
+
+        #expect(outcome == .failed(.deliveryFailed))
+        #expect(outcome.failureReason == "The notification could not be delivered.")
         #expect(center.delivered.isEmpty)
     }
 }

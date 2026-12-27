@@ -137,6 +137,7 @@ final class MemoryNotifiedStore: NotifiedStateStore {
 
 final class FakeNotificationCenter: NotificationCenterClient, @unchecked Sendable {
     private let lock = NSLock()
+    private var _available: Bool
     private var _authorization: Bool
     private var _currentAuthorization: Bool
     private var _authorizationCalls = 0
@@ -146,9 +147,16 @@ final class FakeNotificationCenter: NotificationCenterClient, @unchecked Sendabl
     private var _authorizationGate: AsyncGate?
     private var _onClick: (@Sendable (AppNotification.Kind) -> Void)?
 
-    init(authorization: Bool = true) {
+    init(authorization: Bool = true, isAvailable: Bool = true) {
+        _available = isAvailable
         _authorization = authorization
         _currentAuthorization = authorization
+    }
+
+    var isAvailable: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _available
     }
 
     var authorizationCalls: Int {
