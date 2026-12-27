@@ -502,6 +502,165 @@ struct MenuBarViewModelTests {
         #expect(!model.beginQuit())
     }
 
+    @Test func loginPostTimeoutSaysBrokerDidNotRespondMayHaveStartedAndRefreshes() async throws {
+        let closed = FlagBox()
+        let servicesBody = #"[{"service":"health","title":"Terviseportaal","state":"connected","expires_at":"2026-12-15T18:40:00Z","last_error":"","reason":"","offers":[]}]"#
+        let aboutBody = #"{"version":"v1.0.0","latest":"v1.0.0","newer":false,"dashboard_url":"http://127.0.0.1:8788/"}"#
+        let broker = try FakeBroker { request, connection in
+            switch (request.method, request.target) {
+            case ("GET", "/v1/services"):
+                connection.sendJSON(status: 200, body: servicesBody)
+            case ("GET", "/v1/about"):
+                connection.sendJSON(status: 200, body: aboutBody)
+            case ("POST", "/v1/login/health"):
+                if connection.waitForPeerClose(timeout: 1.5) {
+                    closed.set()
+                }
+            default:
+                connection.sendJSON(status: 404, reason: "Not Found", body: #"{"error":"unexpected"}"#)
+            }
+        }
+        defer { broker.stop() }
+        let client = ControlSocketClient(
+            socketPath: broker.socketPath,
+            requestTimeout: 1.0,
+            loginTimeout: 0.05
+        )
+        let model = MenuBarViewModel(
+            client: client,
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false }
+        )
+
+        await model.refreshStatus()
+        #expect(model.brokerRunning)
+        model.startLogin(service: "health", method: "smartid-qr", binding: "govsso")
+        var ready = await waitFor {
+            model.login.phase == .failed("The broker did not respond. The login may have started.")
+        }
+        #expect(ready)
+        #expect(model.login.attemptID == nil)
+        #expect(model.login.prompt == nil)
+        ready = await waitFor { closed.isSet }
+        #expect(ready)
+        ready = await waitFor {
+            broker.requests().filter { $0.method == "GET" && $0.target == "/v1/services" }.count >= 2
+        }
+        #expect(ready)
+
+        let requests = broker.requests()
+        #expect(requests.filter { $0.method == "POST" }.count == 1)
+        #expect(!requests.contains { $0.method == "DELETE" })
+        #expect(!requests.contains { $0.target.contains("/events") })
+    }
+
+    @Test func loginPostClosedReplySaysBrokerDidNotRespondMayHaveStartedAndRefreshes() async throws {
+        let servicesBody = #"[{"service":"health","title":"Terviseportaal","state":"connected","expires_at":"2026-12-15T18:40:00Z","last_error":"","reason":"","offers":[]}]"#
+        let aboutBody = #"{"version":"v1.0.0","latest":"v1.0.0","newer":false,"dashboard_url":"http://127.0.0.1:8788/"}"#
+        let broker = try FakeBroker { request, connection in
+            switch (request.method, request.target) {
+            case ("GET", "/v1/services"):
+                connection.sendJSON(status: 200, body: servicesBody)
+            case ("GET", "/v1/about"):
+                connection.sendJSON(status: 200, body: aboutBody)
+            case ("POST", "/v1/login/health"):
+                return
+            default:
+                connection.sendJSON(status: 404, reason: "Not Found", body: #"{"error":"unexpected"}"#)
+            }
+        }
+        defer { broker.stop() }
+        let client = ControlSocketClient(
+            socketPath: broker.socketPath,
+            requestTimeout: 1.0,
+            loginTimeout: 2.0
+        )
+        let model = MenuBarViewModel(
+            client: client,
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false }
+        )
+
+        await model.refreshStatus()
+        #expect(model.brokerRunning)
+        model.startLogin(service: "health", method: "smartid-qr", binding: "govsso")
+        var ready = await waitFor {
+            model.login.phase == .failed("The broker did not respond. The login may have started.")
+        }
+        #expect(ready)
+        #expect(model.login.attemptID == nil)
+        #expect(model.login.prompt == nil)
+        ready = await waitFor {
+            broker.requests().filter { $0.method == "GET" && $0.target == "/v1/services" }.count >= 2
+        }
+        #expect(ready)
+
+        let requests = broker.requests()
+        #expect(requests.filter { $0.method == "POST" }.count == 1)
+        #expect(!requests.contains { $0.method == "DELETE" })
+        #expect(!requests.contains { $0.target.contains("/events") })
+    }
+
+    @Test func lateLoginIDBeforeDeadlineAfterCloseDeletesScopedAttempt() async throws {
+        let gate = Gate()
+        let broker = try FakeBroker { request, connection in
+            switch (request.method, request.target) {
+            case ("POST", "/v1/login/health"):
+                _ = gate.wait(timeout: 2.0)
+                connection.sendJSON(
+                    status: 202,
+                    reason: "Accepted",
+                    body: #"{"attempt_id":"attempt-late"}"#
+                )
+            case ("DELETE", "/v1/login/health?attempt_id=attempt-late"):
+                connection.sendEmpty(status: 204)
+            default:
+                connection.sendJSON(status: 404, reason: "Not Found", body: #"{"error":"unexpected"}"#)
+            }
+        }
+        defer {
+            gate.signal()
+            broker.stop()
+        }
+        let client = ControlSocketClient(
+            socketPath: broker.socketPath,
+            requestTimeout: 1.0,
+            loginTimeout: 2.0
+        )
+        let model = MenuBarViewModel(
+            client: client,
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false }
+        )
+
+        model.startLogin(service: "health", method: "smartid-qr", binding: "govsso")
+        var ready = await waitFor {
+            broker.requests().contains { $0.method == "POST" && $0.target == "/v1/login/health" }
+        }
+        #expect(ready)
+        model.closePanel()
+        #expect(model.login == .idle)
+        #expect(!broker.requests().contains { $0.method == "DELETE" })
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        #expect(!broker.requests().contains { $0.method == "DELETE" })
+
+        gate.signal()
+        ready = await waitFor {
+            broker.requests().contains {
+                $0.method == "DELETE" && $0.target == "/v1/login/health?attempt_id=attempt-late"
+            }
+        }
+        #expect(ready)
+        #expect(model.login == .idle)
+        #expect(!broker.requests().contains { $0.target.contains("/events") })
+    }
+
     @Test func failureRefreshRestoresLoginPromptly() async throws {
         let box = ServiceListBox([
             makeService(

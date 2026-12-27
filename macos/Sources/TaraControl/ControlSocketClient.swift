@@ -3,17 +3,33 @@ import Foundation
 
 public struct ControlSocketClient: Sendable {
     public let socketPath: String
+    private let requestTimeout: TimeInterval
+    private let loginTimeout: TimeInterval
 
     public init() {
-        self.socketPath = Self.defaultSocketPath
+        self.init(socketPath: Self.defaultSocketPath)
     }
 
-    public init(socketPath: String) {
+    public init(
+        socketPath: String,
+        requestTimeout: TimeInterval = 5,
+        loginTimeout: TimeInterval = 10
+    ) {
         self.socketPath = socketPath
+        self.requestTimeout = requestTimeout
+        self.loginTimeout = loginTimeout
     }
 
-    public init(stateDirectory: URL) {
-        self.socketPath = stateDirectory.appendingPathComponent("control.sock").path
+    public init(
+        stateDirectory: URL,
+        requestTimeout: TimeInterval = 5,
+        loginTimeout: TimeInterval = 10
+    ) {
+        self.init(
+            socketPath: stateDirectory.appendingPathComponent("control.sock").path,
+            requestTimeout: requestTimeout,
+            loginTimeout: loginTimeout
+        )
     }
 
     public static var defaultStateDirectory: URL {
@@ -28,7 +44,11 @@ public struct ControlSocketClient: Sendable {
     }
 
     public func services() async throws -> [ServiceStatus] {
-        let result = try perform(method: "GET", path: "/v1/services")
+        let result = try await perform(
+            method: "GET",
+            path: "/v1/services",
+            timeout: requestTimeout
+        )
         let data = try checkedBody(result)
         do {
             return try JSONDecoder().decode([ServiceStatus].self, from: data)
@@ -46,11 +66,12 @@ public struct ControlSocketClient: Sendable {
             throw ControlError.invalidResponse("cannot encode the login request")
         }
         let path = "/v1/login/\(Self.percentEncode(service))"
-        let result = try perform(
+        let result = try await perform(
             method: "POST",
             path: path,
             headers: ["Content-Type": "application/json"],
-            body: body
+            body: body,
+            timeout: loginTimeout
         )
         let data = try checkedBody(result)
         do {
@@ -72,11 +93,17 @@ public struct ControlSocketClient: Sendable {
             let task = Task.detached {
                 do {
                     try Task.checkCancellation()
+                    if box.isCancelled {
+                        throw CancellationError()
+                    }
                     let connection = try SocketConnection.open(path: socketPath)
                     box.attach(connection.fd)
-                    defer { box.detach() }
-                    if Task.isCancelled {
-                        box.shutdown()
+                    defer {
+                        box.detach()
+                        connection.close()
+                    }
+                    if Task.isCancelled || box.isCancelled {
+                        box.cancel()
                         throw CancellationError()
                     }
                     try connection.writeRequest(method: "GET", path: path)
@@ -91,24 +118,36 @@ public struct ControlSocketClient: Sendable {
                     }
                     continuation.finish()
                 } catch {
-                    continuation.finish(throwing: error)
+                    if box.isCancelled || Task.isCancelled {
+                        continuation.finish()
+                    } else {
+                        continuation.finish(throwing: error)
+                    }
                 }
             }
             continuation.onTermination = { _ in
+                box.cancel()
                 task.cancel()
-                box.shutdown()
             }
         }
     }
 
     public func cancelLogin(service: String, attemptID: String) async throws {
         let path = "/v1/login/\(Self.percentEncode(service))?attempt_id=\(Self.percentEncode(attemptID))"
-        let result = try perform(method: "DELETE", path: path)
+        let result = try await perform(
+            method: "DELETE",
+            path: path,
+            timeout: requestTimeout
+        )
         _ = try checkedBody(result)
     }
 
     public func about() async throws -> About? {
-        let result = try perform(method: "GET", path: "/v1/about")
+        let result = try await perform(
+            method: "GET",
+            path: "/v1/about",
+            timeout: requestTimeout
+        )
         if result.status == 404 {
             return nil
         }
@@ -124,9 +163,65 @@ public struct ControlSocketClient: Sendable {
         method: String,
         path: String,
         headers: [String: String] = [:],
-        body: Data? = nil
+        body: Data? = nil,
+        timeout: TimeInterval
+    ) async throws -> HTTPResult {
+        try Task.checkCancellation()
+        let socketPath = self.socketPath
+        let box = SocketBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<HTTPResult, Error>) in
+                _ = Task.detached {
+                    do {
+                        let result = try ControlSocketClient.requestOnce(
+                            socketPath: socketPath,
+                            box: box,
+                            method: method,
+                            path: path,
+                            headers: headers,
+                            body: body,
+                            timeout: timeout
+                        )
+                        if box.isCancelled {
+                            continuation.resume(throwing: CancellationError())
+                        } else {
+                            continuation.resume(returning: result)
+                        }
+                    } catch {
+                        if box.isCancelled {
+                            continuation.resume(throwing: CancellationError())
+                        } else {
+                            continuation.resume(throwing: error)
+                        }
+                    }
+                }
+            }
+        } onCancel: {
+            box.cancel()
+        }
+    }
+
+    private static func requestOnce(
+        socketPath: String,
+        box: SocketBox,
+        method: String,
+        path: String,
+        headers: [String: String],
+        body: Data?,
+        timeout: TimeInterval
     ) throws -> HTTPResult {
-        let connection = try SocketConnection.open(path: socketPath)
+        if box.isCancelled {
+            throw CancellationError()
+        }
+        let connection = try SocketConnection.open(path: socketPath, timeout: timeout)
+        box.attach(connection.fd)
+        defer {
+            box.detach()
+            connection.close()
+        }
+        if box.isCancelled {
+            throw CancellationError()
+        }
         try connection.writeRequest(method: method, path: path, headers: headers, body: body)
         let head = try connection.readResponseHead()
         let data = try connection.readBody()
@@ -210,7 +305,7 @@ private struct Refusal: Decodable {
     let error: String
 }
 
-private struct HTTPResult {
+private struct HTTPResult: Sendable {
     let status: Int
     let headers: [String: String]
     let body: Data
@@ -219,10 +314,22 @@ private struct HTTPResult {
 private final class SocketBox: @unchecked Sendable {
     private let lock = NSLock()
     private var fd: Int32?
+    private var cancelled = false
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer {
+            lock.unlock()
+        }
+        return cancelled
+    }
 
     func attach(_ fd: Int32) {
         lock.lock()
         self.fd = fd
+        if cancelled {
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
+        }
         lock.unlock()
     }
 
@@ -232,8 +339,9 @@ private final class SocketBox: @unchecked Sendable {
         lock.unlock()
     }
 
-    func shutdown() {
+    func cancel() {
         lock.lock()
+        cancelled = true
         if let fd = fd {
             _ = Darwin.shutdown(fd, SHUT_RDWR)
         }
@@ -243,6 +351,8 @@ private final class SocketBox: @unchecked Sendable {
 
 private final class SocketConnection {
     let fd: Int32
+    private let deadline: TimeInterval?
+    private var closed = false
     private var pending = Data()
     private var bodyMode = BodyMode.none
     private var contentRemaining = 0
@@ -258,15 +368,24 @@ private final class SocketConnection {
         case untilEOF
     }
 
-    private init(fd: Int32) {
+    private init(fd: Int32, deadline: TimeInterval?) {
         self.fd = fd
+        self.deadline = deadline
     }
 
     deinit {
+        close()
+    }
+
+    func close() {
+        guard !closed else {
+            return
+        }
+        closed = true
         Darwin.close(fd)
     }
 
-    static func open(path: String) throws -> SocketConnection {
+    static func open(path: String, timeout: TimeInterval? = nil) throws -> SocketConnection {
         let pathBytes = Array(path.utf8)
         guard pathBytes.count < 104 else {
             throw ControlError.socketPathTooLong
@@ -305,7 +424,14 @@ private final class SocketConnection {
             Darwin.close(fd)
             throw ControlError.brokerNotRunning
         }
-        return SocketConnection(fd: fd)
+        if timeout != nil {
+            let flags = Darwin.fcntl(fd, F_GETFL, 0)
+            if flags >= 0 {
+                _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+            }
+        }
+        let deadline = timeout.map { ProcessInfo.processInfo.systemUptime + max(0, $0) }
+        return SocketConnection(fd: fd, deadline: deadline)
     }
 
     func writeRequest(
@@ -431,14 +557,73 @@ private final class SocketConnection {
         bodyMode = .untilEOF
     }
 
+    private enum WaitEvent {
+        case readable
+        case writable
+
+        var pollEvents: Int16 {
+            switch self {
+            case .readable:
+                return Int16(POLLIN)
+            case .writable:
+                return Int16(POLLOUT)
+            }
+        }
+
+        var failureMessage: String {
+            switch self {
+            case .readable:
+                return "read failed"
+            case .writable:
+                return "write failed"
+            }
+        }
+    }
+
+    private func waitFor(_ event: WaitEvent) throws {
+        guard let deadline else {
+            return
+        }
+        while true {
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            if remaining <= 0 {
+                throw ControlError.timedOut
+            }
+            let milliseconds = Swift.max(1, Swift.min(Int((remaining * 1000).rounded(.up)), Int(Int32.max)))
+            var descriptor = pollfd(fd: fd, events: event.pollEvents, revents: 0)
+            let ready = Darwin.poll(&descriptor, 1, Int32(milliseconds))
+            if ready > 0 {
+                return
+            }
+            if ready == 0 {
+                if ProcessInfo.processInfo.systemUptime >= deadline {
+                    throw ControlError.timedOut
+                }
+                continue
+            }
+            if errno == EINTR {
+                continue
+            }
+            throw ControlError.invalidResponse(event.failureMessage)
+        }
+    }
+
+    private var ioFlags: Int32 {
+        deadline == nil ? 0 : Int32(MSG_DONTWAIT)
+    }
+
     private func fill() throws -> Bool {
         var buffer = [UInt8](repeating: 0, count: 16 * 1024)
         while true {
+            try waitFor(.readable)
             let received = buffer.withUnsafeMutableBytes { raw in
-                Darwin.recv(fd, raw.baseAddress!, raw.count, 0)
+                Darwin.recv(fd, raw.baseAddress!, raw.count, ioFlags)
             }
             if received < 0 {
                 if errno == EINTR {
+                    continue
+                }
+                if errno == EAGAIN || errno == EWOULDBLOCK {
                     continue
                 }
                 throw ControlError.invalidResponse("read failed")
@@ -457,11 +642,15 @@ private final class SocketConnection {
         }
         var sent = 0
         while sent < data.count {
+            try waitFor(.writable)
             let written = data.withUnsafeBytes { raw in
-                Darwin.send(fd, raw.baseAddress!.advanced(by: sent), raw.count - sent, 0)
+                Darwin.send(fd, raw.baseAddress!.advanced(by: sent), raw.count - sent, ioFlags)
             }
             if written < 0 {
                 if errno == EINTR {
+                    continue
+                }
+                if errno == EAGAIN || errno == EWOULDBLOCK {
                     continue
                 }
                 throw ControlError.invalidResponse("write failed")

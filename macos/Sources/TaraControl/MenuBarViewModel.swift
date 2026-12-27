@@ -234,10 +234,7 @@ public final class MenuBarViewModel: @unchecked Sendable {
     }
 
     public func refreshStatus() async {
-        let sequence = withLock { () -> Int in
-            _nextRefreshSequence += 1
-            return _nextRefreshSequence
-        }
+        let sequence = nextRefreshSequence()
         do {
             let statuses = try await client.services()
             let rows = ServiceRows.make(from: statuses)
@@ -480,21 +477,34 @@ public final class MenuBarViewModel: @unchecked Sendable {
 
     private enum BrokerProbeCall: Sendable {
         case running([ServiceStatus])
+        case timedOut
         case failure(String)
     }
 
+    private func nextRefreshSequence() -> Int {
+        withLock {
+            _nextRefreshSequence += 1
+            return _nextRefreshSequence
+        }
+    }
+
     private func probeBroker(timeout: TimeInterval) async -> BrokerProbeResult {
+        let sequence = nextRefreshSequence()
         let client = self.client
         let result: BrokerProbeCall? = await raceWithTimeout(seconds: timeout) {
             do {
                 let statuses = try await client.services()
                 return .running(statuses)
             } catch {
+                if let control = error as? ControlError, control == .timedOut {
+                    return .timedOut
+                }
                 return .failure(MenuBarViewModel.message(for: error))
             }
         }
         guard let result else {
-            setBrokerProbeState(
+            applyBrokerProbeState(
+                sequence: sequence,
                 running: false,
                 rows: [],
                 status: "The broker did not respond."
@@ -503,14 +513,24 @@ public final class MenuBarViewModel: @unchecked Sendable {
         }
         switch result {
         case let .running(statuses):
-            setBrokerProbeState(
+            applyBrokerProbeState(
+                sequence: sequence,
                 running: true,
                 rows: ServiceRows.make(from: statuses),
                 status: nil
             )
             return .running
+        case .timedOut:
+            applyBrokerProbeState(
+                sequence: sequence,
+                running: false,
+                rows: [],
+                status: "The broker did not respond."
+            )
+            return .timedOut
         case let .failure(message):
-            setBrokerProbeState(
+            applyBrokerProbeState(
+                sequence: sequence,
                 running: false,
                 rows: [],
                 status: message
@@ -519,13 +539,25 @@ public final class MenuBarViewModel: @unchecked Sendable {
         }
     }
 
-    private func setBrokerProbeState(running: Bool, rows: [ServiceRow], status: String?) {
-        withLock {
+    private func applyBrokerProbeState(
+        sequence: Int,
+        running: Bool,
+        rows: [ServiceRow],
+        status: String?
+    ) {
+        let applied = withLock { () -> Bool in
+            guard sequence > _lastAppliedRefreshSequence else {
+                return false
+            }
+            _lastAppliedRefreshSequence = sequence
             _brokerRunning = running
             _rows = rows
             _statusMessage = status
+            return true
         }
-        notifyChange()
+        if applied {
+            notifyChange()
+        }
     }
 
     private func resolvedDashboardBaseURL() -> URL? {
@@ -655,6 +687,8 @@ public final class MenuBarViewModel: @unchecked Sendable {
             switch control {
             case .brokerNotRunning:
                 return "The broker is not running."
+            case .timedOut:
+                return "The broker did not respond."
             case let .refused(_, message):
                 return message.isEmpty ? control.localizedDescription : message
             case .socketPathTooLong, .invalidResponse:

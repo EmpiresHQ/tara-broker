@@ -1040,6 +1040,180 @@ struct UpdateTests {
         #expect(quit.value == 1)
     }
 
+    @Test func stalledSocketDeadlineClosesSocketAndKeepsRetryAvailable() async throws {
+        let servicesCalls = UpdateCounter()
+        let closed = UpdateCounter()
+        let broker = try makeStalledProbeBroker(servicesCalls: servicesCalls, closed: closed)
+        defer { broker.stop() }
+        let client = ControlSocketClient(
+            socketPath: broker.socketPath,
+            requestTimeout: 0.2,
+            loginTimeout: 1.0
+        )
+        let model = makeSocketUpdateModel(
+            client: client,
+            runner: UpdateFakeRunner { executable, arguments, _ in
+                standardUpdateResult(executable: executable, arguments: arguments)
+            },
+            store: MemoryUpdateStore(),
+            updateProbeTimeout: 2.0
+        )
+
+        await model.refreshStatus()
+        #expect(model.brokerRunning)
+        await model.startUpdate()
+
+        #expect(model.updateFailure?.step == .restartBroker)
+        #expect(model.updateFailure?.detail == "The broker did not respond after the restart.")
+        #expect(!model.brokerRunning)
+        #expect(model.statusMessage == "The broker did not respond.")
+        #expect(model.updateRecord?.nextStep == .restartBroker)
+        let socketClosed = await waitFor { closed.value == 1 }
+        #expect(socketClosed)
+
+        await model.retryUpdate()
+        #expect(model.updatePhase == .finished(installedVersion: "1.2.0", skillsSkipped: false))
+        #expect(model.brokerRunning)
+        #expect(model.rows.map(\.service) == ["health"])
+    }
+
+    @Test func probeTimerFiresFirstClosesSocketAndKeepsRetryAvailable() async throws {
+        let servicesCalls = UpdateCounter()
+        let closed = UpdateCounter()
+        let broker = try makeStalledProbeBroker(servicesCalls: servicesCalls, closed: closed)
+        defer { broker.stop() }
+        let client = ControlSocketClient(
+            socketPath: broker.socketPath,
+            requestTimeout: 5.0,
+            loginTimeout: 1.0
+        )
+        let model = makeSocketUpdateModel(
+            client: client,
+            runner: UpdateFakeRunner { executable, arguments, _ in
+                standardUpdateResult(executable: executable, arguments: arguments)
+            },
+            store: MemoryUpdateStore(),
+            updateProbeTimeout: 0.15
+        )
+
+        await model.refreshStatus()
+        #expect(model.brokerRunning)
+        await model.startUpdate()
+
+        #expect(model.updateFailure?.step == .restartBroker)
+        #expect(model.updateFailure?.detail == "The broker did not respond after the restart.")
+        #expect(!model.brokerRunning)
+        #expect(model.statusMessage == "The broker did not respond.")
+        #expect(model.updateRecord?.nextStep == .restartBroker)
+        let socketClosed = await waitFor { closed.value == 1 }
+        #expect(socketClosed)
+
+        await model.retryUpdate()
+        #expect(model.updatePhase == .finished(installedVersion: "1.2.0", skillsSkipped: false))
+        #expect(model.rows.map(\.service) == ["health"])
+    }
+
+    @Test func refusedRestartProbeStaysNotRunning() async throws {
+        let servicesBody = #"[{"service":"health","title":"Terviseportaal","state":"connected","expires_at":"2026-12-15T18:40:00Z","last_error":"","reason":"","offers":[]}]"#
+        let aboutBody = #"{"version":"v1.0.0","latest":"v1.2.0","newer":true,"dashboard_url":"http://127.0.0.1:8788/"}"#
+        let broker = try FakeBroker { request, connection in
+            if request.method == "GET" && request.target == "/v1/services" {
+                connection.sendJSON(status: 200, body: servicesBody)
+            } else if request.method == "GET" && request.target == "/v1/about" {
+                connection.sendJSON(status: 200, body: aboutBody)
+            } else {
+                connection.sendJSON(status: 404, reason: "Not Found", body: #"{"error":"unexpected"}"#)
+            }
+        }
+        defer { broker.stop() }
+        let client = ControlSocketClient(
+            socketPath: broker.socketPath,
+            requestTimeout: 0.5,
+            loginTimeout: 1.0
+        )
+        let model = makeSocketUpdateModel(
+            client: client,
+            runner: UpdateFakeRunner { executable, arguments, _ in
+                standardUpdateResult(executable: executable, arguments: arguments)
+            },
+            store: MemoryUpdateStore(),
+            updateWait: { _ in },
+            updateProbeTimeout: 1.0
+        )
+
+        await model.refreshStatus()
+        #expect(model.brokerRunning)
+        broker.stop()
+        let refusing = try RefusingSocket(path: broker.socketPath)
+        defer { refusing.stop() }
+
+        await model.startUpdate()
+        #expect(model.updateFailure?.step == .restartBroker)
+        #expect(model.updateFailure?.detail == "The broker was not running after the restart.")
+        #expect(!model.brokerRunning)
+        #expect(model.statusMessage == "The broker is not running.")
+        #expect(model.updateRecord?.nextStep == .restartBroker)
+    }
+
+    @Test func olderPollAboutDelayedUntilAfterFailedProbeDoesNotRestoreRows() async throws {
+        let aboutGate = AsyncGate()
+        let servicesGate = AsyncGate()
+        defer {
+            aboutGate.open()
+            servicesGate.open()
+        }
+        let broker = UpdateBrokerBox(
+            running: true,
+            about: makeAbout(version: "v1.0.0", latest: "v1.2.0", newer: true)
+        )
+        broker.setServices([
+            makeService(
+                service: "health",
+                title: "Terviseportaal",
+                state: "connected",
+                expiresAt: "2026-12-15T18:40:00Z"
+            ),
+        ])
+        let runner = UpdateFakeRunner { executable, arguments, _ in
+            standardUpdateResult(executable: executable, arguments: arguments)
+        }
+        let model = makeUpdateModel(
+            broker: broker,
+            runner: runner,
+            store: MemoryUpdateStore(),
+            updateProbeTimeout: 0.05
+        )
+
+        await model.refreshStatus()
+        #expect(model.rows.first?.kind == .connected)
+        #expect(broker.aboutCalls == 1)
+
+        broker.setAboutGate(aboutGate)
+        let older = Task {
+            await model.refreshStatus()
+        }
+        var ready = await waitFor { broker.servicesCalls >= 2 && broker.aboutCalls >= 2 }
+        #expect(ready)
+
+        broker.setServicesGate(servicesGate)
+        let update = Task {
+            await model.startUpdate()
+        }
+        ready = await waitFor { model.updateFailure?.step == .restartBroker }
+        #expect(ready)
+        #expect(!model.brokerRunning)
+        #expect(model.rows.isEmpty)
+        #expect(model.statusMessage == "The broker did not respond.")
+
+        aboutGate.open()
+        await older.value
+        await update.value
+        #expect(!model.brokerRunning)
+        #expect(model.rows.isEmpty)
+        #expect(model.statusMessage == "The broker did not respond.")
+        #expect(model.updateRecord?.nextStep == .restartBroker)
+    }
+
     @Test func singleInstanceLockReleasesAndReacquires() {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("tara-update-lock-unit-\(UUID().uuidString)", isDirectory: true)
@@ -1160,7 +1334,9 @@ private final class UpdateBrokerBox: BrokerStatusClient, @unchecked Sendable {
     private var _about: About?
     private var _services: [ServiceStatus] = []
     private var _servicesGate: AsyncGate?
+    private var _aboutGate: AsyncGate?
     private var _servicesCalls = 0
+    private var _aboutCalls = 0
 
     init(running: Bool, about: About?) {
         _running = running
@@ -1179,12 +1355,26 @@ private final class UpdateBrokerBox: BrokerStatusClient, @unchecked Sendable {
         lock.unlock()
     }
 
+    func setAboutGate(_ gate: AsyncGate?) {
+        lock.lock()
+        _aboutGate = gate
+        lock.unlock()
+    }
+
     var servicesCalls: Int {
         lock.lock()
         defer {
             lock.unlock()
         }
         return _servicesCalls
+    }
+
+    var aboutCalls: Int {
+        lock.lock()
+        defer {
+            lock.unlock()
+        }
+        return _aboutCalls
     }
 
     func setRunning(_ value: Bool) {
@@ -1217,11 +1407,16 @@ private final class UpdateBrokerBox: BrokerStatusClient, @unchecked Sendable {
 
     func about() async throws -> About? {
         lock.lock()
+        _aboutCalls += 1
         let running = _running
         let value = _about
+        let gate = _aboutGate
         lock.unlock()
         if !running {
             throw ControlError.brokerNotRunning
+        }
+        if let gate {
+            await gate.wait()
         }
         return value
     }
@@ -1307,6 +1502,59 @@ private func standardUpdateResult(
         return openResult
     }
     return ProcessResult(exitCode: 127, errorOutput: "unexpected command")
+}
+
+private func makeStalledProbeBroker(
+    servicesCalls: UpdateCounter,
+    closed: UpdateCounter
+) throws -> FakeBroker {
+    let servicesBody = #"[{"service":"health","title":"Terviseportaal","state":"connected","expires_at":"2026-12-15T18:40:00Z","last_error":"","reason":"","offers":[]}]"#
+    let aboutBody = #"{"version":"v1.0.0","latest":"v1.2.0","newer":true,"dashboard_url":"http://127.0.0.1:8788/"}"#
+    return try FakeBroker { request, connection in
+        if request.method == "GET" && request.target == "/v1/services" {
+            let call = servicesCalls.increment()
+            if call == 2 {
+                if connection.waitForPeerClose(timeout: 1.5) {
+                    closed.increment()
+                }
+                return
+            }
+            connection.sendJSON(status: 200, body: servicesBody)
+            return
+        }
+        if request.method == "GET" && request.target == "/v1/about" {
+            connection.sendJSON(status: 200, body: aboutBody)
+            return
+        }
+        connection.sendJSON(status: 404, reason: "Not Found", body: #"{"error":"unexpected"}"#)
+    }
+}
+
+private func makeSocketUpdateModel(
+    client: any BrokerStatusClient,
+    runner: UpdateFakeRunner,
+    store: any UpdateStateStore,
+    updateWait: (@Sendable (TimeInterval) async -> Void)? = nil,
+    updateProbeTimeout: TimeInterval = 2
+) -> MenuBarViewModel {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("tara-update-socket-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    return MenuBarViewModel(
+        client: client,
+        opener: UpdateFakeURLOpener(),
+        processRunner: runner,
+        stateDirectory: directory,
+        pollInterval: 3600,
+        fileExists: { $0 == "/opt/homebrew/bin/brew" },
+        updateStore: store,
+        updateWait: updateWait,
+        updateProbeTimeout: updateProbeTimeout,
+        environment: [
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/Users/tester",
+        ]
+    )
 }
 
 private func makeUpdateModel(

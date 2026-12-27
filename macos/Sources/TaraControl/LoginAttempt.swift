@@ -581,6 +581,12 @@ public final class LoginAttemptController: @unchecked Sendable {
 
     private static func message(for error: Error) -> String {
         if let control = error as? ControlError {
+            if case .timedOut = control {
+                return "The broker did not respond. The login may have started."
+            }
+            if case .invalidResponse = control {
+                return "The broker did not respond. The login may have started."
+            }
             if case let .refused(_, message) = control, !message.isEmpty {
                 return message
             }

@@ -346,6 +346,171 @@ struct ControlSocketClientTests {
         let about = try await client.about()
         #expect(about == nil)
     }
+
+    @Test func stalledServicesDeadlineTimesOutAndClosesSocket() async throws {
+        let closed = Gate()
+        let broker = try FakeBroker { _, connection in
+            if connection.waitForPeerClose(timeout: 1.5) {
+                closed.signal()
+            }
+        }
+        defer { broker.stop() }
+
+        let client = ControlSocketClient(
+            socketPath: broker.socketPath,
+            requestTimeout: 0.1,
+            loginTimeout: 1.0
+        )
+        do {
+            _ = try await client.services()
+            Issue.record("expected timeout")
+        } catch let error as ControlError {
+            #expect(error == .timedOut)
+            #expect(error.localizedDescription == "The broker did not respond.")
+        } catch {
+            Issue.record("unexpected error")
+        }
+
+        #expect(closed.wait(timeout: 1.5))
+        #expect(!closed.timedOut)
+    }
+
+    @Test func cancelLoginTimeoutUsesRequestDeadlineAndClosesSocket() async throws {
+        let closed = Gate()
+        let broker = try FakeBroker { _, connection in
+            if connection.waitForPeerClose(timeout: 1.5) {
+                closed.signal()
+            }
+        }
+        defer { broker.stop() }
+
+        let client = ControlSocketClient(
+            socketPath: broker.socketPath,
+            requestTimeout: 0.1,
+            loginTimeout: 1.0
+        )
+        do {
+            try await client.cancelLogin(service: "health", attemptID: "attempt-1")
+            Issue.record("expected timeout")
+        } catch let error as ControlError {
+            #expect(error == .timedOut)
+        } catch {
+            Issue.record("unexpected error")
+        }
+
+        #expect(closed.wait(timeout: 1.5))
+        #expect(!closed.timedOut)
+    }
+
+    @Test func oversizedLoginPostTimesOutWhilePeerDoesNotRead() async throws {
+        let peer = try SilentPeer()
+        defer { peer.stop() }
+        let client = ControlSocketClient(
+            socketPath: peer.socketPath,
+            requestTimeout: 0.2,
+            loginTimeout: 0.2
+        )
+        let largeMethod = String(repeating: "a", count: 2 * 1024 * 1024)
+        let outcome = await raceWithTimeout(seconds: 4.0) { () -> String in
+            do {
+                _ = try await client.beginLogin(
+                    service: "health",
+                    method: largeMethod,
+                    binding: "govsso"
+                )
+                return "unexpected"
+            } catch let error as ControlError {
+                return error == .timedOut ? "timedOut" : "other"
+            } catch {
+                return "other"
+            }
+        }
+        #expect(outcome == "timedOut")
+        #expect(peer.waitForAccept(timeout: 1.0))
+        #expect(peer.waitForPeerClose(timeout: 1.5))
+    }
+
+    @Test func refusedConnectionIsNotTimeout() async throws {
+        let path = "/tmp/tara-refuse-\(UUID().uuidString.prefix(8))/control.sock"
+        let refusing = try RefusingSocket(path: path)
+        defer { refusing.stop() }
+
+        let client = ControlSocketClient(
+            socketPath: refusing.socketPath,
+            requestTimeout: 0.2,
+            loginTimeout: 1.0
+        )
+        do {
+            _ = try await client.services()
+            Issue.record("expected refused connection")
+        } catch let error as ControlError {
+            #expect(error == .brokerNotRunning)
+        } catch {
+            Issue.record("unexpected error")
+        }
+    }
+
+    @Test func eventsOutliveRequestDeadline() async throws {
+        let gate = Gate()
+        let broker = try FakeBroker { _, connection in
+            connection.startChunked()
+            connection.sendChunk("{\"attempt_id\":\"attempt-1\",\"state\":\"pending\"}\n")
+            _ = gate.wait(timeout: 2.0)
+            connection.sendChunk("{\"attempt_id\":\"attempt-1\",\"state\":\"done\"}\n")
+            connection.endChunks()
+        }
+        defer {
+            gate.signal()
+            broker.stop()
+        }
+
+        let client = ControlSocketClient(
+            socketPath: broker.socketPath,
+            requestTimeout: 0.05,
+            loginTimeout: 0.05
+        )
+        var events: [LoginEvent] = []
+        for try await event in client.events(service: "health", attemptID: "attempt-1") {
+            events.append(event)
+            if events.count == 1 {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                gate.signal()
+            }
+        }
+
+        #expect(events.map(\.state) == ["pending", "done"])
+    }
+
+    @Test func eventsCancellationClosesSocket() async throws {
+        let firstSeen = Gate()
+        let closed = Gate()
+        let broker = try FakeBroker { _, connection in
+            connection.startChunked()
+            connection.sendChunk("{\"attempt_id\":\"attempt-1\",\"state\":\"pending\"}\n")
+            if connection.waitForPeerClose(timeout: 1.5) {
+                closed.signal()
+            }
+        }
+        defer { broker.stop() }
+
+        let client = ControlSocketClient(socketPath: broker.socketPath)
+        let consuming = Task {
+            do {
+                for try await event in client.events(service: "health", attemptID: "attempt-1") {
+                    if event.state == "pending" {
+                        firstSeen.signal()
+                    }
+                }
+            } catch {
+            }
+        }
+
+        #expect(firstSeen.wait(timeout: 1.5))
+        consuming.cancel()
+        #expect(closed.wait(timeout: 1.5))
+        #expect(!closed.timedOut)
+        await consuming.value
+    }
 }
 
 private func qrEventLine(jsonBytes: Int) -> (line: Data, padding: String) {
