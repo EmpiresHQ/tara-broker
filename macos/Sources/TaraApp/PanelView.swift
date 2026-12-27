@@ -32,6 +32,18 @@ struct PanelView: View {
                     .foregroundColor(.secondary)
             }
 
+            if let version = model.availableVersion {
+                Text("Version \(version) is available")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
+            if model.notificationsAllowed == false {
+                Text("Notifications are not allowed.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
             let snapshot = model.login
             if shouldShowLogin(snapshot) {
                 Divider()

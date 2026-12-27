@@ -51,7 +51,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let model = MenuBarViewModel(
             client: ControlSocketClient(),
             opener: WorkspaceURLOpener(),
-            processRunner: SystemProcessRunner()
+            processRunner: SystemProcessRunner(),
+            notificationCenter: SystemNotificationCenter()
         )
         self.model = model
         self.store = ModelStore(model: model)
@@ -63,6 +64,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         setupPopover()
         wireModel()
         observeWake()
+        Task {
+            await model.requestNotificationPermission()
+        }
         model.startPolling()
     }
 
@@ -114,6 +118,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.updateStatusIcon()
             }
         }
+        model.setOnOpenWindow { [weak self] in
+            Task { @MainActor in
+                self?.showPopover()
+            }
+        }
     }
 
     private func observeWake() {
@@ -154,12 +163,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             popover.performClose(sender)
             return
         }
+        showPopover()
+    }
+
+    private func showPopover() {
         guard let button = statusItem?.button else {
             return
         }
-        model.windowDidOpen()
+        if !popover.isShown {
+            model.windowDidOpen()
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            return
+        }
         NSApplication.shared.activate(ignoringOtherApps: true)
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
     }
 
     func popoverDidClose(_ notification: Notification) {

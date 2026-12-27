@@ -135,6 +135,103 @@ final class MemoryNotifiedStore: NotifiedStateStore {
     }
 }
 
+final class FakeNotificationCenter: NotificationCenterClient, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _authorization: Bool
+    private var _currentAuthorization: Bool
+    private var _authorizationCalls = 0
+    private var _currentAuthorizationCalls = 0
+    private var _delivered: [AppNotification] = []
+    private var _deliveryFailures = 0
+    private var _authorizationGate: AsyncGate?
+    private var _onClick: (@Sendable (AppNotification.Kind) -> Void)?
+
+    init(authorization: Bool = true) {
+        _authorization = authorization
+        _currentAuthorization = authorization
+    }
+
+    var authorizationCalls: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _authorizationCalls
+    }
+
+    var currentAuthorizationCalls: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _currentAuthorizationCalls
+    }
+
+    var delivered: [AppNotification] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _delivered
+    }
+
+    func setCurrentAuthorization(_ allowed: Bool) {
+        lock.lock()
+        _currentAuthorization = allowed
+        lock.unlock()
+    }
+
+    func setAuthorizationGate(_ gate: AsyncGate?) {
+        lock.lock()
+        _authorizationGate = gate
+        lock.unlock()
+    }
+
+    func failNextDeliveries(_ count: Int) {
+        lock.lock()
+        _deliveryFailures = count
+        lock.unlock()
+    }
+
+    func requestAuthorization() async -> Bool {
+        lock.lock()
+        _authorizationCalls += 1
+        let gate = _authorizationGate
+        let allowed = _authorization
+        lock.unlock()
+        if let gate {
+            await gate.wait()
+        }
+        return allowed
+    }
+
+    func currentAuthorization() async -> Bool {
+        lock.lock()
+        _currentAuthorizationCalls += 1
+        let allowed = _currentAuthorization
+        lock.unlock()
+        return allowed
+    }
+
+    func deliver(_ notification: AppNotification) async throws {
+        lock.lock()
+        if _deliveryFailures > 0 {
+            _deliveryFailures -= 1
+            lock.unlock()
+            throw NotificationCenterError.unavailable
+        }
+        _delivered.append(notification)
+        lock.unlock()
+    }
+
+    func setOnClick(_ handler: (@Sendable (AppNotification.Kind) -> Void)?) {
+        lock.lock()
+        _onClick = handler
+        lock.unlock()
+    }
+
+    func click(_ kind: AppNotification.Kind) {
+        lock.lock()
+        let handler = _onClick
+        lock.unlock()
+        handler?(kind)
+    }
+}
+
 final class TestClock: @unchecked Sendable {
     private let lock = NSLock()
     private var value: Date

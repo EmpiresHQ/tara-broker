@@ -943,6 +943,357 @@ struct MenuBarViewModelTests {
         #expect(missingModel.restartError == "Homebrew was not found, so the broker could not be restarted.")
     }
 
+    @Test func endedLoginsNotifyOnceAndClickOpensWindowOnly() async throws {
+        let services = [
+            makeService(
+                service: "health",
+                title: "Terviseportaal",
+                state: "not_connected",
+                reason: "expired",
+                offers: [makeOffer(method: "smartid-qr", surface: "qr-link")]
+            ),
+            makeService(
+                service: "eesti",
+                title: "eesti.ee",
+                state: "not_connected",
+                reason: "unreadable",
+                offers: [makeOffer(method: "smartid-qr", surface: "qr-link")]
+            ),
+        ]
+        let client = FakeAppBroker(services: { services })
+        let center = FakeNotificationCenter()
+        let store = MemoryNotifiedStore()
+        let model = MenuBarViewModel(
+            client: client,
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false },
+            notificationCenter: center,
+            notifiedStore: store
+        )
+        let opened = CounterBox()
+        model.setOnOpenWindow {
+            _ = opened.increment()
+        }
+
+        await model.refreshStatus()
+        #expect(model.notificationsAllowed == true)
+        #expect(center.delivered == [
+            AppNotification(kind: .loginEnded, message: "Login ended: Terviseportaal, eesti.ee"),
+        ])
+        #expect(store.snapshot.endedServices == Set(["health", "eesti"]))
+
+        await model.refreshStatus()
+        #expect(center.delivered.count == 1)
+        #expect(center.authorizationCalls == 1)
+
+        center.click(.loginEnded)
+        #expect(opened.current == 1)
+        #expect(client.begins.isEmpty)
+        #expect(model.login.phase == .idle)
+        #expect(model.login.prompt == nil)
+        #expect(model.rows.map(\.action) == [
+            .login(method: "smartid-qr", binding: "govsso"),
+            .login(method: "smartid-qr", binding: "govsso"),
+        ])
+    }
+
+    @Test func notificationsDoNotRepeatAfterRestartWithUserDefaults() async throws {
+        let suite = "tara-restart-test-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            Issue.record("could not open test defaults")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let services = [
+            makeService(
+                service: "health",
+                title: "Terviseportaal",
+                state: "not_connected",
+                reason: "expired"
+            ),
+        ]
+        let about = makeAbout(latest: "v1.2.0", newer: true)
+        let firstCenter = FakeNotificationCenter()
+        let first = MenuBarViewModel(
+            client: FakeAppBroker(services: { services }, about: { about }),
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false },
+            notificationCenter: firstCenter,
+            notifiedStore: UserDefaultsNotifiedStateStore(defaults: defaults, key: "test.notified")
+        )
+        await first.refreshStatus()
+        #expect(firstCenter.delivered.count == 2)
+
+        let secondCenter = FakeNotificationCenter()
+        let second = MenuBarViewModel(
+            client: FakeAppBroker(services: { services }, about: { about }),
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false },
+            notificationCenter: secondCenter,
+            notifiedStore: UserDefaultsNotifiedStateStore(defaults: defaults, key: "test.notified")
+        )
+        await second.refreshStatus()
+        #expect(secondCenter.delivered.isEmpty)
+    }
+
+    @Test func newVersionNotifiesOnceAndClickOpensWindowWithVersion() async throws {
+        let aboutBox = AboutBox(makeAbout(latest: "v1.2.0", newer: true))
+        let client = FakeAppBroker(services: { [] }, about: { aboutBox.value })
+        let center = FakeNotificationCenter()
+        let model = MenuBarViewModel(
+            client: client,
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false },
+            notificationCenter: center,
+            notifiedStore: MemoryNotifiedStore()
+        )
+        let opened = CounterBox()
+        model.setOnOpenWindow {
+            _ = opened.increment()
+        }
+
+        await model.refreshStatus()
+        #expect(model.availableVersion == "v1.2.0")
+        #expect(center.delivered == [
+            AppNotification(kind: .versionAvailable, message: "New version available: v1.2.0"),
+        ])
+
+        await model.refreshStatus()
+        #expect(center.delivered.count == 1)
+
+        aboutBox.value = makeAbout(latest: "v1.3.0", newer: true)
+        await model.refreshStatus()
+        #expect(model.availableVersion == "v1.3.0")
+        #expect(center.delivered.count == 2)
+        #expect(center.delivered.last == AppNotification(
+            kind: .versionAvailable,
+            message: "New version available: v1.3.0"
+        ))
+
+        aboutBox.value = makeAbout(latest: "v1.4.0", newer: false)
+        await model.refreshStatus()
+        #expect(model.availableVersion == nil)
+        #expect(center.delivered.count == 2)
+
+        center.click(.versionAvailable)
+        #expect(opened.current == 1)
+    }
+
+    @Test func refusedNotificationsKeepAppWorkingWithoutDelivering() async throws {
+        let services = [
+            makeService(
+                service: "health",
+                title: "Terviseportaal",
+                state: "not_connected",
+                reason: "expired"
+            ),
+        ]
+        let center = FakeNotificationCenter(authorization: false)
+        let store = MemoryNotifiedStore()
+        let model = MenuBarViewModel(
+            client: FakeAppBroker(services: { services }),
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false },
+            notificationCenter: center,
+            notifiedStore: store
+        )
+
+        await model.refreshStatus()
+        #expect(model.notificationsAllowed == false)
+        #expect(model.brokerRunning)
+        #expect(model.rows.first?.kind == .loginEnded)
+        #expect(center.delivered.isEmpty)
+        #expect(store.snapshot.endedServices.isEmpty)
+
+        await model.refreshStatus()
+        #expect(center.authorizationCalls == 1)
+        #expect(store.snapshot.endedServices.isEmpty)
+    }
+
+    @Test func deniedNotificationIsDeliveredAfterAuthorizedRestart() async throws {
+        let suite = "tara-denied-test-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            Issue.record("could not open test defaults")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let services = [
+            makeService(
+                service: "health",
+                title: "Terviseportaal",
+                state: "not_connected",
+                reason: "expired"
+            ),
+        ]
+        let about = makeAbout(latest: "v1.2.0", newer: true)
+        let deniedCenter = FakeNotificationCenter(authorization: false)
+        let deniedModel = MenuBarViewModel(
+            client: FakeAppBroker(services: { services }, about: { about }),
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false },
+            notificationCenter: deniedCenter,
+            notifiedStore: UserDefaultsNotifiedStateStore(defaults: defaults, key: "test.notified")
+        )
+        await deniedModel.refreshStatus()
+        #expect(deniedCenter.delivered.isEmpty)
+        let afterDenial = defaults.data(forKey: "test.notified")
+        #expect(afterDenial == nil)
+
+        let allowedCenter = FakeNotificationCenter(authorization: true)
+        let restartedModel = MenuBarViewModel(
+            client: FakeAppBroker(services: { services }, about: { about }),
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false },
+            notificationCenter: allowedCenter,
+            notifiedStore: UserDefaultsNotifiedStateStore(defaults: defaults, key: "test.notified")
+        )
+        await restartedModel.refreshStatus()
+        #expect(allowedCenter.delivered == [
+            AppNotification(kind: .loginEnded, message: "Login ended: Terviseportaal"),
+            AppNotification(kind: .versionAvailable, message: "New version available: v1.2.0"),
+        ])
+        await restartedModel.refreshStatus()
+        #expect(allowedCenter.delivered.count == 2)
+    }
+
+    @Test func failedDeliveryIsRetriedOnceAfterCentreAccepts() async throws {
+        let services = [
+            makeService(
+                service: "health",
+                title: "Terviseportaal",
+                state: "not_connected",
+                reason: "expired"
+            ),
+        ]
+        let about = makeAbout(latest: "v1.2.0", newer: true)
+        let center = FakeNotificationCenter()
+        center.failNextDeliveries(1)
+        let store = MemoryNotifiedStore()
+        let model = MenuBarViewModel(
+            client: FakeAppBroker(services: { services }, about: { about }),
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false },
+            notificationCenter: center,
+            notifiedStore: store
+        )
+        let login = AppNotification(kind: .loginEnded, message: "Login ended: Terviseportaal")
+        let version = AppNotification(kind: .versionAvailable, message: "New version available: v1.2.0")
+
+        await model.refreshStatus()
+        #expect(center.delivered == [version])
+        #expect(store.snapshot.endedServices.isEmpty)
+        #expect(store.snapshot.versions == Set(["v1.2.0"]))
+
+        await model.refreshStatus()
+        #expect(center.delivered == [version, login])
+        #expect(store.snapshot.endedServices == Set(["health"]))
+        #expect(store.snapshot.versions == Set(["v1.2.0"]))
+
+        await model.refreshStatus()
+        #expect(center.delivered == [version, login])
+    }
+
+    @Test func overlappingReconnectionCancelsPendingLoginDuringAuthorizationWait() async throws {
+        let box = ServiceListBox([
+            makeService(
+                service: "health",
+                title: "Terviseportaal",
+                state: "not_connected",
+                reason: "expired"
+            ),
+        ])
+        let center = FakeNotificationCenter()
+        let gate = AsyncGate()
+        defer { gate.open() }
+        center.setAuthorizationGate(gate)
+        let store = MemoryNotifiedStore()
+        let model = MenuBarViewModel(
+            client: FakeAppBroker(services: { box.services() }),
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false },
+            notificationCenter: center,
+            notifiedStore: store
+        )
+
+        let first = Task {
+            await model.refreshStatus()
+        }
+        var ready = await waitFor { center.authorizationCalls == 1 }
+        #expect(ready)
+
+        box.set([
+            makeService(
+                service: "health",
+                title: "Terviseportaal",
+                state: "connected",
+                expiresAt: "2026-12-15T18:40:00Z"
+            ),
+        ])
+        await model.refreshStatus()
+        #expect(model.rows.first?.kind == .connected)
+
+        gate.open()
+        await first.value
+        #expect(center.delivered.isEmpty)
+        #expect(store.snapshot.endedServices.isEmpty)
+    }
+
+    @Test func openingWindowRefreshesChangedNotificationPermission() async throws {
+        let services = [
+            makeService(
+                service: "health",
+                title: "Terviseportaal",
+                state: "not_connected",
+                reason: "expired"
+            ),
+        ]
+        let center = FakeNotificationCenter(authorization: true)
+        let model = MenuBarViewModel(
+            client: FakeAppBroker(services: { services }),
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false },
+            notificationCenter: center,
+            notifiedStore: MemoryNotifiedStore()
+        )
+
+        await model.refreshStatus()
+        #expect(model.notificationsAllowed == true)
+        #expect(center.authorizationCalls == 1)
+
+        center.setCurrentAuthorization(false)
+        model.windowDidOpen()
+        var changed = await waitFor { model.notificationsAllowed == false }
+        #expect(changed)
+        #expect(center.currentAuthorizationCalls >= 1)
+        #expect(center.authorizationCalls == 1)
+
+        center.setCurrentAuthorization(true)
+        model.windowDidOpen()
+        changed = await waitFor { model.notificationsAllowed == true }
+        #expect(changed)
+        #expect(center.authorizationCalls == 1)
+    }
+
     @Test func windowOpenWakeAndPollingRefresh() async throws {
         let client = FakeAppBroker(services: { [] })
         let model = MenuBarViewModel(
@@ -1161,6 +1512,12 @@ private final class AboutBox: @unchecked Sendable {
 private final class CounterBox: @unchecked Sendable {
     private let lock = NSLock()
     private var value = 0
+
+    var current: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
 
     func increment() -> Int {
         lock.lock()
