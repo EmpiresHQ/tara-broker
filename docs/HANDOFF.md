@@ -4,10 +4,7 @@ This page is for the next lead agent. It covers where the work stands, what to d
 
 ## Where things stand
 
-- `master` is at `e3c66fd`, which is pushed to GitHub. The last release is **v0.3.11**.
-- Merged on master but not yet released:
-  - CI now takes the release notes from the annotated tag, and refuses a tag with fewer than 3 non-blank lines (`.github/workflows/release.yml`);
-  - the E24 plan and tasks T1, T2, T3 and T6 (see the table below).
+- The last release is **v0.3.12**: `book`, `cancel_appointment` and the booking e-mail (E24).
 - No branch, worktree or stash holds unmerged work.
 
 ## Open work, in order
@@ -15,8 +12,8 @@ This page is for the next lead agent. It covers where the work stands, what to d
 | Item | State | Waits on |
 | --- | --- | --- |
 | **E24-T4**: first live booking (SENIOR + owner) | Done on 2026-12-23, see "Measured by T4" in `docs/plan/E24-registry-booking.md`. **Never cancel the booked appointment**: the owner needs it. | — |
-| **E24-T5**: `book` tool (CODER) | Done, not yet used live: paid times and the portal's error answers are not measured. | The next real booking, with the owner's consent. |
-| E24 "Later": cancel and change an appointment | Not planned in detail. | T5 |
+| **E24-T5**: `book` tool (CODER) | Done. A paid time was booked and cancelled live on 2026-12-27; the portal's error answers are not measured. | — |
+| E24 "Later": change an appointment | Cancel is done (`cancel_appointment`). Change is not planned in detail. | — |
 | **E21** e-Perearstikeskus | Blocked on open item O1. | A HAR file of the owner's login from the browser: DevTools, Network, Preserve log, log in by QR, then Save all as HAR. |
 | **E22-T9**: first live doctor message | Done in code. | The owner sends the first message in person. Never send a test message alone. |
 | E17-T4, E21-T8a/T8b (ID card) | Deferred. | The owner gets an ID card. |
@@ -59,6 +56,7 @@ esac
   - `sh scripts/check-imports.sh` (no `time.Now` in packages; use the injected clock)
   - `GOOS=darwin GOARCH=arm64 go build ./...`
   - `go run ./internal/portalgen generate -check -release`
+  - on a machine with a small `/tmp`, set `TMPDIR` to a folder on disk: a full `/tmp` fails the tests with `database or disk is full`
   - one full `go test -race -count=1 ./...`
 
   Run the full suite once, not in parallel; the reviewer usually runs it.
