@@ -61,10 +61,21 @@ public final class FileLaunchAgentWriter: LaunchAgentWriting {
         fileManager.fileExists(atPath: plistURL.path)
     }
 
+    private enum PlistReadError: Error {
+        case invalidPlist
+    }
+
     public func writePlist(appPath: String) throws {
-        let data = Data(Self.plist(label: label, appPath: appPath).utf8)
-        if let existing = try? Data(contentsOf: plistURL), existing == data {
-            return
+        let data: Data
+        if fileManager.fileExists(atPath: plistURL.path) {
+            let existing = try Data(contentsOf: plistURL)
+            let disabled = try Self.existingIsDisabled(existing)
+            data = Data(Self.plist(label: label, appPath: appPath, disabled: disabled).utf8)
+            if existing == data {
+                return
+            }
+        } else {
+            data = Data(Self.plist(label: label, appPath: appPath).utf8)
         }
         try fileManager.createDirectory(
             at: plistURL.deletingLastPathComponent(),
@@ -73,8 +84,10 @@ public final class FileLaunchAgentWriter: LaunchAgentWriting {
         try data.write(to: plistURL, options: .atomic)
     }
 
-    static func plist(label: String, appPath: String) -> String {
-        """
+    static func plist(label: String, appPath: String, disabled: Bool = false) -> String {
+        let executable = appPath + "/Contents/MacOS/\(TaraAppInfo.name)"
+        let disabledEntry = disabled ? "    <key>Disabled</key>\n    <true/>\n" : ""
+        return """
         <?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
         <plist version="1.0">
@@ -83,15 +96,35 @@ public final class FileLaunchAgentWriter: LaunchAgentWriting {
             <string>\(escapeXML(label))</string>
             <key>ProgramArguments</key>
             <array>
-                <string>/usr/bin/open</string>
-                <string>-g</string>
-                <string>\(escapeXML(appPath))</string>
+                <string>\(escapeXML(executable))</string>
+            </array>
+            <key>AssociatedBundleIdentifiers</key>
+            <array>
+                <string>\(escapeXML(TaraAppInfo.bundleIdentifier))</string>
             </array>
             <key>RunAtLoad</key>
             <true/>
-        </dict>
+        \(disabledEntry)</dict>
         </plist>
         """
+    }
+
+    private static func existingIsDisabled(_ data: Data) throws -> Bool {
+        let object = try PropertyListSerialization.propertyList(
+            from: data,
+            options: [],
+            format: nil
+        )
+        guard let dictionary = object as? [String: Any] else {
+            throw PlistReadError.invalidPlist
+        }
+        guard let value = dictionary["Disabled"] else {
+            return false
+        }
+        guard let disabled = value as? Bool else {
+            throw PlistReadError.invalidPlist
+        }
+        return disabled
     }
 
     private static func escapeXML(_ value: String) -> String {

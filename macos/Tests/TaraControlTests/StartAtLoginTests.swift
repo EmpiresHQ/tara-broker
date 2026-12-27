@@ -68,9 +68,48 @@ struct StartAtLoginTests {
         let plist = try readPlist(at: plistURL)
         #expect(plist["Label"] as? String == TaraAppInfo.launchAgentLabel)
         #expect(plist["RunAtLoad"] as? Bool == true)
+        #expect(plist["KeepAlive"] == nil)
         #expect(
             plist["ProgramArguments"] as? [String]
-                == ["/usr/bin/open", "-g", "/opt/homebrew/opt/tara-broker/Tara.app"]
+                == ["/opt/homebrew/opt/tara-broker/Tara.app/Contents/MacOS/Tara"]
+        )
+        #expect(
+            plist["AssociatedBundleIdentifiers"] as? [String]
+                == [TaraAppInfo.bundleIdentifier]
+        )
+    }
+
+    @Test func optBundleWritesExecutablePlist() throws {
+        let home = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: home) }
+        guard let testDefaults = makeTestDefaults() else {
+            Issue.record("could not open test defaults")
+            return
+        }
+        defer { testDefaults.cleanup() }
+
+        let manager = StartAtLoginManager(
+            homeDirectory: home,
+            defaults: testDefaults.defaults
+        )
+        manager.registerOnLaunch(
+            bundleURL: URL(fileURLWithPath: "/opt/homebrew/opt/tara-broker/Tara.app")
+        )
+
+        let plistURL = home.appendingPathComponent(
+            "Library/LaunchAgents/\(TaraAppInfo.launchAgentLabel).plist"
+        )
+        let plist = try readPlist(at: plistURL)
+        #expect(plist["Label"] as? String == TaraAppInfo.launchAgentLabel)
+        #expect(plist["RunAtLoad"] as? Bool == true)
+        #expect(plist["KeepAlive"] == nil)
+        #expect(
+            plist["ProgramArguments"] as? [String]
+                == ["/opt/homebrew/opt/tara-broker/Tara.app/Contents/MacOS/Tara"]
+        )
+        #expect(
+            plist["AssociatedBundleIdentifiers"] as? [String]
+                == [TaraAppInfo.bundleIdentifier]
         )
     }
 
@@ -157,8 +196,13 @@ struct StartAtLoginTests {
         var plist = try readPlist(at: plistURL)
         #expect(
             plist["ProgramArguments"] as? [String]
-                == ["/usr/bin/open", "-g", "/Applications/Tara.app"]
+                == ["/Applications/Tara.app/Contents/MacOS/Tara"]
         )
+        #expect(
+            plist["AssociatedBundleIdentifiers"] as? [String]
+                == [TaraAppInfo.bundleIdentifier]
+        )
+        #expect(plist["KeepAlive"] == nil)
 
         manager.registerOnLaunch(
             bundleURL: URL(fileURLWithPath: "/Users/someone/Applications/Tara.app")
@@ -166,9 +210,126 @@ struct StartAtLoginTests {
         plist = try readPlist(at: plistURL)
         #expect(
             plist["ProgramArguments"] as? [String]
-                == ["/usr/bin/open", "-g", "/Users/someone/Applications/Tara.app"]
+                == ["/Users/someone/Applications/Tara.app/Contents/MacOS/Tara"]
+        )
+        #expect(
+            plist["AssociatedBundleIdentifiers"] as? [String]
+                == [TaraAppInfo.bundleIdentifier]
+        )
+        #expect(plist["RunAtLoad"] as? Bool == true)
+        #expect(plist["KeepAlive"] == nil)
+        #expect(testDefaults.defaults.bool(forKey: StartAtLoginManager.registeredKey))
+    }
+
+    @Test func oldOpenPlistIsRewrittenToExecutable() throws {
+        let home = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: home) }
+        guard let testDefaults = makeTestDefaults() else {
+            Issue.record("could not open test defaults")
+            return
+        }
+        defer { testDefaults.cleanup() }
+
+        let plistURL = home.appendingPathComponent(
+            "Library/LaunchAgents/\(TaraAppInfo.launchAgentLabel).plist"
+        )
+        try writeOldOpenPlist(to: plistURL, appPath: "/opt/homebrew/opt/tara-broker/Tara.app")
+        testDefaults.defaults.set(true, forKey: StartAtLoginManager.registeredKey)
+
+        let manager = StartAtLoginManager(
+            homeDirectory: home,
+            defaults: testDefaults.defaults
+        )
+        manager.registerOnLaunch(
+            bundleURL: URL(fileURLWithPath: "/opt/homebrew/Cellar/tara-broker/1.2.3/Tara.app")
+        )
+
+        let plist = try readPlist(at: plistURL)
+        #expect(plist["Label"] as? String == TaraAppInfo.launchAgentLabel)
+        #expect(plist["RunAtLoad"] as? Bool == true)
+        #expect(plist["KeepAlive"] == nil)
+        #expect(plist["Disabled"] == nil)
+        #expect(
+            plist["ProgramArguments"] as? [String]
+                == ["/opt/homebrew/opt/tara-broker/Tara.app/Contents/MacOS/Tara"]
+        )
+        #expect(
+            plist["AssociatedBundleIdentifiers"] as? [String]
+                == [TaraAppInfo.bundleIdentifier]
         )
         #expect(testDefaults.defaults.bool(forKey: StartAtLoginManager.registeredKey))
+    }
+
+    @Test func malformedPlistIsLeftUntouched() throws {
+        let home = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: home) }
+        guard let testDefaults = makeTestDefaults() else {
+            Issue.record("could not open test defaults")
+            return
+        }
+        defer { testDefaults.cleanup() }
+
+        let plistURL = home.appendingPathComponent(
+            "Library/LaunchAgents/\(TaraAppInfo.launchAgentLabel).plist"
+        )
+        try FileManager.default.createDirectory(
+            at: plistURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let original = Data("not a plist".utf8)
+        try original.write(to: plistURL, options: .atomic)
+        testDefaults.defaults.set(true, forKey: StartAtLoginManager.registeredKey)
+
+        let manager = StartAtLoginManager(
+            homeDirectory: home,
+            defaults: testDefaults.defaults
+        )
+        manager.registerOnLaunch(
+            bundleURL: URL(fileURLWithPath: "/opt/homebrew/Cellar/tara-broker/1.2.3/Tara.app")
+        )
+
+        let after = try Data(contentsOf: plistURL)
+        #expect(after == original)
+        #expect(testDefaults.defaults.bool(forKey: StartAtLoginManager.registeredKey))
+    }
+
+    @Test func disabledOldPlistStaysDisabledWhenRewritten() throws {
+        let home = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: home) }
+        guard let testDefaults = makeTestDefaults() else {
+            Issue.record("could not open test defaults")
+            return
+        }
+        defer { testDefaults.cleanup() }
+
+        let plistURL = home.appendingPathComponent(
+            "Library/LaunchAgents/\(TaraAppInfo.launchAgentLabel).plist"
+        )
+        try writeOldOpenPlist(
+            to: plistURL,
+            appPath: "/opt/homebrew/opt/tara-broker/Tara.app",
+            disabled: true
+        )
+        testDefaults.defaults.set(true, forKey: StartAtLoginManager.registeredKey)
+
+        let manager = StartAtLoginManager(
+            homeDirectory: home,
+            defaults: testDefaults.defaults
+        )
+        manager.registerOnLaunch(
+            bundleURL: URL(fileURLWithPath: "/opt/homebrew/Cellar/tara-broker/1.2.3/Tara.app")
+        )
+
+        let plist = try readPlist(at: plistURL)
+        #expect(plist["Disabled"] as? Bool == true)
+        #expect(
+            plist["ProgramArguments"] as? [String]
+                == ["/opt/homebrew/opt/tara-broker/Tara.app/Contents/MacOS/Tara"]
+        )
+        #expect(
+            plist["AssociatedBundleIdentifiers"] as? [String]
+                == [TaraAppInfo.bundleIdentifier]
+        )
     }
 }
 
@@ -269,4 +430,29 @@ private func readPlist(at url: URL) throws -> [String: Any] {
         return [:]
     }
     return dictionary
+}
+
+private func writeOldOpenPlist(
+    to url: URL,
+    appPath: String,
+    disabled: Bool = false
+) throws {
+    try FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(),
+        withIntermediateDirectories: true
+    )
+    var dictionary: [String: Any] = [
+        "Label": TaraAppInfo.launchAgentLabel,
+        "ProgramArguments": ["/usr/bin/open", "-g", appPath],
+        "RunAtLoad": true,
+    ]
+    if disabled {
+        dictionary["Disabled"] = true
+    }
+    let data = try PropertyListSerialization.data(
+        fromPropertyList: dictionary,
+        format: .xml,
+        options: 0
+    )
+    try data.write(to: url, options: .atomic)
 }
