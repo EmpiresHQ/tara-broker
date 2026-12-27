@@ -214,6 +214,34 @@ func jobConcurrencyGroup(job string) string {
 	return ""
 }
 
+func jobFailFast(job string) string {
+	strategyIndent := -1
+	childIndent := -1
+	for _, line := range strings.Split(job, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		if strategyIndent < 0 {
+			if trimmed == "strategy:" {
+				strategyIndent = indent
+			}
+			continue
+		}
+		if indent <= strategyIndent {
+			break
+		}
+		if childIndent < 0 {
+			childIndent = indent
+		}
+		if indent == childIndent && strings.HasPrefix(trimmed, "fail-fast:") {
+			return strings.TrimSpace(strings.TrimPrefix(trimmed, "fail-fast:"))
+		}
+	}
+	return ""
+}
+
 func TestBuildWorkflowMacCI(t *testing.T) {
 	workflow := readRepoFile(t, ".github/workflows/build.yml")
 
@@ -315,6 +343,9 @@ func TestBuildWorkflowMacCI(t *testing.T) {
 		if !hasMatrixItem(macJob, "arch: arm64") || !hasMatrixItem(macJob, "arch: amd64") {
 			t.Error("the mac job does not build Tara.app for arm64 and amd64 (x86_64)")
 		}
+		if got := jobFailFast(macJob); got != "false" {
+			t.Errorf("mac job fail-fast = %q, want false", got)
+		}
 		upload := strings.Index(macJob, "upload-artifact@v7")
 		download := strings.Index(macJob, "download-artifact@v7")
 		verify := strings.Index(macJob, "codesign --verify --strict")
@@ -322,4 +353,35 @@ func TestBuildWorkflowMacCI(t *testing.T) {
 			t.Error("the mac job does not verify the artifact after uploading and unpacking it")
 		}
 	})
+}
+
+func TestReleaseWorkflowFailFast(t *testing.T) {
+	release := readRepoFile(t, ".github/workflows/release.yml")
+	job := workflowJob(release, "build")
+	if job == "" {
+		t.Fatal("release.yml has no build job")
+	}
+	if got := jobFailFast(job); got != "false" {
+		t.Errorf("release build job fail-fast = %q, want false", got)
+	}
+}
+
+func TestJobFailFastIgnoresNestedMatrixField(t *testing.T) {
+	job := "    strategy:\n" +
+		"      matrix:\n" +
+		"        include:\n" +
+		"          - arch: arm64\n" +
+		"            fail-fast: false\n"
+	if got := jobFailFast(job); got != "" {
+		t.Errorf("jobFailFast matched a nested matrix field: %q", got)
+	}
+	direct := "    strategy:\n" +
+		"      fail-fast: false\n" +
+		"      matrix:\n" +
+		"        include:\n" +
+		"          - arch: arm64\n" +
+		"            fail-fast: true\n"
+	if got := jobFailFast(direct); got != "false" {
+		t.Errorf("jobFailFast = %q, want direct fail-fast false", got)
+	}
 }

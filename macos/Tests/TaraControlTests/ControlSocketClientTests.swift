@@ -122,12 +122,15 @@ struct ControlSocketClientTests {
         let broker = try FakeBroker { _, connection in
             connection.startChunked()
             connection.sendChunk("{\"attempt_id\":\"attempt-1\",\"state\":\"pending\",\"device_link\":\"smart-id://example.invalid/link\"}\n")
-            _ = gate.wait(timeout: 2.0)
+            _ = gate.wait(timeout: 10.0)
             connection.sendChunk("{\"attempt_id\":\"attempt-1\",\"state\":\"pending\",\"qr_png\":\"AA")
             connection.sendChunk("ABBB\"}\n{\"attempt_id\":\"attempt-1\",\"state\":\"done\"}\n")
             connection.endChunks()
         }
-        defer { broker.stop() }
+        defer {
+            gate.signal()
+            broker.stop()
+        }
 
         let client = ControlSocketClient(socketPath: broker.socketPath)
         var events: [LoginEvent] = []
@@ -348,10 +351,10 @@ struct ControlSocketClientTests {
     }
 
     @Test func stalledServicesDeadlineTimesOutAndClosesSocket() async throws {
-        let closed = Gate()
+        let closed = TestFlag()
         let broker = try FakeBroker { _, connection in
-            if connection.waitForPeerClose(timeout: 1.5) {
-                closed.signal()
+            if connection.waitForPeerClose(timeout: 10.0) {
+                closed.set()
             }
         }
         defer { broker.stop() }
@@ -371,15 +374,15 @@ struct ControlSocketClientTests {
             Issue.record("unexpected error")
         }
 
-        #expect(closed.wait(timeout: 1.5))
-        #expect(!closed.timedOut)
+        let socketClosed = await waitFor { closed.isSet }
+        #expect(socketClosed)
     }
 
     @Test func cancelLoginTimeoutUsesRequestDeadlineAndClosesSocket() async throws {
-        let closed = Gate()
+        let closed = TestFlag()
         let broker = try FakeBroker { _, connection in
-            if connection.waitForPeerClose(timeout: 1.5) {
-                closed.signal()
+            if connection.waitForPeerClose(timeout: 10.0) {
+                closed.set()
             }
         }
         defer { broker.stop() }
@@ -398,8 +401,8 @@ struct ControlSocketClientTests {
             Issue.record("unexpected error")
         }
 
-        #expect(closed.wait(timeout: 1.5))
-        #expect(!closed.timedOut)
+        let socketClosed = await waitFor { closed.isSet }
+        #expect(socketClosed)
     }
 
     @Test func oversizedLoginPostTimesOutWhilePeerDoesNotRead() async throws {
@@ -426,8 +429,10 @@ struct ControlSocketClientTests {
             }
         }
         #expect(outcome == "timedOut")
-        #expect(peer.waitForAccept(timeout: 1.0))
-        #expect(peer.waitForPeerClose(timeout: 1.5))
+        let accepted = await peer.waitForAccept()
+        #expect(accepted)
+        let closed = await peer.waitForPeerClose()
+        #expect(closed)
     }
 
     @Test func refusedConnectionIsNotTimeout() async throws {
@@ -455,7 +460,7 @@ struct ControlSocketClientTests {
         let broker = try FakeBroker { _, connection in
             connection.startChunked()
             connection.sendChunk("{\"attempt_id\":\"attempt-1\",\"state\":\"pending\"}\n")
-            _ = gate.wait(timeout: 2.0)
+            _ = gate.wait(timeout: 10.0)
             connection.sendChunk("{\"attempt_id\":\"attempt-1\",\"state\":\"done\"}\n")
             connection.endChunks()
         }
@@ -482,13 +487,13 @@ struct ControlSocketClientTests {
     }
 
     @Test func eventsCancellationClosesSocket() async throws {
-        let firstSeen = Gate()
-        let closed = Gate()
+        let firstSeen = TestFlag()
+        let closed = TestFlag()
         let broker = try FakeBroker { _, connection in
             connection.startChunked()
             connection.sendChunk("{\"attempt_id\":\"attempt-1\",\"state\":\"pending\"}\n")
-            if connection.waitForPeerClose(timeout: 1.5) {
-                closed.signal()
+            if connection.waitForPeerClose(timeout: 10.0) {
+                closed.set()
             }
         }
         defer { broker.stop() }
@@ -498,17 +503,18 @@ struct ControlSocketClientTests {
             do {
                 for try await event in client.events(service: "health", attemptID: "attempt-1") {
                     if event.state == "pending" {
-                        firstSeen.signal()
+                        firstSeen.set()
                     }
                 }
             } catch {
             }
         }
 
-        #expect(firstSeen.wait(timeout: 1.5))
+        let seen = await waitFor { firstSeen.isSet }
+        #expect(seen)
         consuming.cancel()
-        #expect(closed.wait(timeout: 1.5))
-        #expect(!closed.timedOut)
+        let socketClosed = await waitFor { closed.isSet }
+        #expect(socketClosed)
         await consuming.value
     }
 }

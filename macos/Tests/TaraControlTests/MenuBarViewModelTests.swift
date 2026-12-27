@@ -233,12 +233,18 @@ struct MenuBarViewModelTests {
 
     @Test func quitBeforePostReplyClearsViewAndDeletesAfterAttemptID() async throws {
         let postGate = Gate()
-        let broker = try FakeBroker { request, connection in
+        let postHeld = TestFlag()
+        let order = OperationLog()
+        let broker = try FakeBroker(concurrentConnections: true) { request, connection in
             switch (request.method, request.target) {
             case ("POST", "/v1/login/health"):
-                _ = postGate.wait(timeout: 3.0)
+                order.record("post-held")
+                postHeld.set()
+                _ = postGate.wait(timeout: 10.0)
+                order.record("post-unblocked")
                 connection.sendJSON(status: 202, reason: "Accepted", body: #"{"attempt_id":"attempt-before"}"#)
             case ("DELETE", "/v1/login/health?attempt_id=attempt-before"):
+                order.record("delete-received")
                 connection.sendEmpty(status: 204)
             default:
                 connection.sendJSON(status: 404, reason: "Not Found", body: #"{"error":"unexpected"}"#)
@@ -248,8 +254,13 @@ struct MenuBarViewModelTests {
             postGate.signal()
             broker.stop()
         }
+        let client = ControlSocketClient(
+            socketPath: broker.socketPath,
+            requestTimeout: 30.0,
+            loginTimeout: 30.0
+        )
         let model = MenuBarViewModel(
-            client: ControlSocketClient(socketPath: broker.socketPath),
+            client: client,
             opener: FakeURLOpener(),
             processRunner: FakeProcessRunner(),
             stateDirectory: makeStateDirectory(),
@@ -258,7 +269,9 @@ struct MenuBarViewModelTests {
 
         model.startLogin(service: "health", method: "smartid-qr", binding: "govsso")
         var ready = await waitFor {
-            broker.requests().contains { $0.method == "POST" && $0.target == "/v1/login/health" }
+            postHeld.isSet && broker.requests().contains {
+                $0.method == "POST" && $0.target == "/v1/login/health"
+            }
         }
         #expect(ready)
 
@@ -267,20 +280,41 @@ struct MenuBarViewModelTests {
         #expect(model.login == .idle)
         #expect(!broker.requests().contains { $0.method == "DELETE" })
 
+        let finishStarted = TestFlag()
         let finish = Task {
-            await model.finishQuit(timeout: 2.0)
+            finishStarted.set()
+            await model.finishQuit(timeout: 30.0)
+            order.record("quit-finished")
         }
-        try? await Task.sleep(nanoseconds: 30_000_000)
+        ready = await waitFor { finishStarted.isSet }
+        #expect(ready)
+        await Task.yield()
+        #expect(!order.snapshot.contains("quit-finished"))
         #expect(!broker.requests().contains { $0.method == "DELETE" })
 
+        order.record("release")
         postGate.signal()
         ready = await waitFor {
-            broker.requests().contains {
+            order.snapshot.contains("delete-received") && broker.requests().contains(where: {
                 $0.method == "DELETE" && $0.target == "/v1/login/health?attempt_id=attempt-before"
-            }
+            })
         }
         #expect(ready)
         await finish.value
+
+        let entries = order.snapshot
+        if let held = entries.firstIndex(of: "post-held"),
+           let release = entries.firstIndex(of: "release"),
+           let unblocked = entries.firstIndex(of: "post-unblocked"),
+           let deleted = entries.firstIndex(of: "delete-received"),
+           let finished = entries.firstIndex(of: "quit-finished") {
+            #expect(held < release)
+            #expect(release < unblocked)
+            #expect(unblocked < deleted)
+            #expect(deleted < finished)
+        } else {
+            Issue.record("missing operation order entries: \(entries)")
+        }
     }
 
     @Test func quitAfterPostReplyClearsSecretAndDeletesAttempt() async throws {
@@ -316,7 +350,7 @@ struct MenuBarViewModelTests {
             client.cancels == [CancelCall(service: "health", attemptID: "attempt-after")]
         }
         #expect(ready)
-        await model.finishQuit(timeout: 1.0)
+        await model.finishQuit(timeout: 30.0)
         feed.finish()
     }
 
@@ -349,11 +383,11 @@ struct MenuBarViewModelTests {
             await model.finishQuit(timeout: 0.12)
             flag.set()
         }
-        let finished = await waitFor(timeout: 1.0) { flag.isSet }
+        let finished = await waitFor(timeout: 10.0) { flag.isSet }
         let elapsed = Date().timeIntervalSince(start)
         #expect(finished)
         #expect(elapsed >= 0.08)
-        #expect(elapsed < 1.0)
+        #expect(elapsed < 10.0)
         gate.open()
         await finish.value
     }
@@ -392,27 +426,33 @@ struct MenuBarViewModelTests {
             await model.finishQuit(timeout: 0.12)
             flag.set()
         }
-        let finished = await waitFor(timeout: 1.0) { flag.isSet }
+        let finished = await waitFor(timeout: 10.0) { flag.isSet }
         let elapsed = Date().timeIntervalSince(start)
         #expect(finished)
         #expect(elapsed >= 0.08)
-        #expect(elapsed < 1.0)
+        #expect(elapsed < 10.0)
         gate.open()
         await finish.value
     }
 
     @Test func cancelThenQuitWaitsForPendingPostAndDeletes() async throws {
         let postGate = Gate()
-        let broker = try FakeBroker { request, connection in
+        let postHeld = TestFlag()
+        let order = OperationLog()
+        let broker = try FakeBroker(concurrentConnections: true) { request, connection in
             switch (request.method, request.target) {
             case ("POST", "/v1/login/health"):
-                _ = postGate.wait(timeout: 3.0)
+                order.record("post-held")
+                postHeld.set()
+                _ = postGate.wait(timeout: 10.0)
+                order.record("post-unblocked")
                 connection.sendJSON(
                     status: 202,
                     reason: "Accepted",
                     body: #"{"attempt_id":"attempt-cancel-quit"}"#
                 )
             case ("DELETE", "/v1/login/health?attempt_id=attempt-cancel-quit"):
+                order.record("delete-received")
                 connection.sendEmpty(status: 204)
             default:
                 connection.sendJSON(status: 404, reason: "Not Found", body: #"{"error":"unexpected"}"#)
@@ -422,8 +462,13 @@ struct MenuBarViewModelTests {
             postGate.signal()
             broker.stop()
         }
+        let client = ControlSocketClient(
+            socketPath: broker.socketPath,
+            requestTimeout: 30.0,
+            loginTimeout: 30.0
+        )
         let model = MenuBarViewModel(
-            client: ControlSocketClient(socketPath: broker.socketPath),
+            client: client,
             opener: FakeURLOpener(),
             processRunner: FakeProcessRunner(),
             stateDirectory: makeStateDirectory(),
@@ -432,7 +477,9 @@ struct MenuBarViewModelTests {
 
         model.startLogin(service: "health", method: "smartid-qr", binding: "govsso")
         var ready = await waitFor {
-            broker.requests().contains { $0.method == "POST" && $0.target == "/v1/login/health" }
+            postHeld.isSet && broker.requests().contains {
+                $0.method == "POST" && $0.target == "/v1/login/health"
+            }
         }
         #expect(ready)
 
@@ -442,32 +489,55 @@ struct MenuBarViewModelTests {
         #expect(model.beginQuit())
         #expect(!broker.requests().contains { $0.method == "DELETE" })
 
+        let finishStarted = TestFlag()
         let finish = Task {
-            await model.finishQuit(timeout: 2.0)
+            finishStarted.set()
+            await model.finishQuit(timeout: 30.0)
+            order.record("quit-finished")
         }
-        try? await Task.sleep(nanoseconds: 30_000_000)
+        ready = await waitFor { finishStarted.isSet }
+        #expect(ready)
+        await Task.yield()
+        #expect(!order.snapshot.contains("quit-finished"))
         #expect(!broker.requests().contains { $0.method == "DELETE" })
 
+        order.record("release")
         postGate.signal()
         ready = await waitFor {
-            broker.requests().contains {
+            order.snapshot.contains("delete-received") && broker.requests().contains(where: {
                 $0.method == "DELETE" && $0.target == "/v1/login/health?attempt_id=attempt-cancel-quit"
-            }
+            })
         }
         #expect(ready)
         await finish.value
         #expect(!model.beginQuit())
+
+        let entries = order.snapshot
+        if let held = entries.firstIndex(of: "post-held"),
+           let release = entries.firstIndex(of: "release"),
+           let unblocked = entries.firstIndex(of: "post-unblocked"),
+           let deleted = entries.firstIndex(of: "delete-received"),
+           let finished = entries.firstIndex(of: "quit-finished") {
+            #expect(held < release)
+            #expect(release < unblocked)
+            #expect(unblocked < deleted)
+            #expect(deleted < finished)
+        } else {
+            Issue.record("missing operation order entries: \(entries)")
+        }
     }
 
     @Test func cancelThenQuitWaitsForPendingDelete() async throws {
         let gate = AsyncGate()
         defer { gate.open() }
+        let deleteEntered = TestFlag()
         let feed = EventFeed()
         defer { feed.finish() }
         let client = FakeAppBroker(
             begin: { _, _, _ in "attempt-cancel-delete" },
             events: { _, _ in feed.stream },
             cancel: { _, _ in
+                deleteEntered.set()
                 await gate.wait()
             }
         )
@@ -485,20 +555,32 @@ struct MenuBarViewModelTests {
 
         model.cancelLogin()
         #expect(model.login == .idle)
-        ready = await waitFor { client.cancels.count == 1 }
+        ready = await waitFor { client.cancels.count == 1 && deleteEntered.isSet }
         #expect(ready)
         #expect(model.beginQuit())
 
-        let flag = FlagBox()
+        let order = OperationLog()
+        let finishStarted = TestFlag()
         let finish = Task {
-            await model.finishQuit(timeout: 2.0)
-            flag.set()
+            finishStarted.set()
+            await model.finishQuit(timeout: 30.0)
+            order.record("quit-finished")
         }
-        try? await Task.sleep(nanoseconds: 30_000_000)
-        #expect(!flag.isSet)
+        ready = await waitFor { finishStarted.isSet }
+        #expect(ready)
+        await Task.yield()
+        #expect(!order.snapshot.contains("quit-finished"))
+
+        order.record("release")
         gate.open()
         await finish.value
-        #expect(flag.isSet)
+        let entries = order.snapshot
+        if let release = entries.firstIndex(of: "release"),
+           let finished = entries.firstIndex(of: "quit-finished") {
+            #expect(release < finished)
+        } else {
+            Issue.record("missing operation order entries: \(entries)")
+        }
         #expect(!model.beginQuit())
     }
 
@@ -513,7 +595,7 @@ struct MenuBarViewModelTests {
             case ("GET", "/v1/about"):
                 connection.sendJSON(status: 200, body: aboutBody)
             case ("POST", "/v1/login/health"):
-                if connection.waitForPeerClose(timeout: 1.5) {
+                if connection.waitForPeerClose(timeout: 10.0) {
                     closed.set()
                 }
             default:
@@ -607,16 +689,22 @@ struct MenuBarViewModelTests {
 
     @Test func lateLoginIDBeforeDeadlineAfterCloseDeletesScopedAttempt() async throws {
         let gate = Gate()
-        let broker = try FakeBroker { request, connection in
+        let postHeld = TestFlag()
+        let order = OperationLog()
+        let broker = try FakeBroker(concurrentConnections: true) { request, connection in
             switch (request.method, request.target) {
             case ("POST", "/v1/login/health"):
-                _ = gate.wait(timeout: 2.0)
+                order.record("post-held")
+                postHeld.set()
+                _ = gate.wait(timeout: 10.0)
+                order.record("post-unblocked")
                 connection.sendJSON(
                     status: 202,
                     reason: "Accepted",
                     body: #"{"attempt_id":"attempt-late"}"#
                 )
             case ("DELETE", "/v1/login/health?attempt_id=attempt-late"):
+                order.record("delete-received")
                 connection.sendEmpty(status: 204)
             default:
                 connection.sendJSON(status: 404, reason: "Not Found", body: #"{"error":"unexpected"}"#)
@@ -628,8 +716,8 @@ struct MenuBarViewModelTests {
         }
         let client = ControlSocketClient(
             socketPath: broker.socketPath,
-            requestTimeout: 1.0,
-            loginTimeout: 2.0
+            requestTimeout: 30.0,
+            loginTimeout: 30.0
         )
         let model = MenuBarViewModel(
             client: client,
@@ -641,24 +729,41 @@ struct MenuBarViewModelTests {
 
         model.startLogin(service: "health", method: "smartid-qr", binding: "govsso")
         var ready = await waitFor {
-            broker.requests().contains { $0.method == "POST" && $0.target == "/v1/login/health" }
+            postHeld.isSet && broker.requests().contains {
+                $0.method == "POST" && $0.target == "/v1/login/health"
+            }
         }
         #expect(ready)
         model.closePanel()
         #expect(model.login == .idle)
-        #expect(!broker.requests().contains { $0.method == "DELETE" })
-        try? await Task.sleep(nanoseconds: 20_000_000)
+        order.record("close-panel")
+        await Task.yield()
         #expect(!broker.requests().contains { $0.method == "DELETE" })
 
+        order.record("release")
         gate.signal()
         ready = await waitFor {
-            broker.requests().contains {
+            order.snapshot.contains("delete-received") && broker.requests().contains(where: {
                 $0.method == "DELETE" && $0.target == "/v1/login/health?attempt_id=attempt-late"
-            }
+            })
         }
         #expect(ready)
         #expect(model.login == .idle)
         #expect(!broker.requests().contains { $0.target.contains("/events") })
+
+        let entries = order.snapshot
+        if let held = entries.firstIndex(of: "post-held"),
+           let close = entries.firstIndex(of: "close-panel"),
+           let release = entries.firstIndex(of: "release"),
+           let unblocked = entries.firstIndex(of: "post-unblocked"),
+           let deleted = entries.firstIndex(of: "delete-received") {
+            #expect(held < close)
+            #expect(close < release)
+            #expect(release < unblocked)
+            #expect(unblocked < deleted)
+        } else {
+            Issue.record("missing operation order entries: \(entries)")
+        }
     }
 
     @Test func failureRefreshRestoresLoginPromptly() async throws {

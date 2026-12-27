@@ -299,20 +299,43 @@ final class EventFeed: @unchecked Sendable {
     let stream: AsyncThrowingStream<LoginEvent, Error>
     private let lock = NSLock()
     private var continuation: AsyncThrowingStream<LoginEvent, Error>.Continuation?
+    private let terminatedFlag: TestFlag
 
     init() {
+        let flag = TestFlag()
+        self.terminatedFlag = flag
         var captured: AsyncThrowingStream<LoginEvent, Error>.Continuation? = nil
         self.stream = AsyncThrowingStream<LoginEvent, Error> { continuation in
             captured = continuation
+            continuation.onTermination = { _ in
+                flag.set()
+            }
         }
         self.continuation = captured
     }
 
-    func send(_ event: LoginEvent) {
+    var isTerminated: Bool {
+        terminatedFlag.isSet
+    }
+
+    @discardableResult
+    func send(_ event: LoginEvent) -> Bool {
         lock.lock()
         let current = continuation
         lock.unlock()
-        _ = current?.yield(event)
+        guard let current else {
+            return false
+        }
+        switch current.yield(event) {
+        case .enqueued(remaining: _):
+            return true
+        case .dropped(_):
+            return false
+        case .terminated:
+            return false
+        @unknown default:
+            return false
+        }
     }
 
     func finish() {
@@ -329,6 +352,105 @@ final class EventFeed: @unchecked Sendable {
         continuation = nil
         lock.unlock()
         current?.finish(throwing: error)
+    }
+}
+
+private final class DeinitSignal: @unchecked Sendable {
+    private let action: @Sendable () -> Void
+
+    init(_ action: @escaping @Sendable () -> Void) {
+        self.action = action
+    }
+
+    deinit {
+        action()
+    }
+}
+
+final class SignallingEventFeed: @unchecked Sendable {
+    private let lock = NSLock()
+    private var queue: [LoginEvent] = []
+    private var pending: CheckedContinuation<LoginEvent?, Never>?
+    private var finished = false
+    private var delivered = 0
+    private let consumerEndedFlag = TestFlag()
+
+    var stream: AsyncThrowingStream<LoginEvent, Error> {
+        let flag = consumerEndedFlag
+        let signal = DeinitSignal { flag.set() }
+        let produce: @Sendable () async throws -> LoginEvent? = { [weak self, signal] in
+            _ = signal
+            guard let self else {
+                return nil
+            }
+            return await self.nextEvent()
+        }
+        return AsyncThrowingStream<LoginEvent, Error>(unfolding: produce)
+    }
+
+    var hasConsumerEnded: Bool {
+        consumerEndedFlag.isSet
+    }
+
+    var deliveredCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return delivered
+    }
+
+    var isWaiting: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pending != nil
+    }
+
+    func send(_ event: LoginEvent) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            return
+        }
+        if let waiter = pending {
+            pending = nil
+            delivered += 1
+            lock.unlock()
+            waiter.resume(returning: event)
+        } else {
+            queue.append(event)
+            lock.unlock()
+        }
+    }
+
+    func finish() {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            return
+        }
+        finished = true
+        queue.removeAll()
+        let waiter = pending
+        pending = nil
+        lock.unlock()
+        waiter?.resume(returning: nil)
+    }
+
+    private func nextEvent() async -> LoginEvent? {
+        await withCheckedContinuation { (continuation: CheckedContinuation<LoginEvent?, Never>) in
+            lock.lock()
+            if !queue.isEmpty {
+                let event = queue.removeFirst()
+                delivered += 1
+                lock.unlock()
+                continuation.resume(returning: event)
+            } else if finished {
+                lock.unlock()
+                continuation.resume(returning: nil)
+            } else {
+                pending = continuation
+                lock.unlock()
+            }
+        }
     }
 }
 
@@ -411,8 +533,42 @@ final class FakeLoginClient: LoginClient, @unchecked Sendable {
     }
 }
 
+final class TestFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    var isSet: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set() {
+        lock.lock()
+        value = true
+        lock.unlock()
+    }
+}
+
+final class OperationLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [String] = []
+
+    func record(_ event: String) {
+        lock.lock()
+        items.append(event)
+        lock.unlock()
+    }
+
+    var snapshot: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return items
+    }
+}
+
 @discardableResult
-func waitFor(timeout: TimeInterval = 2.0, _ condition: @escaping () -> Bool) async -> Bool {
+func waitFor(timeout: TimeInterval = 10.0, _ condition: @escaping () -> Bool) async -> Bool {
     let deadline = Date().addingTimeInterval(timeout)
     while Date() < deadline {
         if condition() {

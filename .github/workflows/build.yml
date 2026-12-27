@@ -114,6 +114,7 @@ jobs:
     if: needs.changes.outputs.mac == 'true'
     runs-on: macos-26
     strategy:
+      fail-fast: false
       matrix:
         include:
           - arch: arm64
