@@ -4,7 +4,9 @@ This page is for the next lead agent. It covers where the work stands, what to d
 
 ## Where things stand
 
-- The last release is **v0.3.12**: `book`, `cancel_appointment` and the booking e-mail (E24).
+- The last release is **v0.3.13**: Tara, the macOS menu bar app (`macos/`, `docs/mac-app.md`). The Homebrew formula installs it with the broker.
+- Not yet checked by the owner in Tara: a Smart-ID login to the end, and start at login after a real log out and log in. The steps are in `docs/mac-app.md`.
+- The macOS jobs need a GitHub `macos-26` runner. When none is free for about 15 minutes, GitHub cancels the job; rerun the failed jobs.
 - No branch, worktree or stash holds unmerged work.
 
 ## Open work, in order
