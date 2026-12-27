@@ -66,6 +66,14 @@ class TaraBroker < Formula
 
   def install
     bin.install "tara-brokerd"
+    prefix.install "Tara.app"
+  end
+
+  def caveats
+    <<~EOS
+      Open Tara the first time with:
+        open "\$(brew --prefix)/opt/tara-broker/Tara.app"
+    EOS
   end
 
   service do

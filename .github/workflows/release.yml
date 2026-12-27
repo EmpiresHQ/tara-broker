@@ -53,10 +53,10 @@ jobs:
             runs-on: ubuntu-24.04-arm
           - os: darwin
             arch: amd64
-            runs-on: ubuntu-latest
+            runs-on: macos-26
           - os: darwin
             arch: arm64
-            runs-on: ubuntu-latest
+            runs-on: macos-26
           - os: windows
             arch: amd64
             runs-on: ubuntu-latest
@@ -93,10 +93,44 @@ jobs:
             cp cmd/tara-cardsign/NOTICE "build/${dir}/"
             cp cmd/tara-brokerd/tara-brokerd.service "build/${dir}/" 2>/dev/null || true
           fi
-          if [ "$OS" = windows ]; then
+          if [ "$OS" = darwin ]; then
+            sh macos/scripts/ci-app.sh "$TAG" "$ARCH"
+            cp -Rp macos/.build/app/Tara.app "build/${dir}/Tara.app"
+            find "build/${dir}" -name '._*' -delete
+            COPYFILE_DISABLE=1 tar -C build -czf "dist/${dir}.tar.gz" "${dir}"
+          elif [ "$OS" = windows ]; then
             (cd build && zip -qr "../dist/${dir}.zip" "${dir}")
           else
             tar -C build -czf "dist/${dir}.tar.gz" "${dir}"
+          fi
+      - name: verify darwin archive
+        if: matrix.os == 'darwin'
+        env:
+          TAG: ${{ github.ref_name }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          dir="tara-broker-darwin-${ARCH}"
+          archive="dist/${dir}.tar.gz"
+          tmp="$(mktemp -d "$RUNNER_TEMP/darwin-check.XXXXXX")"
+          trap 'rm -rf "$tmp"' EXIT
+          tar -xzf "$archive" -C "$tmp"
+          found="$(find "$tmp" -name '._*')"
+          if [ -n "$found" ]; then
+            echo "the darwin archive holds AppleDouble files"
+            printf '%s\n' "$found"
+            exit 1
+          fi
+          app="$tmp/${dir}/Tara.app"
+          test -d "$app"
+          codesign --verify --strict --verbose=2 "$app"
+          test -x "$app/Contents/MacOS/Tara"
+          test -x "$tmp/${dir}/tara-brokerd"
+          version="${TAG#v}"
+          got="$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")"
+          if [ "$got" != "$version" ]; then
+            echo "Tara.app version is $got, want $version"
+            exit 1
           fi
       - uses: actions/upload-artifact@v7
         with:

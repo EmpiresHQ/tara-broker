@@ -35,6 +35,15 @@ grep -Fq 'def install' "$tmp/formula.rb" ||
 	fail "the formula has no install method"
 grep -Fq 'bin.install "tara-brokerd"' "$tmp/formula.rb" ||
 	fail "the formula does not install tara-brokerd into bin"
+grep -Fq 'prefix.install "Tara.app"' "$tmp/formula.rb" ||
+	fail "the formula does not install Tara.app into the keg"
+grep -Fq 'def caveats' "$tmp/formula.rb" ||
+	fail "the formula has no caveats for opening Tara"
+grep -Fq 'open "$(brew --prefix)/opt/tara-broker/Tara.app"' "$tmp/formula.rb" ||
+	fail "the formula caveats do not say how to open Tara the first time"
+if grep -Fqi 'notar' "$tmp/formula.rb"; then
+	fail "the formula mentions notarization; that belongs only in the docs"
+fi
 grep -Fq 'service do' "$tmp/formula.rb" ||
 	fail "the formula has no service block"
 grep -Fq 'run [opt_bin/"tara-brokerd", "run"]' "$tmp/formula.rb" ||
