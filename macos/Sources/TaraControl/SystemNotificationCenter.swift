@@ -97,6 +97,8 @@ public final class SystemNotificationCenter: NSObject, NotificationCenterClient,
             return "tara.loginEnded"
         case .versionAvailable:
             return "tara.versionAvailable"
+        case .test:
+            return "tara.test"
         }
     }
 
@@ -106,6 +108,8 @@ public final class SystemNotificationCenter: NSObject, NotificationCenterClient,
             return .loginEnded
         case "tara.versionAvailable":
             return .versionAvailable
+        case "tara.test":
+            return .test
         default:
             return nil
         }
