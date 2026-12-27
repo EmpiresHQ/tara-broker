@@ -1,5 +1,175 @@
 # Tara on macOS
 
+Tara is the menu bar app for tara-broker. It ships in the same Homebrew
+formula as the broker. It is a thin view: sessions, tokens, contacts, booking,
+permissions and settings stay in the broker and the dashboard. Closing Tara or
+removing the app does not affect the broker or its data.
+
+Tara.app has an ad-hoc signature, no Apple Developer ID and no Apple
+notarization. macOS therefore cannot verify who built it, and it may warn or
+refuse to open the app as an unidentified developer, whether it came from
+Homebrew or another installation method. If you trust the installed copy (the
+one Homebrew installed or the release archive from this repository), allow it
+in System Settings > Privacy & Security > Open Anyway.
+
+The app is designed and tested for Apple silicon with macOS 26. Other Macs and
+macOS versions are not tested.
+
+## Open the app the first time
+
+Install the broker with Homebrew as in the README, then open Tara once:
+
+```sh
+brew tap EmpiresHQ/tara-broker https://github.com/EmpiresHQ/tara-broker
+brew install tara-broker
+brew services start tara-broker
+open "$(brew --prefix)/opt/tara-broker/Tara.app"
+```
+
+The app has no Dock icon, only a menu bar icon. It shows one of three states:
+
+- check mark: all fine;
+- exclamation mark: a login ended;
+- cross: the broker is not running.
+
+The same state is in the icon's tooltip. On a MacBook with a notch and a
+crowded menu bar, macOS may hide the icon. Make room in the menu bar if you
+cannot see it.
+
+## What the panel shows
+
+Click the menu bar icon to open the panel. When the broker is running, the
+panel shows one row for each service that is not disabled. Each row has a green
+dot when the service is connected, the service name, and its state:
+
+- `connected until HH:mm` or `connected`
+- `reconnecting`
+- `login in progress`
+- `login ended`
+- `not connected`
+
+A service whose login ended or that was never connected has a `Log in` button
+when it offers a QR code or a comparison code; otherwise it has an `Open
+dashboard` button. `login ended` means the login is expired, unsettled or
+unreadable; a service that was never connected is not an ended login.
+
+The panel also has `Open dashboard`, `Restart broker` and `Quit`. `Open
+dashboard` opens the dashboard in the browser. `Quit` closes Tara; the broker
+keeps running.
+
+## Log in
+
+Click `Log in` on a service row. The panel shows the prompt the service offers:
+
+- a QR code: scan the code with the Smart-ID app and confirm on your phone;
+- a comparison code: check that the code in the panel matches the code on your
+  phone.
+
+If the service needs a browser or a login the app cannot show, the panel says
+`This login has to be finished on the dashboard.` and has an `Open dashboard`
+button.
+
+`Cancel` stops the attempt. Closing the panel or quitting Tara also cancels an
+unfinished login. The device link, QR code and control code are login secrets;
+the app keeps them in memory only and clears them when the panel closes or the
+attempt ends.
+
+If a login fails, the panel shows the message and buttons `Login details`
+(opens the dashboard's Login details page) and `Dismiss`.
+
+## Notifications
+
+The first time the app runs from its bundle, macOS asks for permission to show
+notifications. The app sends:
+
+- one notification for all logins that ended together, for example
+  `Login ended: Terviseportaal, eesti.ee`. A login ended is notified once until
+  that service is connected again. A portal never connected is not notified;
+- one notification for a new version, `New version available: <version>`.
+
+Clicking a notification opens the panel. If notifications are off, the panel
+shows `Notifications are not allowed. Allow them in System Settings >
+Notifications > Tara.` and an `Open Notification Settings` button. You can also
+allow them in System Settings > Notifications > Tara.
+
+## Update
+
+The app and the broker have one version and are updated together through
+Homebrew. When the broker reports a newer release, the panel shows `Version
+<version> is available` and an `Update` button.
+
+`Update` runs `brew update`, `brew upgrade tara-broker`, checks the installed
+version, restarts the broker, refreshes the assistant skills with `tara-brokerd
+agents install -skills-only`, then opens the new Tara and quits the old one. An
+update never copies or resets the database.
+
+If Homebrew does not have the release yet, the panel says `Homebrew does not
+have the release yet (installed version <version>).` and offers `Retry`. If a
+step fails, the panel shows the step and the error and offers `Retry`. A
+failure before the new version is installed leaves the old version working. An
+unfinished update is remembered after the app is closed and reopened. If the
+broker does not start after the new version is installed, the panel says so
+and offers `Retry`. There is no automatic downgrade, database copy or second
+installed version.
+
+If no supported assistant is found on the Mac, the skills step is skipped with
+a short note and the update still succeeds. A skill that cannot be written is
+an error.
+
+`Restart broker` runs `brew services restart tara-broker`. If Homebrew is not
+found or the restart fails, the panel shows the error.
+
+## Start at login
+
+The first time Tara opens from its app bundle, it writes
+`~/Library/LaunchAgents/com.empireshq.tara.launchagent.plist` so that it starts
+after you log in. The plist runs
+`<Homebrew prefix>/opt/tara-broker/Tara.app/Contents/MacOS/Tara` at login and
+uses bundle id `com.empireshq.tara`, so System Settings shows it as Tara. The
+app remembers this first registration with `tara.startAtLoginRegistered` in
+its UserDefaults domain.
+
+To turn start at login off, switch Tara off in System Settings > General >
+Login Items & Extensions, or run the commands under Remove the LaunchAgent
+below. It stays off after reopening and after updates: if the plist is removed
+the app does not write it again, and if the plist is marked disabled the app
+keeps that mark when it updates the path. To turn it on again, follow Turn
+start at login on again below.
+
+## Remove the app
+
+Tara has no uninstall button. Quit it from the panel, remove the start-at-login
+item as above, and remove its notification permission in System Settings >
+Notifications > Tara if you want that gone too.
+
+The app is a bundle installed by the Homebrew formula. To remove only the app
+and leave the broker running:
+
+```sh
+rm -rf "$(brew --prefix)/opt/tara-broker/Tara.app"
+```
+
+The broker and its data are not touched; a later `brew upgrade` or `brew
+reinstall tara-broker` installs Tara.app again. The app also keeps
+`~/Library/Application Support/Tara/instance.lock` so that only one copy runs
+at a time. Deleting the app's preferences with `defaults delete
+com.empireshq.tara` (while Tara is not running) also clears
+`tara.startAtLoginRegistered`; the next time Tara opens it records the first
+registration and writes the start-at-login plist again. Keep that preference
+if you want a removed LaunchAgent to stay absent after future launches.
+
+To remove both the app and the broker, stop the service and uninstall the
+formula:
+
+```sh
+brew services stop tara-broker
+brew uninstall tara-broker
+```
+
+That removes `Tara.app` and `tara-brokerd`. The broker's state directory
+`~/.local/state/tara-brokerd` is kept; delete it if you also want the stored
+sessions, tokens and contacts gone.
+
 ## To try by hand
 
 Run these from the repository root and quit any running Tara first (menu bar icon,
@@ -148,14 +318,15 @@ check that the plist was recreated:
 launchctl enable gui/$(id -u)/com.empireshq.tara.launchagent 2>/dev/null || true
 rm -f ~/Library/LaunchAgents/com.empireshq.tara.launchagent.plist
 defaults delete com.empireshq.tara tara.startAtLoginRegistered 2>/dev/null || true
-open /absolute/path/to/Tara.app
+open "$(brew --prefix)/opt/tara-broker/Tara.app"
 sleep 1
 cat ~/Library/LaunchAgents/com.empireshq.tara.launchagent.plist
 ```
 
 The next launch writes the plist again because the remembered flag is gone. If
 no plist appears, Tara was still running during the reset or the path was not
-the installed `.app` bundle.
+the installed `.app` bundle. If you built Tara from source, use the absolute
+path of that `.app` bundle in the `open` line instead.
 
 ## Clean up after the trial
 

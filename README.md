@@ -87,6 +87,16 @@ Each assistant keeps its token and the access you gave it.
 
 For an assistant on another machine, see [skills/tara-broker/INSTALL.md](skills/tara-broker/INSTALL.md).
 
+## Tara app (macOS)
+
+The macOS Homebrew formula also installs a menu bar app, Tara. After `brew install tara-broker`, open it the first time with:
+
+```
+open "$(brew --prefix)/opt/tara-broker/Tara.app"
+```
+
+It shows service status and lets you log in by QR code or control code, notifies you when a login ends or a new version is available, and has buttons to update and restart the broker. Closing or removing the app does not affect the broker. Tara is ad-hoc signed and not notarized, and is designed and tested for Apple silicon with macOS 26. See [docs/mac-app.md](docs/mac-app.md) for notifications, start at login and removal.
+
 ## Log in from the terminal
 
 With the daemon running, `tara-brokerd login health` reads the service's offers from `GET /v1/services` and draws the Smart-ID QR code (or the provider's PNG frame) in the terminal, redrawing whenever the picture changes and clearing stale output. Scan it with the Smart-ID app and confirm with PIN1; Ctrl-C cancels only the attempt that was started. Choose another offered method with `-method smartid-code` (classic Smart-ID) or `-method mobile-id`; `-mobile-id` is the old alias for `-method mobile-id`. Add `-binding` when the service offers more than one binding. Without `-method`, the command uses Smart-ID QR only when that offer is available, and unsupported choices are refused before any login starts.
@@ -131,6 +141,7 @@ Automating these portals may violate their terms of use even though the traffic 
 | [docs/architecture.md](docs/architecture.md) | the design of the service and the reasons behind it |
 | [docs/diagrams.md](docs/diagrams.md) | detailed diagrams for developers |
 | [docs/service-contract.md](docs/service-contract.md) | how to add a portal: the contract between the core and a plugin |
+| [docs/mac-app.md](docs/mac-app.md) | the macOS menu bar app: status, login, notifications, updates, start at login, removal |
 | [docs/tara-login.md](docs/tara-login.md) | what is known about the state login, measured |
 | [docs/actors.md](docs/actors.md) | acting for another person: design notes |
 | [docs/plan/](docs/plan/README.md) | the development plan, task by task |
