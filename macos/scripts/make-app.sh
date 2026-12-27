@@ -19,6 +19,9 @@ esac
 
 app=".build/app/Tara.app"
 contents="$app/Contents"
+work=".build/icon-work"
+
+trap 'rm -rf "$work"' EXIT HUP INT TERM
 
 swift build -c release --arch "$arch"
 bin_dir="$(swift build -c release --arch "$arch" --show-bin-path)"
@@ -28,6 +31,17 @@ mkdir -p "$contents/MacOS" "$contents/Resources"
 
 cp "$bin_dir/Tara" "$contents/MacOS/Tara"
 chmod 755 "$contents/MacOS/Tara"
+
+rm -rf "$work"
+mkdir -p "$work/Tara.iconset"
+if ! swift scripts/make-icon.swift "$work/Tara.iconset"; then
+    echo "make-app: could not make the app icon" >&2
+    exit 1
+fi
+if ! iconutil -c icns "$work/Tara.iconset" -o "$contents/Resources/Tara.icns"; then
+    echo "make-app: could not build Tara.icns" >&2
+    exit 1
+fi
 
 cat > "$contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -42,6 +56,8 @@ cat > "$contents/Info.plist" <<EOF
     <string>Tara</string>
     <key>CFBundleExecutable</key>
     <string>Tara</string>
+    <key>CFBundleIconFile</key>
+    <string>Tara.icns</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -59,6 +75,10 @@ cat > "$contents/Info.plist" <<EOF
 EOF
 
 plutil -lint "$contents/Info.plist" >/dev/null
+if ! sh scripts/check-bundle.sh "$app"; then
+    echo "make-app: bundle check failed" >&2
+    exit 1
+fi
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --strict --verbose=2 "$app"
 echo "$app"
