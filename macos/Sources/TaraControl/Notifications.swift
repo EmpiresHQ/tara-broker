@@ -67,6 +67,7 @@ public struct AppNotification: Equatable, Sendable {
     public enum Kind: Equatable, Sendable {
         case loginEnded
         case versionAvailable
+        case test
     }
 
     public let kind: Kind
@@ -140,6 +141,8 @@ public final class NotificationModel {
                 return nil
             }
             return versionAlert(version)
+        case .test:
+            return nil
         }
     }
 
@@ -166,6 +169,8 @@ public final class NotificationModel {
             if versionInFlight == version {
                 versionInFlight = nil
             }
+        case .test:
+            return
         }
     }
 
@@ -177,6 +182,8 @@ public final class NotificationModel {
             if versionInFlight == alert.version {
                 versionInFlight = nil
             }
+        case .test:
+            return
         }
     }
 

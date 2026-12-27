@@ -7,12 +7,18 @@ import TaraControl
 struct TaraApp {
     @MainActor
     static func main() {
+        let testNotification = CommandLine.arguments.contains("--test-notification")
+        guard let instanceLock = SingleInstanceLock() else {
+            return
+        }
         let application = NSApplication.shared
         application.setActivationPolicy(.accessory)
-        let delegate = AppDelegate()
+        let delegate = AppDelegate(testNotification: testNotification)
         application.delegate = delegate
-        withExtendedLifetime(delegate) {
-            application.run()
+        withExtendedLifetime(instanceLock) {
+            withExtendedLifetime(delegate) {
+                application.run()
+            }
         }
     }
 }
@@ -40,6 +46,7 @@ final class WorkspaceURLOpener: URLOpener, @unchecked Sendable {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    private let testNotification: Bool
     private let model: MenuBarViewModel
     private let store: ModelStore
     private let popover = NSPopover()
@@ -47,7 +54,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var wakeObserver: NSObjectProtocol?
     private var quitting = false
 
-    override init() {
+    init(testNotification: Bool) {
+        self.testNotification = testNotification
         let model = MenuBarViewModel(
             client: ControlSocketClient(),
             opener: WorkspaceURLOpener(),
@@ -60,6 +68,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if testNotification {
+            runTestNotification()
+            return
+        }
+        StartAtLoginManager().registerOnLaunch(bundleURL: Bundle.main.bundleURL)
         setupStatusItem()
         setupPopover()
         wireModel()
@@ -92,6 +105,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
+    }
+
+    private func runTestNotification() {
+        let center = SystemNotificationCenter()
+        Task { @MainActor in
+            _ = await TestNotification.run(center: center)
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            NSApplication.shared.terminate(nil)
+        }
     }
 
     private func setupStatusItem() {
