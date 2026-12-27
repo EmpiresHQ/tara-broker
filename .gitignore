@@ -4,6 +4,9 @@
 *.test
 *.exe
 
+# Swift package build
+/macos/.build/
+
 # local state (sessions live in ~/.local/state/tara-broker, but keep this safe)
 /session-*.json
 /pending-*.json
