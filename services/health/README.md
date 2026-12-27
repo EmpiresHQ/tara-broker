@@ -2,7 +2,7 @@
 
 **Lets an AI assistant read your records on Terviseportaal, the Estonian health portal (`minu.terviseportaal.ee`).**
 
-This is a plugin of [tara-broker](../../README.md). The core logs you in and keeps the session; this plugin knows where things are on the health portal and returns them in a short, useful form. It reads, and it books an appointment when you allow it.
+This is a plugin of [tara-broker](../../README.md). The core logs you in and keeps the session; this plugin knows where things are on the health portal and returns them in a short, useful form. It reads, and it books or cancels an appointment when you allow it.
 
 ```mermaid
 flowchart LR
