@@ -1,4 +1,6 @@
 import AppKit
+import Combine
+import SwiftUI
 import TaraControl
 
 @main
@@ -7,6 +9,163 @@ struct TaraApp {
     static func main() {
         let application = NSApplication.shared
         application.setActivationPolicy(.accessory)
-        application.run()
+        let delegate = AppDelegate()
+        application.delegate = delegate
+        withExtendedLifetime(delegate) {
+            application.run()
+        }
+    }
+}
+
+@MainActor
+final class ModelStore: ObservableObject {
+    let model: MenuBarViewModel
+
+    init(model: MenuBarViewModel) {
+        self.model = model
+    }
+}
+
+final class WorkspaceURLOpener: URLOpener, @unchecked Sendable {
+    func open(_ url: URL) {
+        if Thread.isMainThread {
+            _ = NSWorkspace.shared.open(url)
+        } else {
+            DispatchQueue.main.async {
+                _ = NSWorkspace.shared.open(url)
+            }
+        }
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    private let model: MenuBarViewModel
+    private let store: ModelStore
+    private let popover = NSPopover()
+    private var statusItem: NSStatusItem?
+    private var wakeObserver: NSObjectProtocol?
+    private var quitting = false
+
+    override init() {
+        let model = MenuBarViewModel(
+            client: ControlSocketClient(),
+            opener: WorkspaceURLOpener(),
+            processRunner: SystemProcessRunner()
+        )
+        self.model = model
+        self.store = ModelStore(model: model)
+        super.init()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        setupStatusItem()
+        setupPopover()
+        wireModel()
+        observeWake()
+        model.startPolling()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let observer = wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            wakeObserver = nil
+        }
+        model.stopPolling()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        quitting = true
+        let needsWait = model.beginQuit()
+        if popover.isShown {
+            popover.performClose(nil)
+        }
+        guard needsWait else {
+            return .terminateNow
+        }
+        Task { @MainActor in
+            await model.finishQuit(timeout: 3)
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
+    private func setupStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.target = self
+        item.button?.action = #selector(togglePopover(_:))
+        statusItem = item
+        updateStatusIcon()
+    }
+
+    private func setupPopover() {
+        popover.contentViewController = NSHostingController(rootView: PanelView(store: store))
+        popover.behavior = .transient
+        popover.delegate = self
+    }
+
+    private func wireModel() {
+        model.setOnChange { [weak self] in
+            Task { @MainActor in
+                guard let self else {
+                    return
+                }
+                self.store.objectWillChange.send()
+                self.updateStatusIcon()
+            }
+        }
+    }
+
+    private func observeWake() {
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.model.systemDidWake()
+            }
+        }
+    }
+
+    private func updateStatusIcon() {
+        let symbol: String
+        let description: String
+        switch model.iconState {
+        case .allFine:
+            symbol = "checkmark.circle.fill"
+            description = "Tara: all fine"
+        case .loginEnded:
+            symbol = "exclamationmark.circle.fill"
+            description = "Tara: login ended"
+        case .brokerDown:
+            symbol = "xmark.circle.fill"
+            description = "Tara: broker not running"
+        }
+        guard let button = statusItem?.button else {
+            return
+        }
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)
+        button.toolTip = description
+    }
+
+    @objc private func togglePopover(_ sender: Any?) {
+        if popover.isShown {
+            popover.performClose(sender)
+            return
+        }
+        guard let button = statusItem?.button else {
+            return
+        }
+        model.windowDidOpen()
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        statusItem?.button?.highlight(false)
+        if !quitting {
+            model.closePanel()
+        }
     }
 }

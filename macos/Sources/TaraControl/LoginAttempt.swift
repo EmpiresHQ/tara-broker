@@ -64,10 +64,39 @@ public final class LoginAttemptController: @unchecked Sendable {
     private var streamTask: Task<Void, Never>?
     private var expiryTask: Task<Void, Never>?
     private var promptExpiresAt: Date?
+    private var pendingTasks: [Int: Task<Void, Never>] = [:]
+    private var nextTaskID = 0
+    private var onChange: (@Sendable (LoginAttemptSnapshot) -> Void)?
+    private var onCancelFinished: (@Sendable () -> Void)?
 
-    public init(client: any LoginClient, now: @escaping @Sendable () -> Date = { Date() }) {
+    public init(
+        client: any LoginClient,
+        now: @escaping @Sendable () -> Date = { Date() },
+        onChange: (@Sendable (LoginAttemptSnapshot) -> Void)? = nil
+    ) {
         self.client = client
         self.now = now
+        self.onChange = onChange
+    }
+
+    public func setOnChange(_ handler: (@Sendable (LoginAttemptSnapshot) -> Void)?) {
+        lock.lock()
+        onChange = handler
+        lock.unlock()
+    }
+
+    public func setOnCancelFinished(_ handler: (@Sendable () -> Void)?) {
+        lock.lock()
+        onCancelFinished = handler
+        lock.unlock()
+    }
+
+    public var hasPendingWork: Bool {
+        lock.lock()
+        defer {
+            lock.unlock()
+        }
+        return !pendingTasks.isEmpty
     }
 
     public var current: LoginAttemptSnapshot {
@@ -81,6 +110,7 @@ public final class LoginAttemptController: @unchecked Sendable {
             let result = snapshot
             lock.unlock()
             oldExpiry?.cancel()
+            notify(result)
             return result
         }
         let result = snapshot
@@ -106,12 +136,13 @@ public final class LoginAttemptController: @unchecked Sendable {
         currentAttemptID = nil
         currentService = service
         activeGeneration = gen
-        snapshot = LoginAttemptSnapshot(
+        let newSnapshot = LoginAttemptSnapshot(
             service: service,
             attemptID: nil,
             phase: .starting,
             prompt: nil
         )
+        snapshot = newSnapshot
         lock.unlock()
 
         oldExpiry?.cancel()
@@ -119,8 +150,12 @@ public final class LoginAttemptController: @unchecked Sendable {
         if let oldAttemptID, let oldService {
             sendCancel(service: oldService, attemptID: oldAttemptID)
         }
+        notify(newSnapshot)
 
-        Task {
+        track { [weak self] in
+            guard let self else {
+                return
+            }
             do {
                 let attemptID = try await self.client.beginLogin(
                     service: service,
@@ -130,7 +165,7 @@ public final class LoginAttemptController: @unchecked Sendable {
                 if self.postReturned(gen: gen, service: service, attemptID: attemptID) {
                     self.startStream(gen: gen, service: service, attemptID: attemptID)
                 } else {
-                    try? await self.client.cancelLogin(service: service, attemptID: attemptID)
+                    await self.cancelAttempt(service: service, attemptID: attemptID)
                 }
             } catch {
                 self.postFailed(gen: gen, error: error)
@@ -159,6 +194,7 @@ public final class LoginAttemptController: @unchecked Sendable {
         if let oldAttemptID, let oldService {
             sendCancel(service: oldService, attemptID: oldAttemptID)
         }
+        notify(.idle)
     }
 
     public func close() {
@@ -176,8 +212,10 @@ public final class LoginAttemptController: @unchecked Sendable {
         promptExpiresAt = nil
         let oldExpiry = expiryTask
         expiryTask = nil
+        let result = snapshot
         lock.unlock()
         oldExpiry?.cancel()
+        notify(result)
     }
 
     private func postReturned(gen: Int, service: String, attemptID: String) -> Bool {
@@ -192,7 +230,9 @@ public final class LoginAttemptController: @unchecked Sendable {
         snapshot.phase = .pending
         snapshot.prompt = nil
         promptExpiresAt = nil
+        let result = snapshot
         lock.unlock()
+        notify(result)
         return true
     }
 
@@ -212,8 +252,10 @@ public final class LoginAttemptController: @unchecked Sendable {
         snapshot.attemptID = nil
         snapshot.phase = .failed(Self.message(for: error))
         snapshot.prompt = nil
+        let result = snapshot
         lock.unlock()
         oldExpiry?.cancel()
+        notify(result)
     }
 
     private func startStream(gen: Int, service: String, attemptID: String) {
@@ -282,8 +324,10 @@ public final class LoginAttemptController: @unchecked Sendable {
         snapshot.attemptID = nil
         snapshot.phase = .ended
         snapshot.prompt = nil
+        let result = snapshot
         lock.unlock()
         oldExpiry?.cancel()
+        notify(result)
         if !service.isEmpty {
             sendCancel(service: service, attemptID: attemptID)
         }
@@ -321,8 +365,10 @@ public final class LoginAttemptController: @unchecked Sendable {
             }
             snapshot.phase = .done
             snapshot.prompt = nil
+            let result = snapshot
             lock.unlock()
             oldExpiry?.cancel()
+            notify(result)
             return .terminal
         case "failed":
             activeGeneration = nil
@@ -340,8 +386,10 @@ public final class LoginAttemptController: @unchecked Sendable {
             let message = nonEmpty(event.error) ?? "Login failed"
             snapshot.phase = .failed(message)
             snapshot.prompt = nil
+            let result = snapshot
             lock.unlock()
             oldExpiry?.cancel()
+            notify(result)
             return .terminal
         case "":
             activeGeneration = nil
@@ -354,8 +402,10 @@ public final class LoginAttemptController: @unchecked Sendable {
             snapshot.attemptID = nil
             snapshot.phase = .ended
             snapshot.prompt = nil
+            let result = snapshot
             lock.unlock()
             oldExpiry?.cancel()
+            notify(result)
             return .terminal
         default:
             let expiry = promptExpiry(for: event)
@@ -379,8 +429,10 @@ public final class LoginAttemptController: @unchecked Sendable {
                 promptExpiresAt = nil
                 expiryTask = nil
             }
+            let result = snapshot
             lock.unlock()
             oldExpiry?.cancel()
+            notify(result)
             return .updated
         }
     }
@@ -444,10 +496,87 @@ public final class LoginAttemptController: @unchecked Sendable {
     }
 
     private func sendCancel(service: String, attemptID: String) {
-        let client = self.client
-        Task {
-            try? await client.cancelLogin(service: service, attemptID: attemptID)
+        track { [weak self] in
+            guard let self else {
+                return
+            }
+            await self.cancelAttempt(service: service, attemptID: attemptID)
         }
+    }
+
+    private func cancelAttempt(service: String, attemptID: String) async {
+        do {
+            try await client.cancelLogin(service: service, attemptID: attemptID)
+        } catch {
+        }
+        let handler = withLock { onCancelFinished }
+        handler?()
+    }
+
+    private func track(_ operation: @escaping @Sendable () async -> Void) {
+        lock.lock()
+        nextTaskID += 1
+        let id = nextTaskID
+        let task: Task<Void, Never> = Task { [weak self] in
+            await operation()
+            self?.taskFinished(id)
+        }
+        pendingTasks[id] = task
+        lock.unlock()
+    }
+
+    private func taskFinished(_ id: Int) {
+        lock.lock()
+        pendingTasks[id] = nil
+        lock.unlock()
+    }
+
+    private func withLock<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer {
+            lock.unlock()
+        }
+        return body()
+    }
+
+    private func notify(_ snapshot: LoginAttemptSnapshot) {
+        let handler = withLock { onChange }
+        handler?(snapshot)
+    }
+
+    public func waitForPendingWork(timeout: TimeInterval) async {
+        let tasks = withLock { Array(pendingTasks.values) }
+        guard !tasks.isEmpty else {
+            return
+        }
+        let gate = WaitGate()
+        let waiter: Task<Void, Never> = Task {
+            for task in tasks {
+                await task.value
+            }
+            gate.finish()
+        }
+        let timeoutTask: Task<Void, Never> = Task {
+            do {
+                try await Task.sleep(nanoseconds: Self.sleepNanoseconds(timeout))
+            } catch {
+            }
+            gate.finish()
+        }
+        _ = waiter
+        await gate.wait()
+        timeoutTask.cancel()
+    }
+
+    private static func sleepNanoseconds(_ seconds: TimeInterval) -> UInt64 {
+        if seconds <= 0 {
+            return 0
+        }
+        let value = seconds * 1_000_000_000
+        if value >= Double(UInt64.max) {
+            return UInt64.max
+        }
+        return UInt64(value)
     }
 
     private static func message(for error: Error) -> String {
@@ -470,5 +599,37 @@ public final class LoginAttemptController: @unchecked Sendable {
             return UInt64.max
         }
         return UInt64(value)
+    }
+}
+
+private final class WaitGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    func finish() {
+        lock.lock()
+        if done {
+            lock.unlock()
+            return
+        }
+        done = true
+        let waiter = continuation
+        continuation = nil
+        lock.unlock()
+        waiter?.resume()
+    }
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if done {
+                lock.unlock()
+                continuation.resume()
+            } else {
+                self.continuation = continuation
+                lock.unlock()
+            }
+        }
     }
 }

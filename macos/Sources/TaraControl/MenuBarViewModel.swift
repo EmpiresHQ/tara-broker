@@ -1,0 +1,389 @@
+import Foundation
+
+public protocol BrokerStatusClient: LoginClient {
+    func services() async throws -> [ServiceStatus]
+    func about() async throws -> About?
+}
+
+extension ControlSocketClient: BrokerStatusClient {}
+
+public final class MenuBarViewModel: @unchecked Sendable {
+    public static let defaultPollInterval: TimeInterval = 30
+
+    private let client: any BrokerStatusClient
+    private let opener: any URLOpener
+    private let processRunner: any ProcessRunning
+    private let stateDirectory: URL
+    private let pollInterval: TimeInterval
+    private let fileExists: @Sendable (String) -> Bool
+    private let loginController: LoginAttemptController
+    private let lock = NSLock()
+
+    private var _rows: [ServiceRow] = []
+    private var _brokerRunning = false
+    private var _statusMessage: String?
+    private var _dashboardBaseURL: URL?
+    private var _restartError: String?
+    private var _onChange: (@Sendable () -> Void)?
+    private var _pollTask: Task<Void, Never>?
+    private var _nextRefreshSequence = 0
+    private var _lastAppliedRefreshSequence = 0
+
+    public init(
+        client: any BrokerStatusClient,
+        opener: any URLOpener,
+        processRunner: any ProcessRunning,
+        stateDirectory: URL = ControlSocketClient.defaultStateDirectory,
+        pollInterval: TimeInterval = MenuBarViewModel.defaultPollInterval,
+        fileExists: @escaping @Sendable (String) -> Bool = {
+            FileManager.default.fileExists(atPath: $0)
+        }
+    ) {
+        self.client = client
+        self.opener = opener
+        self.processRunner = processRunner
+        self.stateDirectory = stateDirectory
+        self.pollInterval = pollInterval
+        self.fileExists = fileExists
+        let controller = LoginAttemptController(client: client)
+        self.loginController = controller
+        controller.setOnChange { [weak self] snapshot in
+            self?.loginChanged(snapshot)
+        }
+        controller.setOnCancelFinished { [weak self] in
+            self?.cancelFinished()
+        }
+    }
+
+    public func setOnChange(_ handler: (@Sendable () -> Void)?) {
+        withLock {
+            _onChange = handler
+        }
+    }
+
+    public var rows: [ServiceRow] {
+        withLock { _rows }
+    }
+
+    public var brokerRunning: Bool {
+        withLock { _brokerRunning }
+    }
+
+    public var statusMessage: String? {
+        withLock { _statusMessage }
+    }
+
+    public var restartError: String? {
+        withLock { _restartError }
+    }
+
+    public var iconState: IconState {
+        IconRules.state(brokerRunning: brokerRunning, rows: rows)
+    }
+
+    public var login: LoginAttemptSnapshot {
+        loginController.current
+    }
+
+    public var loginDetailsURL: URL? {
+        guard let base = resolvedDashboardBaseURL() else {
+            return nil
+        }
+        return Self.appendPath("login-details", to: base)
+    }
+
+    public var hasActiveLogin: Bool {
+        switch loginController.current.phase {
+        case .starting, .pending:
+            return true
+        case .idle, .done, .failed, .ended:
+            return false
+        }
+    }
+
+    public func refreshStatus() async {
+        let sequence = withLock { () -> Int in
+            _nextRefreshSequence += 1
+            return _nextRefreshSequence
+        }
+        do {
+            let statuses = try await client.services()
+            let rows = ServiceRows.make(from: statuses)
+            var aboutBase: URL?
+            do {
+                if let about = try await client.about(),
+                   !about.dashboardURL.isEmpty,
+                   let url = URL(string: about.dashboardURL) {
+                    aboutBase = url
+                }
+            } catch {
+                // An older broker has no about route; the addresses file is the fallback.
+            }
+            let applied = withLock { () -> Bool in
+                guard sequence > _lastAppliedRefreshSequence else {
+                    return false
+                }
+                _lastAppliedRefreshSequence = sequence
+                _brokerRunning = true
+                _rows = rows
+                _statusMessage = nil
+                _dashboardBaseURL = aboutBase
+                return true
+            }
+            if applied {
+                notifyChange()
+            }
+        } catch {
+            let applied = withLock { () -> Bool in
+                guard sequence > _lastAppliedRefreshSequence else {
+                    return false
+                }
+                _lastAppliedRefreshSequence = sequence
+                _brokerRunning = false
+                _rows = []
+                _statusMessage = Self.message(for: error)
+                return true
+            }
+            if applied {
+                notifyChange()
+            }
+        }
+    }
+
+    public func windowDidOpen() {
+        Task { [weak self] in
+            await self?.refreshStatus()
+        }
+    }
+
+    public func systemDidWake() {
+        Task { [weak self] in
+            await self?.refreshStatus()
+        }
+    }
+
+    public func startPolling() {
+        let interval = pollInterval
+        withLock {
+            guard _pollTask == nil else {
+                return
+            }
+            let task = Task { [weak self] in
+                guard let self else {
+                    return
+                }
+                await self.refreshStatus()
+                while !Task.isCancelled {
+                    do {
+                        try await Task.sleep(nanoseconds: Self.sleepNanoseconds(interval))
+                    } catch {
+                        break
+                    }
+                    if Task.isCancelled {
+                        break
+                    }
+                    await self.refreshStatus()
+                }
+            }
+            _pollTask = task
+        }
+    }
+
+    public func stopPolling() {
+        let task = withLock { () -> Task<Void, Never>? in
+            let current = _pollTask
+            _pollTask = nil
+            return current
+        }
+        task?.cancel()
+    }
+
+    public func startLogin(service: String, method: String, binding: String) {
+        loginController.start(service: service, method: method, binding: binding)
+    }
+
+    public func startLogin(_ row: ServiceRow) {
+        if case let .login(method, binding) = row.action {
+            startLogin(service: row.service, method: method, binding: binding)
+        }
+    }
+
+    public func cancelLogin() {
+        loginController.cancel()
+    }
+
+    public func closePanel() {
+        loginController.cancel()
+    }
+
+    public func openDashboard() {
+        guard let url = resolvedDashboardBaseURL() else {
+            setStatusMessageIfRunning("The dashboard address could not be read.")
+            return
+        }
+        opener.open(url)
+    }
+
+    public func openLoginDetails() {
+        guard let url = loginDetailsURL else {
+            setStatusMessageIfRunning("The dashboard address could not be read.")
+            return
+        }
+        opener.open(url)
+    }
+
+    public func restartBroker() async {
+        let candidates = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
+        guard let brew = candidates.first(where: { fileExists($0) }) else {
+            setRestartError("Homebrew was not found, so the broker could not be restarted.")
+            return
+        }
+        let folder = URL(fileURLWithPath: brew).deletingLastPathComponent().path
+        let result = await processRunner.run(
+            executable: brew,
+            arguments: ["services", "restart", "tara-broker"],
+            environment: ["PATH": "\(folder):/usr/bin:/bin"]
+        )
+        if result.exitCode == 0 {
+            setRestartError(nil)
+            await refreshStatus()
+            return
+        }
+        let errorText = result.errorOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let outputText = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        let detail = errorText.isEmpty ? outputText : errorText
+        if detail.isEmpty {
+            setRestartError("Could not restart the broker (exit code \(result.exitCode)).")
+        } else {
+            setRestartError("Could not restart the broker: \(detail)")
+        }
+    }
+
+    @discardableResult
+    public func beginQuit() -> Bool {
+        stopPolling()
+        let active = hasActiveLogin
+        loginController.cancel()
+        return active || loginController.hasPendingWork
+    }
+
+    public func finishQuit(timeout: TimeInterval = 3) async {
+        await loginController.waitForPendingWork(timeout: timeout)
+    }
+
+    private func loginChanged(_ snapshot: LoginAttemptSnapshot) {
+        notifyChange()
+        switch snapshot.phase {
+        case .done, .failed, .ended:
+            requestRefresh()
+        case .idle, .starting, .pending:
+            break
+        }
+    }
+
+    private func cancelFinished() {
+        requestRefresh()
+    }
+
+    private func requestRefresh() {
+        Task { [weak self] in
+            await self?.refreshStatus()
+        }
+    }
+
+    private func resolvedDashboardBaseURL() -> URL? {
+        let (cached, running) = withLock { (_dashboardBaseURL, _brokerRunning) }
+        if running, let cached {
+            return cached
+        }
+        if let fromFile = addressesDashboardURL() {
+            return fromFile
+        }
+        return cached
+    }
+
+    private func addressesDashboardURL() -> URL? {
+        let file = stateDirectory.appendingPathComponent("addresses.json")
+        guard let data = try? Data(contentsOf: file),
+              let addresses = try? JSONDecoder().decode(StoredAddresses.self, from: data),
+              !addresses.dashboardAddr.isEmpty else {
+            return nil
+        }
+        return URL(string: "http://\(addresses.dashboardAddr)/")
+    }
+
+    private func setRestartError(_ message: String?) {
+        withLock {
+            _restartError = message
+        }
+        notifyChange()
+    }
+
+    private func setStatusMessageIfRunning(_ message: String) {
+        let changed = withLock { () -> Bool in
+            guard _brokerRunning else {
+                return false
+            }
+            _statusMessage = message
+            return true
+        }
+        if changed {
+            notifyChange()
+        }
+    }
+
+    private func notifyChange() {
+        let handler = withLock { _onChange }
+        handler?()
+    }
+
+    private func withLock<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer {
+            lock.unlock()
+        }
+        return body()
+    }
+
+    private static func appendPath(_ path: String, to base: URL) -> URL? {
+        var text = base.absoluteString
+        while text.hasSuffix("/") {
+            text.removeLast()
+        }
+        return URL(string: text + "/" + path)
+    }
+
+    private static func message(for error: Error) -> String {
+        if let control = error as? ControlError {
+            switch control {
+            case .brokerNotRunning:
+                return "The broker is not running."
+            case let .refused(_, message):
+                return message.isEmpty ? control.localizedDescription : message
+            case .socketPathTooLong, .invalidResponse:
+                return control.localizedDescription
+            }
+        }
+        let text = error.localizedDescription
+        return text.isEmpty ? "The broker is not running." : text
+    }
+
+    private static func sleepNanoseconds(_ seconds: TimeInterval) -> UInt64 {
+        if seconds <= 0 {
+            return 0
+        }
+        let value = seconds * 1_000_000_000
+        if value >= Double(UInt64.max) {
+            return UInt64.max
+        }
+        return UInt64(value)
+    }
+}
+
+private struct StoredAddresses: Decodable {
+    let dashboardAddr: String
+
+    enum CodingKeys: String, CodingKey {
+        case dashboardAddr = "dashboard_addr"
+    }
+}
