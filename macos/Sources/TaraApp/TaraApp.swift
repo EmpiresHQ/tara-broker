@@ -13,7 +13,7 @@ struct TaraApp {
         }
         let application = NSApplication.shared
         application.setActivationPolicy(.accessory)
-        let delegate = AppDelegate(testNotification: testNotification)
+        let delegate = AppDelegate(testNotification: testNotification, instanceLock: instanceLock)
         application.delegate = delegate
         withExtendedLifetime(instanceLock) {
             withExtendedLifetime(delegate) {
@@ -54,13 +54,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var wakeObserver: NSObjectProtocol?
     private var quitting = false
 
-    init(testNotification: Bool) {
+    init(testNotification: Bool, instanceLock: SingleInstanceLock?) {
         self.testNotification = testNotification
         let model = MenuBarViewModel(
             client: ControlSocketClient(),
             opener: WorkspaceURLOpener(),
             processRunner: SystemProcessRunner(),
-            notificationCenter: SystemNotificationCenter()
+            notificationCenter: SystemNotificationCenter(),
+            instanceLock: instanceLock
         )
         self.model = model
         self.store = ModelStore(model: model)
@@ -143,6 +144,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         model.setOnOpenWindow { [weak self] in
             Task { @MainActor in
                 self?.showPopover()
+            }
+        }
+        model.setOnQuitAfterRelaunch {
+            Task { @MainActor in
+                NSApplication.shared.terminate(nil)
             }
         }
     }
