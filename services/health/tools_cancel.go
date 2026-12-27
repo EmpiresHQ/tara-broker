@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"time"
 
 	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/tara"
@@ -13,6 +14,12 @@ import (
 const (
 	cancelTool = "cancel_appointment"
 	cancelName = "dr-cancel"
+
+	// The portal writes appointment times as Estonian local time.
+	appointmentLayout = "2006-01-02T15:04:05"
+	appointmentZone   = "Europe/Tallinn"
+	// cancelNotice is how long before the visit the portal stops offering it.
+	cancelNotice = 24 * time.Hour
 )
 
 const cancelSchema = `{
@@ -70,6 +77,21 @@ func handleCancel(ctx context.Context, op *tara.Op, args json.RawMessage) (any, 
 	if updatable, _ := lookupPath(item, "isUpdatable"); updatable != true {
 		return nil, errCancelClosed
 	}
+	zone, err := time.LoadLocation(appointmentZone)
+	if err != nil {
+		return nil, tara.Errf(tara.CodeUpstream, "the time zone of the appointment is not available")
+	}
+	starts, err := time.ParseInLocation(appointmentLayout, stringAt(item, "effectiveTime"), zone)
+	if err != nil {
+		return nil, errUnreadableAnswer()
+	}
+	now := op.Now
+	if now.IsZero() {
+		now = tara.RealClock{}.Now()
+	}
+	if starts.Sub(now) < cancelNotice {
+		return nil, errCancelClosed
+	}
 
 	body, err := json.Marshal(map[string]string{"personalCode": op.Subject.ID, "appointmentId": in.AppointmentID})
 	if err != nil {
@@ -80,6 +102,10 @@ func handleCancel(ctx context.Context, op *tara.Op, args json.RawMessage) (any, 
 		Header:   http.Header{"Accept": {acceptAny}, "Content-Type": {contentTypeJSON}},
 		Body:     body,
 	})
+	switch tara.CodeOf(err) {
+	case tara.CodeDenied, tara.CodeBadRequest:
+		return nil, err // refused before anything was sent
+	}
 	if err != nil || resp == nil {
 		return nil, errCancelUnknown
 	}
@@ -103,20 +129,28 @@ func handleCancel(ctx context.Context, op *tara.Op, args json.RawMessage) (any, 
 }
 
 // listedAppointment returns the item of the appointments list with this id, or
-// nil when the list does not hold it.
+// nil when the list does not hold it. The list is evidence that an appointment
+// is gone, so a repeated key, an entry without an id or a repeated id is an error.
 func listedAppointment(ctx context.Context, op *tara.Op, id string) (any, error) {
-	value, present, err := fetchResult(ctx, op, "appointments", nil)
+	value, present, ambiguous, err := fetchResultRaw(ctx, op, "appointments", nil)
 	if err != nil {
 		return nil, err
 	}
 	list, ok := value.([]any)
-	if !present || !ok {
+	if !present || !ok || ambiguous {
 		return nil, errUnreadableAnswer()
 	}
+	var found any
+	seen := map[string]bool{}
 	for _, item := range list {
-		if appointmentID(item) == id {
-			return item, nil
+		itemID := appointmentID(item)
+		if itemID == "" || seen[itemID] {
+			return nil, errUnreadableAnswer()
+		}
+		seen[itemID] = true
+		if itemID == id {
+			found = item
 		}
 	}
-	return nil, nil
+	return found, nil
 }

@@ -112,9 +112,9 @@ The three questions T4 left open are settled in T5: `ToolCase.Hold` in the confo
 
 ## Later
 
-Change (`POST /api/digital-registry/dr-appointments/change`) and cancel is not in this epic.
+Change (`POST /api/digital-registry/dr-appointments/change`) is not in this epic.
 
-Cancel, read from the portal's own front-end on 2026-12-24 and **not yet measured live**:
+Cancel is the `cancel_appointment` tool. The protocol was read from the portal's own front-end on 2026-12-24 and **not yet measured live**:
 
 - `POST /api/digital-registry/appointments/cancel` with `{personalCode, appointmentId}`, where `appointmentId` is the string `"<root>_<extension>"` that `book` and `appointments` return as `id`.
 - `GET /api/digital-registry/appointments/{id}` with query `statusCode` and header `x-upp-personal-code` returns one appointment.

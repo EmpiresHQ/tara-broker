@@ -104,15 +104,21 @@ Only when `describe_service` lists `book` and your token may write.
   missed visit. For a paid time add `payment`; what it lists
   as `not_shown` the owner has to read on the portal. If the result is `incomplete`,
   the booking exists; read the rest from `appointments`.
-- To cancel, take the `id` from `appointments`, tell the owner which time,
-  place and doctor it is, and call `cancel_appointment` only after they agree to
-  cancel exactly that one. It cannot be undone, a free time may be gone and the
-  referral may have expired. Within 24 hours only the clinic can cancel.
 - Never call `book` twice for the same wish. If an answer leaves it unclear
   whether the booking exists, read `appointments` before anything else.
 - If `book` says the booking e-mail is missing, ask the owner to set it on the
   dashboard's Login details page (`/login-details`; the dashboard address is
   printed by `tara-brokerd url dashboard`). Do not ask for the e-mail in chat.
+
+## Cancelling an appointment
+
+Only when `describe_service` lists `cancel_appointment` and your token may write.
+
+- Take the `id` from `appointments`, tell the owner which time,
+  place and doctor it is, and call `cancel_appointment` only after they agree to
+  cancel exactly that one. It cannot be undone, a free time may be gone and the
+  referral may have expired. Within 24 hours only the clinic can cancel.
+- Never repeat a failed call: read `appointments` first.
 
 ## Handling what you read
 

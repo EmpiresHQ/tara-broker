@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
@@ -12,7 +13,7 @@ import (
 const (
 	cancelArgs   = `{"appointment_id":"1.2.5_booking-1"}`
 	cancelOther  = `{"idRoot":"1.2.5","idExtension":"booking-2","status":"new","isUpdatable":true}`
-	cancelListed = `{"result":[` + cancelOther + `,{"idRoot":"1.2.5","idExtension":"booking-1","status":"new","isUpdatable":true}]}`
+	cancelListed = `{"result":[` + cancelOther + `,{"idRoot":"1.2.5","idExtension":"booking-1","status":"new","effectiveTime":"2035-04-01T09:00:00","isUpdatable":true}]}`
 	cancelGone   = `{"result":[` + cancelOther + `]}`
 )
 
@@ -64,6 +65,32 @@ func TestCancel(t *testing.T) {
 	}
 }
 
+// cancelAt is the list with the appointment this long after the test clock.
+func cancelAt(ahead time.Duration) string {
+	zone, err := time.LoadLocation(appointmentZone)
+	if err != nil {
+		panic(err)
+	}
+	op := taratest.NewOp(taratest.NewToolClient(newTestService(), "cancel_appointment", true), testSubjectActor(), testPrincipalActor())
+	return strings.Replace(cancelListed, "2035-04-01T09:00:00", op.Now.Add(ahead).In(zone).Format(appointmentLayout), 1)
+}
+
+// TestCancelNotice checks that a visit just outside the notice is cancelled.
+func TestCancelNotice(t *testing.T) {
+	fc := cancelClient(t, true, cancelGone)
+	list := cancelAt(25 * time.Hour)
+	fc.OnFunc("appointments", func(tara.Request) (*tara.Response, error) {
+		body := list
+		if strings.Contains(bookSent(fc), "dr-cancel") {
+			body = cancelGone
+		}
+		return &tara.Response{Status: 200, Body: []byte(body)}, nil
+	})
+	if _, err := runCancel(t, fc, cancelArgs); err != nil {
+		t.Fatalf("cancel failed: %v", err)
+	}
+}
+
 // TestCancelSendsNothing covers the refusals that come before the request.
 func TestCancelSendsNothing(t *testing.T) {
 	for name, tc := range map[string]struct{ args, list, want string }{
@@ -71,6 +98,10 @@ func TestCancelSendsNothing(t *testing.T) {
 		"not listed":    {cancelArgs, cancelGone, errCancelNotFound.Error()},
 		"not updatable": {cancelArgs, strings.ReplaceAll(cancelListed, "true", "false"), errCancelClosed.Error()},
 		"no flag":       {cancelArgs, strings.ReplaceAll(cancelListed, `,"isUpdatable":true`, ""), errCancelClosed.Error()},
+		"too late":      {cancelArgs, cancelAt(23 * time.Hour), errCancelClosed.Error()},
+		"no time":       {cancelArgs, strings.Replace(cancelListed, "2035-04-01T09:00:00", "", 1), errUnreadableAnswer().Error()},
+		"repeated flag": {cancelArgs, strings.Replace(cancelListed, `"status":"new","eff`, `"isUpdatable":false,"eff`, 1), errUnreadableAnswer().Error()},
+		"repeated id":   {cancelArgs, strings.Replace(cancelListed, "booking-2", "booking-1", 1), errUnreadableAnswer().Error()},
 		"unreadable":    {cancelArgs, `{"result":null}`, errUnreadableAnswer().Error()},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -85,8 +116,9 @@ func TestCancelSendsNothing(t *testing.T) {
 		})
 	}
 	fc := cancelClient(t, false, cancelGone)
-	if _, err := runCancel(t, fc, cancelArgs); err == nil || strings.Contains(bookSent(fc), "dr-cancel") {
-		t.Error("cancel worked without write access")
+	_, err := runCancel(t, fc, cancelArgs)
+	if tara.CodeOf(err) != tara.CodeBadRequest || strings.Contains(bookSent(fc), "dr-cancel") {
+		t.Errorf("cancel without write access: %v", err)
 	}
 }
 
@@ -103,6 +135,8 @@ func TestCancelOnce(t *testing.T) {
 		"500":          {func(fc *taratest.FakeClient) { fc.On("dr-cancel", 500, "private") }, cancelGone, unknown},
 		"too late":     {func(fc *taratest.FakeClient) { fc.On("dr-cancel", 400, `{"code":"IS_NO_LONGER_EDITABLE"}`) }, cancelListed, errCancelClosed.Error()},
 		"still listed": {func(*taratest.FakeClient) {}, cancelListed, unknown},
+		"no ids":       {func(*taratest.FakeClient) {}, `{"result":[{}]}`, unknown},
+		"two results":  {func(*taratest.FakeClient) {}, `{"result":[` + cancelOther + `],"result":[]}`, unknown},
 		"list failed":  {func(*taratest.FakeClient) {}, "not json", unknown},
 	} {
 		t.Run(name, func(t *testing.T) {
