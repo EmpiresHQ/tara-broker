@@ -1,6 +1,4 @@
 import AppKit
-import CoreImage
-import CoreImage.CIFilterBuiltins
 import SwiftUI
 import TaraControl
 
@@ -256,10 +254,18 @@ private struct LoginPanelView: View {
         if let prompt = snapshot.prompt {
             switch prompt {
             case let .qrLink(link):
-                QRCodeView(text: link)
-                    .id(link)
+                if let image = QRCodeRenderer.image(forDeviceLink: link) {
+                    Image(nsImage: image)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 240, height: 240)
+                } else {
+                    Text("Cannot draw the QR code")
+                        .foregroundColor(.secondary)
+                }
             case let .qrPNG(encoded):
-                if let data = Data(base64Encoded: encoded), let image = NSImage(data: data) {
+                if let image = QRCodeRenderer.image(forQRPNG: encoded) {
                     Image(nsImage: image)
                         .interpolation(.none)
                         .resizable()
@@ -293,45 +299,5 @@ private struct LoginPanelView: View {
             return row.title
         }
         return snapshot.service ?? "Login"
-    }
-}
-
-private struct QRCodeView: View {
-    let text: String
-
-    var body: some View {
-        if let image = QRCodeRenderer.image(for: text) {
-            Image(nsImage: image)
-                .interpolation(.none)
-                .resizable()
-                .scaledToFit()
-                .frame(width: 240, height: 240)
-        } else {
-            Text("Cannot draw the QR code")
-                .foregroundColor(.secondary)
-        }
-    }
-}
-
-private enum QRCodeRenderer {
-    private static let context = CIContext()
-
-    static func image(for text: String, side: CGFloat = 240) -> NSImage? {
-        guard let data = text.data(using: .utf8) else {
-            return nil
-        }
-        let filter = CIFilter.qrCodeGenerator()
-        filter.message = data
-        filter.correctionLevel = "M"
-        guard let output = filter.outputImage else {
-            return nil
-        }
-        let width = max(output.extent.width, 1)
-        let scale = max(1, floor(side / width))
-        let scaled = output.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else {
-            return nil
-        }
-        return NSImage(cgImage: cgImage, size: NSSize(width: side, height: side))
     }
 }
