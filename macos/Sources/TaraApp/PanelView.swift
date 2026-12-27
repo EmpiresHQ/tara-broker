@@ -32,8 +32,15 @@ struct PanelView: View {
                     .foregroundColor(.secondary)
             }
 
-            if let version = model.availableVersion {
-                Text("Version \(version) is available")
+            if showsUpdateSection {
+                VStack(alignment: .leading, spacing: 4) {
+                    updateStatusView
+                    updateActionView
+                }
+            }
+
+            if let note = model.updateNote {
+                Text(note)
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -79,6 +86,82 @@ struct PanelView: View {
         }
         .padding(14)
         .frame(width: 360)
+    }
+
+    private var showsUpdateSection: Bool {
+        if case .finished = model.updatePhase {
+            return false
+        }
+        return model.hasUnfinishedUpdate || model.isUpdating || model.availableVersion != nil
+    }
+
+    @ViewBuilder
+    private var updateStatusView: some View {
+        switch model.updatePhase {
+        case let .running(step, installedVersion):
+            if let installedVersion {
+                Text("Installed version \(installedVersion).")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            Text("Updating: \(step.title)")
+                .font(.caption)
+        case let .failed(failure, installedVersion):
+            if let installedVersion {
+                Text("Installed version \(installedVersion).")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            Text(failure.message)
+                .font(.caption)
+                .foregroundColor(.red)
+        case let .waitingForFormula(installedVersion):
+            Text("Homebrew does not have the release yet (installed version \(installedVersion)).")
+                .font(.caption)
+                .foregroundColor(.secondary)
+        case .idle:
+            if let record = model.updateRecord {
+                Text("The update to \(record.targetVersion) is unfinished.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            } else if let version = model.availableVersion {
+                Text("Version \(version) is available")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+        case .finished:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private var updateActionView: some View {
+        switch model.updatePhase {
+        case .running:
+            EmptyView()
+        case .failed, .waitingForFormula:
+            Button("Retry") {
+                Task {
+                    await model.retryUpdate()
+                }
+            }
+        case .idle:
+            if model.hasUnfinishedUpdate {
+                Button("Retry") {
+                    Task {
+                        await model.retryUpdate()
+                    }
+                }
+            } else if model.availableVersion != nil {
+                Button("Update") {
+                    Task {
+                        await model.startUpdate()
+                    }
+                }
+            }
+        case .finished:
+            EmptyView()
+        }
     }
 
     private func shouldShowLogin(_ snapshot: LoginAttemptSnapshot) -> Bool {

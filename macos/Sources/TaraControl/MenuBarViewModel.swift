@@ -19,12 +19,14 @@ public final class MenuBarViewModel: @unchecked Sendable {
     private let loginController: LoginAttemptController
     private let notificationCenter: (any NotificationCenterClient)?
     private let notificationModel: NotificationModel?
+    private let updateController: UpdateController
     private let lock = NSLock()
 
     private var _rows: [ServiceRow] = []
     private var _brokerRunning = false
     private var _statusMessage: String?
     private var _dashboardBaseURL: URL?
+    private var _brokerVersion: String?
     private var _availableVersion: String?
     private var _notificationsAllowed: Bool?
     private var _restartError: String?
@@ -46,7 +48,12 @@ public final class MenuBarViewModel: @unchecked Sendable {
             FileManager.default.fileExists(atPath: $0)
         },
         notificationCenter: (any NotificationCenterClient)? = nil,
-        notifiedStore: (any NotifiedStateStore)? = nil
+        notifiedStore: (any NotifiedStateStore)? = nil,
+        updateStore: (any UpdateStateStore)? = nil,
+        instanceLock: SingleInstanceLock? = nil,
+        updateWait: (@Sendable (TimeInterval) async -> Void)? = nil,
+        updateProbeTimeout: TimeInterval = 2,
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) {
         self.client = client
         self.opener = opener
@@ -64,6 +71,17 @@ public final class MenuBarViewModel: @unchecked Sendable {
         }
         let controller = LoginAttemptController(client: client)
         self.loginController = controller
+        let probeTimeout = updateProbeTimeout
+        self.updateController = UpdateController(
+            processRunner: processRunner,
+            fileExists: fileExists,
+            store: updateStore ?? UserDefaultsUpdateStateStore(),
+            instanceLock: instanceLock,
+            wait: updateWait ?? { seconds in
+                await UpdateController.systemWait(seconds: seconds)
+            },
+            environment: environment
+        )
         controller.setOnChange { [weak self] snapshot in
             self?.loginChanged(snapshot)
         }
@@ -72,6 +90,15 @@ public final class MenuBarViewModel: @unchecked Sendable {
         }
         notificationCenter?.setOnClick { [weak self] _ in
             self?.notificationClicked()
+        }
+        updateController.setOnChange { [weak self] in
+            self?.notifyChange()
+        }
+        updateController.setProbeBroker { [weak self] in
+            guard let self else {
+                return .notRunning
+            }
+            return await self.probeBroker(timeout: probeTimeout)
         }
     }
 
@@ -105,6 +132,54 @@ public final class MenuBarViewModel: @unchecked Sendable {
 
     public var availableVersion: String? {
         withLock { _availableVersion }
+    }
+
+    public var updatePhase: UpdatePhase {
+        updateController.phase
+    }
+
+    public var updateRecord: UpdateRecord? {
+        updateController.pendingRecord
+    }
+
+    public var updateNote: String? {
+        updateController.note
+    }
+
+    public var isUpdating: Bool {
+        updateController.isRunning
+    }
+
+    public var hasUnfinishedUpdate: Bool {
+        updateController.hasUnfinishedUpdate
+    }
+
+    public var updateFailure: UpdateFailure? {
+        switch updateController.phase {
+        case let .failed(failure, _):
+            return failure
+        case .idle, .running, .waitingForFormula, .finished:
+            return nil
+        }
+    }
+
+    public var updateInstalledVersion: String? {
+        switch updateController.phase {
+        case let .running(_, installed):
+            return installed
+        case let .failed(_, installed):
+            return installed
+        case let .waitingForFormula(installed):
+            return installed
+        case let .finished(installed, _):
+            return installed.isEmpty ? nil : installed
+        case .idle:
+            return nil
+        }
+    }
+
+    public func setOnQuitAfterRelaunch(_ handler: (@Sendable () -> Void)?) {
+        updateController.setOnQuitAfterRelaunch(handler)
     }
 
     public var notificationsAllowed: Bool? {
@@ -187,6 +262,7 @@ public final class MenuBarViewModel: @unchecked Sendable {
                 _rows = rows
                 _statusMessage = nil
                 _dashboardBaseURL = aboutBase
+                _brokerVersion = about?.version
                 _availableVersion = Self.availableVersion(from: about)
                 guard let model = self.notificationModel else {
                     return (true, [])
@@ -331,6 +407,18 @@ public final class MenuBarViewModel: @unchecked Sendable {
         opener.open(url)
     }
 
+    public func startUpdate() async {
+        guard let target = availableVersion else {
+            return
+        }
+        let starting = withLock { _brokerVersion } ?? ""
+        await updateController.start(startingVersion: starting, targetVersion: target)
+    }
+
+    public func retryUpdate() async {
+        await updateController.retry()
+    }
+
     public func restartBroker() async {
         let candidates = ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
         guard let brew = candidates.first(where: { fileExists($0) }) else {
@@ -388,6 +476,56 @@ public final class MenuBarViewModel: @unchecked Sendable {
         Task { [weak self] in
             await self?.refreshStatus()
         }
+    }
+
+    private enum BrokerProbeCall: Sendable {
+        case running([ServiceStatus])
+        case failure(String)
+    }
+
+    private func probeBroker(timeout: TimeInterval) async -> BrokerProbeResult {
+        let client = self.client
+        let result: BrokerProbeCall? = await raceWithTimeout(seconds: timeout) {
+            do {
+                let statuses = try await client.services()
+                return .running(statuses)
+            } catch {
+                return .failure(MenuBarViewModel.message(for: error))
+            }
+        }
+        guard let result else {
+            setBrokerProbeState(
+                running: false,
+                rows: [],
+                status: "The broker did not respond."
+            )
+            return .timedOut
+        }
+        switch result {
+        case let .running(statuses):
+            setBrokerProbeState(
+                running: true,
+                rows: ServiceRows.make(from: statuses),
+                status: nil
+            )
+            return .running
+        case let .failure(message):
+            setBrokerProbeState(
+                running: false,
+                rows: [],
+                status: message
+            )
+            return .notRunning
+        }
+    }
+
+    private func setBrokerProbeState(running: Bool, rows: [ServiceRow], status: String?) {
+        withLock {
+            _brokerRunning = running
+            _rows = rows
+            _statusMessage = status
+        }
+        notifyChange()
     }
 
     private func resolvedDashboardBaseURL() -> URL? {
