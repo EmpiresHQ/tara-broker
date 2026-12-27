@@ -1,21 +1,29 @@
 class TaraBroker < Formula
   desc "Sessions with Estonian state portals for AI assistants"
   homepage "https://github.com/EmpiresHQ/tara-broker"
-  version "0.3.12"
+  version "0.3.13"
 
   on_macos do
     on_arm do
-      url "https://github.com/EmpiresHQ/tara-broker/releases/download/v0.3.12/tara-broker-darwin-arm64.tar.gz"
-      sha256 "fe1296b3d554b5f3665422c0525ac645883f5ed0761e09416d3404a6a9f9f061"
+      url "https://github.com/EmpiresHQ/tara-broker/releases/download/v0.3.13/tara-broker-darwin-arm64.tar.gz"
+      sha256 "abe03c383574ea89ed0a301ac04e0992b31c57799117571248fc3c649079faa3"
     end
     on_intel do
-      url "https://github.com/EmpiresHQ/tara-broker/releases/download/v0.3.12/tara-broker-darwin-amd64.tar.gz"
-      sha256 "da701e3b382891aec340bcfbde0e23e001cfd656ab1a48cfb9923887578fcd30"
+      url "https://github.com/EmpiresHQ/tara-broker/releases/download/v0.3.13/tara-broker-darwin-amd64.tar.gz"
+      sha256 "30c84358d1ac6c448d94a34e9583da0436ef63718a928da1e12b63b2414332fe"
     end
   end
 
   def install
     bin.install "tara-brokerd"
+    prefix.install "Tara.app"
+  end
+
+  def caveats
+    <<~EOS
+      Open Tara the first time with:
+        open "$(brew --prefix)/opt/tara-broker/Tara.app"
+    EOS
   end
 
   service do
