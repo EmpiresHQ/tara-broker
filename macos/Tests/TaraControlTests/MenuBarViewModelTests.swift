@@ -1453,6 +1453,44 @@ struct MenuBarViewModelTests {
         #expect(center.authorizationCalls == 1)
     }
 
+    @Test func notificationsOffSaysWhereToAllowAndButtonOpensSettings() async throws {
+        let services = [
+            makeService(
+                service: "health",
+                title: "Terviseportaal",
+                state: "not_connected",
+                reason: "expired"
+            ),
+        ]
+        let center = FakeNotificationCenter(authorization: false)
+        let opener = FakeURLOpener()
+        let model = MenuBarViewModel(
+            client: FakeAppBroker(services: { services }),
+            opener: opener,
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false },
+            notificationCenter: center,
+            notifiedStore: MemoryNotifiedStore()
+        )
+
+        await model.refreshStatus()
+        #expect(model.notificationsAllowed == false)
+        #expect(model.notificationsMessage ==
+            "Notifications are not allowed. Allow them in System Settings > Notifications > Tara.")
+
+        model.openNotificationSettings()
+        #expect(opener.opened == [
+            URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!,
+        ])
+
+        center.setCurrentAuthorization(true)
+        model.windowDidOpen()
+        let changed = await waitFor { model.notificationsAllowed == true }
+        #expect(changed)
+        #expect(model.notificationsMessage == nil)
+    }
+
     @Test func windowOpenWakeAndPollingRefresh() async throws {
         let client = FakeAppBroker(services: { [] })
         let model = MenuBarViewModel(

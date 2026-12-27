@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Darwin
 import SwiftUI
 import TaraControl
 
@@ -111,7 +112,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func runTestNotification() {
         let center = SystemNotificationCenter()
         Task { @MainActor in
-            _ = await TestNotification.run(center: center)
+            let outcome = await TestNotification.run(center: center)
+            if let reason = outcome.failureReason {
+                fputs("tara: \(reason)\n", stderr)
+                exit(1)
+            }
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             NSApplication.shared.terminate(nil)
         }

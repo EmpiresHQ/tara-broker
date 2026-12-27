@@ -186,6 +186,12 @@ public final class MenuBarViewModel: @unchecked Sendable {
         withLock { _notificationsAllowed }
     }
 
+    public var notificationsMessage: String? {
+        withLock { () -> String? in
+            _notificationsAllowed == false ? NotificationGuidance.message : nil
+        }
+    }
+
     @discardableResult
     public func requestNotificationPermission() async -> Bool {
         await ensureNotificationPermission()
@@ -394,6 +400,10 @@ public final class MenuBarViewModel: @unchecked Sendable {
             return
         }
         opener.open(url)
+    }
+
+    public func openNotificationSettings() {
+        opener.open(NotificationGuidance.settingsURL)
     }
 
     public func openLoginDetails() {

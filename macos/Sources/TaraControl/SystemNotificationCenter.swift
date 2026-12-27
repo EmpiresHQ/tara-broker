@@ -18,6 +18,10 @@ public final class SystemNotificationCenter: NSObject, NotificationCenterClient,
         center?.delegate = self
     }
 
+    public var isAvailable: Bool {
+        center != nil
+    }
+
     public func requestAuthorization() async -> Bool {
         guard let center = self.center else {
             return false

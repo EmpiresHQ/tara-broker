@@ -56,7 +56,16 @@ public enum NotificationCenterError: Error, Equatable, Sendable {
     case unavailable
 }
 
+public enum NotificationGuidance {
+    public static let message =
+        "Notifications are not allowed. Allow them in System Settings > Notifications > Tara."
+    public static let settingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
+    )!
+}
+
 public protocol NotificationCenterClient: Sendable {
+    var isAvailable: Bool { get }
     func requestAuthorization() async -> Bool
     func currentAuthorization() async -> Bool
     func deliver(_ notification: AppNotification) async throws
