@@ -126,6 +126,22 @@ func TestBookPaymentShapes(t *testing.T) {
 	}
 }
 
+// TestBookPaidMeasured covers the measured hold of a paid time: blank terms and
+// an empty list of accounts are left out, the clinic's rule is in the payment.
+func TestBookPaidMeasured(t *testing.T) {
+	fc := bookClient(t, true)
+	on(t, fc, "dr-create-held", 200, `{"result":{"bookingStatusCode":"HELD","amount":"30","referenceNumber":"100",`+
+		`"description":{"defaultValue":null,"et":"\n\t","en":"\n\t"},`+
+		`"paymentInstructions":{"defaultValue":null,"et":"Kliiniku reegel"},"bankAccountsInfo":[]}}`)
+	on(t, fc, "appointments", 200, `{"result":[{"idRoot":"1.2.3.4.5","idExtension":"BOOKING-1"}]}`)
+	got, err := runBook(t, fc, bookPaid)
+	if err != nil {
+		t.Fatalf("book failed: %v", err)
+	}
+	taratest.RequireJSON(t, "book", got, `{"status":"booked","id":"1.2.3.4.5_BOOKING-1","incomplete":true,`+
+		`"payment":{"amount":"30","reference_number":"100","instructions":{"et":"Kliiniku reegel"}}}`)
+}
+
 // TestBookReceiptSurvives checks that a confirmed booking is reported as booked
 // whatever happens to the read that describes it.
 func TestBookReceiptSurvives(t *testing.T) {

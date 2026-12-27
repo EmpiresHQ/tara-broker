@@ -27,7 +27,7 @@ func cancelClient(t *testing.T, write bool, after string) *taratest.FakeClient {
 }
 
 func scriptCancel(fc *taratest.FakeClient, after string) {
-	fc.On("dr-cancel", 200, `{}`)
+	fc.On("dr-cancel", 204, ``)
 	fc.OnFunc("appointments", func(tara.Request) (*tara.Response, error) {
 		body := cancelListed
 		for _, r := range fc.Requests() {
@@ -98,6 +98,7 @@ func TestCancelSendsNothing(t *testing.T) {
 		"not listed":    {cancelArgs, cancelGone, errCancelNotFound.Error()},
 		"not updatable": {cancelArgs, strings.ReplaceAll(cancelListed, "true", "false"), errCancelClosed.Error()},
 		"no flag":       {cancelArgs, strings.ReplaceAll(cancelListed, `,"isUpdatable":true`, ""), errCancelClosed.Error()},
+		"cancelled":     {cancelArgs, strings.Replace(cancelListed, `"booking-1","status":"new"`, `"booking-1","status":"nullified"`, 1), errCancelNotFound.Error()},
 		"too late":      {cancelArgs, cancelAt(23 * time.Hour), errCancelClosed.Error()},
 		"no time":       {cancelArgs, strings.Replace(cancelListed, "2035-04-01T09:00:00", "", 1), errUnreadableAnswer().Error()},
 		"repeated flag": {cancelArgs, strings.Replace(cancelListed, `"status":"new","eff`, `"isUpdatable":false,"eff`, 1), errUnreadableAnswer().Error()},

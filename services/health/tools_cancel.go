@@ -71,7 +71,7 @@ func handleCancel(ctx context.Context, op *tara.Op, args json.RawMessage) (any, 
 	if err != nil {
 		return nil, err
 	}
-	if item == nil {
+	if item == nil || stringAt(item, "status") == "nullified" {
 		return nil, errCancelNotFound
 	}
 	if updatable, _ := lookupPath(item, "isUpdatable"); updatable != true {
@@ -116,8 +116,8 @@ func handleCancel(ctx context.Context, op *tara.Op, args json.RawMessage) (any, 
 		}
 		return nil, errCancelUnknown
 	}
-	// The answer to a cancellation is not measured: an empty one is accepted, a
-	// broken one is not, and only the list proves the cancellation.
+	// The measured answer is an empty 204. A broken body is not accepted, and
+	// only the list proves the cancellation.
 	if len(bytes.TrimSpace(resp.Body)) > 0 && !json.Valid(resp.Body) {
 		return nil, errCancelUnknown
 	}

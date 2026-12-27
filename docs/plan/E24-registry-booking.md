@@ -114,9 +114,11 @@ The three questions T4 left open are settled in T5: `ToolCase.Hold` in the confo
 
 Change (`POST /api/digital-registry/dr-appointments/change`) is not in this epic.
 
-Cancel is the `cancel_appointment` tool. The protocol was read from the portal's own front-end on 2026-12-24 and **not yet measured live**:
+Cancel is the `cancel_appointment` tool. The protocol was read from the portal's own front-end on 2026-12-24 and measured live on 2026-12-27 with one paid time, booked and cancelled minutes later:
 
 - `POST /api/digital-registry/appointments/cancel` with `{personalCode, appointmentId}`, where `appointmentId` is the string `"<root>_<extension>"` that `book` and `appointments` return as `id`.
 - `GET /api/digital-registry/appointments/{id}` with query `statusCode` and header `x-upp-personal-code` returns one appointment.
 - The portal offers cancelling only while the appointment is `isUpdatable`, and not less than 24 hours before it. Error codes: `IS_NO_LONGER_EDITABLE`, `APPOINTMENT_NOT_EDITABLE` (only the clinic can cancel) and `RECURRING_APPOINTMENT_NOT_EDITABLE`.
+- Measured: the answer is `204` with an empty body, and the appointment is gone from `/api/appointments` at once. The error codes above are not measured.
+- Measured for a paid time (payor `PAT`): the hold lasted 15 minutes; `amount` is a string, `referenceNumber` a string, `paymentInstructions` texts by language, `bankAccountsInfo` an empty list. `description` may hold only white space, and then the clinic's cancellation rule may be in `paymentInstructions`. `create` answers with the id only, as for a free time, and asked for no payment. A filled `bankAccountsInfo` is not measured.
 - Cancelling a paid time says nothing about a refund: the clinic's terms decide.

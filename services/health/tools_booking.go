@@ -221,6 +221,9 @@ func bookingPayment(hold any) map[string]any {
 		{"paymentInstructions", "instructions"}, {"bankAccountsInfo", "bank_accounts"},
 	} {
 		value, _ := lookupPath(hold, "result", field[0])
+		if list, ok := value.([]any); ok && len(list) == 0 {
+			continue // the clinic gave none
+		}
 		if texts := localizedTexts(value); texts != nil {
 			payment[field[1]] = texts
 		} else if plain := scalarOrNil(value); plain != nil {
@@ -242,7 +245,7 @@ func bookingPayment(hold any) map[string]any {
 func localizedTexts(v any) map[string]string {
 	var texts map[string]string
 	for _, language := range []string{"et", "en", "ru", "defaultValue"} {
-		if text := stringAt(v, language); text != "" {
+		if text := stringAt(v, language); strings.TrimSpace(text) != "" {
 			if texts == nil {
 				texts = map[string]string{}
 			}
