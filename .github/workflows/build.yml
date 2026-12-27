@@ -8,13 +8,38 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      mac: ${{ steps.mac.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: decide whether the macOS build is needed
+        id: mac
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          set -eu
+          decision=$(sh scripts/mac-build-needed.sh "$EVENT" "$BEFORE" "$AFTER" 2>"$RUNNER_TEMP/mac-build-reason.txt")
+          cat "$RUNNER_TEMP/mac-build-reason.txt"
+          echo "run=$decision" >> "$GITHUB_OUTPUT"
+          if [ "$decision" != "true" ]; then
+            {
+              echo "### macOS build skipped"
+              cat "$RUNNER_TEMP/mac-build-reason.txt"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   test:
     runs-on: ubuntu-latest
+    concurrency:
+      group: build-test-${{ github.ref }}
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -45,6 +70,9 @@ jobs:
 
   build:
     needs: test
+    concurrency:
+      group: build-build-${{ github.ref }}-${{ matrix.goarch }}
+      cancel-in-progress: true
     strategy:
       matrix:
         include:
@@ -80,3 +108,56 @@ jobs:
           path: dist/
           if-no-files-found: error
           retention-days: 30
+
+  mac:
+    needs: changes
+    if: needs.changes.outputs.mac == 'true'
+    runs-on: macos-26
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+          - arch: amd64
+    steps:
+      - uses: actions/checkout@v7
+      - name: build and test Tara.app
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          version="0.0.0-$(git rev-parse --short HEAD)"
+          sh macos/scripts/ci-app.sh "$version" "$ARCH"
+      - name: pack Tara.app
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          dir="tara-app-darwin-${ARCH}"
+          mkdir -p dist "build/${dir}"
+          cp -Rp macos/.build/app/Tara.app "build/${dir}/Tara.app"
+          find "build/${dir}" -name '._*' -delete
+          COPYFILE_DISABLE=1 tar -C build -czf "dist/${dir}.tar.gz" "${dir}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tara-app-darwin-${{ matrix.arch }}-${{ github.sha }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/download-artifact@v7
+        with:
+          name: tara-app-darwin-${{ matrix.arch }}-${{ github.sha }}
+          path: downloaded
+      - name: verify the uploaded artifact
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          dir="tara-app-darwin-${ARCH}"
+          archive="downloaded/${dir}.tar.gz"
+          tmp="$(mktemp -d "$RUNNER_TEMP/mac-check.XXXXXX")"
+          trap 'rm -rf "$tmp"' EXIT
+          tar -xzf "$archive" -C "$tmp"
+          app="$tmp/${dir}/Tara.app"
+          test -d "$app"
+          codesign --verify --strict --verbose=2 "$app"
+          test -x "$app/Contents/MacOS/Tara"
