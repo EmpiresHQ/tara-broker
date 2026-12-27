@@ -43,21 +43,47 @@ working on the legacy read without `attempt_id`.
 
 ## GET /v1/services
 
-Returns one entry per service, in the daemon's service order. `expires_at` is
-RFC 3339 in UTC, or empty when the service has no expiry; `last_error` is empty
-when the last refresh or recovery step succeeded. `offers` holds the service's
-effective login offers in order; each offer names only its selector and
-rendering shape, never a contact value.
+Returns one entry per service, in the daemon's service order. `reason` is
+always present and carries `tara.Status.Reason` unchanged: `never`, `expired`,
+`unsettled` or `unreadable` for a service that has never been connected, whose
+session expired or ended after unsettled checks, or whose saved session could
+not be read; otherwise it is the empty string. `expires_at` is RFC 3339 in UTC,
+or empty when the service has no expiry; `last_error` is empty when the last
+refresh or recovery step succeeded. `offers` holds the service's effective
+login offers in order; each offer names only its selector and rendering shape,
+never a contact value.
 
 ```
 GET /v1/services
 
 200
-[{"service":"health","title":"Terviseportaal","state":"connected","expires_at":"2026-12-15T12:00:00Z","last_error":"","offers":[{"binding":"govsso","provider":"govsso","method":"smartid-qr","input":"none","surface":"qr-link"},{"binding":"govsso","provider":"govsso","method":"mobile-id","input":"phone-and-code","surface":"compare","stored_push":true}]}]
+[{"service":"health","title":"Terviseportaal","state":"connected","reason":"","expires_at":"2026-12-15T12:00:00Z","last_error":"","offers":[{"binding":"govsso","provider":"govsso","method":"smartid-qr","input":"none","surface":"qr-link"},{"binding":"govsso","provider":"govsso","method":"mobile-id","input":"phone-and-code","surface":"compare","stored_push":true}]}]
 ```
 
 `stored_push` is omitted when false. Browser-only offers and the local card
 stay hidden.
+
+## GET /v1/about
+
+Returns the daemon's version and update facts and the dashboard URL. It takes
+no query parameters: any query parameter is refused with `400`. It only reads
+the daemon's one update status; it does not start a release check or contact
+any host.
+
+```
+GET /v1/about
+
+200
+{"version":"v1.2.3","latest":"v1.2.4","newer":true,"dashboard_url":"http://127.0.0.1:8788/"}
+```
+
+`version` and `latest` are formatted like the dashboard's update status. Before
+the first check, or when no checker runs, `latest` is empty and `newer` is
+false. A development build is never newer. `dashboard_url` is the address the
+dashboard listener actually bound, with a trailing slash; an unspecified
+listener host (`0.0.0.0` or `::`) would be reported as loopback (`127.0.0.1` or
+`::1`) on the same port. The daemon still refuses wildcard listeners before
+startup.
 
 ## POST /v1/login/{service}
 

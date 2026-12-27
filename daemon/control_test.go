@@ -599,7 +599,7 @@ func TestControlNoRegistryFields(t *testing.T) {
 		Name: "health", Title: "Terviseportaal", State: tara.StateNotConnected,
 	})
 	b.SetStatus(tara.Status{
-		Service: "health", Title: "Terviseportaal", State: tara.StateNotConnected,
+		Service: "health", Title: "Terviseportaal", State: tara.StateNotConnected, Reason: "expired",
 		Principal: &tara.Actor{ID: ctlRegistryCodeOne, Name: "Mari Tamm", Kind: "person", Relation: "SELF"},
 	})
 	h := ctlHandler(t, b, st, clock, nil)
@@ -627,11 +627,21 @@ func TestControlNoRegistryFields(t *testing.T) {
 		t.Fatalf("GET /v1/services returned %d services, want 1", len(services))
 	}
 	allowedService := map[string]bool{
-		"service": true, "title": true, "state": true, "expires_at": true, "last_error": true,
-		"offers": true,
+		"service": true, "title": true, "state": true, "reason": true, "expires_at": true,
+		"last_error": true, "offers": true,
 	}
 	if _, ok := services[0]["offers"]; !ok {
 		t.Error("GET /v1/services does not include the effective offers")
+	}
+	if raw, ok := services[0]["reason"]; !ok {
+		t.Error("GET /v1/services does not include the login reason")
+	} else {
+		var reason string
+		if err := json.Unmarshal(raw, &reason); err != nil {
+			t.Errorf("GET /v1/services reason is not a string: %v", err)
+		} else if reason != "expired" {
+			t.Errorf("GET /v1/services reason = %q, want %q", reason, "expired")
+		}
 	}
 	for key := range services[0] {
 		if !allowedService[key] {
@@ -2019,4 +2029,301 @@ func TestControlPathAtLimitRunsWithout(t *testing.T) {
 	if err := h.stop(t); err != nil {
 		t.Errorf("run returned %v after its context ended, want nil", err)
 	}
+}
+
+// ctlAboutJSON is the wire shape of GET /v1/about.
+type ctlAboutJSON struct {
+	Version      string `json:"version"`
+	Latest       string `json:"latest"`
+	Newer        bool   `json:"newer"`
+	DashboardURL string `json:"dashboard_url"`
+}
+
+// ctlAbout reads GET /v1/about over client and decodes the answer.
+func ctlAbout(t *testing.T, client *http.Client, path string) ctlAboutJSON {
+	t.Helper()
+	resp, body := ctlDo(t, client, http.MethodGet, path, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s = %d, want %d", path, resp.StatusCode, http.StatusOK)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "application/json" {
+		t.Errorf("GET %s Content-Type = %q, want %q", path, ct, "application/json")
+	}
+	var about ctlAboutJSON
+	if err := json.Unmarshal(body, &about); err != nil {
+		t.Fatalf("GET %s did not answer JSON: %v", path, err)
+	}
+	return about
+}
+
+// TestControlServiceReason: GET /v1/services always carries the broker's
+// reason unchanged, including unsettled, or the empty string.
+func TestControlServiceReason(t *testing.T) {
+	clock := fakeportal.NewFakeClock(ctlFixedTime)
+	st := ctlOpenStore(t)
+	cases := []struct {
+		name   string
+		reason string
+		want   string
+	}{
+		{name: "never", reason: "never", want: "never"},
+		{name: "expired", reason: "expired", want: "expired"},
+		{name: "unsettled", reason: "unsettled", want: "unsettled"},
+		{name: "unreadable", reason: "unreadable", want: "unreadable"},
+		{name: "empty", reason: "", want: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := taratest.NewFakeBroker(taratest.FakeService{
+				Name: "health", Title: "Terviseportaal", State: tara.StateNotConnected,
+			})
+			b.SetStatus(tara.Status{
+				Service: "health", Title: "Terviseportaal", State: tara.StateNotConnected,
+				Reason: tc.reason,
+			})
+			h := ctlHandler(t, b, st, clock, nil)
+			rec := ctlServe(t, h, http.MethodGet, "/v1/services", "")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /v1/services = %d, want %d", rec.Code, http.StatusOK)
+			}
+			var services []map[string]json.RawMessage
+			if err := json.Unmarshal(rec.Body.Bytes(), &services); err != nil {
+				t.Fatalf("GET /v1/services did not answer JSON: %v", err)
+			}
+			if len(services) != 1 {
+				t.Fatalf("GET /v1/services returned %d services, want 1", len(services))
+			}
+			raw, ok := services[0]["reason"]
+			if !ok {
+				t.Fatal("GET /v1/services does not include reason")
+			}
+			var reason string
+			if err := json.Unmarshal(raw, &reason); err != nil {
+				t.Fatalf("GET /v1/services reason is not a string: %v", err)
+			}
+			if reason != tc.want {
+				t.Errorf("GET /v1/services reason = %q, want %q", reason, tc.want)
+			}
+		})
+	}
+}
+
+// TestControlAbout: GET /v1/about formats the update status like the dashboard
+// and converts an unspecified dashboard listener host to loopback.
+func TestControlAbout(t *testing.T) {
+	clock := fakeportal.NewFakeClock(ctlFixedTime)
+	st := ctlOpenStore(t)
+	cases := []struct {
+		name   string
+		status UpdateStatus
+		want   ctlAboutJSON
+	}{
+		{
+			name:   "before first check",
+			status: UpdateStatus{Current: "v1.2.3"},
+			want: ctlAboutJSON{
+				Version: "v1.2.3", Latest: "", Newer: false,
+				DashboardURL: "http://127.0.0.1:8788/",
+			},
+		},
+		{
+			name:   "known newer release",
+			status: UpdateStatus{Current: "v1.2.3", Latest: "v1.2.4"},
+			want: ctlAboutJSON{
+				Version: "v1.2.3", Latest: "v1.2.4", Newer: true,
+				DashboardURL: "http://127.0.0.1:8788/",
+			},
+		},
+		{
+			name:   "development build is never newer",
+			status: UpdateStatus{Current: "dev-abc123", Latest: "v1.2.4"},
+			want: ctlAboutJSON{
+				Version: "dev-abc123", Latest: "v1.2.4", Newer: false,
+				DashboardURL: "http://127.0.0.1:8788/",
+			},
+		},
+		{
+			name:   "release without leading v",
+			status: UpdateStatus{Current: "1.2.3", Latest: "v1.2.4"},
+			want: ctlAboutJSON{
+				Version: "v1.2.3", Latest: "v1.2.4", Newer: true,
+				DashboardURL: "http://127.0.0.1:8788/",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := taratest.NewFakeBroker(taratest.FakeService{
+				Name: "health", Title: "Terviseportaal", State: tara.StateNotConnected,
+			})
+			status := tc.status
+			h := newControlWith(b, st, clock, nil, nil, controlSettings{
+				update:        func() UpdateStatus { return status },
+				dashboardAddr: "127.0.0.1:8788",
+			})
+			rec := ctlServe(t, h, http.MethodGet, "/v1/about", "")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /v1/about = %d, want %d", rec.Code, http.StatusOK)
+			}
+			if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+				t.Errorf("Content-Type = %q, want %q", ct, "application/json")
+			}
+			var raw map[string]json.RawMessage
+			if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+				t.Fatalf("GET /v1/about did not answer JSON: %v", err)
+			}
+			if len(raw) != 4 {
+				t.Errorf("GET /v1/about returned %d fields, want 4", len(raw))
+			}
+			for _, key := range []string{"version", "latest", "newer", "dashboard_url"} {
+				if _, ok := raw[key]; !ok {
+					t.Errorf("GET /v1/about is missing %q", key)
+				}
+			}
+			var got ctlAboutJSON
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+				t.Fatalf("GET /v1/about did not answer JSON: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("GET /v1/about = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("query refused", func(t *testing.T) {
+		b := taratest.NewFakeBroker(taratest.FakeService{
+			Name: "health", Title: "Terviseportaal", State: tara.StateNotConnected,
+		})
+		calls := 0
+		h := newControlWith(b, st, clock, nil, nil, controlSettings{
+			update: func() UpdateStatus {
+				calls++
+				return UpdateStatus{Current: "v1.2.3"}
+			},
+			dashboardAddr: "127.0.0.1:8788",
+		})
+		rec := ctlServe(t, h, http.MethodGet, "/v1/about?x=1", "")
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("GET /v1/about?x=1 = %d, want %d", rec.Code, http.StatusBadRequest)
+		}
+		var refused struct {
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &refused); err != nil {
+			t.Fatalf("the refusal is not JSON: %v", err)
+		}
+		if refused.Error != controlErrBadQuery {
+			t.Errorf("the refusal = %q, want %q", refused.Error, controlErrBadQuery)
+		}
+		if calls != 0 {
+			t.Errorf("a refused query read the update status %d times, want 0", calls)
+		}
+		rec = ctlServe(t, h, http.MethodPost, "/v1/about", "")
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("POST /v1/about = %d, want %d", rec.Code, http.StatusMethodNotAllowed)
+		}
+	})
+}
+
+// TestControlDashboardURL: the dashboard URL formatter turns an unspecified
+// listener host into loopback on the same port.
+func TestControlDashboardURL(t *testing.T) {
+	cases := []struct {
+		addr string
+		want string
+	}{
+		{"127.0.0.1:8788", "http://127.0.0.1:8788/"},
+		{"[::1]:8788", "http://[::1]:8788/"},
+		{"100.64.1.2:8788", "http://100.64.1.2:8788/"},
+		{"[fd7a:115c:a1e0::1]:8788", "http://[fd7a:115c:a1e0::1]:8788/"},
+		{"0.0.0.0:8788", "http://127.0.0.1:8788/"},
+		{"0.0.0.0:1", "http://127.0.0.1:1/"},
+		{"[::]:8788", "http://[::1]:8788/"},
+		{"[::]:65535", "http://[::1]:65535/"},
+	}
+	for _, tc := range cases {
+		if got := dashboardURL(tc.addr); got != tc.want {
+			t.Errorf("dashboardURL(%q) = %q, want %q", tc.addr, got, tc.want)
+		}
+	}
+}
+
+// TestControlAboutRealDashboardURL: GET /v1/about answers the dashboard
+// listener's real dynamic port, with empty latest before the first check, and
+// after the check carries the newer release. Reading it starts no check.
+func TestControlAboutRealDashboardURL(t *testing.T) {
+	t.Run("no checker", func(t *testing.T) {
+		p := fakeportal.New(t)
+		dir := filepath.Join(ctlShortDir(t), "state")
+		cfg := testConfig(dir)
+		cfg.Version = "v1.2.3"
+		h := startRun(t, cfg, testDeps(p))
+		info := h.waitReady(t)
+		if !strings.HasPrefix(info.DashboardURL, "http://127.0.0.1:") ||
+			!strings.HasSuffix(info.DashboardURL, "/") ||
+			strings.HasSuffix(info.DashboardURL, ":0/") {
+			t.Fatalf("DashboardURL = %q, want http://127.0.0.1:<port>/", info.DashboardURL)
+		}
+		about := ctlAbout(t, ctlUnixClient(filepath.Join(dir, "control.sock")), "/v1/about")
+		if about.Version != "v1.2.3" {
+			t.Errorf("version = %q, want %q", about.Version, "v1.2.3")
+		}
+		if about.Latest != "" {
+			t.Errorf("latest = %q without a checker, want empty", about.Latest)
+		}
+		if about.Newer {
+			t.Error("newer = true without a checker, want false")
+		}
+		if about.DashboardURL != info.DashboardURL {
+			t.Errorf("dashboard_url = %q, want the real listener URL %q", about.DashboardURL, info.DashboardURL)
+		}
+		if err := h.stop(t); err != nil {
+			t.Errorf("run returned %v after its context ended, want nil", err)
+		}
+	})
+
+	t.Run("newer release after first check", func(t *testing.T) {
+		p := fakeportal.New(t)
+		dir := filepath.Join(ctlShortDir(t), "state")
+		checker := &fakeChecker{latestTag: "v1.2.4"}
+		d := testDeps(p)
+		d.updates = updateDeps{checker: checker, logger: discardLogger(), goos: "linux"}
+		var up *updater
+		d.onUpdate = func(u *updater) { up = u }
+		cfg := testConfig(dir)
+		cfg.Version = "v1.2.3"
+		h := startRun(t, cfg, d)
+		info := h.waitReady(t)
+		if up == nil {
+			t.Fatal("the daemon did not start the update loop")
+		}
+		waitUpdateParked(t, up)
+		client := ctlUnixClient(filepath.Join(dir, "control.sock"))
+		before := ctlAbout(t, client, "/v1/about")
+		if before.Version != "v1.2.3" || before.Latest != "" || before.Newer {
+			t.Errorf("GET /v1/about before the first check = %+v, want v1.2.3 with no latest and newer false", before)
+		}
+		if before.DashboardURL != info.DashboardURL {
+			t.Errorf("dashboard_url = %q, want the real listener URL %q", before.DashboardURL, info.DashboardURL)
+		}
+		if got := checker.latestCount(); got != 0 {
+			t.Errorf("GET /v1/about started %d release checks, want 0", got)
+		}
+
+		p.Clock.Advance(2 * time.Minute)
+		var after ctlAboutJSON
+		fakeportal.Eventually(t, func() bool {
+			after = ctlAbout(t, client, "/v1/about")
+			return after.Latest == "v1.2.4" && after.Newer
+		})
+		if after.Version != "v1.2.3" || after.Latest != "v1.2.4" || !after.Newer {
+			t.Errorf("GET /v1/about after the first check = %+v, want v1.2.3, v1.2.4, newer true", after)
+		}
+		if after.DashboardURL != info.DashboardURL {
+			t.Errorf("dashboard_url after the check = %q, want %q", after.DashboardURL, info.DashboardURL)
+		}
+		if err := h.stop(t); err != nil {
+			t.Errorf("run returned %v after its context ended, want nil", err)
+		}
+	})
 }

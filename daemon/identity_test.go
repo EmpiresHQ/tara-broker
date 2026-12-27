@@ -1502,7 +1502,7 @@ func TestIdentityBoundaries(t *testing.T) {
 	}
 	for _, entry := range rawControl {
 		identityRequireKeys(t, "a control status entry", entry,
-			"service", "title", "state", "expires_at", "last_error", "offers")
+			"service", "title", "state", "reason", "expires_at", "last_error", "offers")
 	}
 
 	// 5. Browser responses that have no business showing identity or contact

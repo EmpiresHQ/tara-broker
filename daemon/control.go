@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/internal/liveqr"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
+	"github.com/EmpiresHQ/tara-broker/update"
 )
 
 const (
@@ -100,25 +102,42 @@ func listenControlSocket(stateDir string, logger *slog.Logger) (net.Listener, er
 	return ln, nil
 }
 
-// control is the handler of the control socket's four routes. It shares the
+// controlSettings are the daemon facts GET /v1/about reports.
+type controlSettings struct {
+	update        func() UpdateStatus
+	dashboardAddr string
+}
+
+// control is the handler of the control socket's five routes. It shares the
 // daemon's one live viewer manager with the router and dashboard.
 type control struct {
-	broker tara.Broker
-	store  *store.Store
-	clock  tara.Clock
-	live   *liveqr.Manager
-	logger *slog.Logger
+	broker        tara.Broker
+	store         *store.Store
+	clock         tara.Clock
+	live          *liveqr.Manager
+	logger        *slog.Logger
+	update        func() UpdateStatus
+	dashboardAddr string
 }
 
 // newControl returns the HTTP handler of the daemon's control socket. It
 // offers login and status only.
 func newControl(b tara.Broker, st *store.Store, clock tara.Clock, live *liveqr.Manager, logger *slog.Logger) http.Handler {
+	return newControlWith(b, st, clock, live, logger, controlSettings{})
+}
+
+// newControlWith is newControl with the daemon facts GET /v1/about reports.
+func newControlWith(b tara.Broker, st *store.Store, clock tara.Clock, live *liveqr.Manager, logger *slog.Logger, settings controlSettings) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	c := &control{broker: b, store: st, clock: clock, live: live, logger: logger}
+	c := &control{
+		broker: b, store: st, clock: clock, live: live, logger: logger,
+		update: settings.update, dashboardAddr: settings.dashboardAddr,
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/services", c.getServices)
+	mux.HandleFunc("GET /v1/about", c.getAbout)
 	mux.HandleFunc("POST /v1/login/{service}", c.postLogin)
 	mux.HandleFunc("GET /v1/login/{service}/events", c.getLoginEvents)
 	mux.HandleFunc("DELETE /v1/login/{service}", c.deleteLogin)
@@ -130,9 +149,41 @@ type controlService struct {
 	Service   string         `json:"service"`
 	Title     string         `json:"title"`
 	State     string         `json:"state"`
+	Reason    string         `json:"reason"`
 	ExpiresAt string         `json:"expires_at"`
 	LastError string         `json:"last_error"`
 	Offers    []controlOffer `json:"offers"`
+}
+
+// controlAbout is the answer of GET /v1/about.
+type controlAbout struct {
+	Version      string `json:"version"`
+	Latest       string `json:"latest"`
+	Newer        bool   `json:"newer"`
+	DashboardURL string `json:"dashboard_url"`
+}
+
+// dashboardURL formats a dashboard listener address as an http URL. An
+// unspecified host (0.0.0.0 or ::) is reported as loopback on the same port.
+func dashboardURL(addr string) string {
+	if addr == "" {
+		return ""
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "http://" + addr + "/"
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if ip.IsUnspecified() {
+			if ip.Is4() {
+				host = "127.0.0.1"
+			} else {
+				host = "::1"
+			}
+		}
+	}
+	return "http://" + net.JoinHostPort(host, port) + "/"
 }
 
 // controlOffer is one effective login offer of a service. It names only the
@@ -212,12 +263,30 @@ func (c *control) getServices(w http.ResponseWriter, r *http.Request) {
 			Service:   st.Service,
 			Title:     st.Title,
 			State:     string(st.State),
+			Reason:    st.Reason,
 			ExpiresAt: controlTime(st.ExpiresAt),
 			LastError: string(st.LastError),
 			Offers:    offers,
 		})
 	}
 	c.writeJSON(w, http.StatusOK, out)
+}
+
+func (c *control) getAbout(w http.ResponseWriter, r *http.Request) {
+	if err := controlNoQuery(r); err != nil {
+		c.writeError(w, http.StatusBadRequest, controlErrBadQuery)
+		return
+	}
+	st := UpdateStatus{}
+	if c.update != nil {
+		st = c.update()
+	}
+	c.writeJSON(w, http.StatusOK, controlAbout{
+		Version:      displayVersion(st.Current),
+		Latest:       displayVersion(st.Latest),
+		Newer:        update.Newer(st.Current, st.Latest),
+		DashboardURL: dashboardURL(c.dashboardAddr),
+	})
 }
 
 // controlLoginRequest is the selector-only body of POST /v1/login/{service}.
