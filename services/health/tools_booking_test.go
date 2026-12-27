@@ -111,7 +111,7 @@ func TestBookPaid(t *testing.T) {
 // named and never passed on, and that a bare list entry stays incomplete.
 func TestBookPaymentShapes(t *testing.T) {
 	fc := bookClient(t, true)
-	on(t, fc, "dr-create-held", 200, `{"result":{"bookingStatusCode":"HELD","amount":{"payer":"SECRET"},`+
+	on(t, fc, "dr-create-held", 200, `{"result":{"bookingStatusCode":"HELD","amount":{"payer":"SECRET"},"referenceNumber":[],`+
 		`"paymentInstructions":{"et":"Maksa kohapeal","payer":"SECRET"},"bankAccountsInfo":[{"name":"SECRET"}]}}`)
 	on(t, fc, "appointments", 200,
 		`{"result":[{"idRoot":"1.2.3.4.5","idExtension":"BOOKING-1","amount":{"payer":"SECRET"}}]}`)
@@ -120,7 +120,7 @@ func TestBookPaymentShapes(t *testing.T) {
 		t.Fatalf("book failed: %v", err)
 	}
 	taratest.RequireJSON(t, "book", got, `{"status":"booked","id":"1.2.3.4.5_BOOKING-1","incomplete":true,`+
-		`"payment":{"instructions":{"et":"Maksa kohapeal"},"not_shown":["amount","bank_accounts"]}}`)
+		`"payment":{"instructions":{"et":"Maksa kohapeal"},"not_shown":["amount","reference_number","bank_accounts"]}}`)
 	if item := projectAppointment(map[string]any{"amount": map[string]any{"payer": "SECRET"}}); item.(map[string]any)["amount"] != nil {
 		t.Error("an amount that is an object reached the appointments list")
 	}
