@@ -1,0 +1,1200 @@
+import Foundation
+import Testing
+@testable import TaraControl
+
+@Suite("Menu bar view model")
+struct MenuBarViewModelTests {
+    @Test func openDashboardAndLoginDetailsUseAboutURL() async throws {
+        let services = [
+            makeService(
+                service: "health",
+                title: "Terviseportaal",
+                state: "connected",
+                expiresAt: "2026-12-15T18:40:00Z"
+            ),
+        ]
+        let client = FakeAppBroker(
+            services: { services },
+            about: {
+                makeAbout(latest: "v1.0.0", newer: false, dashboardURL: "http://127.0.0.1:8788/")
+            }
+        )
+        let opener = FakeURLOpener()
+        let model = MenuBarViewModel(
+            client: client,
+            opener: opener,
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false }
+        )
+
+        await model.refreshStatus()
+        #expect(model.brokerRunning)
+        #expect(model.iconState == .allFine)
+
+        model.openDashboard()
+        model.openLoginDetails()
+        #expect(opener.opened == [
+            URL(string: "http://127.0.0.1:8788/")!,
+            URL(string: "http://127.0.0.1:8788/login-details")!,
+        ])
+    }
+
+    @Test func openDashboardFallsBackToAddressesFile() async throws {
+        let directory = makeStateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        writeAddresses(to: directory, dashboardAddr: "127.0.0.1:9999")
+
+        let client = FakeAppBroker(
+            services: { [] },
+            about: { nil }
+        )
+        let opener = FakeURLOpener()
+        let model = MenuBarViewModel(
+            client: client,
+            opener: opener,
+            processRunner: FakeProcessRunner(),
+            stateDirectory: directory,
+            fileExists: { _ in false }
+        )
+
+        await model.refreshStatus()
+        model.openDashboard()
+        #expect(opener.opened == [URL(string: "http://127.0.0.1:9999/")!])
+    }
+
+    @Test func loginByQRRedrawsAndTurnsRowGreen() async throws {
+        let url = "smart-id://example.invalid/one"
+        let box = ServiceListBox([
+            makeService(
+                service: "health",
+                title: "Terviseportaal",
+                state: "not_connected",
+                reason: "expired",
+                offers: [makeOffer(method: "smartid-qr", surface: "qr-link")]
+            ),
+        ])
+        let feed = EventFeed()
+        let client = FakeAppBroker(
+            services: { box.services() },
+            begin: { _, _, _ in "attempt-qr" },
+            events: { _, _ in feed.stream }
+        )
+        let model = MenuBarViewModel(
+            client: client,
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false }
+        )
+
+        await model.refreshStatus()
+        #expect(model.rows.first?.kind == .loginEnded)
+        guard let row = model.rows.first else {
+            Issue.record("missing row")
+            return
+        }
+        model.startLogin(row)
+        var ready = await waitFor {
+            client.begins == [BeginCall(service: "health", method: "smartid-qr", binding: "govsso")]
+        }
+        #expect(ready)
+        ready = await waitFor { model.login.attemptID == "attempt-qr" && model.login.phase == .pending }
+        #expect(ready)
+
+        feed.send(makeEvent(
+            attemptID: "attempt-qr",
+            state: "pending",
+            surface: "qr-link",
+            deviceLink: url
+        ))
+        ready = await waitFor { model.login.prompt == .qrLink(url) }
+        #expect(ready)
+
+        feed.send(makeEvent(
+            attemptID: "attempt-qr",
+            state: "pending",
+            surface: "qr-png",
+            qrPNG: "AAECAw=="
+        ))
+        ready = await waitFor { model.login.prompt == .qrPNG("AAECAw==") }
+        #expect(ready)
+
+        box.set([
+            makeService(
+                service: "health",
+                title: "Terviseportaal",
+                state: "connected",
+                expiresAt: "2026-12-15T18:40:00Z"
+            ),
+        ])
+        feed.send(makeEvent(attemptID: "attempt-qr", state: "done", surface: "qr-link"))
+        ready = await waitFor {
+            model.login.phase == .done && model.rows.first?.kind == .connected
+        }
+        #expect(ready)
+        #expect(model.rows.first?.kind == .connected)
+        #expect(model.rows.first?.text.hasPrefix("connected") == true)
+        #expect(model.login.prompt == nil)
+        feed.finish()
+    }
+
+    @Test func loginByCodeShowsComparisonCode() async throws {
+        let feed = EventFeed()
+        let client = FakeAppBroker(
+            services: {
+                [
+                    makeService(
+                        service: "perearst24",
+                        title: "Perearst24",
+                        state: "not_connected",
+                        reason: "never",
+                        offers: [
+                            makeOffer(
+                                binding: "native",
+                                provider: "perearst24",
+                                method: "smartid-code",
+                                input: "code",
+                                surface: "compare"
+                            ),
+                        ]
+                    ),
+                ]
+            },
+            begin: { _, _, _ in "attempt-code" },
+            events: { _, _ in feed.stream }
+        )
+        let model = MenuBarViewModel(
+            client: client,
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false }
+        )
+
+        await model.refreshStatus()
+        guard let row = model.rows.first else {
+            Issue.record("missing row")
+            return
+        }
+        model.startLogin(row)
+        var ready = await waitFor {
+            client.begins == [BeginCall(service: "perearst24", method: "smartid-code", binding: "native")]
+        }
+        #expect(ready)
+        ready = await waitFor { model.login.attemptID == "attempt-code" }
+        #expect(ready)
+
+        feed.send(makeEvent(
+            attemptID: "attempt-code",
+            state: "pending",
+            surface: "compare",
+            controlCode: "0421"
+        ))
+        ready = await waitFor { model.login.prompt == .compare("0421") }
+        #expect(ready)
+        feed.finish()
+    }
+
+    @Test func closePanelCancelsAttemptAndClearsPrompt() async throws {
+        let feed = EventFeed()
+        let client = FakeAppBroker(
+            begin: { _, _, _ in "attempt-close" },
+            events: { _, _ in feed.stream }
+        )
+        let model = MenuBarViewModel(
+            client: client,
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false }
+        )
+
+        model.startLogin(service: "health", method: "smartid-qr", binding: "govsso")
+        var ready = await waitFor { model.login.attemptID == "attempt-close" }
+        #expect(ready)
+        feed.send(makeEvent(
+            attemptID: "attempt-close",
+            state: "pending",
+            surface: "qr-link",
+            deviceLink: "SECRET-CLOSE"
+        ))
+        ready = await waitFor { model.login.prompt == .qrLink("SECRET-CLOSE") }
+        #expect(ready)
+
+        model.closePanel()
+        #expect(model.login == .idle)
+        ready = await waitFor {
+            client.cancels == [CancelCall(service: "health", attemptID: "attempt-close")]
+        }
+        #expect(ready)
+        feed.finish()
+    }
+
+    @Test func quitBeforePostReplyClearsViewAndDeletesAfterAttemptID() async throws {
+        let postGate = Gate()
+        let broker = try FakeBroker { request, connection in
+            switch (request.method, request.target) {
+            case ("POST", "/v1/login/health"):
+                _ = postGate.wait(timeout: 3.0)
+                connection.sendJSON(status: 202, reason: "Accepted", body: #"{"attempt_id":"attempt-before"}"#)
+            case ("DELETE", "/v1/login/health?attempt_id=attempt-before"):
+                connection.sendEmpty(status: 204)
+            default:
+                connection.sendJSON(status: 404, reason: "Not Found", body: #"{"error":"unexpected"}"#)
+            }
+        }
+        defer {
+            postGate.signal()
+            broker.stop()
+        }
+        let model = MenuBarViewModel(
+            client: ControlSocketClient(socketPath: broker.socketPath),
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false }
+        )
+
+        model.startLogin(service: "health", method: "smartid-qr", binding: "govsso")
+        var ready = await waitFor {
+            broker.requests().contains { $0.method == "POST" && $0.target == "/v1/login/health" }
+        }
+        #expect(ready)
+
+        let needsWait = model.beginQuit()
+        #expect(needsWait)
+        #expect(model.login == .idle)
+        #expect(!broker.requests().contains { $0.method == "DELETE" })
+
+        let finish = Task {
+            await model.finishQuit(timeout: 2.0)
+        }
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        #expect(!broker.requests().contains { $0.method == "DELETE" })
+
+        postGate.signal()
+        ready = await waitFor {
+            broker.requests().contains {
+                $0.method == "DELETE" && $0.target == "/v1/login/health?attempt_id=attempt-before"
+            }
+        }
+        #expect(ready)
+        await finish.value
+    }
+
+    @Test func quitAfterPostReplyClearsSecretAndDeletesAttempt() async throws {
+        let feed = EventFeed()
+        let client = FakeAppBroker(
+            begin: { _, _, _ in "attempt-after" },
+            events: { _, _ in feed.stream }
+        )
+        let model = MenuBarViewModel(
+            client: client,
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false }
+        )
+
+        model.startLogin(service: "health", method: "smartid-qr", binding: "govsso")
+        var ready = await waitFor { model.login.attemptID == "attempt-after" }
+        #expect(ready)
+        feed.send(makeEvent(
+            attemptID: "attempt-after",
+            state: "pending",
+            surface: "compare",
+            controlCode: "4321"
+        ))
+        ready = await waitFor { model.login.prompt == .compare("4321") }
+        #expect(ready)
+
+        let needsWait = model.beginQuit()
+        #expect(needsWait)
+        #expect(model.login == .idle)
+        ready = await waitFor {
+            client.cancels == [CancelCall(service: "health", attemptID: "attempt-after")]
+        }
+        #expect(ready)
+        await model.finishQuit(timeout: 1.0)
+        feed.finish()
+    }
+
+    @Test func finishQuitReturnsAfterTimeoutWhenPostNeverAnswers() async throws {
+        let gate = AsyncGate()
+        defer { gate.open() }
+        let client = FakeAppBroker(
+            begin: { _, _, _ in
+                await gate.wait()
+                return "attempt-post-timeout"
+            }
+        )
+        let model = MenuBarViewModel(
+            client: client,
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false }
+        )
+
+        model.startLogin(service: "health", method: "smartid-qr", binding: "govsso")
+        var ready = await waitFor { client.begins.count == 1 }
+        #expect(ready)
+        #expect(model.beginQuit())
+        #expect(model.login == .idle)
+
+        let flag = FlagBox()
+        let start = Date()
+        let finish = Task {
+            await model.finishQuit(timeout: 0.12)
+            flag.set()
+        }
+        let finished = await waitFor(timeout: 1.0) { flag.isSet }
+        let elapsed = Date().timeIntervalSince(start)
+        #expect(finished)
+        #expect(elapsed >= 0.08)
+        #expect(elapsed < 1.0)
+        gate.open()
+        await finish.value
+    }
+
+    @Test func finishQuitReturnsAfterTimeoutWhenDeleteNeverAnswers() async throws {
+        let gate = AsyncGate()
+        defer { gate.open() }
+        let feed = EventFeed()
+        defer { feed.finish() }
+        let client = FakeAppBroker(
+            begin: { _, _, _ in "attempt-delete-timeout" },
+            events: { _, _ in feed.stream },
+            cancel: { _, _ in
+                await gate.wait()
+            }
+        )
+        let model = MenuBarViewModel(
+            client: client,
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false }
+        )
+
+        model.startLogin(service: "health", method: "smartid-qr", binding: "govsso")
+        var ready = await waitFor { model.login.attemptID == "attempt-delete-timeout" }
+        #expect(ready)
+        #expect(model.beginQuit())
+        #expect(model.login == .idle)
+        ready = await waitFor { client.cancels.count == 1 }
+        #expect(ready)
+
+        let flag = FlagBox()
+        let start = Date()
+        let finish = Task {
+            await model.finishQuit(timeout: 0.12)
+            flag.set()
+        }
+        let finished = await waitFor(timeout: 1.0) { flag.isSet }
+        let elapsed = Date().timeIntervalSince(start)
+        #expect(finished)
+        #expect(elapsed >= 0.08)
+        #expect(elapsed < 1.0)
+        gate.open()
+        await finish.value
+    }
+
+    @Test func cancelThenQuitWaitsForPendingPostAndDeletes() async throws {
+        let postGate = Gate()
+        let broker = try FakeBroker { request, connection in
+            switch (request.method, request.target) {
+            case ("POST", "/v1/login/health"):
+                _ = postGate.wait(timeout: 3.0)
+                connection.sendJSON(
+                    status: 202,
+                    reason: "Accepted",
+                    body: #"{"attempt_id":"attempt-cancel-quit"}"#
+                )
+            case ("DELETE", "/v1/login/health?attempt_id=attempt-cancel-quit"):
+                connection.sendEmpty(status: 204)
+            default:
+                connection.sendJSON(status: 404, reason: "Not Found", body: #"{"error":"unexpected"}"#)
+            }
+        }
+        defer {
+            postGate.signal()
+            broker.stop()
+        }
+        let model = MenuBarViewModel(
+            client: ControlSocketClient(socketPath: broker.socketPath),
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false }
+        )
+
+        model.startLogin(service: "health", method: "smartid-qr", binding: "govsso")
+        var ready = await waitFor {
+            broker.requests().contains { $0.method == "POST" && $0.target == "/v1/login/health" }
+        }
+        #expect(ready)
+
+        model.cancelLogin()
+        #expect(model.login == .idle)
+        #expect(!broker.requests().contains { $0.method == "DELETE" })
+        #expect(model.beginQuit())
+        #expect(!broker.requests().contains { $0.method == "DELETE" })
+
+        let finish = Task {
+            await model.finishQuit(timeout: 2.0)
+        }
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        #expect(!broker.requests().contains { $0.method == "DELETE" })
+
+        postGate.signal()
+        ready = await waitFor {
+            broker.requests().contains {
+                $0.method == "DELETE" && $0.target == "/v1/login/health?attempt_id=attempt-cancel-quit"
+            }
+        }
+        #expect(ready)
+        await finish.value
+        #expect(!model.beginQuit())
+    }
+
+    @Test func cancelThenQuitWaitsForPendingDelete() async throws {
+        let gate = AsyncGate()
+        defer { gate.open() }
+        let feed = EventFeed()
+        defer { feed.finish() }
+        let client = FakeAppBroker(
+            begin: { _, _, _ in "attempt-cancel-delete" },
+            events: { _, _ in feed.stream },
+            cancel: { _, _ in
+                await gate.wait()
+            }
+        )
+        let model = MenuBarViewModel(
+            client: client,
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false }
+        )
+
+        model.startLogin(service: "health", method: "smartid-qr", binding: "govsso")
+        var ready = await waitFor { model.login.attemptID == "attempt-cancel-delete" }
+        #expect(ready)
+
+        model.cancelLogin()
+        #expect(model.login == .idle)
+        ready = await waitFor { client.cancels.count == 1 }
+        #expect(ready)
+        #expect(model.beginQuit())
+
+        let flag = FlagBox()
+        let finish = Task {
+            await model.finishQuit(timeout: 2.0)
+            flag.set()
+        }
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        #expect(!flag.isSet)
+        gate.open()
+        await finish.value
+        #expect(flag.isSet)
+        #expect(!model.beginQuit())
+    }
+
+    @Test func failureRefreshRestoresLoginPromptly() async throws {
+        let box = ServiceListBox([
+            makeService(
+                service: "health",
+                title: "Terviseportaal",
+                state: "not_connected",
+                reason: "expired",
+                offers: [makeOffer(method: "smartid-qr", surface: "qr-link")]
+            ),
+        ])
+        let feed = EventFeed()
+        defer { feed.finish() }
+        let client = FakeAppBroker(
+            services: { box.services() },
+            begin: { _, _, _ in "attempt-refresh-fail" },
+            events: { _, _ in feed.stream }
+        )
+        let model = MenuBarViewModel(
+            client: client,
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            pollInterval: 3600,
+            fileExists: { _ in false }
+        )
+
+        await model.refreshStatus()
+        model.startLogin(service: "health", method: "smartid-qr", binding: "govsso")
+        var ready = await waitFor { model.login.attemptID == "attempt-refresh-fail" }
+        #expect(ready)
+
+        box.set([
+            makeService(
+                service: "health",
+                title: "Terviseportaal",
+                state: "logging_in"
+            ),
+        ])
+        await model.refreshStatus()
+        #expect(model.rows.first?.kind == .loggingIn)
+        #expect(model.rows.first?.action == ServiceRowAction.none)
+
+        box.set([
+            makeService(
+                service: "health",
+                title: "Terviseportaal",
+                state: "not_connected",
+                reason: "expired",
+                offers: [makeOffer(method: "smartid-qr", surface: "qr-link")]
+            ),
+        ])
+        feed.send(makeEvent(
+            attemptID: "attempt-refresh-fail",
+            state: "failed",
+            error: "The confirmation code was wrong"
+        ))
+        ready = await waitFor {
+            model.login.phase == .failed("The confirmation code was wrong") &&
+                model.rows.first?.kind == .loginEnded &&
+                model.rows.first?.action == .login(method: "smartid-qr", binding: "govsso")
+        }
+        #expect(ready)
+    }
+
+    @Test func cancelRefreshRestoresLoginPromptly() async throws {
+        let gate = AsyncGate()
+        defer { gate.open() }
+        let box = ServiceListBox([
+            makeService(
+                service: "health",
+                title: "Terviseportaal",
+                state: "not_connected",
+                reason: "expired",
+                offers: [makeOffer(method: "smartid-qr", surface: "qr-link")]
+            ),
+        ])
+        let feed = EventFeed()
+        defer { feed.finish() }
+        let client = FakeAppBroker(
+            services: { box.services() },
+            begin: { _, _, _ in "attempt-refresh-cancel" },
+            events: { _, _ in feed.stream },
+            cancel: { _, _ in
+                await gate.wait()
+            }
+        )
+        let model = MenuBarViewModel(
+            client: client,
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            pollInterval: 3600,
+            fileExists: { _ in false }
+        )
+
+        await model.refreshStatus()
+        model.startLogin(service: "health", method: "smartid-qr", binding: "govsso")
+        var ready = await waitFor { model.login.attemptID == "attempt-refresh-cancel" }
+        #expect(ready)
+
+        box.set([
+            makeService(
+                service: "health",
+                title: "Terviseportaal",
+                state: "logging_in"
+            ),
+        ])
+        await model.refreshStatus()
+        #expect(model.rows.first?.kind == .loggingIn)
+        #expect(model.rows.first?.action == ServiceRowAction.none)
+
+        box.set([
+            makeService(
+                service: "health",
+                title: "Terviseportaal",
+                state: "not_connected",
+                reason: "expired",
+                offers: [makeOffer(method: "smartid-qr", surface: "qr-link")]
+            ),
+        ])
+        model.cancelLogin()
+        ready = await waitFor { client.cancels.count == 1 }
+        #expect(ready)
+        #expect(model.rows.first?.kind == .loggingIn)
+
+        gate.open()
+        ready = await waitFor {
+            model.rows.first?.kind == .loginEnded &&
+                model.rows.first?.action == .login(method: "smartid-qr", binding: "govsso")
+        }
+        #expect(ready)
+    }
+
+    @Test func olderRefreshDoesNotReplacePostLoginRows() async throws {
+        let release = AsyncGate()
+        defer { release.open() }
+        let entered = FlagBox()
+        let aboutCalls = CounterBox()
+        let box = ServiceListBox([])
+        let feed = EventFeed()
+        defer { feed.finish() }
+        let client = FakeAppBroker(
+            services: { box.services() },
+            about: {
+                let call = aboutCalls.increment()
+                if call == 1 {
+                    entered.set()
+                    await release.wait()
+                }
+                return nil
+            },
+            begin: { _, _, _ in "attempt-refresh-race" },
+            events: { _, _ in feed.stream }
+        )
+        let model = MenuBarViewModel(
+            client: client,
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            pollInterval: 3600,
+            fileExists: { _ in false }
+        )
+
+        model.startLogin(service: "health", method: "smartid-qr", binding: "govsso")
+        var ready = await waitFor { model.login.attemptID == "attempt-refresh-race" }
+        #expect(ready)
+
+        box.set([
+            makeService(
+                service: "health",
+                title: "Terviseportaal",
+                state: "logging_in"
+            ),
+        ])
+        let older = Task {
+            await model.refreshStatus()
+        }
+        ready = await waitFor { entered.isSet }
+        #expect(ready)
+
+        box.set([
+            makeService(
+                service: "health",
+                title: "Terviseportaal",
+                state: "connected",
+                expiresAt: "2026-12-15T18:40:00Z"
+            ),
+        ])
+        feed.send(makeEvent(
+            attemptID: "attempt-refresh-race",
+            state: "done",
+            surface: "qr-link"
+        ))
+        ready = await waitFor {
+            model.login.phase == .done && model.rows.first?.kind == .connected
+        }
+        #expect(ready)
+
+        release.open()
+        await older.value
+        #expect(model.rows.first?.kind == .connected)
+        #expect(model.brokerRunning)
+    }
+
+    @Test func olderRefreshErrorDoesNotReplaceNewerSuccess() async throws {
+        let release = AsyncGate()
+        defer { release.open() }
+        let entered = FlagBox()
+        let calls = CounterBox()
+        let client = FakeAppBroker(
+            services: {
+                let call = calls.increment()
+                if call == 1 {
+                    entered.set()
+                    await release.wait()
+                    throw ControlError.brokerNotRunning
+                }
+                return [
+                    makeService(
+                        service: "health",
+                        title: "Terviseportaal",
+                        state: "connected",
+                        expiresAt: "2026-12-15T18:40:00Z"
+                    ),
+                ]
+            }
+        )
+        let model = MenuBarViewModel(
+            client: client,
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            pollInterval: 3600,
+            fileExists: { _ in false }
+        )
+
+        let older = Task {
+            await model.refreshStatus()
+        }
+        var ready = await waitFor { entered.isSet }
+        #expect(ready)
+
+        await model.refreshStatus()
+        #expect(model.brokerRunning)
+        #expect(model.rows.first?.kind == .connected)
+
+        release.open()
+        await older.value
+        #expect(model.brokerRunning)
+        #expect(model.rows.first?.kind == .connected)
+    }
+
+    @Test func olderBrokerReplacesCachedAboutURL() async throws {
+        let directory = makeStateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        writeAddresses(to: directory, dashboardAddr: "127.0.0.1:9999")
+        let aboutBox = AboutBox(
+            makeAbout(latest: "v1.0.0", newer: false, dashboardURL: "http://127.0.0.1:8788/")
+        )
+        let client = FakeAppBroker(
+            services: { [] },
+            about: { aboutBox.value }
+        )
+        let opener = FakeURLOpener()
+        let model = MenuBarViewModel(
+            client: client,
+            opener: opener,
+            processRunner: FakeProcessRunner(),
+            stateDirectory: directory,
+            fileExists: { _ in false }
+        )
+
+        await model.refreshStatus()
+        model.openDashboard()
+        #expect(opener.opened.last == URL(string: "http://127.0.0.1:8788/"))
+
+        aboutBox.value = nil
+        await model.refreshStatus()
+        model.openDashboard()
+        model.openLoginDetails()
+        #expect(opener.opened.last == URL(string: "http://127.0.0.1:9999/login-details"))
+        #expect(opener.opened.contains(URL(string: "http://127.0.0.1:9999/")!))
+    }
+
+    @Test func refusalShowsBrokerMessageAndLoginDetails() async throws {
+        let client = FakeAppBroker(
+            services: { [] },
+            about: {
+                makeAbout(latest: "v1.0.0", newer: false, dashboardURL: "http://127.0.0.1:8788/")
+            },
+            begin: { _, _, _ in
+                throw ControlError.refused(status: 409, message: "the service is already connected")
+            }
+        )
+        let opener = FakeURLOpener()
+        let model = MenuBarViewModel(
+            client: client,
+            opener: opener,
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false }
+        )
+
+        await model.refreshStatus()
+        model.startLogin(service: "health", method: "smartid-qr", binding: "govsso")
+        let ready = await waitFor {
+            model.login.phase == .failed("the service is already connected")
+        }
+        #expect(ready)
+        #expect(model.login.prompt == nil)
+        #expect(model.loginDetailsURL == URL(string: "http://127.0.0.1:8788/login-details"))
+        model.openLoginDetails()
+        #expect(opener.opened == [URL(string: "http://127.0.0.1:8788/login-details")!])
+    }
+
+    @Test func unsupportedSurfaceOffersDashboard() async throws {
+        let feed = EventFeed()
+        let client = FakeAppBroker(
+            services: { [] },
+            about: {
+                makeAbout(latest: "v1.0.0", newer: false, dashboardURL: "http://127.0.0.1:8788/")
+            },
+            begin: { _, _, _ in "attempt-widget" },
+            events: { _, _ in feed.stream }
+        )
+        let opener = FakeURLOpener()
+        let model = MenuBarViewModel(
+            client: client,
+            opener: opener,
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false }
+        )
+
+        await model.refreshStatus()
+        model.startLogin(service: "health", method: "smartid-qr", binding: "govsso")
+        var ready = await waitFor { model.login.attemptID == "attempt-widget" }
+        #expect(ready)
+        feed.send(makeEvent(attemptID: "attempt-widget", state: "pending", surface: "widget"))
+        ready = await waitFor { model.login.prompt == .openDashboard }
+        #expect(ready)
+        model.openDashboard()
+        #expect(opener.opened == [URL(string: "http://127.0.0.1:8788/")!])
+        feed.finish()
+    }
+
+    @Test func brokerDownShowsMessageAndUsesAddressesFile() async throws {
+        let directory = makeStateDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        writeAddresses(to: directory, dashboardAddr: "127.0.0.1:9998")
+
+        let client = FakeAppBroker(
+            services: { throw ControlError.brokerNotRunning }
+        )
+        let opener = FakeURLOpener()
+        let model = MenuBarViewModel(
+            client: client,
+            opener: opener,
+            processRunner: FakeProcessRunner(),
+            stateDirectory: directory,
+            fileExists: { _ in false }
+        )
+
+        await model.refreshStatus()
+        #expect(!model.brokerRunning)
+        #expect(model.rows.isEmpty)
+        #expect(model.iconState == .brokerDown)
+        #expect(model.statusMessage == "The broker is not running.")
+        model.openDashboard()
+        #expect(opener.opened == [URL(string: "http://127.0.0.1:9998/")!])
+    }
+
+    @Test func restartBrokerUsesHomebrewInPath() async throws {
+        let runner = FakeProcessRunner { _, _, _ in
+            ProcessResult(exitCode: 0)
+        }
+        let client = FakeAppBroker(services: { [] })
+        let model = MenuBarViewModel(
+            client: client,
+            opener: FakeURLOpener(),
+            processRunner: runner,
+            stateDirectory: makeStateDirectory(),
+            fileExists: { $0 == "/opt/homebrew/bin/brew" }
+        )
+
+        await model.restartBroker()
+        #expect(model.restartError == nil)
+        #expect(runner.calls == [
+            ProcessCall(
+                executable: "/opt/homebrew/bin/brew",
+                arguments: ["services", "restart", "tara-broker"],
+                environment: ["PATH": "/opt/homebrew/bin:/usr/bin:/bin"]
+            ),
+        ])
+        #expect(client.servicesCalls == 1)
+
+        let fallbackRunner = FakeProcessRunner { _, _, _ in
+            ProcessResult(exitCode: 0)
+        }
+        let fallbackModel = MenuBarViewModel(
+            client: FakeAppBroker(services: { [] }),
+            opener: FakeURLOpener(),
+            processRunner: fallbackRunner,
+            stateDirectory: makeStateDirectory(),
+            fileExists: { $0 == "/usr/local/bin/brew" }
+        )
+        await fallbackModel.restartBroker()
+        #expect(fallbackRunner.calls == [
+            ProcessCall(
+                executable: "/usr/local/bin/brew",
+                arguments: ["services", "restart", "tara-broker"],
+                environment: ["PATH": "/usr/local/bin:/usr/bin:/bin"]
+            ),
+        ])
+    }
+
+    @Test func restartBrokerFailureIsPlainWords() async throws {
+        let runner = FakeProcessRunner { _, _, _ in
+            ProcessResult(exitCode: 1, errorOutput: "Error: service not found\n")
+        }
+        let model = MenuBarViewModel(
+            client: FakeAppBroker(services: { [] }),
+            opener: FakeURLOpener(),
+            processRunner: runner,
+            stateDirectory: makeStateDirectory(),
+            fileExists: { $0 == "/opt/homebrew/bin/brew" }
+        )
+        await model.restartBroker()
+        #expect(model.restartError == "Could not restart the broker: Error: service not found")
+
+        let missingModel = MenuBarViewModel(
+            client: FakeAppBroker(services: { [] }),
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false }
+        )
+        await missingModel.restartBroker()
+        #expect(missingModel.restartError == "Homebrew was not found, so the broker could not be restarted.")
+    }
+
+    @Test func windowOpenWakeAndPollingRefresh() async throws {
+        let client = FakeAppBroker(services: { [] })
+        let model = MenuBarViewModel(
+            client: client,
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            pollInterval: 0.05,
+            fileExists: { _ in false }
+        )
+        defer { model.stopPolling() }
+
+        model.windowDidOpen()
+        var ready = await waitFor { client.servicesCalls == 1 }
+        #expect(ready)
+
+        model.systemDidWake()
+        ready = await waitFor { client.servicesCalls == 2 }
+        #expect(ready)
+
+        model.startPolling()
+        ready = await waitFor { client.servicesCalls >= 4 }
+        #expect(ready)
+        model.stopPolling()
+    }
+}
+
+private struct ProcessCall: Equatable, Sendable {
+    let executable: String
+    let arguments: [String]
+    let environment: [String: String]
+}
+
+private final class FakeURLOpener: URLOpener, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _opened: [URL] = []
+
+    var opened: [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _opened
+    }
+
+    func open(_ url: URL) {
+        lock.lock()
+        _opened.append(url)
+        lock.unlock()
+    }
+}
+
+private final class FakeProcessRunner: ProcessRunning, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _calls: [ProcessCall] = []
+    private let handler: @Sendable (String, [String], [String: String]) async -> ProcessResult
+
+    init(
+        handler: @escaping @Sendable (String, [String], [String: String]) async -> ProcessResult = { _, _, _ in
+            ProcessResult(exitCode: 0)
+        }
+    ) {
+        self.handler = handler
+    }
+
+    var calls: [ProcessCall] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _calls
+    }
+
+    func run(
+        executable: String,
+        arguments: [String],
+        environment: [String: String]
+    ) async -> ProcessResult {
+        lock.lock()
+        _calls.append(ProcessCall(
+            executable: executable,
+            arguments: arguments,
+            environment: environment
+        ))
+        lock.unlock()
+        return await handler(executable, arguments, environment)
+    }
+}
+
+private final class ServiceListBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: [ServiceStatus]
+
+    init(_ value: [ServiceStatus]) {
+        self.value = value
+    }
+
+    func services() -> [ServiceStatus] {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ value: [ServiceStatus]) {
+        lock.lock()
+        self.value = value
+        lock.unlock()
+    }
+}
+
+private final class FakeAppBroker: BrokerStatusClient, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _servicesCalls = 0
+    private var _begins: [BeginCall] = []
+    private var _cancels: [CancelCall] = []
+    private var _eventCalls: [EventCall] = []
+    private let servicesHandler: @Sendable () async throws -> [ServiceStatus]
+    private let aboutHandler: @Sendable () async throws -> About?
+    private let beginHandler: @Sendable (String, String?, String?) async throws -> String
+    private let eventsHandler: @Sendable (String, String?) -> AsyncThrowingStream<LoginEvent, Error>
+    private let cancelHandler: @Sendable (String, String) async throws -> Void
+
+    init(
+        services: @escaping @Sendable () async throws -> [ServiceStatus] = { [] },
+        about: @escaping @Sendable () async throws -> About? = { nil },
+        begin: @escaping @Sendable (String, String?, String?) async throws -> String = { _, _, _ in "attempt-1" },
+        events: @escaping @Sendable (String, String?) -> AsyncThrowingStream<LoginEvent, Error> = { _, _ in
+            AsyncThrowingStream<LoginEvent, Error> { continuation in
+                continuation.finish()
+            }
+        },
+        cancel: @escaping @Sendable (String, String) async throws -> Void = { _, _ in }
+    ) {
+        self.servicesHandler = services
+        self.aboutHandler = about
+        self.beginHandler = begin
+        self.eventsHandler = events
+        self.cancelHandler = cancel
+    }
+
+    var servicesCalls: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _servicesCalls
+    }
+
+    var begins: [BeginCall] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _begins
+    }
+
+    var cancels: [CancelCall] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _cancels
+    }
+
+    var eventCalls: [EventCall] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _eventCalls
+    }
+
+    func services() async throws -> [ServiceStatus] {
+        lock.lock()
+        _servicesCalls += 1
+        lock.unlock()
+        return try await servicesHandler()
+    }
+
+    func about() async throws -> About? {
+        try await aboutHandler()
+    }
+
+    func beginLogin(service: String, method: String?, binding: String?) async throws -> String {
+        lock.lock()
+        _begins.append(BeginCall(service: service, method: method, binding: binding))
+        lock.unlock()
+        return try await beginHandler(service, method, binding)
+    }
+
+    func events(service: String, attemptID: String?) -> AsyncThrowingStream<LoginEvent, Error> {
+        lock.lock()
+        _eventCalls.append(EventCall(service: service, attemptID: attemptID))
+        lock.unlock()
+        return eventsHandler(service, attemptID)
+    }
+
+    func cancelLogin(service: String, attemptID: String) async throws {
+        lock.lock()
+        _cancels.append(CancelCall(service: service, attemptID: attemptID))
+        lock.unlock()
+        try await cancelHandler(service, attemptID)
+    }
+}
+
+private final class AboutBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: About?
+
+    init(_ value: About?) {
+        stored = value
+    }
+
+    var value: About? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return stored
+        }
+        set {
+            lock.lock()
+            stored = newValue
+            lock.unlock()
+        }
+    }
+}
+
+private final class CounterBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    func increment() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        value += 1
+        return value
+    }
+}
+
+private final class FlagBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    var isSet: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set() {
+        lock.lock()
+        value = true
+        lock.unlock()
+    }
+}
+
+private func makeStateDirectory() -> URL {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("tara-vm-\(UUID().uuidString.prefix(8))", isDirectory: true)
+    try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    return directory
+}
+
+private func writeAddresses(to directory: URL, dashboardAddr: String) {
+    let json = "{\"mcp_addr\":\"127.0.0.1:8787\",\"dashboard_addr\":\"\(dashboardAddr)\"}\n"
+    try? Data(json.utf8).write(to: directory.appendingPathComponent("addresses.json"))
+}
