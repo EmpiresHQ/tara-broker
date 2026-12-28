@@ -2961,3 +2961,83 @@ func TestAgentJoinRechecksStarterAndContact(t *testing.T) {
 		}
 	})
 }
+
+// stepTestError names a fixed login step for the error mapping tests.
+type stepTestError struct {
+	step string
+	err  error
+}
+
+func (e stepTestError) Error() string     { return e.err.Error() }
+func (e stepTestError) Unwrap() error     { return e.err }
+func (e stepTestError) LoginStep() string { return e.step }
+
+// TestLoginFailureMessageStepNames checks the fixed allowlisted step names
+// init, refresh, status and context are added to the fixed view messages,
+// while other steps and portal text are ignored.
+func TestLoginFailureMessageStepNames(t *testing.T) {
+	if got := loginFailureMessage(stepTestError{step: "init", err: errLoginRuntimeDecode}); got != loginMsgNotUnderstood+" (init)" {
+		t.Fatalf("init decode message = %q", got)
+	}
+	if got := loginFailureMessage(stepTestError{step: "refresh", err: errLoginRuntimeStatus}); got != loginMsgNotUnderstood+" (refresh)" {
+		t.Fatalf("refresh status message = %q", got)
+	}
+	if got := loginFailureMessage(stepTestError{step: "status", err: errors.New("the login was rejected")}); got != loginMsgRejected+" (status)" {
+		t.Fatalf("status rejection message = %q", got)
+	}
+	if got := loginFailureMessage(stepTestError{step: "context", err: Errf(CodeUpstream, "unreadable answer")}); got != loginMsgNotCompleted+" (context)" {
+		t.Fatalf("context message = %q", got)
+	}
+	if got := loginStepFailureMessage(stepTestError{step: "context", err: errors.New("fixed")}, loginMsgNotCompleted); got != loginMsgNotCompleted+" (context)" {
+		t.Fatalf("finish context message = %q", got)
+	}
+	for _, bad := range []string{"portal", "SECRET-STEP", ""} {
+		err := stepTestError{step: bad, err: errors.New("SECRET-PORTAL-VALUE")}
+		if got := loginFailureMessage(err); got != loginMsgNotCompleted {
+			t.Fatalf("disallowed step %q changed the message to %q", bad, got)
+		}
+		if got := loginStepFailureMessage(err, loginMsgNotCompleted); got != loginMsgNotCompleted {
+			t.Fatalf("disallowed finish step %q changed the fallback to %q", bad, got)
+		}
+		if strings.Contains(loginFailureMessage(err), "SECRET") {
+			t.Fatal("failure message carried portal text")
+		}
+	}
+}
+
+// TestHandleErrorDeadlineKeepsStep checks that a failure arriving after the
+// attempt deadline keeps the allowlisted step name in the timeout message.
+func TestHandleErrorDeadlineKeepsStep(t *testing.T) {
+	clock := fakeportal.NewFakeClock(time.Date(2026, 2, 2, 9, 0, 0, 0, time.UTC))
+	c := &Core{clock: clock}
+	s := &svc{state: StateLoggingIn, gen: 1}
+	a := &loginAttempt{gen: 1, view: LoginView{State: loginStatePending}}
+	s.login = a
+	l := &loginRun{c: c, s: s, a: a, deadline: clock.Now()}
+	clock.Advance(time.Second)
+	l.handleError(context.Background(), stepTestError{step: "context", err: Errf(CodeUpstream, "fixed")})
+	if a.view.State != loginStateFailed {
+		t.Fatalf("view state = %q, want failed", a.view.State)
+	}
+	if a.view.Error != loginMsgTimedOut+" (context)" {
+		t.Fatalf("deadline view error = %q, want timed-out message with context step", a.view.Error)
+	}
+}
+
+// TestIdentityErrPreservesLoginStep checks that identity error shaping keeps
+// an allowlisted step while still replacing plugin text.
+func TestIdentityErrPreservesLoginStep(t *testing.T) {
+	for _, inner := range []error{
+		Errf(CodeBlocked, "portal said SECRET-MARKER"),
+		Errf(CodeUpstream, "SECRET-MARKER"),
+		ErrExpired,
+	} {
+		got := identityErr(stepTestError{step: "context", err: inner})
+		if loginStepOf(got) != "context" {
+			t.Fatalf("identityErr dropped the context step")
+		}
+		if strings.Contains(got.Error(), "SECRET-MARKER") {
+			t.Fatal("identityErr carried portal text")
+		}
+	}
+}

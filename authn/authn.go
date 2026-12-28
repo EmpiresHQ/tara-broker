@@ -186,6 +186,9 @@ type Binding struct {
 type Route struct {
 	Key, Method, Path string
 	HTML              bool
+	// Require200 accepts only exactly HTTP 200 for this route. Other routes
+	// keep accepting any 2xx answer.
+	Require200 bool
 }
 
 // An OriginRule approves one provider origin: the keyed routes it may be

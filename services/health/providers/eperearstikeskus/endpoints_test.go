@@ -1,0 +1,231 @@
+package eperearstikeskus
+
+import (
+	"encoding/json"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/EmpiresHQ/tara-broker/authn"
+	"github.com/EmpiresHQ/tara-broker/providers/direct"
+	"github.com/EmpiresHQ/tara-broker/tara"
+)
+
+func TestServiceContractAndBinding(t *testing.T) {
+	svc := newService("")
+	if svc.Name() != portalName || svc.Title() != portalTitle || svc.Origin() != defaultOrigin {
+		t.Fatal("service identity differs from the portal constants")
+	}
+	if !validPortalOrigin(defaultOrigin) {
+		t.Fatal("the production origin was refused")
+	}
+	for _, bad := range []string{
+		"http://eperearstikeskus.ee",
+		"https://eperearstikeskus.ee/path",
+		"https://other.com",
+		"https://eperearstikeskus.ee:8443",
+	} {
+		if validPortalOrigin(bad) {
+			t.Errorf("origin %q was accepted", bad)
+		}
+	}
+	if !validPortalOrigin(fakePortalOrigin) {
+		t.Fatal("the local fake origin was refused")
+	}
+	eps := svc.Endpoints()
+	if len(eps) != 1 || eps[0].Name != contextEndpoint || eps[0].Method != "GET" ||
+		eps[0].Path != contextPath || !eps[0].AgentReadable || !eps[0].SendOrigin {
+		t.Fatal("the declared service endpoint is not the one session context read")
+	}
+	wantPolicy := tara.SessionPolicy{Mode: tara.Passive, Estimate: 4 * time.Minute}
+	if sessionPolicy() != wantPolicy {
+		t.Fatal("session policy is not Passive with the local four-minute estimate")
+	}
+	cookies := sessionCookies()
+	if len(cookies) != 1 || cookies[0].Name != jsessionCookie || cookies[0].Path != cookiePath || !cookies[0].Required {
+		t.Fatal("cookie rule is not the measured JSESSIONID on /egp_core")
+	}
+
+	b := svc.loginBinding()
+	if b.Key != bindingKey || b.Provider == nil || b.Provider.ID() != "direct" {
+		t.Fatal("binding is not the direct native binding")
+	}
+	if !reflect.DeepEqual(b.Allowed, []authn.Method{authn.MethodSmartIDQR}) {
+		t.Fatal("binding does not allow exactly Smart-ID QR")
+	}
+	wantRoutes := []authn.Route{
+		{Key: qrInitKey, Method: "POST", Path: qrInitPath, Require200: true},
+		{Key: qrRefreshKey, Method: "POST", Path: qrRefreshPath, Require200: true},
+		{Key: qrStatusKey, Method: "POST", Path: qrStatusPath, Require200: true},
+	}
+	if !reflect.DeepEqual(b.Routes, wantRoutes) {
+		t.Fatal("binding routes are not the exact three strict-200 QR posts")
+	}
+	if err := authn.ValidateBinding(b, defaultOrigin); err != nil {
+		t.Fatalf("binding does not validate: %v", err)
+	}
+	offers := b.Provider.Offers()
+	if len(offers) != 1 {
+		t.Fatalf("provider offers %d method(s), want 1", len(offers))
+	}
+	wantOffer := authn.Offer{
+		Binding:  bindingKey,
+		Provider: "direct",
+		Method:   authn.MethodSmartIDQR,
+		Input:    authn.InputNone,
+		Surface:  authn.SurfaceQRPNG,
+	}
+	if !reflect.DeepEqual(offers[0], wantOffer) {
+		t.Fatal("offer is not the Smart-ID QR picture offer only")
+	}
+}
+
+func TestQRBodyFixedAcrossPhases(t *testing.T) {
+	ex := direct.Exchange{
+		Init:    qrInitKey,
+		Refresh: qrRefreshKey,
+		Status:  qrStatusKey,
+		Body: direct.FixedJSON(map[string]string{
+			"application": "PATIENT",
+			"uiModule":    "DESKTOP",
+		}),
+	}
+	for _, phase := range []direct.Phase{direct.Init, direct.RefreshFrame, direct.PollStatus} {
+		got, err := ex.Body(phase, authn.Input{})
+		if err != nil {
+			t.Fatalf("body for phase %d returned an error", phase)
+		}
+		raw, err := json.Marshal(got)
+		if err != nil {
+			t.Fatal("fixed body does not marshal")
+		}
+		if string(raw) != fakeQRBody {
+			t.Fatalf("body for phase %d = %s, want the measured init body", phase, raw)
+		}
+	}
+}
+
+func qrFixture(t *testing.T, name string) []byte {
+	t.Helper()
+	return []byte(fixtureBody(t, "qr.json", name))
+}
+
+func smartDataString(t *testing.T, raw []byte, key string) string {
+	t.Helper()
+	var top struct {
+		Data map[string]json.RawMessage `json:"smartIdAuthenticateData"`
+	}
+	if err := json.Unmarshal(raw, &top); err != nil || top.Data == nil {
+		t.Fatal("QR fixture has no smartIdAuthenticateData")
+	}
+	value, ok := decodeJSONString(top.Data[key])
+	if !ok {
+		t.Fatalf("QR fixture has no string %s", key)
+	}
+	return value
+}
+
+func TestQRParseFixtures(t *testing.T) {
+	initBody := qrFixture(t, "init")
+	initURI := smartDataString(t, initBody, "qrCodeDataUri")
+
+	step, err := parseQRStep(direct.Init, initBody)
+	if err != nil {
+		t.Fatalf("init parse returned an error: %v", err)
+	}
+	if step.Result != direct.Pending || step.PNGDataURI != initURI ||
+		step.RefreshEvery != time.Second || step.PollEvery != 3*time.Second {
+		t.Fatal("init did not map to pending with the measured picture and cadence")
+	}
+
+	refreshBody := qrFixture(t, "refresh")
+	refreshURI := smartDataString(t, refreshBody, "qrCodeDataUri")
+	step, err = parseQRStep(direct.RefreshFrame, refreshBody)
+	if err != nil || step.Result != direct.Pending || step.PNGDataURI != refreshURI ||
+		step.RefreshEvery != time.Second || step.PollEvery != 3*time.Second {
+		t.Fatal("refresh did not map to a fresh pending picture")
+	}
+
+	step, err = parseQRStep(direct.PollStatus, qrFixture(t, "status_pending"))
+	if err != nil || step.Result != direct.Pending || step.PNGDataURI != "" ||
+		step.RefreshEvery != 0 || step.PollEvery != 0 {
+		t.Fatal("pending status did not keep the current cadence without a new frame")
+	}
+
+	step, err = parseQRStep(direct.PollStatus, qrFixture(t, "status_authenticated"))
+	if err != nil || step.Result != direct.Authenticated {
+		t.Fatal("authenticated status did not map to success")
+	}
+
+	for _, tc := range []struct {
+		fixture string
+		phase   direct.Phase
+		result  direct.StepResult
+		failure direct.LoginFailure
+	}{
+		{"status_refused", direct.PollStatus, direct.Rejected, direct.LoginFailure("refused")},
+		{"status_timeout", direct.PollStatus, direct.Rejected, direct.LoginFailure("expired")},
+		{"status_failure", direct.PollStatus, direct.ContextCheck, ""},
+		{"status_failure", direct.Init, direct.Rejected, direct.LoginFailure("expired")},
+	} {
+		step, err := parseQRStep(tc.phase, qrFixture(t, tc.fixture))
+		if err != nil {
+			t.Fatalf("%s did not map: %v", tc.fixture, err)
+		}
+		if step.Result != tc.result || step.Failure != tc.failure {
+			t.Fatalf("%s mapped to unexpected step result/failure", tc.fixture)
+		}
+	}
+
+	successLooking := []byte(`{"acknowledgment":{"responseCode":"REJ","acknowledgmentDetailList":[{"message":"SYNTHETIC-MARKER","messageCode":"USER_REFUSED","responseCode":"REJ"}]},"smartIdAuthenticateData":{"status":"USER_AUTHENTICATED","sessionId":"synth-qr"}}`)
+	step, err = parseQRStep(direct.PollStatus, successLooking)
+	if err != nil || step.Result != direct.Rejected || step.Failure != direct.LoginFailure("refused") {
+		t.Fatal("non-ACC refusal did not win over a success-looking payload")
+	}
+
+	for _, status := range []struct {
+		name   string
+		value  string
+		result direct.StepResult
+		fail   direct.LoginFailure
+	}{
+		{"cancelled", "USER_CANCELLED", direct.Rejected, direct.LoginFailure("refused")},
+		{"timeout", "TIMEOUT", direct.Rejected, direct.LoginFailure("expired")},
+		{"other", "OTHER", direct.Rejected, direct.LoginFailure("invalid")},
+	} {
+		body := []byte(`{"acknowledgment":{"responseCode":"ACC","acknowledgmentDetailList":null},"smartIdAuthenticateData":{"status":"` + status.value + `","sessionId":"synth-qr"}}`)
+		step, err := parseQRStep(direct.PollStatus, body)
+		if err != nil || step.Result != status.result || step.Failure != status.fail {
+			t.Errorf("status %s did not map as terminal", status.name)
+		}
+	}
+}
+
+func TestQRParseErrorsAreFixed(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"malformed json", `{"` + malformedMarker + `":`},
+		{"missing acknowledgment", `{"smartIdAuthenticateData":{"status":"OUTSTANDING_TRANSACTION","sessionId":"synth-qr","qrCodeDataUri":"data:image/png;base64,AA==","qrRefreshIntervalMs":1000,"statusPollIntervalMs":3000}}`},
+		{"wrong interval", `{"acknowledgment":{"responseCode":"ACC","acknowledgmentDetailList":null},"smartIdAuthenticateData":{"status":"OUTSTANDING_TRANSACTION","sessionId":"synth-qr","qrCodeDataUri":"data:image/png;base64,AA==","qrRefreshIntervalMs":500,"statusPollIntervalMs":3000}}`},
+		{"missing session id", `{"acknowledgment":{"responseCode":"ACC","acknowledgmentDetailList":null},"smartIdAuthenticateData":{"status":"OUTSTANDING_TRANSACTION","qrCodeDataUri":"data:image/png;base64,AA==","qrRefreshIntervalMs":1000,"statusPollIntervalMs":3000}}`},
+		{"init authenticated", `{"acknowledgment":{"responseCode":"ACC","acknowledgmentDetailList":null},"smartIdAuthenticateData":{"status":"USER_AUTHENTICATED","sessionId":"synth-qr","qrCodeDataUri":"data:image/png;base64,AA==","qrRefreshIntervalMs":1000,"statusPollIntervalMs":3000}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parseQRStep(direct.Init, []byte(tc.body))
+			if err == nil {
+				t.Fatal("malformed QR answer was accepted")
+			}
+			if !errors.Is(err, errQRMalformed) {
+				t.Fatal("malformed QR answer did not return the fixed error")
+			}
+			if strings.Contains(err.Error(), malformedMarker) || strings.Contains(err.Error(), "synth-qr") {
+				t.Fatal("QR parse error carried a portal value")
+			}
+		})
+	}
+}

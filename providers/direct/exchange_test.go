@@ -510,3 +510,133 @@ func TestPrepareFinalize(t *testing.T) {
 		t.Errorf("Prepare and Finalize made %d portal call(s), want none", jsonCalls)
 	}
 }
+
+// TestContextCheck checks the provider-neutral ContextCheck result: it stops
+// a QR exchange without declaring authentication and lets CompleteLogin prove
+// the session through the portal context. It is only valid on a status poll.
+func TestContextCheck(t *testing.T) {
+	base := testBase(t)
+	t.Run("status stops without authentication", func(t *testing.T) {
+		cfg := Config{
+			Endpoints: testRoutes("qr-init", "qr-status"),
+			QR: func() Exchange {
+				return Exchange{
+					Init:   "qr-init",
+					Status: "qr-status",
+					Parse: func(phase Phase, _ []byte) (Step, error) {
+						if phase == Init {
+							return Step{Result: Pending, PNGDataURI: "SYNTH-FRAME-0", PollEvery: time.Second}, nil
+						}
+						return Step{Result: ContextCheck}, nil
+					},
+				}
+			},
+		}
+		b := bindOrFail(t, "native", cfg)
+		rt := newScriptedRuntime(base)
+		var calls []string
+		rt.OnJSON = func(key string, in any, out any) error {
+			calls = append(calls, key)
+			return writeAnswer(out, map[string]any{"ok": true})
+		}
+		proof, err := runAttempt(t, b, authn.MethodSmartIDQR, rt)
+		if err != nil {
+			t.Fatalf("ContextCheck ended with an error: %v", err)
+		}
+		if proof != (authn.Proof{Kind: authn.SessionInJar}) {
+			t.Error("ContextCheck did not return a SessionInJar proof for CompleteLogin")
+		}
+		if !reflect.DeepEqual(calls, []string{"qr-init", "qr-status"}) {
+			t.Errorf("calls = %v, want init then one status", calls)
+		}
+		if len(rt.Prompts) != 1 {
+			t.Errorf("ContextCheck showed %d prompt(s), want the init frame only", len(rt.Prompts))
+		}
+	})
+
+	t.Run("init ContextCheck rejected", func(t *testing.T) {
+		cfg := Config{
+			Endpoints: testRoutes("qr-init", "qr-status"),
+			QR: func() Exchange {
+				return Exchange{
+					Init:   "qr-init",
+					Status: "qr-status",
+					Parse: func(Phase, []byte) (Step, error) {
+						return Step{Result: ContextCheck}, nil
+					},
+				}
+			},
+		}
+		b := bindOrFail(t, "native", cfg)
+		rt := newScriptedRuntime(base)
+		rt.OnJSON = func(_ string, _ any, out any) error {
+			return writeAnswer(out, map[string]any{"status": "synthetic"})
+		}
+		proof, err := runAttempt(t, b, authn.MethodSmartIDQR, rt)
+		if err == nil || proof != (authn.Proof{}) {
+			t.Fatal("ContextCheck on init was accepted")
+		}
+	})
+}
+
+// TestStepErrorsCarryPhase checks that phase failures from the portal answer
+// or parser are tagged with the fixed allowlisted phase name, while keeping
+// the error chain and fixed message intact.
+func TestStepErrorsCarryPhase(t *testing.T) {
+	base := testBase(t)
+	for _, tc := range []struct {
+		name   string
+		phase  Phase
+		failAt Phase
+		keys   []string
+	}{
+		{"init", Init, Init, []string{"qr-init", "qr-status"}},
+		{"refresh", RefreshFrame, RefreshFrame, []string{"qr-init", "qr-refresh", "qr-status"}},
+		{"status", PollStatus, PollStatus, []string{"qr-init", "qr-status"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			boom := errors.New("test: phase failure")
+			cfg := Config{
+				Endpoints: testRoutes(tc.keys...),
+				QR: func() Exchange {
+					ex := Exchange{Init: "qr-init", Status: "qr-status"}
+					if len(tc.keys) == 3 {
+						ex.Refresh = "qr-refresh"
+					}
+					ex.Parse = func(phase Phase, _ []byte) (Step, error) {
+						if phase == tc.failAt {
+							return Step{}, boom
+						}
+						step := Step{Result: Pending, PollEvery: time.Second}
+						if phase == Init {
+							step.PNGDataURI = "SYNTH-FRAME-0"
+							if ex.Refresh != "" {
+								step.RefreshEvery = time.Second
+								step.PollEvery = 5 * time.Second
+							}
+						}
+						if phase == RefreshFrame {
+							step.PNGDataURI = "SYNTH-FRAME-1"
+							step.PollEvery = 5 * time.Second
+						}
+						return step, nil
+					}
+					return ex
+				},
+			}
+			b := bindOrFail(t, "native", cfg)
+			rt := newScriptedRuntime(base)
+			rt.OnJSON = func(_ string, _ any, out any) error {
+				return writeAnswer(out, map[string]any{"status": "synthetic"})
+			}
+			_, err := runAttempt(t, b, authn.MethodSmartIDQR, rt)
+			if !errors.Is(err, boom) {
+				t.Fatal("phase failure lost its error chain")
+			}
+			reporter, ok := err.(interface{ LoginStep() string })
+			if !ok || reporter.LoginStep() != tc.name {
+				t.Fatalf("phase failure step = %v, want %s", err, tc.name)
+			}
+		})
+	}
+}
