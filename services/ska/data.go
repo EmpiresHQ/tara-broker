@@ -73,6 +73,16 @@ func decodeJSONArray(raw []byte) ([]json.RawMessage, error) {
 	return list, nil
 }
 
+// countJSONArray validates that raw is a JSON array and returns its length
+// without looking at its elements.
+func countJSONArray(raw []byte) (int, error) {
+	list, err := decodeJSONArray(raw)
+	if err != nil {
+		return 0, errUnreadableAnswer
+	}
+	return len(list), nil
+}
+
 // isJSONNull reports whether raw is the JSON literal null.
 func isJSONNull(raw json.RawMessage) bool {
 	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
@@ -92,6 +102,11 @@ const (
 	leafID
 	leafScalar
 	leafStringList
+	leafFilteredString
+	leafFilteredNonEmptyString
+	leafFilteredID
+	leafDate
+	leafAmount
 )
 
 // leafField is one listed leaf field and the type it must have.
@@ -120,9 +135,32 @@ func copyLeafFields(out map[string]any, src map[string]json.RawMessage, fields .
 		if !validLeaf(raw, field.kind) {
 			return errUnreadableAnswer
 		}
-		out[field.to] = raw
+		switch field.kind {
+		case leafFilteredString, leafFilteredNonEmptyString:
+			var value string
+			if err := json.Unmarshal(raw, &value); err != nil {
+				return errUnreadableAnswer
+			}
+			out[field.to] = filterText(value)
+		case leafFilteredID:
+			if len(trimmedFirst(raw)) > 0 && trimmedFirst(raw)[0] == '"' {
+				var value string
+				if err := json.Unmarshal(raw, &value); err != nil {
+					return errUnreadableAnswer
+				}
+				out[field.to] = filterText(value)
+			} else {
+				out[field.to] = raw
+			}
+		default:
+			out[field.to] = raw
+		}
 	}
 	return nil
+}
+
+func trimmedFirst(raw json.RawMessage) []byte {
+	return bytes.TrimSpace(raw)
 }
 
 func validLeaf(raw json.RawMessage, kind leafKind) bool {
@@ -189,6 +227,28 @@ func validLeaf(raw json.RawMessage, kind leafKind) bool {
 			}
 		}
 		return true
+	case leafFilteredString:
+		var value string
+		return json.Unmarshal(trimmed, &value) == nil
+	case leafFilteredNonEmptyString:
+		var value string
+		return json.Unmarshal(trimmed, &value) == nil && strings.TrimSpace(value) != ""
+	case leafFilteredID:
+		if trimmed[0] == '"' {
+			var value string
+			return json.Unmarshal(trimmed, &value) == nil && strings.TrimSpace(value) != ""
+		}
+		var value int64
+		return isJSONNumber(trimmed) && json.Unmarshal(trimmed, &value) == nil && value > 0
+	case leafDate:
+		var value string
+		return json.Unmarshal(trimmed, &value) == nil && validDateShape(value)
+	case leafAmount:
+		if trimmed[0] == '"' {
+			var value string
+			return json.Unmarshal(trimmed, &value) == nil && isPlainDecimalString(value)
+		}
+		return isJSONNumber(trimmed)
 	default:
 		return false
 	}

@@ -84,19 +84,26 @@ type skaFake struct {
 	userMode         string
 	dataMode         string
 	paymentsPageBody string
+	responses        map[string]skaPathResponse
+}
+
+type skaPathResponse struct {
+	status int
+	body   string
 }
 
 func newSkaFake(t *testing.T) *skaFake {
 	t.Helper()
 	f := &skaFake{
-		origin:   fakeSKAOrigin,
-		clock:    fakeportal.NewFakeClock(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)),
-		attempts: make(map[string]*skaTARAAttempt),
-		codes:    make(map[string]string),
-		sessions: make(map[string]*skaPortalSession),
-		arrived:  make(chan struct{}),
-		userMode: "live",
-		dataMode: "live",
+		origin:    fakeSKAOrigin,
+		clock:     fakeportal.NewFakeClock(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)),
+		attempts:  make(map[string]*skaTARAAttempt),
+		codes:     make(map[string]string),
+		sessions:  make(map[string]*skaPortalSession),
+		arrived:   make(chan struct{}),
+		userMode:  "live",
+		dataMode:  "live",
+		responses: make(map[string]skaPathResponse),
 	}
 	f.base = fakeportal.Transport(map[string]http.Handler{
 		fakeSKAOrigin:       http.HandlerFunc(f.servePortal),
@@ -301,6 +308,16 @@ func (f *skaFake) SetPaymentsPageBody(t *testing.T, body string) {
 	f.mu.Unlock()
 }
 
+func (f *skaFake) SetPathResponse(t *testing.T, path string, status int, body string) {
+	t.Helper()
+	if f == nil {
+		t.Fatal("SetPathResponse needs a fixture")
+	}
+	f.mu.Lock()
+	f.responses[path] = skaPathResponse{status: status, body: body}
+	f.mu.Unlock()
+}
+
 func (f *skaFake) latestSessionValue() string {
 	if f == nil {
 		return ""
@@ -338,6 +355,34 @@ func (f *skaFake) servePortal(w http.ResponseWriter, r *http.Request) {
 		f.servePaymentsList(w, r)
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, fakeSKAPaymentPathBase):
 		f.servePaymentDetail(w, r, strings.TrimPrefix(r.URL.Path, fakeSKAPaymentPathBase))
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKAAllowancePlanningPath:
+		f.serveFixedData(w, r, fakeSKAAllowancePlanningPath, fakeSKAAllowancePlanningJSON)
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKAPaternityLeavePath:
+		f.serveFixedData(w, r, fakeSKAPaternityLeavePath, fakeSKAPaternityLeaveJSON)
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKASeniorityPath:
+		f.serveFixedData(w, r, fakeSKASeniorityPath, fakeSKASeniorityJSON)
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKAPensionDataPath:
+		f.serveFixedData(w, r, fakeSKAPensionDataPath, fakeSKAPensionDataJSON)
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKAFundedVisibilityPath:
+		f.serveFixedData(w, r, fakeSKAFundedVisibilityPath, fakeSKAFundedVisibilityJSON)
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKAFundedPensionPath:
+		f.serveFixedData(w, r, fakeSKAFundedPensionPath, fakeSKAFundedPensionJSON)
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKADisabilityAppsPath:
+		f.serveFixedData(w, r, fakeSKADisabilityAppsPath, fakeSKADisabilityAppsJSON)
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKADisabilityQualsPath:
+		f.serveFixedData(w, r, fakeSKADisabilityQualsPath, fakeSKADisabilityQualsJSON)
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKAPensionAppsPath:
+		f.serveFixedData(w, r, fakeSKAPensionAppsPath, fakeSKAPensionAppsJSON)
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKAAlimonyReportsPath:
+		f.serveFixedData(w, r, fakeSKAAlimonyReportsPath, fakeSKAAlimonyReportsJSON)
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKAEligibilityPath:
+		f.serveFixedData(w, r, fakeSKAEligibilityPath, fakeSKAEligibilityJSON)
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKAInboxPath:
+		f.serveInbox(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKADocumentsIncomingPath:
+		f.serveDocuments(w, r, fakeSKADocumentsIncomingPath, "incoming")
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKADocumentsOtherPath:
+		f.serveDocuments(w, r, fakeSKADocumentsOtherPath, "other")
 	default:
 		// Measured: an unknown path may answer 200 with an HTML body.
 		skaWriteHTML(w, `<html><body>unknown path</body></html>`)
@@ -519,6 +564,70 @@ func (f *skaFake) servePaymentDetail(w http.ResponseWriter, r *http.Request, id 
 		return
 	}
 	skaWriteJSON(w, http.StatusOK, fakeSKAPaymentDetailJSON)
+}
+
+func (f *skaFake) writeDataJSON(w http.ResponseWriter, path, body string) {
+	f.mu.Lock()
+	override, ok := f.responses[path]
+	f.mu.Unlock()
+	if ok {
+		status := override.status
+		if status != 0 && status != http.StatusOK {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(status)
+			if override.body != "" {
+				_, _ = io.WriteString(w, override.body)
+			}
+			return
+		}
+		if override.body != "" {
+			body = override.body
+		}
+	}
+	skaWriteJSON(w, http.StatusOK, body)
+}
+
+func (f *skaFake) serveFixedData(w http.ResponseWriter, r *http.Request, path, body string) {
+	if !f.requireDataSession(w, r) {
+		return
+	}
+	f.writeDataJSON(w, path, body)
+}
+
+func (f *skaFake) serveInbox(w http.ResponseWriter, r *http.Request) {
+	if !f.requireDataSession(w, r) {
+		return
+	}
+	q := r.URL.Query()
+	page, err := strconv.Atoi(q.Get("page"))
+	if err != nil || page < 0 {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	size, err := strconv.Atoi(q.Get("size"))
+	if err != nil || size < 1 || size > maxPaymentLimit {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.writeDataJSON(w, fakeSKAInboxPath, fakeSKAInboxPageJSON(page, size))
+}
+
+func (f *skaFake) serveDocuments(w http.ResponseWriter, r *http.Request, path, kind string) {
+	if !f.requireDataSession(w, r) {
+		return
+	}
+	q := r.URL.Query()
+	page, err := strconv.Atoi(q.Get("page"))
+	if err != nil || page < 0 {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	size, err := strconv.Atoi(q.Get("size"))
+	if err != nil || size < 1 || size > maxPaymentLimit {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.writeDataJSON(w, path, fakeSKADocumentsPageJSON(kind, page, size))
 }
 
 func (f *skaFake) serveGovSSO(w http.ResponseWriter, r *http.Request) {

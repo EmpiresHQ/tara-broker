@@ -169,7 +169,7 @@ func TestWhoamiBadArgs(t *testing.T) {
 func TestToolsClosedAndReadOnly(t *testing.T) {
 	svc := newTestService()
 	tools := svc.Tools()
-	want := []string{"whoami", "benefits", "payments"}
+	want := []string{"whoami", "benefits", "payments", "leave_days", "pension", "applications", "inbox"}
 	if len(tools) != len(want) {
 		t.Fatalf("Tools() has %d tool(s), want %d", len(tools), len(want))
 	}

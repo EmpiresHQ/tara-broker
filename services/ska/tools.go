@@ -32,6 +32,10 @@ func (s *Service) Tools() []service.Tool {
 		},
 		s.benefitsTool(),
 		s.paymentsTool(),
+		s.leaveDaysTool(),
+		s.pensionTool(),
+		s.applicationsTool(),
+		s.inboxTool(),
 	}
 }
 
