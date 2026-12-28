@@ -13,11 +13,12 @@ const (
 	maxOperationRequests  = 64
 )
 
-// requestHeaderAllowed applies the section 5 request header allowlist. Exact
-// spelling is required. X-Correlation-Id is the documented E12 exception and
-// is permitted only on the two declared Andmejalgija endpoints, matched by
-// name, method and path because endpoint names are service-local.
-func requestHeaderAllowed(name string, ep Endpoint) bool {
+// baseRequestHeaderAllowed applies the base section 5 request header
+// allowlist. Exact spelling is required. X-Correlation-Id is the documented
+// E12 exception and is permitted only on the two declared Andmejalgija
+// endpoints, matched by name, method and path because endpoint names are
+// service-local.
+func baseRequestHeaderAllowed(name string, ep Endpoint) bool {
 	switch name {
 	case "Accept", "Content-Type", "x-upp-personal-code", "X-Upp-Personal-Code":
 		return true
@@ -212,11 +213,34 @@ func pathArgNames(path string) []string {
 	return names
 }
 
+// requestHeaderPolicy is what a portal's policy adds to the request header
+// allowlist: the secret landing header (never settable by a plugin) and the
+// declared constant headers with their exact values.
+type requestHeaderPolicy struct {
+	secretHeader string
+	constants    []ConstantHeader
+}
+
 // CheckAuthorized applies the request rules of docs/plan/contracts.md section
 // 5 for the given authority, in order, and returns the endpoint and the path
 // with its arguments filled in and escaped. A violation is a CodeBadRequest
 // error and means nothing is sent.
 func CheckAuthorized(endpoints []Endpoint, a Authority, req Request) (ep Endpoint, path string, err error) {
+	return checkAuthorized(endpoints, a, req, requestHeaderPolicy{})
+}
+
+// CheckAuthorizedForPolicy applies the request rules with the portal's
+// declared header rules, as the real client does. Test fakes use it so they
+// accept and refuse the same headers.
+func CheckAuthorizedForPolicy(endpoints []Endpoint, a Authority, req Request, p Policy) (ep Endpoint, path string, err error) {
+	hp := requestHeaderPolicy{
+		secretHeader: p.Landing.Header,
+		constants:    append([]ConstantHeader(nil), p.ConstantHeaders...),
+	}
+	return checkAuthorized(endpoints, a, req, hp)
+}
+
+func checkAuthorized(endpoints []Endpoint, a Authority, req Request, hp requestHeaderPolicy) (ep Endpoint, path string, err error) {
 	found := false
 	epIndex := -1
 	for i, candidate := range endpoints {
@@ -258,7 +282,7 @@ func CheckAuthorized(endpoints []Endpoint, a Authority, req Request) (ep Endpoin
 			return Endpoint{}, "", Errf(CodeBadRequest, "query parameter repeated")
 		}
 	}
-	if err := checkRequestHeaders(req.Header, ep); err != nil {
+	if err := checkRequestHeaders(req.Header, ep, hp); err != nil {
 		return Endpoint{}, "", err
 	}
 	maxBody := ep.MaxBody
@@ -409,8 +433,10 @@ func validHeaderValue(value string) bool {
 // checkRequestHeaders applies the shared request-header rules: exact canonical
 // spelling (the verified health subject header excepted), no forbidden field,
 // no duplicate case-insensitive key or repeated value, safe values, and the
-// 32 KiB header budget.
-func checkRequestHeaders(header map[string][]string, ep Endpoint) error {
+// 32 KiB header budget. A declared constant header is allowed only with its
+// exact name and declared value; the landing secret header is never allowed
+// from a plugin.
+func checkRequestHeaders(header map[string][]string, ep Endpoint, hp requestHeaderPolicy) error {
 	seen := make(map[string]bool, len(header))
 	for name, values := range header {
 		lower := strings.ToLower(name)
@@ -421,7 +447,7 @@ func checkRequestHeaders(header map[string][]string, ep Endpoint) error {
 	}
 	size := 0
 	for name, values := range header {
-		if !validHeaderName(name) || !requestHeaderAllowed(name, ep) {
+		if !validHeaderName(name) || !requestHeaderAllowed(name, values[0], ep, hp) {
 			return Errf(CodeBadRequest, "header not allowed")
 		}
 		if !validHeaderValue(values[0]) {
@@ -435,6 +461,24 @@ func checkRequestHeaders(header map[string][]string, ep Endpoint) error {
 	return nil
 }
 
+// requestHeaderAllowed applies the base allowlist plus the portal's narrow
+// constant-header exception. The secret landing header is refused whatever
+// the plugin sends.
+func requestHeaderAllowed(name, value string, ep Endpoint, hp requestHeaderPolicy) bool {
+	if hp.secretHeader != "" && strings.EqualFold(name, hp.secretHeader) {
+		return false
+	}
+	if baseRequestHeaderAllowed(name, ep) {
+		return true
+	}
+	for _, c := range hp.constants {
+		if name == c.Name {
+			return value == c.Value
+		}
+	}
+	return false
+}
+
 // headerSize approximates the serialized size of a header block.
 func headerSize(header map[string][]string) int {
 	total := 0
@@ -446,11 +490,18 @@ func headerSize(header map[string][]string) int {
 	return total
 }
 
-// sensitiveResponseHeader reports whether name carries cookies, credentials
-// or a token and therefore must never reach a plugin: cookies have already
-// been handed to the jar, and any token-bearing header stays in the core.
-func sensitiveResponseHeader(name string) bool {
+// sensitiveResponseHeader reports whether name carries cookies, credentials,
+// a token or the landing secret and therefore must never reach a plugin:
+// cookies have already been handed to the jar, any token-bearing header stays
+// in the core, and the declared landing header is never echoed. The extra
+// names are the portal's declared secret header names, matched without case.
+func sensitiveResponseHeader(name string, extra ...string) bool {
 	lower := strings.ToLower(name)
+	for _, e := range extra {
+		if e != "" && lower == strings.ToLower(e) {
+			return true
+		}
+	}
 	if strings.Contains(lower, "token") {
 		return true
 	}
@@ -463,13 +514,13 @@ func sensitiveResponseHeader(name string) bool {
 }
 
 // cleanResponseHeader returns a copy of header without sensitive fields.
-func cleanResponseHeader(header map[string][]string) map[string][]string {
+func cleanResponseHeader(header map[string][]string, extra ...string) map[string][]string {
 	if header == nil {
 		return nil
 	}
 	out := make(map[string][]string, len(header))
 	for name, values := range header {
-		if sensitiveResponseHeader(name) {
+		if sensitiveResponseHeader(name, extra...) {
 			continue
 		}
 		out[name] = append([]string(nil), values...)

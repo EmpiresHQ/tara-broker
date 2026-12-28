@@ -368,7 +368,13 @@ func (c *Core) Start() error {
 			return cardErr
 		}
 		if enabled {
-			found.session, err = readStoredSession(c.opts.Store, name, principal != nil, c.svcs[name].policy, now)
+			portalOrigin := ""
+			if s := c.svcs[name]; s != nil && s.def != nil {
+				if canonical, _, ok := normalizeOrigin(s.def.Origin()); ok {
+					portalOrigin = canonical
+				}
+			}
+			found.session, err = readStoredSession(c.opts.Store, name, principal != nil, c.svcs[name].policy, portalOrigin, now)
 			if err != nil {
 				return err
 			}

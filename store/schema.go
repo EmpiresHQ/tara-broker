@@ -251,3 +251,15 @@ ALTER TABLE services ADD COLUMN card_stop TEXT NOT NULL DEFAULT '';
 const schemaV9 = `
 ALTER TABLE owner_contact ADD COLUMN email TEXT NOT NULL DEFAULT '';
 `
+
+// schemaV10 stores the login landing secret with the session. Existing rows
+// start with no value; the column is NULL when a portal declares none.
+const schemaV10 = `
+ALTER TABLE sessions ADD COLUMN landing_value TEXT;
+`
+
+// schemaV11 stores the portal origin bound to the landing secret. Existing
+// rows start with no origin; it is NULL when the portal declares no landing.
+const schemaV11 = `
+ALTER TABLE sessions ADD COLUMN landing_origin TEXT;
+`

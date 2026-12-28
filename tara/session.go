@@ -2,6 +2,8 @@ package tara
 
 import (
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/store"
@@ -153,7 +155,12 @@ func newScopedSession(gen uint64, userAgent string, cookies []store.Cookie, orig
 func newScopedSessionWithLegacy(gen uint64, userAgent string, cookies []store.Cookie, origin string, policy *Policy, legacy bool, transport http.RoundTripper, now func() time.Time, allowInsecure bool) *session {
 	jar := newScopedJarWithLegacy(now, allowInsecure, origin, policy, legacy)
 	jar.Load(cookies)
-	return sessionWithJar(gen, userAgent, jar, transport)
+	sess := sessionWithJar(gen, userAgent, jar, transport)
+	if canonical, _, ok := normalizeOrigin(origin); ok {
+		sess.portalOrigin = canonical
+	}
+	applySessionPolicyHeaders(sess, policy)
+	return sess
 }
 
 // sessionWithJar wraps one jar into the session's HTTP client: no redirects,
@@ -170,4 +177,70 @@ func sessionWithJar(gen uint64, userAgent string, jar *Jar, transport http.Round
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
+}
+
+// applyDeclaredHeaders removes caller-supplied headers of the declared names
+// first, then adds the core's values only to a request on the exact portal
+// origin the session was built for. A changed service origin or port never
+// receives the secret or the constant headers.
+func (sess *session) applyDeclaredHeaders(target *url.URL, header http.Header) {
+	if sess == nil || header == nil {
+		return
+	}
+	for name := range header {
+		if sess.declaredHeaderName(name) {
+			delete(header, name)
+		}
+	}
+	if target == nil || sess.portalOrigin == "" {
+		return
+	}
+	origin, _, ok := normalizeOrigin(originOf(target))
+	if !ok || origin != sess.portalOrigin {
+		return
+	}
+	if sess.landingHeader != "" && validLandingValue(sess.landingValue) {
+		header.Set(sess.landingHeader, sess.landingValue)
+	}
+	for _, h := range sess.constantHeaders {
+		header.Set(h.Name, h.Value)
+	}
+}
+
+func (sess *session) declaredHeaderName(name string) bool {
+	if sess == nil {
+		return false
+	}
+	if sess.landingHeader != "" && strings.EqualFold(name, sess.landingHeader) {
+		return true
+	}
+	for _, h := range sess.constantHeaders {
+		if strings.EqualFold(name, h.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+func (sess *session) protectedValues() []string {
+	if sess == nil {
+		return nil
+	}
+	if len(sess.filterValues) > 0 {
+		return append([]string(nil), sess.filterValues...)
+	}
+	if sess.landingValue == "" {
+		return nil
+	}
+	return []string{sess.landingValue}
+}
+
+func applySessionPolicyHeaders(sess *session, policy *Policy) {
+	if sess == nil {
+		return
+	}
+	rule := landingRuleOf(policy)
+	sess.landingHeader = rule.Header
+	sess.landingQuery = rule.Query
+	sess.constantHeaders = constantHeadersOf(policy)
 }

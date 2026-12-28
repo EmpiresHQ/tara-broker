@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/tara"
 )
 
@@ -70,6 +72,17 @@ func stubDef() stubService {
 			{Name: "data_systems", Method: "GET", Path: "/andmejalgija/api/v1/data-systems", AgentReadable: true},
 		},
 	}
+}
+
+// policyStubService is a service with a manifest policy, so that the fake
+// client can mirror the real client's declared header rules.
+type policyStubService struct {
+	stubService
+	policy tara.Policy
+}
+
+func (s policyStubService) Manifest() service.Manifest {
+	return service.Manifest{Policy: s.policy}
 }
 
 func TestOn(t *testing.T) {
@@ -1499,6 +1512,163 @@ func TestNoSetCookieVisible(t *testing.T) {
 	}
 	if got := resp.Header.Get("X-Keep"); got != keep {
 		t.Errorf("response dropped the harmless X-Keep header")
+	}
+}
+
+// TestFakeClientLandingHeaders checks that the fake client mirrors the real
+// client for the new portal header declarations: the declared constant header
+// is accepted and sent, the secret landing header is refused from a plugin,
+// and the declared secret response header is stripped in any casing.
+func TestFakeClientLandingHeaders(t *testing.T) {
+	policy := tara.Policy{
+		Landing:         tara.LandingRule{Path: tara.LandingPathAuth, Query: tara.LandingQueryTabID, Header: tara.LandingHeaderTabID},
+		ConstantHeaders: []tara.ConstantHeader{{Name: tara.CurrentLanguageName, Value: tara.CurrentLanguageET}},
+	}
+	countLanguageKeys := func(header http.Header) int {
+		n := 0
+		for name := range header {
+			if strings.EqualFold(name, tara.CurrentLanguageName) {
+				n++
+			}
+		}
+		return n
+	}
+	c := NewFakeClient(policyStubService{stubService: stubDef(), policy: policy}, false)
+	c.OnFunc("data", func(req tara.Request) (*tara.Response, error) {
+		if got := req.Header.Get(tara.CurrentLanguageName); got != tara.CurrentLanguageET {
+			t.Errorf("the answer callback saw currentLanguage %q, want %q", got, tara.CurrentLanguageET)
+		}
+		if got := countLanguageKeys(req.Header); got != 1 {
+			t.Errorf("the answer callback saw %d currentLanguage keys, want 1", got)
+		}
+		echoURL := "https://health.test/auth?TabId=synthetic-secret&keep=1"
+		return &tara.Response{
+			Status: 200,
+			Header: http.Header{
+				"tAbId":            {"echoed-secret"},
+				"Content-Location": {echoURL},
+				"X-Echo":           {echoURL},
+				"X-Keep":           {"kept"},
+			},
+			Body: []byte(`{"url":"` + echoURL + `"}`),
+		}, nil
+	})
+	resp, err := c.Do(context.Background(), tara.Request{
+		Endpoint: "data",
+		Header:   http.Header{tara.CurrentLanguageName: {tara.CurrentLanguageET}},
+	})
+	if err != nil {
+		t.Fatalf("Do() with the declared constant header returned an error: %v", err)
+	}
+	for name := range resp.Header {
+		if strings.EqualFold(name, tara.LandingHeaderTabID) {
+			t.Fatalf("the fake response exposed declaration header %q", name)
+		}
+	}
+	for name, values := range resp.Header {
+		for _, value := range values {
+			if strings.Contains(value, tara.LandingQueryTabID) {
+				t.Fatalf("fake response header %q exposed the landing parameter", name)
+			}
+		}
+	}
+	if strings.Contains(string(resp.Body), tara.LandingQueryTabID) {
+		t.Fatal("fake response body exposed the landing parameter")
+	}
+	if resp.Header.Get("X-Keep") != "kept" {
+		t.Fatal("the fake response lost a harmless header")
+	}
+	if reqs := c.Requests(); len(reqs) != 1 || countLanguageKeys(reqs[0].Header) != 1 {
+		t.Fatal("the fake recorded duplicate currentLanguage headers")
+	}
+
+	// A plugin cannot set the secret landing header.
+	secretReq := tara.Request{
+		Endpoint: "data",
+		Header:   http.Header{tara.LandingHeaderTabID: {"attacker"}},
+	}
+	if _, err := c.Do(context.Background(), secretReq); err == nil || err.Error() != "bad_request: header not allowed" {
+		t.Fatalf("the fake accepted a plugin landing header: %v", err)
+	}
+
+	// The constant header is rejected with a wrong value or on an undeclared
+	// portal.
+	wrong := tara.Request{
+		Endpoint: "data",
+		Header:   http.Header{tara.CurrentLanguageName: {"de"}},
+	}
+	if _, err := c.Do(context.Background(), wrong); err == nil || err.Error() != "bad_request: header not allowed" {
+		t.Fatalf("the fake accepted a wrong constant value: %v", err)
+	}
+	plain := NewFakeClient(stubDef(), false)
+	if _, err := plain.Do(context.Background(), tara.Request{
+		Endpoint: "data",
+		Header:   http.Header{tara.CurrentLanguageName: {tara.CurrentLanguageET}},
+	}); err == nil || err.Error() != "bad_request: header not allowed" {
+		t.Fatalf("an undeclared fake portal accepted currentLanguage: %v", err)
+	}
+	// An undeclared portal keeps its own response headers unchanged.
+	plain.OnFunc("data", func(tara.Request) (*tara.Response, error) {
+		header := http.Header{}
+		header.Set("TabId", "portal-value")
+		return &tara.Response{Status: 200, Header: header, Body: []byte(testBody)}, nil
+	})
+	plainResp, err := plain.Do(context.Background(), tara.Request{Endpoint: "data"})
+	if err != nil {
+		t.Fatalf("undeclared fake response returned an error: %v", err)
+	}
+	if plainResp.Header.Get("TabId") != "portal-value" {
+		t.Fatal("an undeclared fake portal lost its own response header")
+	}
+
+	// The declared constant header is injected even when the plugin omits it.
+	c2 := NewFakeClient(policyStubService{stubService: stubDef(), policy: policy}, false).On("data", 200, testBody)
+	if _, err := c2.Do(context.Background(), tara.Request{Endpoint: "data"}); err != nil {
+		t.Fatalf("Do() without the constant header returned an error: %v", err)
+	}
+	reqs := c2.Requests()
+	if len(reqs) != 1 || reqs[0].Header.Get(tara.CurrentLanguageName) != tara.CurrentLanguageET ||
+		countLanguageKeys(reqs[0].Header) != 1 {
+		t.Fatal("the fake did not record exactly one injected declared constant header")
+	}
+}
+
+// TestFakeClientLandingResponseParity checks that FakeClient uses the same
+// decoded JSON and whole-query response scrubbing as the real data client.
+func TestFakeClientLandingResponseParity(t *testing.T) {
+	policy := tara.Policy{
+		Landing:         tara.LandingRule{Path: tara.LandingPathAuth, Query: tara.LandingQueryTabID, Header: tara.LandingHeaderTabID},
+		ConstantHeaders: []tara.ConstantHeader{{Name: tara.CurrentLanguageName, Value: tara.CurrentLanguageET}},
+	}
+	body := `{"url":"https://health.test/auth?T\u0061bId=synthetic-secret&keep=1"}`
+	c := NewFakeClient(policyStubService{stubService: stubDef(), policy: policy}, false)
+	c.OnFunc("data", func(tara.Request) (*tara.Response, error) {
+		return &tara.Response{
+			Status: 200,
+			Header: http.Header{"Content-Location": {"https://health.test/auth?TabId=synthetic-secret&keep=1"}},
+			Body:   []byte(body),
+		}, nil
+	})
+	resp, err := c.Do(context.Background(), tara.Request{Endpoint: "data"})
+	if err != nil {
+		t.Fatalf("Do() returned an error: %v", err)
+	}
+	if strings.Contains(string(resp.Body), "keep=1") || strings.Contains(string(resp.Body), "TabId") ||
+		strings.Contains(string(resp.Body), "synthetic-secret") {
+		t.Fatalf("the fake response body kept a query or secret: %s", resp.Body)
+	}
+	var decoded struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(resp.Body, &decoded); err != nil {
+		t.Fatalf("decoding the fake response body: %v", err)
+	}
+	u, err := url.Parse(decoded.URL)
+	if err != nil || u.RawQuery != "" {
+		t.Fatalf("the fake response URL kept a query: %q", decoded.URL)
+	}
+	if got := resp.Header.Get("Content-Location"); strings.Contains(got, "?") {
+		t.Fatalf("the fake response header kept a query: %q", got)
 	}
 }
 

@@ -94,6 +94,17 @@ type session struct {
 	// checks that gave no verdict; a zero time means there is no such check.
 	unsettledCheckPrev time.Time
 	unsettledCheckLast time.Time
+	// landingHeader, landingQuery, landingValue and constantHeaders are the
+	// portal's declared landing secret and constant headers. landingValue is a
+	// secret with the same protection as a cookie: never logged, shown to the
+	// plugin or put into an error. portalOrigin binds them to the origin they
+	// were captured from.
+	landingHeader   string
+	landingQuery    string
+	landingValue    string
+	filterValues    []string
+	portalOrigin    string
+	constantHeaders []ConstantHeader
 }
 
 // job is one agent operation on its way to the worker.
@@ -190,6 +201,9 @@ func copiedPolicy(p Policy) Policy {
 	out := p
 	if p.Cookies != nil {
 		out.Cookies = append([]CookieRule(nil), p.Cookies...)
+	}
+	if p.ConstantHeaders != nil {
+		out.ConstantHeaders = append([]ConstantHeader(nil), p.ConstantHeaders...)
 	}
 	if p.Login.Bindings != nil {
 		out.Login.Bindings = make([]authn.Binding, len(p.Login.Bindings))
