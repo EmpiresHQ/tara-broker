@@ -114,6 +114,8 @@ func conformanceCases(t *testing.T, cur *conformanceCurrent) []taratest.ToolCase
 	t.Helper()
 	ownerBody := string(contextFixture(t, "self"))
 	otherBody := conformanceOtherContext(t)
+	classBody := string(fixtureBody(t, "fetch.json", "classificators_session_a"))
+	emptyBody := string(fixtureBody(t, "fetch.json", "accepted_empty"))
 	script := func(c *taratest.FakeClient) {
 		c.OnFunc(contextEndpoint, func(tara.Request) (*tara.Response, error) {
 			switch cur.get() {
@@ -132,6 +134,18 @@ func conformanceCases(t *testing.T, cur *conformanceCurrent) []taratest.ToolCase
 			Tool:      "doctor",
 			Args:      `{}`,
 			Responses: map[string]string{contextEndpoint: ownerBody},
+			Script:    script,
+			SubjectID: testOwnerCode,
+		},
+		{
+			Name: "conversations",
+			Tool: "conversations",
+			Args: `{}`,
+			Responses: map[string]string{
+				contextEndpoint:        ownerBody,
+				classificatorsEndpoint: classBody,
+				fetchEndpoint:          emptyBody,
+			},
 			Script:    script,
 			SubjectID: testOwnerCode,
 		},
