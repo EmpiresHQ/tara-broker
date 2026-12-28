@@ -13,7 +13,7 @@ func (c *Core) Close() {
 	c.closeOnce.Do(func() {
 		shuttingDown := Errf(CodeNotConnected, "shutting down")
 		for _, name := range c.order {
-			closeAdmission(c.svcs[name], shuttingDown)
+			c.closeAdmission(c.svcs[name], shuttingDown)
 		}
 		c.waitForWorkers(c.shutdownGrace)
 	})
@@ -23,13 +23,25 @@ func (c *Core) Close() {
 // everything that is waiting: queued operations, callers of Rediscover, and the
 // attempt that is logging in. An operation that is already running is left
 // alone; it is the grace period's business.
+func (c *Core) closeAdmission(s *svc, shuttingDown error) {
+	closeAdmissionWith(c, s, shuttingDown)
+}
+
+// closeAdmission keeps the old package-level hook for tests without a core.
 func closeAdmission(s *svc, shuttingDown error) {
+	closeAdmissionWith(nil, s, shuttingDown)
+}
+
+func closeAdmissionWith(c *Core, s *svc, shuttingDown error) {
 	s.mu.Lock()
 	s.closing = true
 	s.failPending(shuttingDown)
 	waiters := s.discoverWaiters
 	s.discoverWaiters = nil
 	if s.login != nil {
+		if c != nil && loginAttemptActiveLocked(s, s.login) {
+			c.recordCardCancellationLocked(s, s.login)
+		}
 		s.login.cancel()
 		s.login = nil
 		if s.state == StateLoggingIn {

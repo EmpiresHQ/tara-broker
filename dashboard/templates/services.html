@@ -69,6 +69,16 @@
 <h3 id="heading-{{.Name}}">{{.Title}} <code>{{.Name}}</code></h3>
 {{if .ReasonText}}<p class="meta">{{.StateText}}: {{.ReasonText}}</p>{{end}}
 {{if .CardMethod}}<p class="card-method">Logs in by ID card</p>{{end}}
+{{if .CardAvailable}}{{if .CardForced}}<p class="card-forced"><strong>Log in by ID card</strong>: on, set by -card-services</p>
+{{else}}<form class="card-switch" method="post" action="/services/{{.Name}}/card">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+<input type="hidden" name="switch" value="{{if .CardOn}}off{{else}}on{{end}}">
+<p><strong>Log in by ID card</strong>: {{if .CardOn}}on{{else}}off{{end}} <button type="submit">{{if .CardOn}}Turn off{{else}}Turn on{{end}}</button></p>
+</form>
+<p class="meta card-switch-note">Turning this on enrols nobody. The next successful owner login enrols this portal; automatic login follows after the session ends.</p>
+{{end}}{{end}}
+{{if .CardLastText}}<p class="meta card-last">Last card login: {{.CardLastAt}} — {{.CardLastText}}</p>{{end}}
+{{if .CardGlobalHint}}<p class="warning card-global-warning">ID card login is locked for all portals: {{.CardGlobalText}}. {{.CardGlobalHint}}</p>{{end}}
 {{if .CardEligible}}<p class="card-eligible">ID card reconnect is eligible</p>{{end}}
 {{if .CardStopHint}}<p class="warning card-warning">ID card login is stopped: {{.CardStopText}}. {{.CardStopHint}}</p>{{end}}
 {{if .Connected}}<dl class="details">

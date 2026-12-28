@@ -25,6 +25,9 @@ type Broker interface {
 	Login(service string) LoginView
 	CancelLogin(service string)
 	CancelAttempt(service, attemptID string) bool
+	// SetCardEnabled changes the owner's per-portal ID card switch. It is an
+	// owner action only and never enrolls a portal.
+	SetCardEnabled(service, by string, enabled bool) error
 	ClaimBrowser(service, attemptID, viewerID string) (authn.BrowserLaunch, error)
 	SubmitBrowser(service, attemptID, viewerID string, result authn.BrowserResult) error
 
@@ -99,19 +102,30 @@ const (
 
 // Status is one service as the dashboard and the router see it.
 type Status struct {
-	Offers       []authn.Offer
-	ExpiryBasis  string // reported, estimated or capped
-	Service      string
-	Title        string
-	State        State
-	Reason       string // for not_connected: "never", "expired", "unreadable"; else ""
-	Principal    *Actor // nil when unknown
-	ExpiresAt    time.Time
-	RefreshedAt  time.Time
-	LastError    Code // "" when the last refresh or recovery step succeeded
-	Unsettled    bool
-	CardEligible bool
-	CardStop     string
+	Offers      []authn.Offer
+	ExpiryBasis string // reported, estimated or capped
+	Service     string
+	Title       string
+	State       State
+	Reason      string // for not_connected: "never", "expired", "unreadable"; else ""
+	Principal   *Actor // nil when unknown
+	ExpiresAt   time.Time
+	RefreshedAt time.Time
+	LastError   Code // "" when the last refresh or recovery step succeeded
+	Unsettled   bool
+	// CardAvailable is true when the portal has a local-card binding and a
+	// compatible helper is present. CardOn is the effective switch, including
+	// a portal named by -card-services; CardForced marks that flag.
+	CardAvailable  bool
+	CardOn         bool
+	CardForced     bool
+	CardEligible   bool
+	CardStop       string
+	CardLastAt     time.Time
+	CardLastResult string
+	// CardLocked is the shared host lock marker, independent of any per-portal
+	// stop.
+	CardLocked bool
 }
 
 // LoginMethod is how a person identifies themselves to a portal.
@@ -154,19 +168,29 @@ func CardAttemptFromContext(ctx context.Context) (CardAttempt, bool) {
 // delegating to the configured signer. It is the only signer wrapper the core
 // creates per attempt.
 type attemptCardSigner struct {
-	inner   CardSigner
-	attempt CardAttempt
+	inner    CardSigner
+	attempt  CardAttempt
+	onResult func(string)
 }
 
-func (s attemptCardSigner) Sign(ctx context.Context, origin, nonce string) ([]byte, []byte, error) {
+func (s attemptCardSigner) Sign(ctx context.Context, origin, nonce string) (cert, sig []byte, err error) {
 	if s.inner == nil {
 		return nil, nil, errors.New("no card signer")
 	}
 	if ctx == nil {
-		return s.inner.Sign(nil, origin, nonce)
+		cert, sig, err = s.inner.Sign(nil, origin, nonce)
+	} else {
+		tagged := context.WithValue(ctx, cardAttemptContextKey{}, s.attempt)
+		cert, sig, err = s.inner.Sign(tagged, origin, nonce)
 	}
-	tagged := context.WithValue(ctx, cardAttemptContextKey{}, s.attempt)
-	return s.inner.Sign(tagged, origin, nonce)
+	if s.onResult != nil {
+		result := "ok"
+		if err != nil {
+			result = cardResultCodeOf(err)
+		}
+		s.onResult(result)
+	}
+	return cert, sig, err
 }
 
 // LoginSource says who started a login attempt. Owner is the zero value.

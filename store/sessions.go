@@ -57,9 +57,13 @@ type Session struct {
 
 // CardState is the stored reconnect eligibility of one service's local card
 // login: the enrolled owner key, the state (off, enrolled, eligible or
-// suspended) and the fixed stop code when suspended.
+// suspended), the fixed stop code when suspended, the dashboard switch and the
+// last fixed card login result.
 type CardState struct {
 	Owner, State, Stop string
+	Enabled            bool
+	LastAt             int64
+	LastResult         string
 }
 
 // The stored card reconnect states and the fixed stop codes written here.
@@ -93,6 +97,16 @@ func validCardStop(stop string) bool {
 		return true
 	}
 	return false
+}
+
+// validCardResult reports an empty unrecorded result or one of the fixed card
+// login result codes. No arbitrary text is ever stored for a card login.
+func validCardResult(result string) bool {
+	switch result {
+	case "", "ok", "failed", "timeout":
+		return true
+	}
+	return validCardStop(result)
 }
 
 // validCardState validates every field of a card enrollment for service.
@@ -137,10 +151,12 @@ func (s *Store) CardState(service string) (CardState, error) {
 		return CardState{}, userError(errors.New("card state has no service"))
 	}
 	var out CardState
+	var enabled int64
 	err := s.read(func(tx *sql.Tx) error {
 		return tx.QueryRow(
-			`SELECT card_owner, card_state, card_stop FROM services WHERE name = ?`, service).
-			Scan(&out.Owner, &out.State, &out.Stop)
+			`SELECT card_owner, card_state, card_stop, card_enabled, card_last_at, card_last_result
+			 FROM services WHERE name = ?`, service).
+			Scan(&out.Owner, &out.State, &out.Stop, &enabled, &out.LastAt, &out.LastResult)
 	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return CardState{}, ErrNotFound
@@ -148,10 +164,99 @@ func (s *Store) CardState(service string) (CardState, error) {
 	if err != nil {
 		return CardState{}, err
 	}
-	if !validCardStateName(out.State) {
+	out.Enabled = enabled != 0
+	if !validCardStateName(out.State) || (enabled != 0 && enabled != 1) ||
+		!validCardResult(out.LastResult) || out.LastAt < 0 {
 		return CardState{}, fmt.Errorf("unreadable card state for service %q: %w", service, ErrCorrupt)
 	}
 	return out, nil
+}
+
+// CardEnabled reports whether the dashboard switch of a service is on. An
+// unknown service is not switched on.
+func (s *Store) CardEnabled(service string) (bool, error) {
+	if service == "" {
+		return false, userError(errors.New("card switch has no service"))
+	}
+	var enabled int64
+	err := s.read(func(tx *sql.Tx) error {
+		return tx.QueryRow(`SELECT card_enabled FROM services WHERE name = ?`, service).Scan(&enabled)
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if enabled != 0 && enabled != 1 {
+		return false, fmt.Errorf("unreadable card switch for service %q: %w", service, ErrCorrupt)
+	}
+	return enabled != 0, nil
+}
+
+// SetCardEnabled stores the owner's per-portal ID card switch. Turning it off
+// clears the enrollment and the portal's stop in the same transaction; it never
+// touches the shared card.lock marker.
+func (s *Store) SetCardEnabled(service string, enabled bool, audit *AuditRow) error {
+	if service == "" || strings.TrimSpace(service) != service {
+		return userError(errors.New("card switch has no valid service"))
+	}
+	return s.write(func(tx *sql.Tx) error {
+		var res sql.Result
+		var err error
+		if enabled {
+			res, err = tx.Exec(`UPDATE services SET card_enabled = 1 WHERE name = ?`, service)
+		} else {
+			res, err = tx.Exec(`UPDATE services SET card_enabled = 0, card_owner = '', card_state = 'off', card_stop = ''
+				WHERE name = ?`, service)
+		}
+		if err != nil {
+			return err
+		}
+		if err := requireOneRow(res); err != nil {
+			return userError(ErrNotFound)
+		}
+		return insertAudit(tx, audit)
+	})
+}
+
+// RecordCardResult stores the latest fixed card login result and time. A
+// result older than the stored one is ignored, so an old success can never
+// replace a newer failure.
+func (s *Store) RecordCardResult(service, result string, at int64) error {
+	if service == "" || strings.TrimSpace(service) != service {
+		return userError(errors.New("card result has no valid service"))
+	}
+	if result == "" || !validCardResult(result) {
+		return userError(errors.New("card result is invalid"))
+	}
+	if at < 0 {
+		return userError(errors.New("card result time is invalid"))
+	}
+	return s.write(func(tx *sql.Tx) error {
+		res, err := tx.Exec(
+			`UPDATE services SET card_last_at = ?, card_last_result = ?
+			 WHERE name = ? AND card_last_at <= ?`, at, result, service, at)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 1 {
+			return nil
+		}
+		var exists int64
+		err = tx.QueryRow(`SELECT COUNT(*) FROM services WHERE name = ?`, service).Scan(&exists)
+		if err != nil {
+			return err
+		}
+		if exists == 0 {
+			return userError(ErrNotFound)
+		}
+		return nil
+	})
 }
 
 // SetCardState stores the card state of a service. Marking a service eligible

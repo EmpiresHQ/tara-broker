@@ -2099,14 +2099,39 @@ func TestCardWarning(t *testing.T) {
 		LocalCard: true,
 	})
 	cases := []struct {
-		name string
-		stop string
-		want string
+		name    string
+		stop    string
+		want    []string
+		notWant []string
 	}{
-		{"locked", "locked_by_us", "tara-brokerd card unlock"},
-		{"ambiguous proof", "ambiguous_proof", "tara-brokerd card unlock"},
-		{"pin file", "pin_file", "tara-brokerd card set-pin"},
-		{"wrong pin", "wrong_pin", "tara-brokerd card set-pin"},
+		{"locked", "locked_by_us", []string{
+			"tara-brokerd card unlock", "log in by ID card as the owner",
+			"turn the portal switch off and on", "clear the portal stop",
+		}, nil},
+		{"ambiguous proof", "ambiguous_proof", []string{
+			"tara-brokerd card unlock", "log in by ID card as the owner",
+			"turn the portal switch off and on", "clear the portal stop",
+		}, nil},
+		{"pin file", "pin_file", []string{
+			"tara-brokerd card set-pin", "log in by ID card as the owner",
+			"turn the portal switch off and on", "clear the portal stop",
+		}, []string{"card unlock"}},
+		{"wrong pin", "wrong_pin", []string{
+			"tara-brokerd card set-pin", "if the shared card lock is present",
+			"log in by ID card as the owner", "turn the portal switch off and on",
+		}, nil},
+		{"pin tries low", "pin_tries_low", []string{
+			"PIN1 retry counter", "log in by ID card as the owner",
+			"turn the portal switch off and on", "clear the portal stop",
+		}, []string{"card unlock"}},
+		{"unsupported card", "unsupported_card", []string{
+			"Use a supported ID card", "log in by ID card as the owner",
+			"turn the portal switch off and on", "clear the portal stop",
+		}, []string{"card unlock"}},
+		{"no reader", "no_reader", []string{
+			"Connect the card reader", "log in by ID card as the owner",
+			"turn the portal switch off and on",
+		}, []string{"card unlock"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2122,27 +2147,35 @@ func TestCardWarning(t *testing.T) {
 			fx := newServicesFixtureOver(t, broker, base)
 
 			servicesPage := fx.getServicesPage(t)
-			for _, want := range []string{
+			for _, want := range append([]string{
 				"Logs in by ID card",
 				"ID card reconnect is eligible",
 				"ID card login is stopped",
-				tc.want,
-			} {
+			}, tc.want...) {
 				if !strings.Contains(servicesPage, want) {
 					t.Errorf("the services page does not contain %q", want)
 				}
 			}
+			for _, notWant := range tc.notWant {
+				if strings.Contains(servicesPage, notWant) {
+					t.Errorf("the services page contains misleading text %q", notWant)
+				}
+			}
 
 			loginPage := fx.loginPage(t)
-			for _, want := range []string{
+			for _, want := range append([]string{
 				"Logs in by ID card",
 				"ID card reconnect is eligible",
 				"Only the owner can start an ID card login from this page.",
 				"ID card login is stopped",
-				tc.want,
-			} {
+			}, tc.want...) {
 				if !strings.Contains(loginPage, want) {
 					t.Errorf("the connect page does not contain %q", want)
+				}
+			}
+			for _, notWant := range tc.notWant {
+				if strings.Contains(loginPage, notWant) {
+					t.Errorf("the connect page contains misleading text %q", notWant)
 				}
 			}
 			methods := methodValues(loginPage)
@@ -2174,5 +2207,211 @@ func TestCardWarning(t *testing.T) {
 				t.Error("the ID card login form did not start an owner-source ID card attempt")
 			}
 		})
+	}
+}
+
+type cardSwitchCall struct {
+	service string
+	by      string
+	enabled bool
+}
+
+// cardSwitchBroker serves one status and records the dashboard switch calls.
+type cardSwitchBroker struct {
+	*taratest.FakeBroker
+	status tara.Status
+
+	mu    sync.Mutex
+	calls []cardSwitchCall
+}
+
+func (b *cardSwitchBroker) Status(service string) (tara.Status, error) {
+	if service == b.status.Service {
+		return b.status, nil
+	}
+	return b.FakeBroker.Status(service)
+}
+
+func (b *cardSwitchBroker) Statuses() []tara.Status {
+	return []tara.Status{b.status}
+}
+
+func (b *cardSwitchBroker) SetCardEnabled(service, by string, enabled bool) error {
+	b.mu.Lock()
+	b.calls = append(b.calls, cardSwitchCall{service: service, by: by, enabled: enabled})
+	b.mu.Unlock()
+	b.status.CardOn = enabled
+	return nil
+}
+
+func (b *cardSwitchBroker) switchCalls() []cardSwitchCall {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]cardSwitchCall(nil), b.calls...)
+}
+
+func TestCardSwitchOnServicesPage(t *testing.T) {
+	makeBroker := func(st tara.Status) (*cardSwitchBroker, *servicesFixture) {
+		base := taratest.NewFakeBroker(loginService())
+		st.Service = "health"
+		st.Title = "Terviseportaal"
+		if st.State == "" {
+			st.State = tara.StateNotConnected
+		}
+		broker := &cardSwitchBroker{FakeBroker: base, status: st}
+		return broker, newServicesFixtureOver(t, broker, base)
+	}
+
+	t.Run("available switch turns on and says it enrolls nobody", func(t *testing.T) {
+		broker, fx := makeBroker(tara.Status{CardAvailable: true})
+		page := fx.getServicesPage(t)
+		for _, want := range []string{
+			`action="/services/health/card"`,
+			"Log in by ID card",
+			"Turn on",
+			"Turning this on enrols nobody.",
+			"The next successful owner login enrols this portal",
+		} {
+			if !strings.Contains(page, want) {
+				t.Errorf("services page does not contain %q", want)
+			}
+		}
+		csrf := csrfOfPage(t, page)
+		rec := fx.send(t, http.MethodPost, "/services/health/card", url.Values{
+			"csrf": {csrf}, "switch": {"on"},
+		})
+		if rec.Code != http.StatusSeeOther {
+			t.Fatalf("POST card switch on: status %d, want 303", rec.Code)
+		}
+		calls := broker.switchCalls()
+		if len(calls) != 1 || calls[0].service != "health" || calls[0].by != "admin" || !calls[0].enabled {
+			t.Fatal("the dashboard did not send the owner's card switch on action")
+		}
+	})
+
+	t.Run("no switch without helper or card binding", func(t *testing.T) {
+		_, fx := makeBroker(tara.Status{})
+		page := fx.getServicesPage(t)
+		if strings.Contains(page, `action="/services/health/card"`) ||
+			strings.Contains(page, "Log in by ID card") {
+			t.Fatal("the card switch appeared without a compatible helper and card binding")
+		}
+	})
+
+	t.Run("flag set portal is forced and has no off form", func(t *testing.T) {
+		_, fx := makeBroker(tara.Status{CardAvailable: true, CardOn: true, CardForced: true})
+		page := fx.getServicesPage(t)
+		if !strings.Contains(page, "set by -card-services") {
+			t.Error("the forced -card-services portal does not say set by -card-services")
+		}
+		if strings.Contains(page, `action="/services/health/card"`) || strings.Contains(page, "Turn off") {
+			t.Error("the forced -card-services portal offers a dashboard off control")
+		}
+	})
+
+	t.Run("post is protected like other owner actions", func(t *testing.T) {
+		_, fx := makeBroker(tara.Status{CardAvailable: true})
+		rec := fx.send(t, http.MethodPost, "/services/health/card", url.Values{"switch": {"on"}})
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("POST card switch without CSRF: status %d, want 403", rec.Code)
+		}
+		rec = fx.send(t, http.MethodPost, "/services/health/card", url.Values{
+			"csrf": {fx.csrfToken(t)}, "switch": {"maybe"},
+		})
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("POST card switch with an invalid value: status %d, want 400", rec.Code)
+		}
+	})
+}
+
+func TestCardLastResultAndGlobalLockTexts(t *testing.T) {
+	for _, result := range []string{
+		"ok", "failed", "timeout", "cancelled", "owner_changed", "unreadable",
+		"wrong_pin", "locked_by_us", "pin_tries_low", "pin_file", "unsupported_card",
+		"no_reader", "no_card", "card_busy", "card_removed", "bad_request", "internal",
+		"ambiguous_proof",
+	} {
+		if got := cardLastResultText(result); got == "" || got == "an unknown result" {
+			t.Errorf("cardLastResultText(%q) = %q, want a fixed phrase", result, got)
+		}
+	}
+	if got := cardLastResultText("not-a-code"); got != "an unknown result" {
+		t.Errorf("unknown card result = %q, want the generic phrase", got)
+	}
+	for _, stop := range []string{
+		"wrong_pin", "locked_by_us", "pin_tries_low", "pin_file", "unsupported_card",
+		"no_reader", "no_card", "card_busy", "card_removed", "bad_request", "internal",
+		"ambiguous_proof", "cancelled", "owner_changed", "unreadable",
+	} {
+		text, hint := cardStopWarning(stop)
+		if text == "" || hint == "" || text == "the card login is unavailable" {
+			t.Errorf("cardStopWarning(%q) gave generic text %q or hint %q", stop, text, hint)
+		}
+	}
+
+	offers := append(loginOffers(), authn.Offer{
+		Binding: "card", Provider: "direct",
+		Method: authn.MethodIDCard, Input: authn.InputNone, Surface: authn.SurfaceNone,
+		LocalCard: true,
+	})
+	base := taratest.NewFakeBroker(loginService())
+	broker := &cardStatusBroker{
+		FakeBroker: base,
+		status: tara.Status{
+			Service: "health", Title: "Terviseportaal",
+			State: tara.StateNotConnected, Reason: "expired",
+			CardAvailable: true, CardOn: true,
+			CardLastAt: testStart, CardLastResult: "wrong_pin",
+			CardLocked: true, CardStop: "", Offers: offers,
+		},
+	}
+	fx := newServicesFixtureOver(t, broker, base)
+	page := fx.getServicesPage(t)
+	for _, want := range []string{
+		"Last card login:",
+		testStart.Local().Format(timeLayout),
+		"the PIN1 was wrong",
+		"ID card login is locked for all portals:",
+		"the shared card lock is in place",
+		"tara-brokerd card unlock",
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the services page does not contain %q", want)
+		}
+	}
+	if strings.Contains(page, "succeeded") {
+		t.Error("the services page still shows an older success after a newer failure")
+	}
+	loginPage := fx.loginPage(t)
+	for _, want := range []string{
+		"Last card login:",
+		"the PIN1 was wrong",
+		"ID card login is locked for all portals:",
+		"tara-brokerd card unlock",
+	} {
+		if !strings.Contains(loginPage, want) {
+			t.Errorf("the connect page does not contain %q", want)
+		}
+	}
+}
+
+func TestCardGlobalLockHiddenWithoutCardBinding(t *testing.T) {
+	base := taratest.NewFakeBroker(loginService())
+	broker := &cardStatusBroker{
+		FakeBroker: base,
+		status: tara.Status{
+			Service: "health", Title: "Terviseportaal",
+			State: tara.StateNotConnected, Reason: "expired",
+			CardAvailable: false, CardLocked: true, Offers: loginOffers(),
+		},
+	}
+	fx := newServicesFixtureOver(t, broker, base)
+	for name, page := range map[string]string{
+		"services": fx.getServicesPage(t),
+		"connect":  fx.loginPage(t),
+	} {
+		if strings.Contains(page, "locked for all portals") || strings.Contains(page, "the shared card lock") {
+			t.Errorf("%s page shows the global card lock on a portal without card login", name)
+		}
 	}
 }

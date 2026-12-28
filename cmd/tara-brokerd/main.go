@@ -131,7 +131,7 @@ func runDaemon(args []string, stdout, stderr io.Writer) int {
 		defaultHelper = defaultCardHelperBeside(exe)
 	}
 	cardHelper := fs.String("card-helper", defaultHelper, "path to the ID card helper (default: tara-cardsign beside the executable)")
-	cardServices := fs.String("card-services", "", "comma-separated services that may log in with the ID card (default: TARA_BROKERD_CARD_SERVICES)")
+	cardServices := fs.String("card-services", "", "comma-separated services forced on for ID card login (default: TARA_BROKERD_CARD_SERVICES; dashboard switches cover the rest)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}

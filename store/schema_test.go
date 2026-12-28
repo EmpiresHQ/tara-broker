@@ -31,7 +31,7 @@ func legacyDir(t *testing.T, version int, setup func(db *sql.DB)) string {
 		version int
 		sql     string
 	}{
-		{1, schemaV1}, {2, schemaV2}, {3, schemaV3}, {4, schemaV4}, {5, schemaV5}, {6, schemaV6}, {7, schemaV7}, {8, schemaV8}, {9, schemaV9}, {10, schemaV10},
+		{1, schemaV1}, {2, schemaV2}, {3, schemaV3}, {4, schemaV4}, {5, schemaV5}, {6, schemaV6}, {7, schemaV7}, {8, schemaV8}, {9, schemaV9}, {10, schemaV10}, {11, schemaV11},
 	} {
 		if version >= step.version {
 			mustExec(step.sql)
@@ -96,8 +96,8 @@ func TestV5DefaultsOff(t *testing.T) {
 	}
 	defer s.Close()
 
-	if v := metaValue(t, s, "schema_version"); v != "11" {
-		t.Errorf("schema_version is %q after the upgrade, want \"11\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "12" {
+		t.Errorf("schema_version is %q after the upgrade, want \"12\"", v)
 	}
 	if n := rowCount(t, s, `SELECT count(*) FROM pragma_table_info('tokens') WHERE name = 'may_login'`); n != 1 {
 		t.Errorf("tokens has %d may_login columns after the upgrade, want 1", n)
@@ -247,8 +247,8 @@ func TestIdentityMigrationRollback(t *testing.T) {
 		t.Fatalf("Open after removing the conflict: %v", err)
 	}
 	defer s.Close()
-	if v := metaValue(t, s, "schema_version"); v != "11" {
-		t.Errorf("schema_version is %q after the retried upgrade, want \"11\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "12" {
+		t.Errorf("schema_version is %q after the retried upgrade, want \"12\"", v)
 	}
 	byCode := identitiesByCode(t, s)
 	owner, ok := byCode[code]
@@ -259,4 +259,85 @@ func TestIdentityMigrationRollback(t *testing.T) {
 		t.Fatalf("the seeded identity has %d sources, want 1", len(owner.Sources))
 	}
 	expectSource(t, owner, 0, "health", "principal", "Mari Maasikas", 100, 110)
+}
+
+// TestMigrateV11ToV12 upgrades a filled version-11 database: every existing
+// row, session and card enrollment survives, and the new switch and last-result
+// columns start off with no result.
+func TestMigrateV11ToV12(t *testing.T) {
+	const (
+		userAgent  = "Mozilla/5.0 (version-11 fixture)"
+		cookieJSON = `[{"name":"SESSION","value":"synthetic-cookie","domain":"portal.example","host_only":true,"path":"/","secure":true,"http_only":true,"expires":0}]`
+		auditAt    = int64(1700000323)
+	)
+	dir := legacyDir(t, 11, func(db *sql.DB) {
+		exec := func(query string, args ...any) {
+			t.Helper()
+			if _, err := db.Exec(query, args...); err != nil {
+				t.Fatalf("seeding the version-11 database: %v", err)
+			}
+		}
+		exec(`INSERT INTO services(name, enabled, favorite, card_owner, card_state, card_stop)
+			VALUES('health', 1, 1, ?, 'suspended', 'wrong_pin')`, identityOwnerCode)
+		exec(`INSERT INTO principals(service, id, name, updated_at) VALUES('health', ?, 'MARI MAASIKAS', 1700000000)`,
+			identityOwnerCode)
+		exec(`INSERT INTO sessions(service, user_agent, cookies, expires_at, refreshed_at, unsettled_since, created_at, binding, auth_at, landing_value, landing_origin)
+			VALUES('health', ?, ?, 1700003600, 1700000100, 0, 1700000000, 'govsso', 1699999700, 'SYNTHETIC-LANDING', 'https://portal.example')`,
+			userAgent, cookieJSON)
+		exec(`INSERT INTO actors(service, principal_id, id, name, kind, relation, switchable, checked_at)
+			VALUES('health', ?, ?, 'MARI MAASIKAS', 'person', 'SELF', 'no', 1700000000)`,
+			identityOwnerCode, identityOwnerCode)
+		exec(`INSERT INTO tokens(label, hash, created_at) VALUES('migration-agent', ?, 1700000001)`, testTokenHash(204))
+		exec(`INSERT INTO admin(id, password_hash, updated_at) VALUES(1, 'synthetic-hash', 1700000002)`)
+		exec(`INSERT INTO audit(at, kind, agent, service, tool, requested_actor, verified_actor, outcome, finished_at)
+			VALUES(?, 'call', 'migration-agent', 'health', 'appointments', 'person:1', 'person:2', 'ok', ?)`, auditAt, auditAt+1)
+	})
+
+	raw, err := sql.Open("sqlite", filepath.Join(dir, "broker.db"))
+	if err != nil {
+		t.Fatalf("opening the seeded database: %v", err)
+	}
+	tables := []string{"services", "principals", "sessions", "actors", "tokens", "admin", "audit"}
+	before := make(map[string]int64, len(tables))
+	for _, table := range tables {
+		var n int64
+		if err := raw.QueryRow(`SELECT count(*) FROM ` + table).Scan(&n); err != nil {
+			t.Fatalf("counting %s before migration: %v", table, err)
+		}
+		before[table] = n
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("closing the seeded database: %v", err)
+	}
+
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open of a version-11 database: %v", err)
+	}
+	defer s.Close()
+	if v := metaValue(t, s, "schema_version"); v != "12" {
+		t.Errorf("schema_version is %q after the upgrade, want \"12\"", v)
+	}
+	for _, table := range tables {
+		if got := rowCount(t, s, `SELECT count(*) FROM `+table); got != before[table] {
+			t.Errorf("table %s holds %d row(s) after the upgrade, want %d", table, got, before[table])
+		}
+	}
+	card, err := s.CardState("health")
+	if err != nil {
+		t.Fatalf("CardState after the upgrade: %v", err)
+	}
+	if card.Owner != identityOwnerCode || card.State != "suspended" || card.Stop != "wrong_pin" {
+		t.Error("the version-11 card enrollment was not preserved")
+	}
+	if card.Enabled || card.LastAt != 0 || card.LastResult != "" {
+		t.Error("the v12 card switch or last result did not start empty")
+	}
+	sess, err := s.LoadSession("health")
+	if err != nil {
+		t.Fatalf("LoadSession after the upgrade: %v", err)
+	}
+	if sess.UserAgent != userAgent || sess.LandingValue != "SYNTHETIC-LANDING" || sess.LandingOrigin != "https://portal.example" {
+		t.Error("the version-11 session was not preserved")
+	}
 }

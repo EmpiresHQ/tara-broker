@@ -107,12 +107,12 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 	if !ok || s == nil {
 		return "", Errf(CodeBadRequest, "unknown service")
 	}
-	// Provider methods are never called under the service mutex: selection
-	// works from the immutable offer snapshot built in New.
-	offers := copyOfferList(c.offers[service])
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	// Provider methods are never called under the service mutex: selection
+	// works from the immutable offer snapshots built in New.
+	offers := copyOfferList(c.cardOffersFor(service))
 
 	if s.closing {
 		return "", Errf(CodeNotConnected, "shutting down")
@@ -330,6 +330,11 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 				AttemptID: id,
 				Source:    opt.Source,
 			},
+			onResult: func(result string) {
+				s.mu.Lock()
+				a.cardResult = result
+				s.mu.Unlock()
+			},
 		}
 	}
 	attemptOrigin := s.def.Origin()
@@ -391,6 +396,9 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 	}
 
 	if s.login != nil {
+		if loginAttemptActiveLocked(s, s.login) {
+			c.recordCardCancellationLocked(s, s.login)
+		}
 		c.closeLoginAuditLocked(s.login, "cancelled", "")
 		s.login.cancel()
 	}
@@ -741,6 +749,7 @@ func (c *Core) CancelLogin(service string) {
 	if err := c.suspendCardIfActive(s.def.Name(), cardStopCancelled); err != nil {
 		s.lastErr = CodeStorage
 	}
+	c.recordCardCancellationLocked(s, s.login)
 	c.closeLoginAuditLocked(s.login, "cancelled", "")
 	s.login.cancel()
 	s.login = nil
@@ -768,6 +777,7 @@ func (c *Core) CancelAttempt(service, attemptID string) bool {
 	if err := c.suspendCardIfActive(s.def.Name(), cardStopCancelled); err != nil {
 		s.lastErr = CodeStorage
 	}
+	c.recordCardCancellationLocked(s, s.login)
 	c.closeLoginAuditLocked(s.login, "cancelled", "")
 	s.login.cancel()
 	s.login = nil
@@ -780,6 +790,16 @@ func clearLoginFrame(view *LoginView) {
 	view.DeviceLink = ""
 	view.QRPNG = ""
 	view.ControlCode = ""
+}
+
+// loginAttemptActiveLocked reports an actually running login attempt. A
+// finished attempt keeps its view for the dashboard, so s.login alone is not
+// enough to call a cancellation a result.
+func loginAttemptActiveLocked(s *svc, a *loginAttempt) bool {
+	if s == nil || a == nil || s.login != a || s.state != StateLoggingIn || a.gen != s.gen {
+		return false
+	}
+	return a.view.State == loginStatePending || a.view.State == loginStateVerifying
 }
 
 // loginUpdate runs fn under the state mutex, and only while the attempt is
@@ -803,11 +823,21 @@ func (c *Core) loginUpdate(s *svc, a *loginAttempt, fn func()) bool {
 	if after.State != before.State {
 		clearLoginFrame(&after)
 		after.Revision = before.Revision + 1
-		if after.State == loginStateFailed {
+		switch after.State {
+		case loginStateDone:
+			c.recordCardResultLocked(s, a, "ok")
+		case loginStateFailed:
+			result := cardFailureResult(a, after.Error)
+			if a.offer.LocalCard && a.view.Source == Owner && validCardTerminalStop(result) {
+				if err := c.suspendCardIfActive(s.def.Name(), result); err != nil {
+					s.lastErr = CodeStorage
+				}
+			}
 			outcome := "failed"
 			if after.Error == loginMsgDifferentPerson {
 				outcome = "denied"
 			}
+			c.recordCardResultLocked(s, a, result)
 			c.closeLoginAuditLocked(a, outcome, "")
 		}
 	}
