@@ -120,6 +120,9 @@ func (sess *session) scheduleMaintenance(p *Policy, exp, now time.Time, basis st
 		if earliest := now.Add(RetryMin); next.Before(earliest) {
 			next = earliest
 		}
+		if next.After(exp) {
+			next = exp
+		}
 		sess.nextRefreshAt = next
 		sess.nextRefreshSet = true
 	case Probe:

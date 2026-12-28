@@ -78,8 +78,9 @@ type SessionPolicy struct {
 	Margin time.Duration
 	// Every is the Probe interval.
 	Every time.Duration
-	// Estimate is how long a live Probed session is believed to last; it
-	// clamps the reported expiry when the portal reports none.
+	// Estimate is how long a live session is believed to last when the portal
+	// reports no expiry: a Probed session is checked from now, while a Renew
+	// session is counted from its login or last successful renewal.
 	Estimate time.Duration
 	// MaxAge is a hard upper bound measured from the authentication anchor;
 	// zero adds no bound of its own.
@@ -261,9 +262,10 @@ func validateLoginPlan(plan LoginPlan, origin string) error {
 }
 
 // validateSessionPolicy checks that the schedule matches the mode: Renew
-// needs a positive margin, Probe a positive interval, Passive runs nothing
-// and so declares no interval of its own; an unknown or missing mode has no
-// schedule at all, and no interval may be negative.
+// needs a positive margin, unless it renews on its Estimate alone, Probe a
+// positive interval, Passive runs nothing and so declares no interval of its
+// own; an unknown or missing mode has no schedule at all, and no interval may
+// be negative.
 func validateSessionPolicy(s SessionPolicy) error {
 	switch s.Mode {
 	case Renew, Probe, Passive:
@@ -275,10 +277,14 @@ func validateSessionPolicy(s SessionPolicy) error {
 	}
 	switch s.Mode {
 	case Renew:
-		if s.Margin <= 0 {
+		if s.Estimate > 0 {
+			if s.Margin != 0 {
+				return Errf(CodeBadRequest, "renew estimate requires zero margin")
+			}
+		} else if s.Margin <= 0 {
 			return Errf(CodeBadRequest, "renew needs a positive margin")
 		}
-		if s.MaxAge > 0 && s.Margin >= s.MaxAge {
+		if s.Margin > 0 && s.MaxAge > 0 && s.Margin >= s.MaxAge {
 			return Errf(CodeBadRequest, "renew margin must be shorter than its maximum age")
 		}
 	case Probe:
@@ -395,14 +401,26 @@ const (
 	expiryBasisCapped    = "capped"
 )
 
+// renewByEstimate reports whether a Renew portal reports no expiry and renews
+// on its Estimate: the estimate is then counted from the login or last
+// successful renewal, and a liveness check never moves that baseline.
+func renewByEstimate(p *Policy) bool {
+	return p != nil && p.Session.Mode == Renew && p.Session.Estimate > 0
+}
+
 // effectiveExpiry computes the deadline of one session from what the portal
 // reported, the configured estimate and every applicable positive maximum of
-// the policy and the session's selected binding. A reported time is used as it
-// is unless a maximum is earlier; a zero reported time needs a positive
-// Estimate, measured from now, and is otherwise refused. Both kinds of maximum
-// are measured from the original authentication anchor. The returned basis is
-// "reported", "estimated" or "capped".
+// the policy and the session's selected binding, with a zero reported time
+// counted from now.
 func effectiveExpiry(p *Policy, binding string, reported, anchor, now time.Time) (time.Time, string, error) {
+	return effectiveExpiryAt(p, binding, reported, anchor, now, now)
+}
+
+// effectiveExpiryAt is effectiveExpiry with the renewal baseline for a
+// Renew-by-estimate session: login and successful renewal pass now, while a
+// liveness or recovery probe passes the saved last renewal time so it cannot
+// push the deadline back.
+func effectiveExpiryAt(p *Policy, binding string, reported, anchor, renewalBase, now time.Time) (time.Time, string, error) {
 	exp := reported
 	basis := expiryBasisReported
 	if exp.IsZero() {
@@ -413,7 +431,14 @@ func effectiveExpiry(p *Policy, binding string, reported, anchor, now time.Time)
 		if estimate <= 0 {
 			return time.Time{}, "", Errf(CodeUpstream, "session has no expiry")
 		}
-		exp = now.Add(estimate)
+		if renewByEstimate(p) {
+			if renewalBase.IsZero() {
+				renewalBase = now
+			}
+			exp = renewalBase.Add(estimate)
+		} else {
+			exp = now.Add(estimate)
+		}
 		basis = expiryBasisEstimated
 	}
 	if p == nil || anchor.IsZero() {
@@ -440,11 +465,13 @@ func effectiveExpiry(p *Policy, binding string, reported, anchor, now time.Time)
 }
 
 // refreshMargin is the lead time before expiry a session refreshes with: the
-// declared Renew margin when the policy has one, otherwise the legacy constant
-// the bare test fixture keeps using.
+// declared Renew margin when the policy has one, zero for a Renew-by-estimate
+// portal, and the legacy constant for the bare test fixture.
 func refreshMargin(p *Policy) time.Duration {
-	if p != nil && p.Session.Mode == Renew && p.Session.Margin > 0 {
-		return p.Session.Margin
+	if p != nil && p.Session.Mode == Renew {
+		if renewByEstimate(p) || p.Session.Margin > 0 {
+			return p.Session.Margin
+		}
 	}
 	return RefreshMargin
 }

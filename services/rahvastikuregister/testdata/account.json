@@ -1,0 +1,9 @@
+{
+  "code": "48001010001",
+  "id": "EE48001010001",
+  "login": "mari.maasikas",
+  "firstName": "MARI",
+  "lastName": "MAASIKAS",
+  "authorities": ["ROLE_USER"],
+  "activated": true
+}

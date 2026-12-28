@@ -192,7 +192,7 @@ func (c *Core) confirmExpiryWithin(ctx context.Context, s *svc, sess *session, g
 			c.expire(s, gen, expiryCauseEstimate)
 			return true, nil
 		}
-		effective, basis, expErr := effectiveExpiry(s.policy, sess.binding, exp, sess.authAt, now)
+		effective, basis, expErr := effectiveExpiryAt(s.policy, sess.binding, exp, sess.authAt, sess.refreshedAt, now)
 		if expErr != nil {
 			return false, expErr
 		}

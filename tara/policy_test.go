@@ -71,6 +71,12 @@ func TestBadPolicy(t *testing.T) {
 	if err := ValidatePolicy(passive, policyOrigin); err != nil {
 		t.Fatalf("ValidatePolicy of a Passive policy returned an error: %v", err)
 	}
+	// Renew by estimate uses zero margin and passes validation.
+	estimate := goodPolicy()
+	estimate.Session = SessionPolicy{Mode: Renew, Estimate: 8 * time.Minute}
+	if err := ValidatePolicy(estimate, policyOrigin); err != nil {
+		t.Fatalf("ValidatePolicy of a Renew-by-estimate policy returned an error: %v", err)
+	}
 
 	cases := []struct {
 		name string
@@ -102,6 +108,12 @@ func TestBadPolicy(t *testing.T) {
 		{"renew with a negative margin", func(p *Policy) {
 			p.Session = SessionPolicy{Mode: Renew, Margin: -time.Minute}
 		}, "negative"},
+		{"renew with both margin and estimate", func(p *Policy) {
+			p.Session = SessionPolicy{Mode: Renew, Margin: time.Minute, Estimate: 8 * time.Minute}
+		}, "margin"},
+		{"renew estimate with nonzero margin", func(p *Policy) {
+			p.Session = SessionPolicy{Mode: Renew, Margin: time.Second, Estimate: 8 * time.Minute}
+		}, "margin"},
 		{"probe without an interval", func(p *Policy) {
 			p.Session = SessionPolicy{Mode: Probe, Estimate: 14 * time.Minute}
 		}, "probe"},

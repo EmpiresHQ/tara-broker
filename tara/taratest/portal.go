@@ -515,7 +515,13 @@ func (r *portalRun) nextWorkerDue() (kind string, due time.Time, ok bool) {
 			if floor := st.RefreshedAt.Add(tara.RetryMin); refresh.Before(floor) {
 				refresh = floor
 			}
-			consider("refresh", refresh)
+			// A zero-margin Renew-by-estimate portal renews at its expiry; the
+			// renewal goes first when both fall on the same instant.
+			if ok && refresh.Equal(due) {
+				kind, due, ok = "refresh", refresh, true
+			} else {
+				consider("refresh", refresh)
+			}
 		}
 	case tara.Probe:
 		if r.probeValid {
