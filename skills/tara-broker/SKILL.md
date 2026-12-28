@@ -110,6 +110,22 @@ Only when `describe_service` lists `book` and your token may write.
   dashboard's Login details page (`/login-details`; the dashboard address is
   printed by `tara-brokerd url dashboard`). Do not ask for the e-mail in chat.
 
+## Asking the family doctor a question
+
+Only when `describe_service` lists `send_question` and your token may write. This is the
+e-Perearstikeskus portal; its login, reading and sending are not yet confirmed live.
+
+- Read `doctor` first and pass its current `gpId` and `registerId` unchanged as `gp_id`
+  and `register_id`. They are local guards, not routing: the broker re-reads the current
+  doctor and refuses a stale pair. Never guess or pick a doctor yourself.
+- Give a nonblank `subject` (at most 256 bytes) and nonblank `text` (at most 8192 bytes).
+  The broker sends one message to the verified current family doctor.
+- Never call `send_question` twice. If it answers `delivery_unknown`, check
+  `conversations` first before asking the owner whether to send again. A refused or
+  lost send is not retried automatically.
+- The subject and text do not appear in audit, logs or errors; the receipt carries only
+  the status and the accepted message id.
+
 ## Cancelling an appointment
 
 Only when `describe_service` lists `cancel_appointment` and your token may write.

@@ -23,6 +23,7 @@ An assistant talks to it over MCP and sees three commands, however many portals 
 | Portal | State | What can be read |
 | --- | --- | --- |
 | Terviseportaal, `minu.terviseportaal.ee` | works | appointments, referrals, prescriptions, visit history and documents, test results, vaccinations, certificates, free appointment times — [full list](services/health/README.md) |
+| e-Perearstikeskus, `eperearstikeskus.ee` | in development | the current family doctor, conversations, and sending a question to the family doctor with write access; login, reading and sending are not yet confirmed live |
 | e-MTA, the tax office | planned | — |
 
 Almost every command only reads. Booking or cancelling an appointment and writing to your family doctor work only for an assistant you gave write access. Nothing signs or pays.

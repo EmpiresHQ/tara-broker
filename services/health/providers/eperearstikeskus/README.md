@@ -2,8 +2,10 @@
 
 Plugin `eperearstikeskus`, category `health/providers`, default disabled. Production
 origin `https://eperearstikeskus.ee`, backend prefix `/egp_core` on every REST path.
-Self-only. This file is the contract the E21 CODER rows build against; it is not a
-user guide yet.
+Self-only. This file is the contract the E21 CODER rows build against and the reference
+for the implemented tools. Login, reading and sending are implemented against synthetic
+fixtures but are not yet confirmed live; the owner makes the first live login and the
+first live send.
 
 Sources (all owner-run, 2026-12-16/17, no daemon traffic):
 
@@ -238,6 +240,37 @@ the end. Fixtures assume a short or empty page ends the stream (`thread.json`, l
 New question, reply plus `SAVE_PARTIAL` completion, and cross-thread reply are as in
 `docs/plan/E21-eperearstikeskus.md` and HANDOFF "Sending". Success is ACC plus
 `items[0].id`. Mark-as-read is never exposed. The owner makes the first live send (T9).
+Login, reading and sending have not yet been confirmed live.
+
+### send_question (implemented, E21-T5)
+
+`send_question({gp_id,register_id,subject,text})` is a separate `Write: true` tool bound
+only to its named SAVE endpoint on `POST /egp_core/rest/general-request/`. It checks its
+closed arguments before any request: `gp_id` and `register_id` are canonical positive
+decimal strings copied from `doctor`, `subject` is nonblank valid UTF-8 up to 256 bytes,
+and `text` is nonblank valid UTF-8 up to 8192 bytes. The subject, text and IDs are
+preserved exactly.
+
+`gp_id` and `register_id` are local guards only, never routing fields. The handler
+re-reads the fresh verified self context in the same operation and refuses without any
+SAVE when the current family doctor or practice registration differs, is missing, or the
+session does not verify. It then fetches the code tables for this operation and resolves
+the numeric `MESSAGE_TYPE` `QUESTION` id from the current session.
+
+The one SAVE body is exactly
+`{"mode":"SAVE","items":[{"type":"message","typeCodeId":<QUESTION>,"subject":<subject>,"content":<text>,"attachmentList":[]}]}`.
+It omits `masterMessageId`, `sentToPersonId`, `registerId`, `personWardId` and every
+other routing or extra field; the server routes the question to the current GP. The read
+only code table POST is separate from the single SAVE POST.
+
+Only HTTP 2xx with `acknowledgment.responseCode == "ACC"` and exactly one positive
+integer `items[0].id` returns `service.Delivery{status: "sent", message_id: <id>}`.
+`REJ` is the fixed `resource_denied` refusal and `ERR` is the fixed upstream failure.
+A missing ID, malformed success, transport loss or other ambiguous answer is the fixed
+`delivery_unknown` error ("delivery unknown, check the conversation before sending
+again"); the SAVE is never repeated. Subject and text never enter audit, logs, errors or
+the receipt. Login, reading and sending are not yet confirmed live; the owner sends the
+first live question in person.
 
 ## Message to another doctor (owner path for the children)
 
@@ -283,7 +316,7 @@ or route. No organizationRegCode has been independently verified, so none is cla
 | `doctor` | evidenced (context keys) | EVID self; needs T3a login |
 | `conversations` (list) | empty ACC evidenced; items synthetic-only | O3 |
 | `conversation` (thread) | synthetic-only; completeness blocked | O3, O4 |
-| `send_question` | synthetic-only (live send owner only) | T9 |
+| `send_question` | implemented, synthetic-only; login, reading and sending not yet confirmed live | T9 (owner first live send) |
 | `reply` | synthetic-only; blocked behind thread completeness | O4 via T4b; T9 |
 | `institutions`, `doctors` | evidenced (live reads) | — |
 | `message_other_doctor` | synthetic-only; subject blocked | O10 |

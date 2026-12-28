@@ -38,7 +38,7 @@ type doctorResult struct {
 
 // Tools returns the tools this plugin offers an agent, in a fixed order.
 func (s *Service) Tools() []service.Tool {
-	return []service.Tool{s.doctorTool(), s.conversationsTool(), s.conversationTool()}
+	return []service.Tool{s.doctorTool(), s.conversationsTool(), s.conversationTool(), s.sendQuestionTool()}
 }
 
 func (s *Service) doctorTool() service.Tool {

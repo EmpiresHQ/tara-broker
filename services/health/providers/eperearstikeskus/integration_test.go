@@ -4,15 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/service"
+	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/writecheck"
 )
 
 func eperRunTool(t *testing.T, broker tara.Broker, svc *Service, tool, args string) (any, tara.Actor, error, bool) {
@@ -377,5 +380,173 @@ func TestFullDirectLogin(t *testing.T) {
 	if err != nil || status.State != tara.StateConnected ||
 		status.Principal == nil || status.Principal.ID != testOwnerCode {
 		t.Fatal("the direct login did not connect the verified owner")
+	}
+}
+
+type questionEnv struct {
+	f     *fakePortal
+	clock *fakeportal.FakeClock
+	svc   *Service
+	core  *tara.Core
+	st    *store.Store
+}
+
+func newQuestionEnv(t *testing.T) *questionEnv {
+	t.Helper()
+	f := newFakePortal(t)
+	clock := fakeportal.NewFakeClock(time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC))
+	st, err := store.Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatalf("store.Open returned an error: %v", err)
+	}
+	svc := newService(f.Origin())
+	policy := tara.Policy{
+		Session: sessionPolicy(),
+		Cookies: sessionCookies(),
+		Login:   tara.LoginPlan{Bindings: []authn.Binding{svc.loginBinding()}},
+	}
+	core, err := tara.New(tara.Options{
+		Store:     st,
+		Services:  []tara.Service{svc},
+		Policies:  map[string]tara.Policy{svc.Name(): policy},
+		Clock:     clock,
+		Transport: f.Transport(),
+	})
+	if err != nil {
+		st.Close()
+		t.Fatalf("tara.New returned an error with code %q", tara.CodeOf(err))
+	}
+	if err := core.Start(); err != nil {
+		core.Close()
+		st.Close()
+		t.Fatalf("Start returned an error with code %q", tara.CodeOf(err))
+	}
+	if err := core.Enable(portalName, "admin"); err != nil {
+		core.Close()
+		st.Close()
+		t.Fatalf("Enable returned an error with code %q", tara.CodeOf(err))
+	}
+	t.Cleanup(func() {
+		core.Close()
+		st.Close()
+	})
+	beginQRLogin(t, core)
+	waitFirstFrame(t, f, core)
+	f.Approve()
+	clock.AdvanceUntil(t, time.Second, func() bool { return loginOver(loginView(core)) })
+	if v := loginView(core); v.State != "done" {
+		t.Fatalf("login ended in state %q with code %q, want done", v.State, v.Code)
+	}
+	fakeportal.Eventually(t, func() bool {
+		status, serr := core.Status(portalName)
+		return serr == nil && status.State == tara.StateConnected &&
+			status.Principal != nil && status.Principal.ID == testOwnerCode
+	})
+	return &questionEnv{f: f, clock: clock, svc: svc, core: core, st: st}
+}
+
+// TestQuestionGrantAudit checks the send_question named write through the real
+// router with real grants and audit rows: read-only and sibling tool grants
+// dispatch nothing, the matching named write dispatches exactly one SAVE POST
+// to general-request separately from the code table POST, and no audit row,
+// log or response repeats the synthetic subject or body marker.
+func TestQuestionGrantAudit(t *testing.T) {
+	env := newQuestionEnv(t)
+	const marker = "SYNTHETIC-QUESTION-MARKER-7f3a"
+	subject := "Synthetic subject " + marker
+	text := "Synthetic question body " + marker
+	args := validQuestionArgs("600001", "700001", subject, text)
+	writecheck.Check(t, writecheck.Case{
+		Plugin:        env.svc,
+		Broker:        env.core,
+		Store:         env.st,
+		Clock:         env.clock,
+		PrincipalID:   testOwnerCode,
+		Tool:          questionToolName,
+		OtherTool:     "doctor",
+		Args:          args,
+		Outcome:       "ok",
+		Marker:        marker,
+		Mutations:     func() int { return env.f.Count(opSave) },
+		WantMutations: 1,
+	})
+
+	if got := env.f.Count(opSave); got != 1 {
+		t.Fatalf("the named write made %d SAVE attempt(s), want exactly one", got)
+	}
+	if got := env.f.Count(opClassificators); got != 1 {
+		t.Fatalf("the named write made %d code table POST(s), want exactly one", got)
+	}
+	var saves []fakeRequest
+	classifications := 0
+	for _, rec := range env.f.Requests() {
+		if rec.Method != http.MethodPost {
+			continue
+		}
+		switch rec.Path {
+		case classificatorsPath:
+			classifications++
+		case qrInitPath, qrRefreshPath, qrStatusPath:
+			continue
+		case generalRequestPath:
+			saves = append(saves, rec)
+		default:
+			t.Fatalf("the named write sent an unexpected POST to %s", rec.Path)
+		}
+	}
+	if classifications != 1 {
+		t.Fatalf("code table POST count = %d, want 1", classifications)
+	}
+	if len(saves) != 1 {
+		t.Fatalf("SAVE POST count = %d, want exactly one separate from the code table POST", len(saves))
+	}
+	save := saves[0]
+	if err := validateQuestionBody(save.Body); err != nil {
+		t.Fatalf("the SAVE body is not the exact new-question shape: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(save.Body, &doc); err != nil {
+		t.Fatal("the SAVE body is not JSON")
+	}
+	item := doc["items"].([]any)[0].(map[string]any)
+	if doc["mode"] != "SAVE" || item["type"] != "message" || item["typeCodeId"] != float64(101) ||
+		item["subject"] != subject || item["content"] != text {
+		t.Fatal("the SAVE body did not carry the exact question values")
+	}
+	if _, ok := item["attachmentList"].([]any); !ok || len(item["attachmentList"].([]any)) != 0 {
+		t.Fatal("the SAVE body did not carry an empty attachmentList")
+	}
+
+	rows, err := env.st.AuditList(0, 50)
+	if err != nil {
+		t.Fatal("the audit rows could not be read")
+	}
+	if len(rows) < 3 {
+		t.Fatalf("audit rows = %d, want two denied rows and one authorized call", len(rows))
+	}
+	if rows[0].Kind != "call" || rows[0].Tool != questionToolName || rows[0].Outcome != "ok" {
+		t.Fatal("the newest audit row is not the finished authorized send_question call")
+	}
+	calls, denied := 0, 0
+	for _, row := range rows {
+		if row.Service == portalName && row.Tool == questionToolName {
+			switch row.Kind {
+			case "call":
+				calls++
+			case "denied":
+				denied++
+			}
+		}
+		for _, field := range []string{
+			row.Kind, row.Agent, row.Service, row.Tool,
+			row.RequestedActor, row.VerifiedActor, row.Outcome,
+		} {
+			if strings.Contains(field, marker) {
+				t.Fatal("an audit field contains the synthetic subject or body marker")
+			}
+		}
+	}
+	if calls != 1 || denied != 2 {
+		t.Fatalf("question audit rows = %d call(s) and %d denied, want one and two", calls, denied)
 	}
 }
