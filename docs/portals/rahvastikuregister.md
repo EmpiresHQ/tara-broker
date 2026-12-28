@@ -47,7 +47,7 @@ No digital signature was found in the page's code: the login is what confirms.
 | Consent to an application of another person (for example a registration at the owner's address) | `PUT /api/application/{type}/confirm/{id}` | the options object, no data |
 | Refuse it | `DELETE /api/application/{type}/cancel/{id}` | none |
 | Delete an unfinished application | `DELETE /api/application/{type}/delete/{id}` | none |
-| Ban or allow the use of data for advertising or research | `POST /api/access-restriction/lae` | the whole list object of `/api/access-restriction/all` with changed `startDate`, `endDate`, `unlimited` |
+| Ban or allow the use of data for advertising or research | `POST /api/access-restriction/lae` | the whole list object of `/api/access-restriction/all` with changed `startDate`, `endDate`, `unlimited`; to lift a ban, `endDate` is the server's `currentDate` and `unlimited` is false |
 | Mark a notice as read | `POST /api/notifications/markNotification/{id}` | none |
 | Register a residence | `POST /api/residence/lae/aadress` → `people` → `agreements` (multipart, files) → `confirmation` | each step returns `applicationId`; the last one submits |
 | End a residence of others at the owner's property | `POST /api/property/lae/…`, four steps | not read yet |

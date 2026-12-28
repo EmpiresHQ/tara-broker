@@ -58,7 +58,7 @@ The body of an inquiry, a document (`documents/incoming/{id}`, files) and an off
 |---|---|---|
 | Send an inquiry | `POST /client-inquiry/portal/api/inbox/new` | multipart: `message` = JSON `{content, domain, subjectId, subject}`, files as `message.files` |
 | Reply to an inquiry | `POST /client-inquiry/portal/api/inbox/{id}/reply` | multipart: `reply` = JSON `{content}`, files as `reply.files` |
-| Plan a leave or benefit period | `POST /parental-benefit/portal/api/allowances` | `{period:{startOn,endOn}, allowanceType, receiverId, receiverIban, subjectId, employers:[{registryCode,name,email}]}`; the board writes to the employers |
+| Plan a leave or benefit period | `POST /parental-benefit/portal/api/allowances` | `{period:{startOn,endOn}, allowanceType, receiverId, receiverIban, subjectId, employers:[{registryCode,name,email}]}`; the person types the e-mails, the portal does not know them; `allowance-creation-employers` answered 400 |
 | Several periods at once | `POST …/allowances/multi-period-allowances` | not read yet |
 | Withdraw a planned period | `POST …/allowances/{id}/revoke` | `{}` |
 | Plan a paternity leave | `POST /familyallowance/portal/api/paternity-leave/new`, or `…/{id}/confirm` | not read yet |
