@@ -37,6 +37,38 @@ func conformanceCases(t *testing.T) []taratest.ToolCase {
 				"properties": syntheticPropertiesBody,
 			},
 		},
+		{
+			Name: "applications",
+			Tool: "applications",
+			Responses: map[string]string{
+				"account":      taratest.Testdata(t, "account.json"),
+				"applications": syntheticApplicationsBody,
+			},
+		},
+		{
+			Name: "notices",
+			Tool: "notices",
+			Responses: map[string]string{
+				"account": taratest.Testdata(t, "account.json"),
+				"notices": syntheticNoticesBody,
+			},
+		},
+		{
+			Name: "data_use",
+			Tool: "data_use",
+			Responses: map[string]string{
+				"account":  taratest.Testdata(t, "account.json"),
+				"data_use": syntheticDataTrackerBody,
+			},
+		},
+		{
+			Name: "restrictions",
+			Tool: "restrictions",
+			Responses: map[string]string{
+				"account":      taratest.Testdata(t, "account.json"),
+				"restrictions": syntheticRestrictionsBody,
+			},
+		},
 	}
 }
 

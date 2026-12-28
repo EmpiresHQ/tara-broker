@@ -45,6 +45,9 @@ func cleanValue(value any, depth int, unreadable error) (any, bool, error) {
 	case map[string]any:
 		out := make(map[string]any, len(v))
 		for key, member := range v {
+			if unsafeObjectKey(key) {
+				continue
+			}
 			if accountFieldName(key) {
 				if member != nil {
 					out[key] = maskedAccount
@@ -118,13 +121,16 @@ func isWordByte(c byte) bool {
 }
 
 // looksLongBase64 reports whether s is a long run of base64 characters or a
-// wrapped encoding made of long base64 chunks. Ordinary prose has short
+// wrapped encoding made of base64 chunks. Ordinary prose has short
 // whitespace-separated words, so a capitalized warning is not mistaken for a
-// file. This is a shape check: planted or unpadded bodies are dropped, not
-// decoded.
+// file. Short wrapped chunks need line breaks and base64-shaped lengths, so
+// ordinary words that together pass 32 characters survive. This is a shape
+// check: planted or unpadded bodies are dropped, not decoded.
 func looksLongBase64(s string) bool {
 	total, maxRun, minRun, runs := 0, 0, 0, 0
 	run := 0
+	lineBreak := false
+	chunks := make([]int, 0, 4)
 	flush := func() {
 		if run == 0 {
 			return
@@ -137,11 +143,15 @@ func looksLongBase64(s string) bool {
 			minRun = run
 		}
 		runs++
+		chunks = append(chunks, run)
 		run = 0
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
+			if c == '\n' || c == '\r' {
+				lineBreak = true
+			}
 			flush()
 			continue
 		}
@@ -159,7 +169,31 @@ func looksLongBase64(s string) bool {
 	if maxRun >= 32 {
 		return true
 	}
-	return runs >= 2 && minRun >= 8
+	if !lineBreak || runs < 2 {
+		return false
+	}
+	for i, n := range chunks {
+		if i == len(chunks)-1 {
+			if n < 2 || n%4 == 1 {
+				return false
+			}
+			continue
+		}
+		if n < 8 || n%4 != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// unsafeObjectKey reports whether an unknown object key itself is an account
+// number, a link, a data URI or a long base64 chunk that must not be echoed.
+func unsafeObjectKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	return hasIBAN(key) || hasDataURI(key) || looksLongBase64(key) ||
+		strings.Contains(strings.ToLower(key), "http")
 }
 
 // hasIBAN reports whether s contains an IBAN-like token: two letters, two
