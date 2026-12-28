@@ -125,6 +125,40 @@ func thalesTestCounterData(tries byte, withChanged bool) []byte {
 	return thalesTestTLV([]byte{0xA0}, thalesTestTLV([]byte{0xDF, 0x21}, []byte{tries}))
 }
 
+// thalesTestCardCounter has the layout a card of 2025 answers with: a longer
+// counter between other PIN fields.
+func thalesTestCardCounter(tries byte) []byte {
+	var body []byte
+	for _, f := range []struct{ tag, value []byte }{
+		{[]byte{0x83}, []byte{0x81}},
+		{[]byte{0x8C}, []byte{0xF0, 0x00, 0x00, 0x00}},
+		{[]byte{0xDF, 0x21}, []byte{tries, 0xFF, 0xA5, 0x03}},
+		{[]byte{0xDF, 0x27}, []byte{0xFF, 0xFF}},
+		{[]byte{0xDF, 0x28}, []byte{0x0C}},
+		{[]byte{0xDF, 0x2F}, []byte{0x01}},
+	} {
+		body = append(body, thalesTestTLV(f.tag, f.value)...)
+	}
+	return scriptOK(thalesTestTLV([]byte{0xA0}, body))
+}
+
+type counterCard struct {
+	fakeTransport
+	response []byte
+}
+
+func (c *counterCard) Transmit([]byte) ([]byte, error) { return c.response, nil }
+
+func TestThalesCardCounter(t *testing.T) {
+	for _, tries := range []byte{0, 1, 2, 3} {
+		tr := &counterCard{response: thalesTestCardCounter(tries)}
+		got, err := thalesProfile{}.pinRetries(tr)
+		if err != nil || got != int(tries) {
+			t.Errorf("pinRetries with %d left = %d, %v", tries, got, err)
+		}
+	}
+}
+
 func thalesTestCounterResponse(tries byte) []byte {
 	return scriptOK(thalesTestCounterData(tries, true))
 }
