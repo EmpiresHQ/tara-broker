@@ -25,8 +25,12 @@ blocked). Fixtures in `testdata/` are synthetic; their values prove nothing.
 - Headers `Content-Type: application/json`, `Accept: application/json`,
   `Origin: https://eperearstikeskus.ee`. No CSRF header needed (measured).
 - Cookies: `JSESSIONID`, path `/egp_core`, session cookie (measured). `AWSALB`,
-  `AWSALBCORS` load-balancer cookies, optional (measured present). Secure, HttpOnly,
-  SameSite and the AWS cookies' path and expiry: **unknown** (O2).
+  `AWSALBCORS` load-balancer cookies, optional (measured present).
+- Cookie policy (T3c, owner decision): only the required host-only `JSESSIONID` at path
+  `/egp_core` is declared and promoted, under the strict Secure rule (a non-Secure cookie
+  is refused, not upgraded). `AWSALB` and `AWSALBCORS` stay out of persistence until their
+  path and expiry are measured; no attributes are invented. HttpOnly, SameSite and the
+  AWS cookies' path and expiry remain **unknown** (O2).
 - One private jar per login attempt; the session is bound by the jar. The context body
   echoes `jSessionId`, `sessionId` and `authSessionId` (EVID): secrets, never logged,
   stored or returned.
@@ -289,7 +293,7 @@ or route. No organizationRegCode has been independently verified, so none is cla
 | ID | Missing fact | Gates |
 | --- | --- | --- |
 | O1 | Closed by the site's code on 2026-12-28 (see Login); the first live login confirms it | — |
-| O2 | Cookie flags and AWS cookie paths/expiry | T3c (measured cookie policy) |
+| O2 | AWS cookie paths/expiry; other flags | T3c promotes only the required host-only strict Secure `JSESSIONID` on `/egp_core`; AWS cookies stay out until measured |
 | O3 | Real message item shape (types, time format, `threadTop`, relations) | T9; T4a/T4b stay synthetic until then |
 | O4 | Pagination totals, max limit, end-of-stream rule | T4b completeness claim, hence T6a, T6b |
 | O5 | Conversations on another platform? | T9 only |
