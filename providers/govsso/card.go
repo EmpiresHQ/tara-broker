@@ -3,7 +3,6 @@ package govsso
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/url"
@@ -22,9 +21,6 @@ const (
 	cardInitRoute  = "card-init"
 	cardLoginRoute = "card-login"
 
-	cardAlgorithm     = "ES384"
-	cardFormat        = "web-eid:1.0"
-	cardAppVersion    = "https://github.com/EmpiresHQ/tara-broker"
 	cardExtension     = "none"
 	cardNativeVersion = "tara-cardsign 1"
 	cardStatusMs      = "0"
@@ -103,7 +99,7 @@ func runCard(ctx context.Context, rt authn.Runtime, start authn.Start) (authn.Pr
 	if err != nil {
 		return authn.Proof{}, errCardProof
 	}
-	if err := validateCardToken(token); err != nil {
+	if err := authn.ValidateWebEIDToken(token); err != nil {
 		return authn.Proof{}, errCardProof
 	}
 	if err := cardLogin(ctx, rt, csrf, landing.URL, token); err != nil {
@@ -173,18 +169,6 @@ func cardHeaders(csrf, referer string, jsonBody bool) map[string]string {
 	return h
 }
 
-func validCardNonce(nonce string) bool {
-	if len(nonce) < 44 || len(nonce) > 128 {
-		return false
-	}
-	for i := 0; i < len(nonce); i++ {
-		if nonce[i] < 0x21 || nonce[i] > 0x7e {
-			return false
-		}
-	}
-	return true
-}
-
 func cardInit(ctx context.Context, rt authn.Runtime, csrf, referer string) (string, error) {
 	reply, err := rt.Request(ctx, authn.Request{
 		Route:  cardInitRoute,
@@ -203,7 +187,7 @@ func cardInit(ctx context.Context, rt authn.Runtime, csrf, referer string) (stri
 	if err := json.Unmarshal(reply.Body, &answer); err != nil {
 		return "", errCardNonce
 	}
-	if !validCardNonce(answer.Nonce) {
+	if !authn.ValidCardNonce(answer.Nonce) {
 		return "", errCardNonce
 	}
 	return answer.Nonce, nil
@@ -221,31 +205,6 @@ type cardLoginRequest struct {
 	ExtensionVersion string `json:"extensionVersion"`
 	NativeAppVersion string `json:"nativeAppVersion"`
 	StatusDurationMs string `json:"statusDurationMs"`
-}
-
-// validateCardToken enforces the fixed Web eID token shape without echoing any
-// field value.
-func validateCardToken(tok authn.WebEIDToken) error {
-	if tok.Algorithm != cardAlgorithm || tok.Format != cardFormat {
-		return errCardProof
-	}
-	if len(tok.AppVersion) == 0 || len(tok.AppVersion) > 128 {
-		return errCardProof
-	}
-	for i := 0; i < len(tok.AppVersion); i++ {
-		if tok.AppVersion[i] < 0x21 || tok.AppVersion[i] > 0x7e {
-			return errCardProof
-		}
-	}
-	cert, err := base64.StdEncoding.Strict().DecodeString(tok.UnverifiedCertificate)
-	if err != nil || len(cert) == 0 {
-		return errCardProof
-	}
-	sig, err := base64.StdEncoding.Strict().DecodeString(tok.Signature)
-	if err != nil || len(sig) != 96 {
-		return errCardProof
-	}
-	return nil
 }
 
 func cardLogin(ctx context.Context, rt authn.Runtime, csrf, referer string, tok authn.WebEIDToken) error {

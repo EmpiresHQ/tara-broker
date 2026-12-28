@@ -19,10 +19,12 @@ const providerID = "direct"
 // per supported method. A nil factory means the portal does not offer that
 // method; Bind never adds a capability the configuration did not declare.
 type Config struct {
+	Origin    string          // the portal origin pinned for its native card proof
 	Endpoints []authn.Route   // private to login, relative to Origin
 	QR        func() Exchange // Smart-ID QR frames and status
 	Classic   func() Exchange // Smart-ID classic, ID code only, when supported
 	Mobile    func() Exchange // Mobile-ID push, phone and ID code, when supported
+	Card      *CardFlow       // local ID card challenge and submit, when supported
 }
 
 // Bind compiles one native portal's binding. The provider is keyed by the
@@ -37,10 +39,17 @@ func Bind(key string, cfg Config) authn.Binding {
 	}
 	p := provider{
 		key:     key,
+		origin:  cfg.Origin,
 		routes:  declared,
 		qr:      cfg.QR,
 		classic: cfg.Classic,
 		mobile:  cfg.Mobile,
+	}
+	if flow := cloneCardFlow(cfg.Card); flow != nil && flow.usable() {
+		if routes := cardRoutesFor(cfg.Endpoints, flow); len(routes) == 2 {
+			p.card = flow
+			p.cardRoutes = routes
+		}
 	}
 	return authn.Binding{
 		Key:      key,
@@ -56,11 +65,14 @@ func Bind(key string, cfg Config) authn.Binding {
 // the declared login route keys, and the configured exchange factories. It has
 // no mutable state and reaches no network of its own.
 type provider struct {
-	key     string
-	routes  map[string]bool
-	qr      func() Exchange
-	classic func() Exchange
-	mobile  func() Exchange
+	key        string
+	origin     string
+	routes     map[string]bool
+	qr         func() Exchange
+	classic    func() Exchange
+	mobile     func() Exchange
+	card       *CardFlow
+	cardRoutes []authn.Route
 }
 
 var _ authn.Provider = provider{}
@@ -80,6 +92,9 @@ func (p provider) allowedMethods() []authn.Method {
 	if p.mobile != nil {
 		methods = append(methods, authn.MethodMobileID)
 	}
+	if p.card != nil {
+		methods = append(methods, authn.MethodIDCard)
+	}
 	return methods
 }
 
@@ -87,7 +102,7 @@ func (p provider) allowedMethods() []authn.Method {
 // a picture, classic Smart-ID as one broker-managed push with the personal
 // code, and Mobile-ID as one broker-managed push with both saved values.
 func (p provider) Offers() []authn.Offer {
-	offers := make([]authn.Offer, 0, 3)
+	offers := make([]authn.Offer, 0, 4)
 	if p.qr != nil {
 		offers = append(offers, authn.Offer{
 			Binding:  p.key,
@@ -115,6 +130,16 @@ func (p provider) Offers() []authn.Offer {
 			Input:      authn.InputPhoneAndCode,
 			Surface:    authn.SurfaceCompare,
 			StoredPush: true,
+		})
+	}
+	if p.card != nil {
+		offers = append(offers, authn.Offer{
+			Binding:   p.key,
+			Provider:  providerID,
+			Method:    authn.MethodIDCard,
+			Input:     authn.InputNone,
+			Surface:   authn.SurfaceNone,
+			LocalCard: true,
 		})
 	}
 	return offers
@@ -146,7 +171,14 @@ func (p provider) Run(ctx context.Context, rt authn.Runtime, offer authn.Offer, 
 	case authn.MethodMobileID:
 		factory = p.mobile
 	default:
-		return authn.Proof{}, errBadMethod
+		factory = nil
+	}
+	if offer.Method == authn.MethodIDCard {
+		if p.card == nil || !offer.LocalCard || offer.Input != authn.InputNone ||
+			offer.Surface != authn.SurfaceNone {
+			return authn.Proof{}, errBadMethod
+		}
+		return p.runCard(ctx, rt)
 	}
 	if factory == nil {
 		return authn.Proof{}, errBadMethod

@@ -315,10 +315,20 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 			return nil
 		}
 	}
+	aliases := c.loginOriginAliases()
 	providerRoutes := binding.ProviderRoutes
+	cardOrigin := strings.TrimSuffix(c.opts.TARABase, "/")
 	if offer.LocalCard {
-		if snap, ok := c.cardRoutes[serviceName][offer.Binding]; ok {
-			providerRoutes = cardProviderRoutes(providerRoutes, snap.origin, snap.routes)
+		snap, ok := c.cardRoutes[serviceName][offer.Binding]
+		if !ok {
+			cancel()
+			return "", Errf(CodeBadRequest, "could not start a login")
+		}
+		var serr error
+		providerRoutes, cardOrigin, serr = c.cardAttemptSetup(s, binding, snap, providerRoutes, aliases)
+		if serr != nil {
+			cancel()
+			return "", Errf(CodeBadRequest, "could not start a login")
 		}
 	}
 	var attemptCard CardSigner
@@ -356,7 +366,7 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 			return c.applyLoginPrompt(s, a, p)
 		},
 		Card:            attemptCard,
-		CardOrigin:      strings.TrimSuffix(c.opts.TARABase, "/"),
+		CardOrigin:      cardOrigin,
 		CardAllowed:     localCardAttempt(offer, opt.Source),
 		Landing:         landingRuleOf(s.policy),
 		ConstantHeaders: constantHeadersOf(s.policy),
@@ -366,7 +376,7 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 			}
 			return c.cardBeforeSign(s, a)(ctx)
 		},
-		OriginAliases: c.loginOriginAliases(),
+		OriginAliases: aliases,
 		Deadline:      deadline,
 	})
 	if err != nil {
@@ -418,6 +428,67 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 	c.wg.Add(1)
 	go l.run(ctx)
 	return id, nil
+}
+
+// cardAttemptSetup resolves the card origin and provider rules of one
+// selected local-card attempt from the adapter snapshot. A native adapter
+// whose origin is the portal origin must declare its card routes as portal
+// routes already; its issuer routes are not merged again. Any other adapter
+// keeps the external issuer merge of TARA and the other issuers. The test
+// origin aliases stay in effect for the signer origin too.
+func (c *Core) cardAttemptSetup(s *svc, binding authn.Binding, snap cardRouteSnapshot,
+	base []authn.OriginRule, aliases map[string]string) ([]authn.OriginRule, string, error) {
+	portalOrigin, err := declaredRuntimeOrigin(s.def.Origin(), c.opts.AllowInsecureHTTP)
+	if err != nil {
+		return nil, "", err
+	}
+	cardOrigin, err := declaredRuntimeOrigin(snap.origin, c.opts.AllowInsecureHTTP)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(snap.routes) == 0 {
+		return nil, "", errors.New("card routes are missing")
+	}
+	allDeclared := true
+	anyDeclared := false
+	for _, cr := range snap.routes {
+		matched := false
+		for _, dr := range binding.Routes {
+			if cr.Key == dr.Key {
+				anyDeclared = true
+			}
+			if cr == dr {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			allDeclared = false
+		}
+	}
+	native := cardOrigin == portalOrigin || anyDeclared
+	if native {
+		if cardOrigin != portalOrigin || !allDeclared {
+			return nil, "", errors.New("native card adapter does not match the portal")
+		}
+		return base, effectiveCardOrigin(cardOrigin, aliases, c.opts.AllowInsecureHTTP), nil
+	}
+	return cardProviderRoutes(base, cardOrigin, snap.routes),
+		effectiveCardOrigin(cardOrigin, aliases, c.opts.AllowInsecureHTTP), nil
+}
+
+// effectiveCardOrigin maps a declared issuer origin through the test-only
+// origin aliases, if one names it. Production has no alias and leaves the
+// declared origin as it is.
+func effectiveCardOrigin(origin string, aliases map[string]string, allowInsecure bool) string {
+	for declared, transport := range aliases {
+		d, derr := declaredRuntimeOrigin(declared, allowInsecure)
+		t, terr := declaredRuntimeOrigin(transport, allowInsecure)
+		if derr == nil && terr == nil && d == origin {
+			return t
+		}
+	}
+	return origin
 }
 
 // checkCardBeforeSign rechecks the card attempt's durable authorization

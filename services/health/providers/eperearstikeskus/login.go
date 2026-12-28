@@ -17,13 +17,20 @@ const (
 	qrRefreshKey = "qr-refresh"
 	qrStatusKey  = "qr-status"
 
+	cardChallengeKey = "card-challenge"
+	cardAuthKey      = "card-auth"
+
 	expectedRefreshMS = 1000
 	expectedPollMS    = 3000
 )
 
-// errQRMalformed is the fixed failure of an unreadable Smart-ID QR answer. The
-// direct provider adds the fixed phase name; no portal value enters it.
-var errQRMalformed = errors.New("eperearstikeskus: the QR login answer was not understood")
+// Fixed failures of an unreadable or refused login answer. The direct
+// provider adds the fixed phase name; no portal value enters them.
+var (
+	errQRMalformed   = errors.New("eperearstikeskus: the QR login answer was not understood")
+	errCardMalformed = errors.New("eperearstikeskus: the ID card login answer was not understood")
+	errCardRefused   = errors.New("eperearstikeskus: the ID card login was refused")
+)
 
 // qrRoutes declares the three Smart-ID QR portal routes. Every QR response
 // must be exactly HTTP 200 plus an ACC acknowledgment.
@@ -35,11 +42,21 @@ func qrRoutes() []authn.Route {
 	}
 }
 
-// loginBinding builds the portal's direct Smart-ID QR binding. It offers only
-// the QR picture method; Mobile-ID and the card stay absent.
+// cardRoutes declares the two native ID-card portal routes. The challenge is
+// a GET with no body; the submit requires exactly HTTP 200.
+func cardRoutes() []authn.Route {
+	return []authn.Route{
+		{Key: cardChallengeKey, Method: "GET", Path: cardChallengePath},
+		{Key: cardAuthKey, Method: "POST", Path: cardAuthPath, Require200: true},
+	}
+}
+
+// loginBinding builds the portal's direct binding: Smart-ID QR and the local
+// ID card, both over declared native portal routes. Mobile-ID stays absent.
 func (s *Service) loginBinding() authn.Binding {
 	return direct.Bind(bindingKey, direct.Config{
-		Endpoints: qrRoutes(),
+		Origin:    s.origin,
+		Endpoints: append(qrRoutes(), cardRoutes()...),
 		QR: func() direct.Exchange {
 			return direct.Exchange{
 				Init:    qrInitKey,
@@ -52,7 +69,69 @@ func (s *Service) loginBinding() authn.Binding {
 				Parse: parseQRStep,
 			}
 		},
+		Card: &direct.CardFlow{
+			Challenge:  cardChallengeKey,
+			Submit:     cardAuthKey,
+			Nonce:      parseCardNonce,
+			SubmitBody: cardAuthBody,
+			Completed:  parseCardAuthCompleted,
+		},
 	})
+}
+
+// parseCardNonce reads the challenge's nonce field. The direct provider
+// validates its bounded shape before any signer call.
+func parseCardNonce(body []byte) (string, error) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(body, &top); err != nil || top == nil {
+		return "", errCardMalformed
+	}
+	raw, ok := top["nonce"]
+	if !ok {
+		return "", errCardMalformed
+	}
+	nonce, ok := decodeJSONString(raw)
+	if !ok || nonce == "" {
+		return "", errCardMalformed
+	}
+	return nonce, nil
+}
+
+// cardAuthBody is the exact POST body of the portal's ID-card login. The Web
+// eID token travels as a JSON string, not as a nested object.
+type cardAuthBodyWire struct {
+	Application string `json:"application"`
+	UIModule    string `json:"uiModule"`
+	AuthToken   string `json:"authToken"`
+}
+
+func cardAuthBody(tok authn.WebEIDToken) (any, error) {
+	raw, err := json.Marshal(tok)
+	if err != nil || len(raw) == 0 {
+		return nil, errCardMalformed
+	}
+	return cardAuthBodyWire{
+		Application: "PATIENT",
+		UIModule:    "DESKTOP",
+		AuthToken:   string(raw),
+	}, nil
+}
+
+// parseCardAuthCompleted requires the portal's acknowledgment.responseCode to
+// be ACC. The HTTP 200 rule itself belongs to the declared submit route.
+func parseCardAuthCompleted(body []byte) error {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(body, &top); err != nil || top == nil {
+		return errCardMalformed
+	}
+	code, err := parseAcknowledgment(top["acknowledgment"])
+	if err != nil {
+		return errCardMalformed
+	}
+	if code != "ACC" {
+		return errCardRefused
+	}
+	return nil
 }
 
 // parseQRStep maps one Smart-ID QR answer to the provider-neutral Step. It

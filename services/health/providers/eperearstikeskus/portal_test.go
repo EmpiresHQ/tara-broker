@@ -72,26 +72,46 @@ func TestPortalRegistration(t *testing.T) {
 	if b.Provider == nil || b.Provider.ID() != "direct" {
 		t.Fatal("binding does not carry the direct provider")
 	}
-	if want := []authn.Method{authn.MethodSmartIDQR}; !reflect.DeepEqual(b.Allowed, want) {
-		t.Error("binding Allowed is not exactly Smart-ID QR")
+	if want := []authn.Method{authn.MethodSmartIDQR, authn.MethodIDCard}; !reflect.DeepEqual(b.Allowed, want) {
+		t.Error("binding Allowed is not exactly Smart-ID QR and ID card")
 	}
 	if len(b.ProviderRoutes) != 0 {
 		t.Error("the direct binding declares a provider origin")
 	}
 	offers := b.Provider.Offers()
-	if len(offers) != 1 {
-		t.Fatalf("the provider offers %d method(s), want exactly 1", len(offers))
+	if len(offers) != 2 {
+		t.Fatalf("the provider offers %d method(s), want Smart-ID QR and ID card", len(offers))
 	}
-	offer := offers[0]
-	if offer.Binding != bindingKey || offer.Provider != "direct" ||
-		offer.Method != authn.MethodSmartIDQR || offer.Input != authn.InputNone ||
-		offer.Surface != authn.SurfaceQRPNG || offer.StoredPush || offer.LocalCard ||
-		len(offer.Choices) != 0 {
-		t.Error("the only offer is not the direct Smart-ID QR picture")
+	var qrOffer, cardOffer *authn.Offer
+	for i := range offers {
+		switch offers[i].Method {
+		case authn.MethodSmartIDQR:
+			qrOffer = &offers[i]
+		case authn.MethodIDCard:
+			cardOffer = &offers[i]
+		}
 	}
-	for _, forbidden := range []authn.Method{authn.MethodSmartIDCode, authn.MethodMobileID, authn.MethodIDCard} {
-		if offer.Method == forbidden {
-			t.Errorf("an unapproved method %q is offered", forbidden)
+	if qrOffer == nil {
+		t.Fatal("the direct Smart-ID QR offer is missing")
+	}
+	if qrOffer.Binding != bindingKey || qrOffer.Provider != "direct" ||
+		qrOffer.Input != authn.InputNone || qrOffer.Surface != authn.SurfaceQRPNG ||
+		qrOffer.StoredPush || qrOffer.LocalCard || len(qrOffer.Choices) != 0 {
+		t.Error("the QR offer is not the direct Smart-ID QR picture")
+	}
+	if cardOffer == nil {
+		t.Fatal("the native local ID-card offer is missing")
+	}
+	if cardOffer.Binding != bindingKey || cardOffer.Provider != "direct" ||
+		cardOffer.Input != authn.InputNone || cardOffer.Surface != authn.SurfaceNone ||
+		cardOffer.StoredPush || !cardOffer.LocalCard || len(cardOffer.Choices) != 0 {
+		t.Error("the card offer is not the input-free local ID card")
+	}
+	for _, forbidden := range []authn.Method{authn.MethodSmartIDCode, authn.MethodMobileID} {
+		for _, offer := range offers {
+			if offer.Method == forbidden {
+				t.Errorf("an unapproved method %q is offered", forbidden)
+			}
 		}
 	}
 

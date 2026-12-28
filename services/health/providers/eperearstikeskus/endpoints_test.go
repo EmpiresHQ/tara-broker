@@ -78,33 +78,42 @@ func TestServiceContractAndBinding(t *testing.T) {
 	if b.Key != bindingKey || b.Provider == nil || b.Provider.ID() != "direct" {
 		t.Fatal("binding is not the direct native binding")
 	}
-	if !reflect.DeepEqual(b.Allowed, []authn.Method{authn.MethodSmartIDQR}) {
-		t.Fatal("binding does not allow exactly Smart-ID QR")
+	if !reflect.DeepEqual(b.Allowed, []authn.Method{authn.MethodSmartIDQR, authn.MethodIDCard}) {
+		t.Fatal("binding does not allow exactly Smart-ID QR and ID card")
 	}
 	wantRoutes := []authn.Route{
 		{Key: qrInitKey, Method: "POST", Path: qrInitPath, Require200: true},
 		{Key: qrRefreshKey, Method: "POST", Path: qrRefreshPath, Require200: true},
 		{Key: qrStatusKey, Method: "POST", Path: qrStatusPath, Require200: true},
+		{Key: cardChallengeKey, Method: "GET", Path: cardChallengePath},
+		{Key: cardAuthKey, Method: "POST", Path: cardAuthPath, Require200: true},
 	}
 	if !reflect.DeepEqual(b.Routes, wantRoutes) {
-		t.Fatal("binding routes are not the exact three strict-200 QR posts")
+		t.Fatal("binding routes are not the exact QR posts and native card routes")
 	}
 	if err := authn.ValidateBinding(b, defaultOrigin); err != nil {
 		t.Fatalf("binding does not validate: %v", err)
 	}
 	offers := b.Provider.Offers()
-	if len(offers) != 1 {
-		t.Fatalf("provider offers %d method(s), want 1", len(offers))
+	if len(offers) != 2 {
+		t.Fatalf("provider offers %d method(s), want Smart-ID QR and ID card", len(offers))
 	}
-	wantOffer := authn.Offer{
+	wantOffers := []authn.Offer{{
 		Binding:  bindingKey,
 		Provider: "direct",
 		Method:   authn.MethodSmartIDQR,
 		Input:    authn.InputNone,
 		Surface:  authn.SurfaceQRPNG,
-	}
-	if !reflect.DeepEqual(offers[0], wantOffer) {
-		t.Fatal("offer is not the Smart-ID QR picture offer only")
+	}, {
+		Binding:   bindingKey,
+		Provider:  "direct",
+		Method:    authn.MethodIDCard,
+		Input:     authn.InputNone,
+		Surface:   authn.SurfaceNone,
+		LocalCard: true,
+	}}
+	if !reflect.DeepEqual(offers, wantOffers) {
+		t.Fatal("offers are not the Smart-ID QR picture and the input-free local ID card")
 	}
 }
 
