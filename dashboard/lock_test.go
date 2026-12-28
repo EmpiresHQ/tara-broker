@@ -48,7 +48,7 @@ func TestSetupCreatesWrappedKey(t *testing.T) {
 // re-wraps the same key without losing data.
 func TestRecoveryPreviousPassword(t *testing.T) {
 	fx := newAuthFixtureCheckingPasswords(t)
-	cookie := fx.login(t)
+	fx.login(t)
 	sealed, err := fx.d.localKeys.Encrypt([]byte("synthetic session"), "session:health")
 	if err != nil {
 		t.Fatalf("Encrypt before reset: %v", err)
@@ -62,7 +62,6 @@ func TestRecoveryPreviousPassword(t *testing.T) {
 	if err := fx.store.SetAdminHash(newHash, fx.clock.Now().Unix(), nil); err != nil {
 		t.Fatalf("SetAdminHash reset: %v", err)
 	}
-	_ = cookie
 
 	rec := fx.send(authRequest{
 		method: http.MethodPost,
@@ -88,21 +87,28 @@ func TestRecoveryPreviousPassword(t *testing.T) {
 		store.LockedMessage,
 		`action="/recovery/previous"`,
 		`action="/recovery/new-key"`,
+		"Creating a new data key replaces the old wrapped key.",
+		"Even if you later remember the previous password, the broker can no longer read what was encrypted with the old key.",
+		"Try the previous password first",
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("locked recovery page does not contain %q", want)
 		}
+	}
+	if replacement, checkbox := strings.Index(html, "replaces the old wrapped key"), strings.Index(html, `name="confirm"`); replacement < 0 || checkbox < 0 || replacement > checkbox {
+		t.Error("the replacement warning is not before the confirmation checkbox")
 	}
 	m := csrfField.FindStringSubmatch(html)
 	if m == nil || m[1] == "" {
 		t.Fatal("the locked page carries no CSRF token")
 	}
 	csrf := m[1]
-	// The new-key form needs an explicit confirmation.
+	// The new-key form needs an explicit confirmation; the current password is
+	// valid, so a 400 can only come from the missing confirmation.
 	bad := fx.send(authRequest{
 		method: http.MethodPost,
 		path:   "/recovery/new-key",
-		form:   url.Values{"csrf": {csrf}},
+		form:   url.Values{"csrf": {csrf}, "current": {newPasswordSecond}},
 		cookie: recCookie.Value,
 	})
 	if bad.Code != http.StatusBadRequest {
@@ -136,6 +142,61 @@ func TestRecoveryPreviousPassword(t *testing.T) {
 	})
 	if rec.Code != http.StatusSeeOther {
 		t.Fatalf("POST /login after rewrap: status %d, want 303", rec.Code)
+	}
+}
+
+// TestRecoveryNewKeyWithoutConfirmationLeavesWrapper: a new-key recovery without
+// the explicit confirmation is refused and leaves the stored wrapper unchanged.
+func TestRecoveryNewKeyWithoutConfirmationLeavesWrapper(t *testing.T) {
+	dir := newWrappedRecoveryStore(t)
+	fx := openRecoveryFixtureAt(t, dir)
+	newHash, err := hashPassword(newPasswordSecond, testPasswordIterations)
+	if err != nil {
+		t.Fatalf("hashPassword: %v", err)
+	}
+	if err := fx.store.SetAdminHash(newHash, fx.clock.Now().Unix(), nil); err != nil {
+		t.Fatalf("SetAdminHash reset: %v", err)
+	}
+	if err := fx.store.Close(); err != nil {
+		t.Fatalf("Close before wrapper check: %v", err)
+	}
+	before := rawDashboardWrapper(t, dir)
+
+	fx = openRecoveryFixtureAt(t, dir)
+	rec := fx.send(authRequest{
+		method: http.MethodPost,
+		path:   "/login",
+		form:   url.Values{"password": {newPasswordSecond}},
+	})
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /login after reset: status %d, want 303", rec.Code)
+	}
+	recCookie, ok := cookieNamed(rec, adminCookieName)
+	if !ok {
+		t.Fatal("POST /login after reset set no session cookie")
+	}
+	page := fx.send(authRequest{method: http.MethodGet, path: "/", cookie: recCookie.Value})
+	if page.Code != http.StatusOK {
+		t.Fatalf("GET / after reset: status %d, want 200", page.Code)
+	}
+	csrf := csrfOf(t, page)
+	bad := fx.send(authRequest{
+		method: http.MethodPost,
+		path:   "/recovery/new-key",
+		form:   url.Values{"csrf": {csrf}, "current": {newPasswordSecond}},
+		cookie: recCookie.Value,
+	})
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("POST /recovery/new-key without confirmation: status %d, want 400", bad.Code)
+	}
+	if !fx.d.lock.Locked() {
+		t.Fatal("a refused new-key recovery unlocked the broker")
+	}
+	if err := fx.store.Close(); err != nil {
+		t.Fatalf("Close after wrapper check: %v", err)
+	}
+	if after := rawDashboardWrapper(t, dir); !bytes.Equal(before, after) {
+		t.Fatal("a refused new-key recovery changed the stored wrapper")
 	}
 }
 
@@ -194,7 +255,7 @@ func TestRecoveryNewKeyAfterReset(t *testing.T) {
 }
 
 // TestRecoveryNeedsAdminSessionAndCSRF: recovery actions are owner-only and
-// refuse a request without a session or CSRF token.
+// refuse a request without a session or with a missing or wrong CSRF token.
 func TestRecoveryNeedsAdminSessionAndCSRF(t *testing.T) {
 	fx := newAuthFixtureCheckingPasswords(t)
 	fx.login(t)
@@ -210,6 +271,51 @@ func TestRecoveryNeedsAdminSessionAndCSRF(t *testing.T) {
 	if rec.Code != http.StatusSeeOther || rec.Result().Header.Get("Location") != "/login" {
 		t.Fatalf("recovery without a session: status %d location %q, want login redirect",
 			rec.Code, rec.Result().Header.Get("Location"))
+	}
+
+	rec = fx.send(authRequest{
+		method: http.MethodPost, path: "/login",
+		form: url.Values{"password": {newPasswordSecond}},
+	})
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /login after reset: status %d, want 303", rec.Code)
+	}
+	cookie, ok := cookieNamed(rec, adminCookieName)
+	if !ok {
+		t.Fatal("POST /login after reset set no session cookie")
+	}
+	if !fx.d.lock.Locked() {
+		t.Fatal("login after reset unlocked the broker")
+	}
+	for _, route := range []struct {
+		path string
+		form url.Values
+	}{
+		{"/recovery/previous", url.Values{"current": {newPasswordSecond}, "password": {testPassword}}},
+		{"/recovery/new-key", url.Values{"current": {newPasswordSecond}, "confirm": {"yes"}}},
+	} {
+		for _, token := range []struct{ name, value string }{{"missing", ""}, {"wrong", "synthetic-wrong-csrf"}} {
+			form := url.Values{}
+			for key, values := range route.form {
+				form[key] = append([]string(nil), values...)
+			}
+			if token.value == "" {
+				form.Del("csrf")
+			} else {
+				form.Set("csrf", token.value)
+			}
+			rec := fx.send(authRequest{
+				method: http.MethodPost, path: route.path,
+				form: form, cookie: cookie.Value,
+			})
+			if rec.Code != http.StatusForbidden {
+				t.Errorf("POST %s with %s CSRF token: status %d, want 403",
+					route.path, token.name, rec.Code)
+			}
+			if !fx.d.lock.Locked() {
+				t.Fatalf("POST %s with %s CSRF token unlocked the broker", route.path, token.name)
+			}
+		}
 	}
 }
 
@@ -302,6 +408,63 @@ func rawDashboardSQL(t *testing.T, dir, query string, args ...any) {
 	if _, err := db.Exec(query, args...); err != nil {
 		t.Fatalf("raw statement: %v", err)
 	}
+}
+
+func rawDashboardWrapper(t *testing.T, dir string) []byte {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(dir, "broker.db"))
+	if err != nil {
+		t.Fatalf("opening raw database: %v", err)
+	}
+	defer db.Close()
+	var wrapped []byte
+	if err := db.QueryRow(`SELECT wrapped FROM data_key WHERE id = 1`).Scan(&wrapped); err != nil {
+		t.Fatalf("reading wrapped key: %v", err)
+	}
+	return append([]byte(nil), wrapped...)
+}
+
+func newWrappedRecoveryStore(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "state")
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	hash, err := hashPassword(testPassword, testPasswordIterations)
+	if err != nil {
+		t.Fatalf("hashPassword: %v", err)
+	}
+	inserted, err := s.InitAdminHashWithKey(hash, testPassword, testPasswordIterations, testStart.Unix(), nil)
+	if err != nil || !inserted {
+		t.Fatalf("InitAdminHashWithKey = %v, %v", inserted, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	return dir
+}
+
+func openRecoveryFixtureAt(t *testing.T, dir string) *authFixture {
+	t.Helper()
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	broker := taratest.NewFakeBroker()
+	clock := fakeportal.NewFakeClock(testStart)
+	d, err := New(Options{
+		Broker:             broker,
+		Store:              s,
+		Clock:              clock,
+		Hosts:              []string{testHost},
+		PasswordIterations: testPasswordIterations,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return &authFixture{d: d, store: s, clock: clock, broker: broker}
 }
 
 // newMissingWrapperFixture creates an initialized store whose wrapper row is
