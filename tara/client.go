@@ -9,7 +9,9 @@ import (
 	"io"
 	"log/slog"
 	"mime"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"strconv"
 	"strings"
@@ -514,9 +516,18 @@ func (c *client) lastRequest() (string, int) {
 // portal. The client's own User-Agent and Accept-Language are set last, so a
 // plugin cannot replace them.
 func buildRequest(ctx context.Context, ep Endpoint, target, origin, userAgent string, req Request) (*http.Request, error) {
+	bodyBytes := req.Body
+	contentType := ""
+	if ep.MultipartJSONPart != "" {
+		var err error
+		bodyBytes, contentType, err = wrapMultipartJSON(ep.MultipartJSONPart, req.Body)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var body io.Reader
-	if len(req.Body) > 0 {
-		body = bytes.NewReader(req.Body)
+	if len(bodyBytes) > 0 {
+		body = bytes.NewReader(bodyBytes)
 	}
 	target += queryString(req)
 	httpReq, err := http.NewRequestWithContext(ctx, ep.Method, target, body)
@@ -528,12 +539,40 @@ func buildRequest(ctx context.Context, ep Endpoint, target, origin, userAgent st
 			httpReq.Header.Add(name, value)
 		}
 	}
+	if contentType != "" {
+		httpReq.Header.Set("Content-Type", contentType)
+	}
 	if ep.SendOrigin {
 		httpReq.Header.Set("Origin", origin)
 	}
 	httpReq.Header.Set("User-Agent", userAgent)
 	httpReq.Header.Set("Accept-Language", "et,en;q=0.8")
 	return httpReq, nil
+}
+
+// wrapMultipartJSON wraps body as the single application/json part named
+// partName in a multipart/form-data body and returns the bytes and the
+// Content-Type header carrying the generated boundary.
+func wrapMultipartJSON(partName string, body []byte) ([]byte, string, error) {
+	if !validHeaderName(partName) {
+		return nil, "", Errf(CodeBadRequest, "could not build the request")
+	}
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	header := make(textproto.MIMEHeader)
+	header.Set("Content-Disposition", mime.FormatMediaType("form-data", map[string]string{"name": partName}))
+	header.Set("Content-Type", "application/json")
+	part, err := mw.CreatePart(header)
+	if err != nil {
+		return nil, "", Errf(CodeBadRequest, "could not build the request")
+	}
+	if _, err := part.Write(body); err != nil {
+		return nil, "", Errf(CodeBadRequest, "could not build the request")
+	}
+	if err := mw.Close(); err != nil {
+		return nil, "", Errf(CodeBadRequest, "could not build the request")
+	}
+	return buf.Bytes(), mw.FormDataContentType(), nil
 }
 
 // queryString returns the encoded query of req, with a leading "?", or "".

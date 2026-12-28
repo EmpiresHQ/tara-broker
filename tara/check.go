@@ -1,9 +1,11 @@
 package tara
 
 import (
+	"encoding/json"
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Request and response limits of docs/plan/contracts.md section 5.
@@ -71,6 +73,17 @@ func ValidateService(def Service, allowInsecureHTTP bool) error {
 			}
 			if ep.ValidateBody != nil {
 				return Errf(CodeBadRequest, "endpoint %q: DELETE endpoint takes no body", ep.Name)
+			}
+		}
+		if ep.MultipartJSONPart != "" {
+			if ep.AgentWriteTool == "" {
+				return Errf(CodeBadRequest, "endpoint %q: multipart body requires a write tool", ep.Name)
+			}
+			if ep.Method != "POST" && ep.Method != "PUT" {
+				return Errf(CodeBadRequest, "endpoint %q: multipart body requires POST or PUT", ep.Name)
+			}
+			if !validHeaderName(ep.MultipartJSONPart) {
+				return Errf(CodeBadRequest, "endpoint %q: multipart part name is not usable", ep.Name)
 			}
 		}
 		if ep.AgentWriteTool != "" {
@@ -322,6 +335,9 @@ func checkAuthorized(endpoints []Endpoint, a Authority, req Request, hp requestH
 			return Endpoint{}, "", Errf(CodeBadRequest, "invalid request body")
 		}
 	}
+	if ep.MultipartJSONPart != "" && (!utf8.Valid(req.Body) || !json.Valid(req.Body)) {
+		return Endpoint{}, "", Errf(CodeBadRequest, "invalid request body")
+	}
 
 	path = ep.Path
 	for _, name := range names {
@@ -479,6 +495,9 @@ func checkRequestHeaders(header map[string][]string, ep Endpoint, hp requestHead
 // the plugin sends.
 func requestHeaderAllowed(name, value string, ep Endpoint, hp requestHeaderPolicy) bool {
 	if hp.secretHeader != "" && strings.EqualFold(name, hp.secretHeader) {
+		return false
+	}
+	if ep.MultipartJSONPart != "" && strings.EqualFold(name, "Content-Type") {
 		return false
 	}
 	if hp.csrfHeader != "" && strings.EqualFold(name, hp.csrfHeader) {
