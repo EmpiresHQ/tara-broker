@@ -31,6 +31,9 @@ type Options struct {
 	Clock    tara.Clock
 	Hosts    []string // Host header values this endpoint answers to
 	Logger   *slog.Logger
+	// Locked reports whether the broker's data key is closed. Nil means
+	// unlocked. Agents can never unlock it.
+	Locked func() bool
 	// Live issues and invalidates the one-time browser viewer URL of an
 	// agent login attempt. Nil means the login tools are not offered.
 	Live interface {

@@ -129,6 +129,16 @@ On macOS the binary belongs to Homebrew: the daemon only reports a newer release
 brew upgrade tara-broker && brew services restart tara-broker
 ```
 
+## The password and the locked broker
+
+The broker keeps one random 32-byte data key. This task builds the key, its lock and unlock; later tasks will encrypt the ID card PIN1 and the portal sessions with it, so nothing else is encrypted by it yet. The key itself is never written in plain form: it is stored wrapped with AES-256-GCM under a key derived from your dashboard password with PBKDF2-SHA256. There is no operating-system secret store, so the same mechanism works on Linux and macOS and later on Windows.
+
+The data key is created the first time you set the dashboard password, or on the first dashboard login after updating from a version without the key. From then on the broker starts **locked** after every start, update or reboot. Logging in to the dashboard with your password unlocks it until the next restart. While locked, the dashboard, `GET /v1/services` and MCP answers that would need a secret say "the broker is locked, the owner must enter the password"; grants, audit and settings keep working, and nothing is deleted or expired by the lock. Wrong password tries are limited by the same counter as the dashboard login. Agents and MCP tokens can never unlock the broker.
+
+Changing the password on the Password page wraps the same data key again with the new password in the same database transaction, so nothing is lost. `tara-brokerd admin set-password` without the old password cannot open the key: when the store is already initialized it refuses to change anything unless you confirm the reset (interactively, or with `--confirm-reset`), and it offers to enter the old password and rewrap the key instead (`--rewrap`, old password then new password on standard input). After such a reset the dashboard login with the new password works, the broker stays locked, and the page offers to enter the previous password (confirming the current password; this rewraps and loses nothing) or to explicitly create a new key with confirmation and the current password. A new key deletes nothing: rows encrypted with the old key stay until their own successful replacement. A missing wrapper offers only creating a new key. A structurally damaged wrapper is told from a wrong password and offers only creating a new key. A wrapper that is intact but cannot be opened with the current password (after a forced reset, or a damaged ciphertext) offers both the previous password and creating a new key.
+
+A copy of the database can be attacked offline by guessing the dashboard password, so the strength of that password matters: use a long, unique passphrase. Root (or anyone who can read the daemon's memory) on the running machine can read the open data key while the broker is unlocked.
+
 ## Security
 
 A stored session is full access to someone's records. The service keeps its state in one database in a directory only its owner can open, never in the repository. It listens on this machine only. Making it reachable from your other machines, over Tailscale for example, is your own choice and your own setup ([deploy/README.md](deploy/README.md)); never put it on the public internet. Treat the machine as holding a live bank-grade identity: no shared shells, no backups to public storage.

@@ -81,6 +81,16 @@ func storageRefusal() (*mcp.CallToolResult, error) {
 	return errResult(tara.Errf(tara.CodeStorage, "storage unavailable"))
 }
 
+// lockedRefusal is the fixed answer to an MCP operation that would need a
+// secret from the closed data key.
+func lockedRefusal() error {
+	return tara.Errf(tara.CodeNotConnected, "%s", store.LockedMessage)
+}
+
+func (r *Router) locked() bool {
+	return r.opt.Locked != nil && r.opt.Locked()
+}
+
 // auditRefusal answers a tool whose audit row could not be written: the data is
 // withheld rather than handed out as an operation the audit never saw.
 func auditRefusal() (*mcp.CallToolResult, error) {

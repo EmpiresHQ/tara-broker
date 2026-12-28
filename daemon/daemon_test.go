@@ -62,7 +62,9 @@ func testDepsWith(p *fakeportal.Portal, storeSeen func(*store.Store)) deps {
 				storeSeen(o.Store)
 			}
 		},
-		clock: p.Clock,
+		clock:          p.Clock,
+		unlockPassword: e2eAdminPassword,
+		keyIterations:  1000,
 	}
 }
 
@@ -106,6 +108,11 @@ func seedDir(t *testing.T, seed func(st *store.Store)) string {
 		t.Fatalf("store.Open on the state directory: %v", err)
 	}
 	seed(st)
+	if _, err := st.AdminHash(); errors.Is(err, store.ErrNotFound) {
+		if err := st.SetAdminHash(e2eAdminHash, time.Now().Unix(), nil); err != nil {
+			t.Fatalf("seeding the test admin password: %v", err)
+		}
+	}
 	if err := st.Close(); err != nil {
 		t.Fatalf("closing the seeded store: %v", err)
 	}

@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -102,10 +103,16 @@ type deps struct {
 	dashDefault string
 	// updates is the update loop's feed and platform hooks; a nil checker
 	// leaves the loop off. onUpdate hands the updater to a test.
-	updates    updateDeps
-	onUpdate   func(*updater)
-	logger     *slog.Logger
-	executable func() (string, error)
+	// unlockPassword is test-only setup: a nonempty value unlocks the broker
+	// right after the store opens. Production leaves it empty.
+	unlockPassword string
+	// keyIterations is a test-only override of the key wrapper's PBKDF2 floor.
+	// Zero uses the production count.
+	keyIterations int
+	updates       updateDeps
+	onUpdate      func(*updater)
+	logger        *slog.Logger
+	executable    func() (string, error)
 }
 
 // productionDeps is what the real daemon is built of: the generated catalog is
@@ -208,6 +215,19 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 		return err
 	}
 
+	keyIterations := dashboard.DefaultPasswordIterations()
+	if d.keyIterations > 0 {
+		keyIterations = d.keyIterations
+	}
+	keys := store.NewKeyring(st, d.clock.Now, keyIterations, dashboard.CheckPassword)
+	locker := NewLocker(keys)
+	if d.unlockPassword != "" {
+		res := locker.Unlock(d.unlockPassword)
+		if res.Status != store.UnlockUnlocked && res.Status != store.UnlockNoPassword {
+			return fmt.Errorf("daemon: test unlock failed: %s", res.Status)
+		}
+	}
+
 	mcpLn, dashLn, err := listenResolved(mcpAddr, dashAddr, mcpMayMove, dashMayMove)
 	if err != nil {
 		return err
@@ -308,6 +328,7 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 		Services: providers,
 		Clock:    d.clock,
 		Hosts:    allowedHosts(mcpLn, cfg.ExtraHosts),
+		Locked:   locker.Locked,
 		Live:     live,
 		Logger:   logger,
 	})
@@ -339,6 +360,7 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 		Clock:    d.clock,
 		Hosts:    dashHosts,
 		MCPURL:   mcpURL,
+		Lock:     locker,
 		Live:     live,
 		Logger:   logger,
 		Update: func() dashboard.UpdateStatus {
@@ -418,6 +440,7 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 			Handler: gate.wrap(newControlWith(core, st, d.clock, live, logger, controlSettings{
 				update:        statusOf,
 				dashboardAddr: dashLn.Addr().String(),
+				locked:        locker.Locked,
 			})),
 			ReadHeaderTimeout: 10 * time.Second,
 			BaseContext:       func(net.Listener) context.Context { return controlCtx },

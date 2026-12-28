@@ -81,6 +81,9 @@ func (r *Router) handleCall(ctx context.Context, req *mcp.CallToolRequest) (*mcp
 		}
 		return r.handleStoredCare(ctx, a, in, args, p, tool, principalID)
 	}
+	if r.locked() {
+		return r.failAudited(a, "denied", in.Service, in.Tool, in.As, lockedRefusal())
+	}
 
 	// auditID is written by Authorize and read by Finish. Both run on the
 	// broker's worker, one after the other, and this is the only pair of places

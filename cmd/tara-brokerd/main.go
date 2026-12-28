@@ -233,11 +233,17 @@ func runAdmin(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("tara-brokerd admin set-password", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	stateDir := fs.String("state-dir", "", "state directory (default: the user's state directory)")
+	confirmReset := fs.Bool("confirm-reset", false, "change the password without opening the encrypted data key")
+	rewrap := fs.Bool("rewrap", false, "enter the old password first and wrap the data key with the new password (pipe: old line, then new password)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
 	if fs.NArg() != 0 {
 		usage(stderr)
+		return 2
+	}
+	if *confirmReset && *rewrap {
+		fmt.Fprintln(stderr, "tara-brokerd: use either -rewrap or -confirm-reset, not both")
 		return 2
 	}
 
@@ -252,11 +258,6 @@ func runAdmin(args []string, stdout, stderr io.Writer) int {
 		dir = d
 	}
 
-	password, err := readPassword(stderr)
-	if err != nil {
-		return fail(stderr, err)
-	}
-
 	st, err := store.Open(dir)
 	if err != nil {
 		if errors.Is(err, store.ErrLocked) {
@@ -267,22 +268,137 @@ func runAdmin(args []string, stdout, stderr io.Writer) int {
 	}
 	defer st.Close()
 
+	initialized, err := st.KeyInitialized()
+	if err != nil {
+		return fail(stderr, err)
+	}
+	if *rewrap {
+		present, err := st.WrappedKeyPresent()
+		if err != nil {
+			return fail(stderr, err)
+		}
+		if !present {
+			if initialized {
+				return fail(stderr, errors.New("the data key is missing; use the dashboard recovery or -confirm-reset"))
+			}
+			return fail(stderr, errors.New("there is no wrapped data key to rewrap"))
+		}
+	}
+	terminal := term.IsTerminal(int(os.Stdin.Fd()))
+	var oldPassword, password string
+	rewrapOld := *rewrap && initialized
+
+	switch {
+	case rewrapOld:
+		if terminal {
+			oldPassword, err = readPasswordOnce(stderr, int(os.Stdin.Fd()), "Old password: ")
+			if err != nil {
+				return fail(stderr, err)
+			}
+			password, err = readPassword(stderr)
+			if err != nil {
+				return fail(stderr, err)
+			}
+		} else {
+			br := bufio.NewReader(os.Stdin)
+			oldPassword, err = readPipedLine(br)
+			if err != nil {
+				return fail(stderr, err)
+			}
+			password, err = readPipedLine(br)
+			if err != nil {
+				return fail(stderr, err)
+			}
+		}
+	case initialized && !*confirmReset:
+		if !terminal {
+			return fail(stderr, errors.New("the store has an encrypted data key; pass -rewrap to keep it or -confirm-reset to reset the password without it"))
+		}
+		old, err := readPasswordOnce(stderr, int(os.Stdin.Fd()), "Old password (leave empty to reset without it): ")
+		if err != nil {
+			return fail(stderr, err)
+		}
+		if old != "" {
+			oldPassword = old
+			rewrapOld = true
+			password, err = readPassword(stderr)
+			if err != nil {
+				return fail(stderr, err)
+			}
+		} else {
+			fmt.Fprint(stderr, "The data key stays locked with the old password. Type reset to change the password without it: ")
+			line, rerr := bufio.NewReader(os.Stdin).ReadString('\n')
+			if rerr != nil && !errors.Is(rerr, io.EOF) {
+				return fail(stderr, fmt.Errorf("cannot read the confirmation: %w", rerr))
+			}
+			if strings.TrimSpace(line) != "reset" {
+				return fail(stderr, errors.New("password not changed"))
+			}
+			password, err = readPassword(stderr)
+			if err != nil {
+				return fail(stderr, err)
+			}
+		}
+	default:
+		password, err = readPassword(stderr)
+		if err != nil {
+			return fail(stderr, err)
+		}
+	}
+
+	if rewrapOld {
+		present, err := st.WrappedKeyPresent()
+		if err != nil {
+			return fail(stderr, err)
+		}
+		if !present {
+			return fail(stderr, errors.New("the data key is missing; use the dashboard recovery or -confirm-reset"))
+		}
+		stored, err := st.AdminHash()
+		if err != nil {
+			return fail(stderr, err)
+		}
+		if !dashboard.CheckPassword(stored, oldPassword) {
+			return fail(stderr, errors.New("the old password is wrong"))
+		}
+	}
 	hash, err := dashboard.HashPassword(password)
 	if err != nil {
 		return fail(stderr, err)
 	}
 	now := tara.RealClock{}.Now().Unix()
-	if err := st.SetAdminHash(hash, now, &store.AuditRow{
+	audit := &store.AuditRow{
 		Kind:    "admin",
 		Agent:   "cli",
 		Tool:    "set-password",
 		Outcome: "ok",
 		At:      now,
-	}); err != nil {
+	}
+	if rewrapOld {
+		err = st.ChangeAdminPassword(hash, oldPassword, password, dashboard.DefaultPasswordIterations(), now, audit)
+	} else if _, herr := st.AdminHash(); errors.Is(herr, store.ErrNotFound) {
+		// The very first password from the command line creates the data key
+		// just as the dashboard setup page does.
+		_, err = st.InitAdminHashWithKey(hash, password, dashboard.DefaultPasswordIterations(), now, audit)
+	} else if herr != nil {
+		return fail(stderr, herr)
+	} else {
+		err = st.SetAdminHash(hash, now, audit)
+	}
+	if err != nil {
 		return fail(stderr, err)
 	}
 	fmt.Fprintln(stdout, "password set")
 	return 0
+}
+
+// readPipedLine reads one line for the non-interactive set-password path.
+func readPipedLine(br *bufio.Reader) (string, error) {
+	line, err := br.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", fmt.Errorf("cannot read the password: %w", err)
+	}
+	return strings.TrimRight(line, "\r\n"), nil
 }
 
 // readPassword reads the password from standard input. On a terminal it is

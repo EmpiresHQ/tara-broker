@@ -271,3 +271,17 @@ ALTER TABLE services ADD COLUMN card_enabled INTEGER NOT NULL DEFAULT 0 CHECK(ca
 ALTER TABLE services ADD COLUMN card_last_at INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE services ADD COLUMN card_last_result TEXT NOT NULL DEFAULT '';
 `
+
+// schemaV13 adds the password-wrapped data key, as the whole step from version
+// 12 to version 13. The marker in meta says the key was initialized even when
+// the wrapper row is gone. No existing row changes.
+const schemaV13 = `
+CREATE TABLE data_key (
+	key_id     TEXT NOT NULL,
+	iterations INTEGER NOT NULL,
+	salt       BLOB NOT NULL,
+	nonce      BLOB NOT NULL,
+	wrapped    BLOB NOT NULL,
+	id         INTEGER PRIMARY KEY CHECK (id = 1)
+);
+`
