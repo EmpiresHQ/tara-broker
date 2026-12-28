@@ -41,12 +41,12 @@ const (
 // tara/login_chain.go).
 var controlCodeRe = regexp.MustCompile(`(?i)(?:control[-_ ]?code|kood)[^0-9]{0,40}?(\d{4})`)
 
-// midRoutes declares the two Mobile-ID operations on TARA. The poll is a GET
-// like the QR one, and it names no session: the exchange belongs to the
-// attempt's TARA session alone.
+// midRoutes declares the two Mobile-ID operations on TARA. The init answers
+// with a page and the poll is a GET like the QR one, and it names no session:
+// the exchange belongs to the attempt's TARA session alone.
 func midRoutes() []authn.Route {
 	return []authn.Route{
-		{Key: midInitRoute, Method: "POST", Path: midInitPath},
+		{Key: midInitRoute, Method: "POST", Path: midInitPath, HTML: true},
 		{Key: midPollRoute, Method: "GET", Path: midPollPath},
 	}
 }

@@ -33,10 +33,11 @@ var (
 	errNoHome      = errors.New("govsso: the accept answer has no redirect target")
 )
 
-// acceptRoutes declares the accept operation on TARA.
+// acceptRoutes declares the accept operation on TARA. Its answer is either a
+// redirect or a page carrying a fresh CSRF token.
 func acceptRoutes() []authn.Route {
 	return []authn.Route{
-		{Key: acceptRoute, Method: "POST", Path: acceptPath},
+		{Key: acceptRoute, Method: "POST", Path: acceptPath, HTML: true},
 	}
 }
 

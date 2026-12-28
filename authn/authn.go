@@ -185,7 +185,9 @@ type Binding struct {
 // closed method, and the key the attempt runtime addresses it by.
 type Route struct {
 	Key, Method, Path string
-	HTML              bool
+	// HTML declares a provider GET route, or one of the approved TARA POST
+	// page routes, whose reply is a page within the HTML limit.
+	HTML bool
 	// Require200 accepts only exactly HTTP 200 for this route. Other routes
 	// keep accepting any 2xx answer.
 	Require200 bool
@@ -239,7 +241,7 @@ func ValidateBinding(b Binding, portalOrigin string) error {
 
 	keys := make(map[string]bool)
 	for _, r := range b.Routes {
-		if err := validateRoute(r, false); err != nil {
+		if err := validateRoute(r, false, ""); err != nil {
 			return err
 		}
 		if keys[r.Key] {
@@ -262,7 +264,7 @@ func ValidateBinding(b Binding, portalOrigin string) error {
 		}
 		ruleOrigins[origin] = true
 		for _, r := range rule.Routes {
-			if err := validateRoute(r, true); err != nil {
+			if err := validateRoute(r, true, origin); err != nil {
 				return err
 			}
 			// Request keys share one namespace across the portal routes and
@@ -367,7 +369,7 @@ func validSurface(s Surface) bool {
 // own origin: it carries no query and no fragment, no traversal, and only
 // characters an origin-joined reference may hold. A `{name}` template may
 // stand as one whole segment; the runtime substitutes one argument into it.
-func validateRoute(r Route, provider bool) error {
+func validateRoute(r Route, provider bool, origin string) error {
 	if r.Key == "" {
 		return errors.New("authn: route without a key")
 	}
@@ -390,11 +392,34 @@ func validateRoute(r Route, provider bool) error {
 		if !provider {
 			return errors.New("authn: only a provider route may declare an HTML reply")
 		}
-		if r.Method != "GET" {
-			return errors.New("authn: an HTML route must be a GET route")
+		switch r.Method {
+		case "GET":
+		case "POST":
+			if !approvedTARAHTMLPostRoute(origin, r) {
+				return errors.New("authn: an HTML POST route must be an approved TARA route")
+			}
+		default:
+			return errors.New("authn: an HTML route must be a GET or POST route")
 		}
 	}
 	return validateRoutePath(r.Path)
+}
+
+// approvedTARAHTMLPostRoute reports whether r is one of the three TARA POST
+// operations whose reply is an HTML page.
+func approvedTARAHTMLPostRoute(origin string, r Route) bool {
+	if origin != "https://tara.ria.ee" {
+		return false
+	}
+	switch r.Key {
+	case "qr-init":
+		return r.Path == "/auth/sid/qr-code/init"
+	case "mid-init":
+		return r.Path == "/auth/mid/init"
+	case "accept":
+		return r.Path == "/auth/accept"
+	}
+	return false
 }
 
 // wholeRouteArg reports whether seg is exactly "{name}" with a non-empty name

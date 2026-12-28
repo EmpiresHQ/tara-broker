@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/authn"
+	"github.com/EmpiresHQ/tara-broker/providers/govsso"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
@@ -2252,10 +2253,11 @@ func TestProviderRouteTemplateUnkeyedRequestUnchanged(t *testing.T) {
 // TestProviderRouteHTMLBodyLimit checks that only a provider GET route
 // declared HTML gets the 1 MiB HTML limit (the Dokobit form config route),
 // while the JSON limits of the start and status routes remain 64 KiB even
-// when their oversized answers are labelled text/html.
+// when their oversized answers are labelled text/html. Unrelated HTML POST
+// declarations are refused by the runtime.
 func TestProviderRouteHTMLBodyLimit(t *testing.T) {
 	clock := fakeportal.NewFakeClock(runtimeBaseTime)
-	htmlUnder := bytes.Repeat([]byte("h"), loginSmallJSONBodyLimit+1)
+	htmlUnder := bytes.Repeat([]byte("h"), 100<<10)
 	htmlOver := bytes.Repeat([]byte("h"), loginHTMLBodyLimit+1)
 	jsonOver := bytes.Repeat([]byte("j"), loginSmallJSONBodyLimit+1)
 	tr := &scriptedTransport{handle: func(r *http.Request) (*http.Response, error) {
@@ -2327,6 +2329,119 @@ func TestProviderRouteHTMLBodyLimit(t *testing.T) {
 		PathArgs: map[string]string{"token": "tok"},
 	}); !errors.Is(err, errLoginRuntimeBody) {
 		t.Fatalf("a keyed GET text/html reply past the small JSON limit returned %v, want %v", err, errLoginRuntimeBody)
+	}
+	rejected := []struct {
+		name   string
+		origin string
+		route  authn.Route
+	}{
+		{"an unrelated POST HTML origin", "https://tara.test", authn.Route{Key: "init", Method: http.MethodPost, Path: "/auth/init", HTML: true}},
+		{"an approved TARA path on another origin", "https://tara.test", authn.Route{Key: "accept", Method: http.MethodPost, Path: "/auth/accept", HTML: true}},
+		{"an approved TARA origin with a wrong path", "https://tara.ria.ee", authn.Route{Key: "accept", Method: http.MethodPost, Path: "/auth/other", HTML: true}},
+		{"an approved TARA origin with a wrong key", "https://tara.ria.ee", authn.Route{Key: "other", Method: http.MethodPost, Path: "/auth/accept", HTML: true}},
+		{"an approved TARA origin with a mismatched key and path", "https://tara.ria.ee", authn.Route{Key: "qr-init", Method: http.MethodPost, Path: "/auth/accept", HTML: true}},
+		{"an HTML PUT route", "https://tara.ria.ee", authn.Route{Key: "accept", Method: http.MethodPut, Path: "/auth/accept", HTML: true}},
+	}
+	for _, tc := range rejected {
+		rtBad, err := newLoginRuntime(context.Background(), loginRuntimeConfig{
+			Clock: clock, Jar: NewJar(clock.Now, false),
+			Transport:    &scriptedTransport{},
+			PortalOrigin: "https://portal.test",
+			ProviderRoutes: []authn.OriginRule{{
+				Origin: tc.origin, Routes: []authn.Route{tc.route}, AllowRedirectGET: true,
+			}},
+		})
+		if err == nil {
+			if rtBad != nil {
+				rtBad.Close()
+			}
+			t.Errorf("newLoginRuntime accepted %s", tc.name)
+		}
+	}
+}
+
+// TestGovSSORouteHTMLBodyLimit checks the declared GovSSO routes through the
+// real attempt runtime: the QR init, Mobile-ID init and shared accept pages
+// may pass 64 KiB up to the 1 MiB HTML limit and refuse a byte more, while
+// the JSON polls and ID-card steps keep the 64 KiB limit.
+func TestGovSSORouteHTMLBodyLimit(t *testing.T) {
+	clock := fakeportal.NewFakeClock(runtimeBaseTime)
+	htmlUnder := bytes.Repeat([]byte("h"), 100<<10)
+	htmlOver := bytes.Repeat([]byte("h"), loginHTMLBodyLimit+1)
+	jsonOver := bytes.Repeat([]byte("j"), loginSmallJSONBodyLimit+1)
+	var overHTML bool
+	tr := &scriptedTransport{handle: func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/auth/sid/qr-code/init", "/auth/mid/init", "/auth/accept":
+			body := htmlUnder
+			if overHTML {
+				body = htmlOver
+			}
+			return runtimeReply(http.StatusOK, "text/html; charset=utf-8", body, nil), nil
+		case "/auth/sid/qr-code/poll", "/auth/mid/poll", "/auth/id/init", "/auth/id/login":
+			return runtimeReply(http.StatusOK, "application/json", jsonOver, nil), nil
+		default:
+			return nil, errors.New("scriptedTransport: unexpected path")
+		}
+	}}
+	b := govsso.Bind(govsso.Config{
+		Start:     func() string { return "https://portal.test/login" },
+		ViaGovSSO: true,
+	})
+	cardRoutes, ok := b.Provider.(interface{ LocalCardRoutes() []authn.Route })
+	if !ok {
+		t.Fatal("the GovSSO provider does not expose its ID-card routes")
+	}
+	originRule := b.ProviderRoutes[0]
+	routes := append([]authn.Route(nil), originRule.Routes...)
+	routes = append(routes, cardRoutes.LocalCardRoutes()...)
+	rules := []authn.OriginRule{{Origin: originRule.Origin, Routes: routes, AllowRedirectGET: originRule.AllowRedirectGET}}
+	rt := newRuntimeForTest(t, clock, tr, nil, rules)
+	ctx := context.Background()
+
+	pageRequests := []struct{ route, method, path string }{
+		{"qr-init", http.MethodPost, "/auth/sid/qr-code/init"},
+		{"mid-init", http.MethodPost, "/auth/mid/init"},
+		{"accept", http.MethodPost, "/auth/accept"},
+	}
+	for _, req := range pageRequests {
+		q := authn.Request{Route: req.route, URL: "https://tara.ria.ee" + req.path}
+		if req.method == http.MethodPost {
+			q.Body = []byte("_csrf=SYNTH")
+		}
+		reply, err := rt.Request(ctx, q)
+		if err != nil {
+			t.Fatalf("the %s route refused a %d-byte HTML page: %v", req.route, len(htmlUnder), err)
+		}
+		if len(reply.Body) != len(htmlUnder) {
+			t.Errorf("the %s route returned %d bytes, want %d", req.route, len(reply.Body), len(htmlUnder))
+		}
+	}
+	overHTML = true
+	for _, req := range pageRequests {
+		q := authn.Request{Route: req.route, URL: "https://tara.ria.ee" + req.path}
+		if req.method == http.MethodPost {
+			q.Body = []byte("_csrf=SYNTH")
+		}
+		if _, err := rt.Request(ctx, q); !errors.Is(err, errLoginRuntimeBody) {
+			t.Errorf("the %s route returned %v for an HTML page past 1 MiB, want %v", req.route, err, errLoginRuntimeBody)
+		}
+	}
+
+	jsonRequests := []struct{ route, method, path string }{
+		{"qr-poll", http.MethodGet, "/auth/sid/qr-code/poll"},
+		{"mid-poll", http.MethodGet, "/auth/mid/poll"},
+		{"card-init", http.MethodPost, "/auth/id/init"},
+		{"card-login", http.MethodPost, "/auth/id/login"},
+	}
+	for _, req := range jsonRequests {
+		q := authn.Request{Route: req.route, URL: "https://tara.ria.ee" + req.path}
+		if req.method == http.MethodPost {
+			q.Body = []byte("{}")
+		}
+		if _, err := rt.Request(ctx, q); !errors.Is(err, errLoginRuntimeBody) {
+			t.Errorf("the %s JSON route returned %v for a reply past 64 KiB, want %v", req.route, err, errLoginRuntimeBody)
+		}
 	}
 }
 
