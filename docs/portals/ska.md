@@ -7,7 +7,7 @@ Portal: `https://iseteenindus.sotsiaalkindlustusamet.ee`. Measured on 2026-12-28
 - Login: `/auth/login` → GovSSO → the usual TARA page. No extra hosts.
 - Cookies: `SESSION` (path `/`), `XSRF-TOKEN` (path `/`). No other cookie was set after the login.
 - `GET /auth/session/userinfo` → `{app, familyName, givenName, name, personalCode, representations:[{customer:{code,id,name,type:"NATURAL"}, types:[str]}], roles:[], scope, sessionExpiry (ms), userId}`. 401 without a session. It does **not** extend the session.
-- `GET /auth/session/userinfo?userActive=true` extends it to 10 minutes from now. This is what the page sends after user activity. With an extension every few minutes the session was alive for at least 45 minutes; the total limit is not measured.
+- `GET /auth/session/userinfo?userActive=true` extends it to 10 minutes from now. This is what the page sends after user activity. With an extension every four minutes the session was still alive after 3 h 25 min, when the measurement ended; no total limit was seen.
 - **Every data request goes through the prefix `/auth/gateway`**: `/auth/gateway/benefit/portal/api/benefits`. Without the prefix the answer is 401 with an HTML body, also with a live session.
 - An unknown path, or a request without a required argument, may answer **200 with `text/html`**, or 400 with HTML. A tool must check that the body is JSON.
 - A write needs the header `X-XSRF-TOKEN` with the value of the cookie (from the page's code, not measured).
