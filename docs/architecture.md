@@ -115,7 +115,7 @@ Disable invalidates the generation, active attempts, viewer access, queued opera
 
 ## Storage
 
-One private SQLite database stores service and owner data. E17 keeps card.pin and card.lock separately in the private state directory.
+One private SQLite database stores service and owner data. E17 keeps card.lock separately in the private state directory; the ID card PIN1 is stored encrypted in one `card_pin` row with the password-wrapped data key.
 
 | Data | What is stored | Notes |
 | --- | --- | --- |
@@ -127,7 +127,7 @@ One private SQLite database stores service and owner data. E17 keeps card.pin an
 | Grants | Service, principal and actor, optional tool limits, write permission | Recheck at execution |
 | Agent tokens | Hash, label, creation, revocation and MayLogin | No bearer value retained |
 | Owner contact | Personal code and optional Mobile-ID phone, editable and clearable | Masked, absent from logs, audit, MCP, control socket and URLs |
-| Card reconnect | Owner, eligibility, suspension and stop code | No PIN in database |
+| Card reconnect | Owner, eligibility, suspension and stop code | No PIN in plain form; PIN1 is one encrypted `card_pin` row |
 | Admin credential | A password hash | |
 | Audit log | One row per call, per denial of an authenticated agent and per administrative change | No response bodies; bounded by age and by size |
 

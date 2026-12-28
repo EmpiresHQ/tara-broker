@@ -2113,11 +2113,11 @@ func TestCardWarning(t *testing.T) {
 			"turn the portal switch off and on", "clear the portal stop",
 		}, nil},
 		{"pin file", "pin_file", []string{
-			"tara-brokerd card set-pin", "log in by ID card as the owner",
+			"Enter PIN1", "log in by ID card as the owner",
 			"turn the portal switch off and on", "clear the portal stop",
 		}, []string{"card unlock"}},
 		{"wrong pin", "wrong_pin", []string{
-			"tara-brokerd card set-pin", "if the shared card lock is present",
+			"Enter PIN1", "if the shared card lock is present",
 			"log in by ID card as the owner", "turn the portal switch off and on",
 		}, nil},
 		{"pin tries low", "pin_tries_low", []string{
@@ -2191,9 +2191,10 @@ func TestCardWarning(t *testing.T) {
 
 			csrf := fx.csrfToken(t)
 			rec := fx.send(t, http.MethodPost, "/services/health/login", url.Values{
-				"csrf":    {csrf},
-				"binding": {"card"},
-				"method":  {string(tara.LoginIDCard)},
+				"csrf":     {csrf},
+				"binding":  {"card"},
+				"method":   {string(tara.LoginIDCard)},
+				"card_pin": {"482913"},
 			})
 			if rec.Code != http.StatusSeeOther {
 				t.Fatalf("POST the ID card login: status %d, want 303", rec.Code)
@@ -2202,9 +2203,9 @@ func TestCardWarning(t *testing.T) {
 			if len(begins) != 1 {
 				t.Fatalf("the dashboard sent %d BeginLogin call(s), want 1", len(begins))
 			}
-			want := tara.LoginOptions{Binding: "card", Method: tara.LoginIDCard}
+			want := tara.LoginOptions{Binding: "card", Method: tara.LoginIDCard, CardPIN: "482913"}
 			if begins[0] != want {
-				t.Error("the ID card login form did not start an owner-source ID card attempt")
+				t.Error("the ID card login form did not start an owner-source ID card attempt with the entered PIN")
 			}
 		})
 	}
@@ -2327,7 +2328,8 @@ func TestCardSwitchOnServicesPage(t *testing.T) {
 func TestCardLastResultAndGlobalLockTexts(t *testing.T) {
 	for _, result := range []string{
 		"ok", "failed", "timeout", "cancelled", "owner_changed", "unreadable",
-		"wrong_pin", "locked_by_us", "pin_tries_low", "pin_file", "unsupported_card",
+		"wrong_pin", "locked_by_us", "pin_tries_low", "pin_file", "pin_missing",
+		"pin_unreadable", "unsupported_card",
 		"no_reader", "no_card", "card_busy", "card_removed", "bad_request", "internal",
 		"ambiguous_proof",
 	} {
@@ -2339,7 +2341,8 @@ func TestCardLastResultAndGlobalLockTexts(t *testing.T) {
 		t.Errorf("unknown card result = %q, want the generic phrase", got)
 	}
 	for _, stop := range []string{
-		"wrong_pin", "locked_by_us", "pin_tries_low", "pin_file", "unsupported_card",
+		"wrong_pin", "locked_by_us", "pin_tries_low", "pin_file", "pin_missing",
+		"pin_unreadable", "unsupported_card",
 		"no_reader", "no_card", "card_busy", "card_removed", "bad_request", "internal",
 		"ambiguous_proof", "cancelled", "owner_changed", "unreadable",
 	} {

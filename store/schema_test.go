@@ -31,7 +31,7 @@ func legacyDir(t *testing.T, version int, setup func(db *sql.DB)) string {
 		version int
 		sql     string
 	}{
-		{1, schemaV1}, {2, schemaV2}, {3, schemaV3}, {4, schemaV4}, {5, schemaV5}, {6, schemaV6}, {7, schemaV7}, {8, schemaV8}, {9, schemaV9}, {10, schemaV10}, {11, schemaV11}, {12, schemaV12},
+		{1, schemaV1}, {2, schemaV2}, {3, schemaV3}, {4, schemaV4}, {5, schemaV5}, {6, schemaV6}, {7, schemaV7}, {8, schemaV8}, {9, schemaV9}, {10, schemaV10}, {11, schemaV11}, {12, schemaV12}, {13, schemaV13}, {14, schemaV14},
 	} {
 		if version >= step.version {
 			mustExec(step.sql)
@@ -96,7 +96,7 @@ func TestV5DefaultsOff(t *testing.T) {
 	}
 	defer s.Close()
 
-	if v := metaValue(t, s, "schema_version"); v != "13" {
+	if v := metaValue(t, s, "schema_version"); v != "14" {
 		t.Errorf("schema_version is %q after the upgrade, want \"13\"", v)
 	}
 	if n := rowCount(t, s, `SELECT count(*) FROM pragma_table_info('tokens') WHERE name = 'may_login'`); n != 1 {
@@ -247,7 +247,7 @@ func TestIdentityMigrationRollback(t *testing.T) {
 		t.Fatalf("Open after removing the conflict: %v", err)
 	}
 	defer s.Close()
-	if v := metaValue(t, s, "schema_version"); v != "13" {
+	if v := metaValue(t, s, "schema_version"); v != "14" {
 		t.Errorf("schema_version is %q after the retried upgrade, want \"13\"", v)
 	}
 	byCode := identitiesByCode(t, s)
@@ -315,7 +315,7 @@ func TestMigrateV11ToV12(t *testing.T) {
 		t.Fatalf("Open of a version-11 database: %v", err)
 	}
 	defer s.Close()
-	if v := metaValue(t, s, "schema_version"); v != "13" {
+	if v := metaValue(t, s, "schema_version"); v != "14" {
 		t.Errorf("schema_version is %q after the upgrade, want \"13\"", v)
 	}
 	for _, table := range tables {

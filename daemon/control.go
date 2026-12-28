@@ -402,6 +402,10 @@ func (c *control) postLogin(w http.ResponseWriter, r *http.Request) {
 	// Only the selector reaches the core: the saved push details are resolved
 	// there and never travel over the socket.
 	opt := tara.LoginOptions{Binding: req.Binding, Method: tara.LoginMethod(req.Method)}
+	if c.locked != nil && c.locked() && controlSelectsCard(status, req.Method, req.Binding) {
+		c.writeError(w, http.StatusConflict, store.LockedMessage)
+		return
+	}
 
 	attemptID, beginErr := c.broker.BeginLogin(name, opt)
 	c.auditLoginBegin(name, beginErr)
@@ -420,6 +424,40 @@ func (c *control) postLogin(w http.ResponseWriter, r *http.Request) {
 	c.writeJSON(w, http.StatusAccepted, struct {
 		AttemptID string `json:"attempt_id"`
 	}{AttemptID: attemptID})
+}
+
+// controlSelectsCard reports whether a control-socket login selector would
+// choose the local ID card offer.
+func controlSelectsCard(st tara.Status, method, binding string) bool {
+	if method == string(tara.LoginIDCard) {
+		return true
+	}
+	if method != "" {
+		return false
+	}
+	var candidates []authn.Offer
+	for _, offer := range st.Offers {
+		if binding != "" && offer.Binding != binding {
+			continue
+		}
+		candidates = append(candidates, offer)
+	}
+	var qrs []authn.Offer
+	for _, offer := range candidates {
+		if offer.Method == authn.MethodSmartIDQR {
+			qrs = append(qrs, offer)
+		}
+	}
+	switch {
+	case len(qrs) == 1:
+		return false
+	case len(qrs) > 1:
+		return false
+	case len(candidates) == 1:
+		return candidates[0].LocalCard || candidates[0].Method == authn.MethodIDCard
+	default:
+		return false
+	}
 }
 
 // controlBrokerMessage returns the broker's own message, which is written by

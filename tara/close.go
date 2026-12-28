@@ -42,6 +42,7 @@ func closeAdmissionWith(c *Core, s *svc, shuttingDown error) {
 		if c != nil && loginAttemptActiveLocked(s, s.login) {
 			c.recordCardCancellationLocked(s, s.login)
 		}
+		clearCardPIN(s.login)
 		s.login.cancel()
 		s.login = nil
 		if s.state == StateLoggingIn {

@@ -255,7 +255,12 @@ type scriptRun struct {
 	openCount int
 }
 
-func runScriptHelper(t *testing.T, card *scriptCard, pinPath, lockPath string, ops *lockOps) scriptRun {
+func runScriptHelper(t *testing.T, card *scriptCard, lockPath string, ops *lockOps) scriptRun {
+	t.Helper()
+	return runScriptHelperLine(t, card, lockPath, validRequestLine(), ops)
+}
+
+func runScriptHelperLine(t *testing.T, card *scriptCard, lockPath, line string, ops *lockOps) scriptRun {
 	t.Helper()
 	openCount := 0
 	deps := helperDeps{
@@ -267,8 +272,8 @@ func runScriptHelper(t *testing.T, card *scriptCard, pinPath, lockPath string, o
 		ops:      ops,
 	}
 	var out, errOut bytes.Buffer
-	code := runHelper([]string{"-pin-file", pinPath, "-lock-file", lockPath},
-		strings.NewReader(validRequestLine()), &out, &errOut, deps)
+	code := runHelper([]string{"-lock-file", lockPath},
+		strings.NewReader(line), &out, &errOut, deps)
 	return scriptRun{code: code, stdout: out.String(), stderr: errOut.String(), openCount: openCount}
 }
 
@@ -348,7 +353,7 @@ type planScenario struct {
 	afterCounterErr error
 	verifyErr       error
 	signErr         error
-	pinSetup        func(t *testing.T, path string)
+	req             string
 	lockPresent     bool
 	lockContent     string
 	ops             *lockOps
@@ -369,7 +374,6 @@ type guardCase struct {
 
 type guardEnv struct {
 	dir      string
-	pinPath  string
 	lockPath string
 	cert     []byte
 	key      *ecdsa.PrivateKey
@@ -584,55 +588,32 @@ func commonGuardCases(p guardProfile) []guardCase {
 			want: guardWant{code: codeLockedByUs, verifyAttempts: 0, lockExists: true, openCount: 0},
 		},
 		{
-			name: "invalid pin file missing",
+			name: "invalid pin value missing",
 			setup: func(t *testing.T, p guardProfile, env *guardEnv, sc *planScenario) {
-				sc.stop = "counter"
-				sc.pinSetup = func(*testing.T, string) {}
+				sc.req = `{"origin":"https://tara.ria.ee","nonce":"` + testNonce() + `","version":2}` + "\n"
 			},
-			want: guardWant{code: codePINFile, verifyAttempts: 0, lockExists: false, openCount: 1},
+			want: guardWant{code: codeBadRequest, verifyAttempts: 0, lockExists: false, openCount: 0},
 		},
 		{
-			name: "invalid pin file mode",
+			name: "invalid pin value short",
 			setup: func(t *testing.T, p guardProfile, env *guardEnv, sc *planScenario) {
-				sc.stop = "counter"
-				sc.pinSetup = func(t *testing.T, path string) {
-					if err := os.WriteFile(path, []byte(testPIN), 0600); err != nil {
-						t.Fatal("write pin fixture")
-					}
-					if err := os.Chmod(path, 0644); err != nil {
-						t.Fatal("chmod pin fixture")
-					}
-				}
+				sc.req = requestLineWithPIN("123") + "\n"
 			},
-			want: guardWant{code: codePINFile, verifyAttempts: 0, lockExists: false, openCount: 1},
+			want: guardWant{code: codeBadRequest, verifyAttempts: 0, lockExists: false, openCount: 0},
 		},
 		{
-			name: "invalid pin file symlink",
+			name: "invalid pin value long",
 			setup: func(t *testing.T, p guardProfile, env *guardEnv, sc *planScenario) {
-				sc.stop = "counter"
-				sc.pinSetup = func(t *testing.T, path string) {
-					target := filepath.Join(env.dir, "target.pin")
-					if err := os.WriteFile(target, []byte(testPIN), 0600); err != nil {
-						t.Fatal("write pin target")
-					}
-					if err := os.Symlink(target, path); err != nil {
-						t.Fatal("create pin symlink")
-					}
-				}
+				sc.req = requestLineWithPIN("1234567890123") + "\n"
 			},
-			want: guardWant{code: codePINFile, verifyAttempts: 0, lockExists: false, openCount: 1},
+			want: guardWant{code: codeBadRequest, verifyAttempts: 0, lockExists: false, openCount: 0},
 		},
 		{
-			name: "invalid pin file letters",
+			name: "invalid pin value letters",
 			setup: func(t *testing.T, p guardProfile, env *guardEnv, sc *planScenario) {
-				sc.stop = "counter"
-				sc.pinSetup = func(t *testing.T, path string) {
-					if err := os.WriteFile(path, []byte("12ab56"), 0600); err != nil {
-						t.Fatal("write pin fixture")
-					}
-				}
+				sc.req = requestLineWithPIN("12ab56") + "\n"
 			},
-			want: guardWant{code: codePINFile, verifyAttempts: 0, lockExists: false, openCount: 1},
+			want: guardWant{code: codeBadRequest, verifyAttempts: 0, lockExists: false, openCount: 0},
 		},
 		{
 			name: "verify unexpected data",
@@ -742,7 +723,6 @@ func runGuardCase(t *testing.T, p guardProfile, tc guardCase) {
 	dir := t.TempDir()
 	env := &guardEnv{
 		dir:      dir,
-		pinPath:  filepath.Join(dir, "card.pin"),
 		lockPath: filepath.Join(dir, "card.lock"),
 	}
 	cert, key := makeTestCert(t, elliptic.P384(), commonCertSubject)
@@ -758,11 +738,6 @@ func runGuardCase(t *testing.T, p guardProfile, tc guardCase) {
 	}
 	if tc.setup != nil {
 		tc.setup(t, p, env, &sc)
-	}
-	if sc.pinSetup != nil {
-		sc.pinSetup(t, env.pinPath)
-	} else if err := os.WriteFile(env.pinPath, []byte(testPIN), 0600); err != nil {
-		t.Fatal("write pin fixture")
 	}
 	if sc.lockPresent {
 		content := sc.lockContent
@@ -781,11 +756,15 @@ func runGuardCase(t *testing.T, p guardProfile, tc guardCase) {
 		sc.signatureData = scriptRawRS(r, s)
 	}
 	var steps []scriptStep
-	if !sc.lockPresent {
+	if !sc.lockPresent && tc.want.openCount > 0 {
 		steps = p.steps(sc)
 	}
 	card := newScriptCard(p.atr, steps)
-	res := runScriptHelper(t, card, env.pinPath, env.lockPath, sc.ops)
+	line := sc.req
+	if line == "" {
+		line = validRequestLine()
+	}
+	res := runScriptHelperLine(t, card, env.lockPath, line, sc.ops)
 	assertScriptError(t, res, tc.want.code)
 	if res.openCount != tc.want.openCount {
 		t.Fatalf("transport opened %d times, want %d", res.openCount, tc.want.openCount)
@@ -910,13 +889,9 @@ func TestUnknownCard(t *testing.T) {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			pinPath := filepath.Join(dir, "card.pin")
 			lockPath := filepath.Join(dir, "card.lock")
-			if err := os.WriteFile(pinPath, []byte(testPIN), 0600); err != nil {
-				t.Fatal("write pin fixture")
-			}
 			card := newScriptCard(tc.atr, nil)
-			res := runScriptHelper(t, card, pinPath, lockPath, nil)
+			res := runScriptHelper(t, card, lockPath, nil)
 			assertScriptError(t, res, codeUnsupportedCard)
 			if res.openCount != 1 {
 				t.Fatalf("transport opened %d times, want 1", res.openCount)
@@ -1057,11 +1032,7 @@ func TestSignHappyThales(t *testing.T) {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			pinPath := filepath.Join(dir, "card.pin")
 			lockPath := filepath.Join(dir, "card.lock")
-			if err := os.WriteFile(pinPath, []byte(testPIN), 0600); err != nil {
-				t.Fatal("write pin fixture")
-			}
 			cert, key := makeTestCert(t, elliptic.P384(), thalesCertSubject)
 			digest := thalesTestDigest(thalesTestOrigin, testNonce())
 			r, s, err := ecdsa.Sign(rand.Reader, key, digest[:])
@@ -1074,7 +1045,7 @@ func TestSignHappyThales(t *testing.T) {
 			steps := tc.build(cert, digest, raw, der, lockPath, &sawLock, tc.protocol)
 			card := newScriptCard(thalesTestATR(), steps)
 			card.protocol = tc.protocol
-			res := runScriptHelper(t, card, pinPath, lockPath, nil)
+			res := runScriptHelper(t, card, lockPath, nil)
 			if res.code != 0 {
 				t.Fatalf("exit code = %d, want 0 (script step %d)", res.code, card.next)
 			}

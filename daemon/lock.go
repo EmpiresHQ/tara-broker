@@ -93,6 +93,22 @@ func (l *Locker) KeyStatus() store.KeyStatus {
 	return l.keys.KeyStatus()
 }
 
+// EncryptCardPIN seals the ID card PIN1 with the open data key.
+func (l *Locker) EncryptCardPIN(pin []byte) (string, error) {
+	if l == nil || l.keys == nil {
+		return "", store.ErrKeyLocked
+	}
+	return l.keys.EncryptCardPIN(pin)
+}
+
+// DecryptCardPIN opens the stored encrypted ID card PIN1.
+func (l *Locker) DecryptCardPIN(ciphertext string) ([]byte, error) {
+	if l == nil || l.keys == nil {
+		return nil, store.ErrKeyLocked
+	}
+	return l.keys.DecryptCardPIN(ciphertext)
+}
+
 // RewrapWithPreviousPassword opens the existing key with the password it was
 // wrapped with and wraps the same key again with the current password.
 func (l *Locker) RewrapWithPreviousPassword(previous, current string) error {

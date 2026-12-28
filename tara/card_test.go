@@ -1414,3 +1414,142 @@ func TestCardDisableAndShutdownRecordCancelledResult(t *testing.T) {
 		}
 	})
 }
+
+type pinSavingCardSigner struct {
+	*testCardSigner
+	mu      sync.Mutex
+	attempt CardAttempt
+	have    bool
+	saved   [][]byte
+	calls   int
+}
+
+func (s *pinSavingCardSigner) Sign(ctx context.Context, origin, nonce string) ([]byte, []byte, error) {
+	attempt, ok := CardAttemptFromContext(ctx)
+	if ok {
+		s.mu.Lock()
+		s.attempt = attempt
+		s.have = true
+		s.mu.Unlock()
+	}
+	return s.testCardSigner.Sign(ctx, origin, nonce)
+}
+
+func (s *pinSavingCardSigner) CardPINLoginSucceeded(ctx context.Context) error {
+	attempt, ok := CardAttemptFromContext(ctx)
+	if !ok || attempt.Source != Owner || attempt.PIN == "" {
+		return errors.New("bad card PIN save context")
+	}
+	s.mu.Lock()
+	s.saved = append(s.saved, append([]byte(nil), attempt.PIN...))
+	s.calls++
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *pinSavingCardSigner) snapshot() (CardAttempt, bool, [][]byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	saved := make([][]byte, len(s.saved))
+	for i := range s.saved {
+		saved[i] = append([]byte(nil), s.saved[i]...)
+	}
+	return s.attempt, s.have, saved
+}
+
+func TestCardPINCarriedAndSavedOnlyOnSuccess(t *testing.T) {
+	const pin = "482913"
+	t.Run("owner success carries and saves", func(t *testing.T) {
+		p, base := cardPortal(t)
+		signer := &pinSavingCardSigner{testCardSigner: base}
+		c, _ := newCardCore(t, p, func(o *Options) {
+			o.Card = signer
+			o.CardServices = []string{runService}
+		})
+		enableCardService(t, c)
+		if _, err := c.BeginLogin(runService, LoginOptions{Method: LoginIDCard, CardPIN: pin}); err != nil {
+			t.Fatalf("owner card login with PIN: %v", err)
+		}
+		fakeportal.Eventually(t, func() bool { return loginIsOver(loginOf(c).State) })
+		if loginOf(c).State != loginStateDone {
+			t.Fatalf("owner card login state = %q, want done", loginOf(c).State)
+		}
+		attempt, ok, saved := signer.snapshot()
+		if !ok || attempt.PIN != pin {
+			t.Fatal("the signer context did not carry the newly entered owner PIN")
+		}
+		if len(saved) != 1 || string(saved[0]) != pin {
+			t.Fatalf("saved PIN calls = %d, want one with the entered PIN", len(saved))
+		}
+	})
+
+	t.Run("failed login saves nothing", func(t *testing.T) {
+		p, base := cardPortal(t)
+		p.FailNext(http.MethodPost, "/auth/id/login", http.StatusBadRequest, "")
+		signer := &pinSavingCardSigner{testCardSigner: base}
+		c, st := newCardCore(t, p, func(o *Options) {
+			o.Card = signer
+			o.CardServices = []string{runService}
+		})
+		enableCardService(t, c)
+		if _, err := c.BeginLogin(runService, LoginOptions{Method: LoginIDCard, CardPIN: pin}); err != nil {
+			t.Fatalf("owner card login with PIN: %v", err)
+		}
+		fakeportal.Eventually(t, func() bool { return loginIsOver(loginOf(c).State) })
+		if loginOf(c).State != loginStateFailed {
+			t.Fatal("the refused card login did not fail")
+		}
+		if _, _, saved := signer.snapshot(); len(saved) != 0 {
+			t.Fatal("a failed login saved the entered PIN")
+		}
+		if _, ok := storedRow(t, st); ok {
+			t.Fatal("a failed login stored a session")
+		}
+	})
+
+	t.Run("cancelled login saves nothing", func(t *testing.T) {
+		p, base := cardPortal(t)
+		release := p.Hold(http.MethodPost, "/auth/id/init")
+		t.Cleanup(release)
+		signer := &pinSavingCardSigner{testCardSigner: base}
+		c, _ := newCardCore(t, p, func(o *Options) {
+			o.Card = signer
+			o.CardServices = []string{runService}
+		})
+		enableCardService(t, c)
+		if _, err := c.BeginLogin(runService, LoginOptions{Method: LoginIDCard, CardPIN: pin}); err != nil {
+			t.Fatalf("owner card login with PIN: %v", err)
+		}
+		p.WaitRequest(t, http.MethodPost, "/auth/id/init")
+		c.CancelLogin(runService)
+		if _, _, saved := signer.snapshot(); len(saved) != 0 {
+			t.Fatal("a cancelled login saved the entered PIN")
+		}
+	})
+
+	t.Run("invalid or non-owner PIN rejected", func(t *testing.T) {
+		p, base := cardPortal(t)
+		signer := &pinSavingCardSigner{testCardSigner: base}
+		c, _ := newCardCore(t, p, func(o *Options) {
+			o.Card = signer
+			o.CardServices = []string{runService}
+		})
+		enableCardService(t, c)
+		cases := []LoginOptions{
+			{Method: LoginIDCard, CardPIN: "12"},
+			{Method: LoginIDCard, CardPIN: "12ab"},
+			{Method: LoginIDCard, CardPIN: "1234567890123"},
+			{Method: LoginSmartIDQR, CardPIN: pin},
+			{Method: LoginIDCard, Source: AutomaticCard, CardPIN: pin},
+			{Method: LoginIDCard, Source: Agent, TokenID: 1, ExpectedPrincipal: registryOwnerCode, CardPIN: pin},
+		}
+		for _, opt := range cases {
+			if _, err := c.BeginLogin(runService, opt); err == nil || CodeOf(err) != CodeBadRequest {
+				t.Errorf("BeginLogin(%+v) err = %v, want bad request", opt, err)
+			}
+		}
+		if signer.count() != 0 {
+			t.Fatal("an invalid or non-owner PIN reached the signer")
+		}
+	})
+}

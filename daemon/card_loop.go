@@ -38,13 +38,18 @@ type cardLoopCard interface {
 	busy() bool
 }
 
+type cardPINChecker interface {
+	cardPINReady() (bool, string)
+}
+
 type cardLoopOptions struct {
-	broker   cardBroker
-	store    *store.Store
-	clock    tara.Clock
-	logger   *slog.Logger
-	services []string
-	card     cardLoopCard
+	broker    cardBroker
+	store     *store.Store
+	clock     tara.Clock
+	logger    *slog.Logger
+	services  []string
+	card      cardLoopCard
+	keyLocked func() bool
 }
 
 type pendingCardStop struct {
@@ -53,12 +58,13 @@ type pendingCardStop struct {
 }
 
 type cardLoop struct {
-	broker   cardBroker
-	store    *store.Store
-	clock    tara.Clock
-	logger   *slog.Logger
-	services []string
-	card     cardLoopCard
+	broker    cardBroker
+	store     *store.Store
+	clock     tara.Clock
+	logger    *slog.Logger
+	services  []string
+	card      cardLoopCard
+	keyLocked func() bool
 
 	nextDue map[string]time.Time
 	backoff map[string]int
@@ -107,17 +113,18 @@ func newCardLoop(opts cardLoopOptions) (*cardLoop, error) {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	return &cardLoop{
-		broker:   opts.broker,
-		store:    opts.store,
-		clock:    opts.clock,
-		logger:   logger,
-		services: services,
-		card:     opts.card,
-		nextDue:  make(map[string]time.Time, len(services)),
-		backoff:  make(map[string]int, len(services)),
-		pending:  make(map[string]pendingCardStop),
-		stopc:    make(chan struct{}),
-		done:     make(chan struct{}),
+		broker:    opts.broker,
+		store:     opts.store,
+		clock:     opts.clock,
+		logger:    logger,
+		services:  services,
+		card:      opts.card,
+		keyLocked: opts.keyLocked,
+		nextDue:   make(map[string]time.Time, len(services)),
+		backoff:   make(map[string]int, len(services)),
+		pending:   make(map[string]pendingCardStop),
+		stopc:     make(chan struct{}),
+		done:      make(chan struct{}),
 	}, nil
 }
 
@@ -183,6 +190,9 @@ func (l *cardLoop) run() {
 // terminal stop whose persistence failed is retried first and prevents any new
 // login until it is stored or the owner has won.
 func (l *cardLoop) scan(now time.Time) {
+	if l.keyLocked != nil && l.keyLocked() {
+		return
+	}
 	if len(l.pending) > 0 {
 		for _, name := range l.services {
 			if pending, ok := l.pending[name]; ok {
@@ -217,6 +227,14 @@ func (l *cardLoop) scan(now time.Time) {
 		}
 		if !found {
 			continue
+		}
+		if checker, ok := l.card.(cardPINChecker); ok {
+			if ready, reason := checker.cardPINReady(); !ready {
+				if reason != "" {
+					l.logger.Warn(cardLoginLogMsg, "service", name, "reason", reason)
+				}
+				return
+			}
 		}
 		l.startAttempt(name, now)
 		return
@@ -339,7 +357,8 @@ func (l *cardLoop) finishAttempt(name, attemptID string, result cardAttemptResul
 
 func cardStopOutcome(kind string) string {
 	switch kind {
-	case "wrong_pin", "locked_by_us", "pin_tries_low", "pin_file", "unsupported_card", "ambiguous_proof":
+	case "wrong_pin", "locked_by_us", "pin_tries_low", "pin_file", "pin_missing",
+		"pin_unreadable", "unsupported_card", "ambiguous_proof":
 		return kind
 	}
 	return ""

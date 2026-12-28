@@ -7,7 +7,11 @@
 {{end}}{{if .Data.CardStopHint}}<p class="warning card-warning">ID card login is stopped: {{.Data.CardStopText}}. {{.Data.CardStopHint}}</p>
 {{end}}{{if .Data.CardEligible}}<p class="card-eligible">ID card reconnect is eligible</p>
 {{end}}{{if .Data.CardMethod}}<p class="meta card-owner-only">Only the owner can start an ID card login from this page.</p>
-{{end}}{{if .Data.Progress}}<p class="state">Login in progress</p>
+<p class="card-pin-state">PIN stored: {{if .Data.CardPINStored}}yes{{else}}no{{end}}</p>
+{{if and (not .Data.CardPINUsable) (not .Data.CardPINUnreadable)}}<p class="meta card-pin-needed">Enter PIN1 to log in by ID card.</p>
+{{end}}{{if .Data.CardPINLegacy}}<p class="warning card-pin-legacy">The old card.pin file is not read. Enter PIN1 on the dashboard; the old file can be deleted.</p>
+{{end}}{{if .Data.CardPINUnreadable}}<p class="warning card-pin-unreadable">The stored PIN1 cannot be read. Enter PIN1 again to replace it.</p>
+{{end}}{{end}}{{if .Data.Progress}}<p class="state">Login in progress</p>
 <div class="progress" data-status-url="{{.Data.StatusURL}}" data-attempt-id="{{.Data.AttemptID}}" data-frame-remaining-ms="{{.Data.FrameRemainingMS}}" data-deadline-remaining-ms="{{.Data.DeadlineRemainingMS}}">
 <p class="hint">{{.Data.Hint}}</p>
 {{if .Data.ShowQR}}<p><img class="qr" alt="Login QR code" width="320" height="320"></p>
@@ -18,6 +22,24 @@
 <script src="/static/login.js" defer></script>
 {{else}}{{if .Data.Error}}<p class="failure" role="alert">{{.Data.Error}}</p>
 {{end}}{{range .Data.Offers}}{{if .NeedsSetup}}<p class="offer setup" data-method="{{.Method}}"><span>{{.Label}}</span> <a href="/login-details">{{.SetupText}}</a></p>
+{{else if .Card}}{{if $.Data.CardPINUsable}}<form method="post" action="/services/{{$.Data.Name}}/login">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+{{if .Binding}}<input type="hidden" name="binding" value="{{.Binding}}">
+{{end}}<input type="hidden" name="method" value="{{.Method}}">
+<p><button type="submit">{{.Label}}</button></p>
+</form>
+{{end}}<form method="post" action="/services/{{$.Data.Name}}/login">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+{{if .Binding}}<input type="hidden" name="binding" value="{{.Binding}}">
+{{end}}<input type="hidden" name="method" value="{{.Method}}">
+{{if $.Data.CardPINUsable}}<p class="meta card-pin-replace-hint">Replacing the PIN starts a new ID card login.</p>
+{{end}}<p><label>PIN1 <input type="password" name="card_pin" autocomplete="off" required></label></p>
+<p><button type="submit">{{if $.Data.CardPINUsable}}Replace PIN and log in{{else}}{{.Label}}{{end}}</button></p>
+</form>
+<form method="post" action="/card/pin/delete">
+<input type="hidden" name="csrf" value="{{$.CSRF}}">
+<p><button type="submit">Delete stored PIN</button></p>
+</form>
 {{else}}<form method="post" action="/services/{{$.Data.Name}}/login">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
 {{if .Binding}}<input type="hidden" name="binding" value="{{.Binding}}">
