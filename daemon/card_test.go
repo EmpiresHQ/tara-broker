@@ -82,6 +82,52 @@ func writeFakeCardHelper(t *testing.T, protocol, body string) string {
 	return path
 }
 
+const cardTestPIN = "482913"
+
+func newCardTestStore(t *testing.T, dir string) (*store.Store, *store.Keyring) {
+	t.Helper()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatalf("chmod state dir: %v", err)
+	}
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.SetAdminHash("synthetic-card-admin-hash", time.Now().Unix(), nil); err != nil {
+		t.Fatalf("SetAdminHash: %v", err)
+	}
+	keys := store.NewKeyring(st, time.Now, 1000, func(_, password string) bool {
+		return password == "synthetic card password"
+	})
+	if res := keys.Unlock("synthetic card password"); res.Status != store.UnlockUnlocked {
+		t.Fatalf("unlocking the test keyring = %q", res.Status)
+	}
+	return st, keys
+}
+
+func seedTestCardPIN(t *testing.T, st *store.Store, keys *store.Keyring, pin string) {
+	t.Helper()
+	cipher, err := keys.EncryptCardPIN([]byte(pin))
+	if err != nil {
+		t.Fatalf("EncryptCardPIN: %v", err)
+	}
+	if err := st.SetCardPIN(cipher, time.Now().Unix()); err != nil {
+		t.Fatalf("SetCardPIN: %v", err)
+	}
+}
+
+func newTestCardSigner(t *testing.T, helper, dir, pin string) *cardSigner {
+	t.Helper()
+	st, keys := newCardTestStore(t, dir)
+	seedTestCardPIN(t, st, keys, pin)
+	signer, err := newCardSigner(helper, dir, st, keys, time.Now)
+	if err != nil {
+		t.Fatalf("newCardSigner: %v", err)
+	}
+	return signer
+}
+
 // recordPreamble records invocations, arguments and stdin when their paths are
 // non-empty.
 func recordPreamble(invocations, argsFile, stdinFile string) string {
@@ -152,17 +198,10 @@ func TestCardSignerRunsHelper(t *testing.T) {
 		argsFile := filepath.Join(dir, "args.txt")
 		stdinFile := filepath.Join(dir, "stdin.txt")
 		invocations := filepath.Join(dir, "invocations.log")
-		helper := writeFakeCardHelper(t, "1\\n",
+		helper := writeFakeCardHelper(t, "2\\n",
 			recordPreamble(invocations, argsFile, stdinFile)+
 				"printf '%s\\n' "+shq(fakeCardReplyLine(certDER))+"\n")
-		if err := os.WriteFile(filepath.Join(dir, "card.pin"), []byte("1234"), 0o600); err != nil {
-			t.Fatalf("writing the synthetic PIN file: %v", err)
-		}
-
-		signer, err := newCardSigner(helper, dir)
-		if err != nil {
-			t.Fatalf("newCardSigner: %v", err)
-		}
+		signer := newTestCardSigner(t, helper, dir, cardTestPIN)
 		cert, sig, err := signer.Sign(context.Background(), origin, nonce)
 		if err != nil {
 			t.Fatalf("Sign: %v", err)
@@ -176,7 +215,6 @@ func TestCardSignerRunsHelper(t *testing.T) {
 
 		args := invokeLines(t, argsFile)
 		wantArgs := []string{
-			"-pin-file", filepath.Join(dir, "card.pin"),
 			"-lock-file", filepath.Join(dir, "card.lock"),
 		}
 		if !reflect.DeepEqual(args, wantArgs) {
@@ -187,7 +225,7 @@ func TestCardSignerRunsHelper(t *testing.T) {
 		if err != nil {
 			t.Fatalf("reading the recorded helper stdin: %v", err)
 		}
-		wantStdin := []byte(`{"origin":"` + origin + `","nonce":"` + nonce + `"}` + "\n")
+		wantStdin := []byte(`{"origin":"` + origin + `","nonce":"` + nonce + `","pin":"` + cardTestPIN + `","version":2}` + "\n")
 		if !bytes.Equal(rawStdin, wantStdin) {
 			t.Errorf("helper stdin has %d bytes and does not match the expected single JSON line of %d bytes",
 				len(rawStdin), len(wantStdin))
@@ -208,7 +246,6 @@ func TestCardSignerRunsHelper(t *testing.T) {
 			"unsupported_card": "the card is not supported",
 			"locked_by_us":     "the card is locked by an earlier attempt; run tara-brokerd card unlock",
 			"pin_tries_low":    "the PIN1 retry counter is not three",
-			"pin_file":         "the card PIN file is missing or invalid",
 			"wrong_pin":        "the PIN1 was wrong",
 			"card_removed":     "the card was removed",
 			"bad_request":      "the card helper refused the request",
@@ -216,13 +253,10 @@ func TestCardSignerRunsHelper(t *testing.T) {
 		}
 		for code, want := range cases {
 			dir := t.TempDir()
-			helper := writeFakeCardHelper(t, "1\\n",
+			helper := writeFakeCardHelper(t, "2\\n",
 				"printf '%s\\n' "+shq(`{"error":"`+code+`"}`)+"; exit 1\n")
-			signer, err := newCardSigner(helper, dir)
-			if err != nil {
-				t.Fatalf("newCardSigner for %s: %v", code, err)
-			}
-			_, _, err = signer.Sign(context.Background(), origin, nonce)
+			signer := newTestCardSigner(t, helper, dir, cardTestPIN)
+			_, _, err := signer.Sign(context.Background(), origin, nonce)
 			if err == nil {
 				t.Errorf("helper error %q returned no error", code)
 				continue
@@ -230,7 +264,12 @@ func TestCardSignerRunsHelper(t *testing.T) {
 			if err.Error() != want {
 				t.Errorf("helper error %q mapped to %q, want %q", code, err.Error(), want)
 			}
-			if _, statErr := os.Stat(filepath.Join(dir, "card.lock")); !os.IsNotExist(statErr) {
+			_, statErr := os.Stat(filepath.Join(dir, "card.lock"))
+			if code == "wrong_pin" {
+				if statErr != nil {
+					t.Errorf("the wrong-PIN helper error %q did not leave the durable lock marker", code)
+				}
+			} else if !os.IsNotExist(statErr) {
 				t.Errorf("the signer created a lock marker for the clean helper error %q", code)
 			}
 		}
@@ -239,14 +278,11 @@ func TestCardSignerRunsHelper(t *testing.T) {
 	t.Run("wrong pin marker suspends", func(t *testing.T) {
 		dir := t.TempDir()
 		invocations := filepath.Join(dir, "invocations.log")
-		helper := writeFakeCardHelper(t, "1\\n",
+		helper := writeFakeCardHelper(t, "2\\n",
 			"echo sign >> "+shq(invocations)+"\n"+
 				"printf 'tara-cardsign\\n' > "+shq(filepath.Join(dir, "card.lock"))+"\n"+
 				"printf '%s\\n' "+shq(`{"error":"wrong_pin"}`)+"; exit 1\n")
-		signer, err := newCardSigner(helper, dir)
-		if err != nil {
-			t.Fatalf("newCardSigner: %v", err)
-		}
+		signer := newTestCardSigner(t, helper, dir, cardTestPIN)
 		if _, _, err := signer.Sign(context.Background(), origin, nonce); err == nil || err.Error() != "the PIN1 was wrong" {
 			t.Fatalf("the wrong-PIN helper reply did not map to the wrong-PIN error")
 		}
@@ -266,13 +302,10 @@ func TestCardSignerRunsHelper(t *testing.T) {
 		dir := t.TempDir()
 		certDER := syntheticCardCertDER(t, elliptic.P384())
 		invocations := filepath.Join(dir, "invocations.log")
-		helper := writeFakeCardHelper(t, "1\\n",
+		helper := writeFakeCardHelper(t, "2\\n",
 			recordPreamble(invocations, "", "")+
 				"printf '%s\\n' "+shq(fakeCardReplyLine(certDER))+"\n")
-		signer, err := newCardSigner(helper, dir)
-		if err != nil {
-			t.Fatalf("newCardSigner: %v", err)
-		}
+		signer := newTestCardSigner(t, helper, dir, cardTestPIN)
 		for _, tc := range []struct{ origin, nonce string }{
 			{"http://tara.ria.ee", nonce},
 			{"https://tara.ria.ee/auth", nonce},
@@ -307,13 +340,10 @@ func TestCardSignerRunsHelper(t *testing.T) {
 		for name, body := range cases {
 			dir := t.TempDir()
 			invocations := filepath.Join(dir, "invocations.log")
-			helper := writeFakeCardHelper(t, "1\\n",
+			helper := writeFakeCardHelper(t, "2\\n",
 				recordPreamble(invocations, "", "")+body)
-			signer, err := newCardSigner(helper, dir)
-			if err != nil {
-				t.Fatalf("newCardSigner for %s: %v", name, err)
-			}
-			_, _, err = signer.Sign(context.Background(), origin, nonce)
+			signer := newTestCardSigner(t, helper, dir, cardTestPIN)
+			_, _, err := signer.Sign(context.Background(), origin, nonce)
 			if err == nil || err.Error() != "the card helper did not give a clear answer" {
 				t.Errorf("%s did not map to the ambiguous-helper error (err=%v)", name, err)
 			}
@@ -332,11 +362,11 @@ func TestCardSignerRunsHelper(t *testing.T) {
 
 	t.Run("protocol validation", func(t *testing.T) {
 		dir := t.TempDir()
-		if _, err := newCardSigner(filepath.Join(dir, "no-such-helper"), dir); err == nil {
+		if _, err := newCardSigner(filepath.Join(dir, "no-such-helper"), dir, nil, nil, time.Now); err == nil {
 			t.Error("a missing helper was accepted")
 		}
-		bad := writeFakeCardHelper(t, "2\\n", "")
-		if _, err := newCardSigner(bad, dir); err == nil {
+		bad := writeFakeCardHelper(t, "1\\n", "")
+		if _, err := newCardSigner(bad, dir, nil, nil, time.Now); err == nil {
 			t.Error("a helper reporting an incompatible protocol was accepted")
 		}
 	})
@@ -346,14 +376,11 @@ func TestCardSignerTimeout(t *testing.T) {
 	dir := t.TempDir()
 	const secretStderr = "SYNTHETIC-STDERR-NEVER-PRINT-9137"
 	invocations := filepath.Join(dir, "invocations.log")
-	helper := writeFakeCardHelper(t, "1\\n",
+	helper := writeFakeCardHelper(t, "2\\n",
 		recordPreamble(invocations, "", "")+
 			"printf '%s' "+shq(secretStderr)+" >&2\n"+
 			"sleep 5\n")
-	signer, err := newCardSigner(helper, dir)
-	if err != nil {
-		t.Fatalf("newCardSigner: %v", err)
-	}
+	signer := newTestCardSigner(t, helper, dir, cardTestPIN)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
@@ -368,7 +395,7 @@ func TestCardSignerTimeout(t *testing.T) {
 	}
 	os.Stderr = pw
 	start := time.Now()
-	_, _, err = signer.Sign(ctx, "https://tara.ria.ee", nonce)
+	_, _, err := signer.Sign(ctx, "https://tara.ria.ee", nonce)
 	elapsed := time.Since(start)
 	os.Stderr = oldStderr
 	_ = pw.Close()
@@ -416,7 +443,7 @@ func TestOneCardAcrossServices(t *testing.T) {
 	releasePath := filepath.Join(dir, "release")
 	invocations := filepath.Join(dir, "invocations.log")
 	certDER := syntheticCardCertDER(t, elliptic.P384())
-	helper := writeFakeCardHelper(t, "1\\n",
+	helper := writeFakeCardHelper(t, "2\\n",
 		recordPreamble(invocations, "", "")+
 			"echo start >> "+shq(logPath)+"\n"+
 			"while [ ! -e "+shq(releasePath)+" ]; do sleep 0.01; done\n"+
@@ -424,10 +451,7 @@ func TestOneCardAcrossServices(t *testing.T) {
 			"printf '%s\\n' "+shq(fakeCardReplyLine(certDER))+"\n")
 	t.Cleanup(func() { _ = os.WriteFile(releasePath, []byte("go\n"), 0o600) })
 
-	signer, err := newCardSigner(helper, dir)
-	if err != nil {
-		t.Fatalf("newCardSigner: %v", err)
-	}
+	signer := newTestCardSigner(t, helper, dir, cardTestPIN)
 	const origin = "https://tara.ria.ee"
 	nonceA := strings.Repeat("a", 44)
 	nonceB := strings.Repeat("b", 44)
@@ -617,7 +641,7 @@ func TestCardServiceValidationAndWiring(t *testing.T) {
 
 	// No configured services means no helper lookup and no card signer.
 	executableCalled := false
-	signer, services, err := cardOptionsFor(nil, "", t.TempDir(), providers, policies,
+	signer, services, err := cardOptionsFor(nil, "", t.TempDir(), nil, nil, nil, providers, policies,
 		func() (string, error) { executableCalled = true; return "", nil }, nil)
 	if err != nil || signer != nil || len(services) != 0 {
 		t.Errorf("empty card services: signer present %t, services count %d, err %v; want nothing",
@@ -628,12 +652,12 @@ func TestCardServiceValidationAndWiring(t *testing.T) {
 	}
 
 	// Unknown and incapable services fail the daemon start.
-	if _, _, err := cardOptionsFor([]string{"nope"}, "", t.TempDir(), providers, policies,
+	if _, _, err := cardOptionsFor([]string{"nope"}, "", t.TempDir(), nil, nil, nil, providers, policies,
 		func() (string, error) { return "", nil }, nil); err == nil ||
 		err.Error() != `unknown card service "nope"` {
 		t.Error("cardOptionsFor did not refuse an unknown service")
 	}
-	if _, _, err := cardOptionsFor([]string{"nocap"}, "", t.TempDir(), providers, policies,
+	if _, _, err := cardOptionsFor([]string{"nocap"}, "", t.TempDir(), nil, nil, nil, providers, policies,
 		func() (string, error) { return "", nil }, nil); err == nil ||
 		err.Error() != `service "nocap" cannot log in with an ID card` {
 		t.Error("cardOptionsFor did not refuse a service without local-card capability")
@@ -641,7 +665,7 @@ func TestCardServiceValidationAndWiring(t *testing.T) {
 
 	// A missing helper hides card without an error.
 	missingDir := t.TempDir()
-	signer, services, err = cardOptionsFor([]string{"health"}, filepath.Join(missingDir, "absent"), missingDir,
+	signer, services, err = cardOptionsFor([]string{"health"}, filepath.Join(missingDir, "absent"), missingDir, nil, nil, nil,
 		providers, policies, func() (string, error) { return "", nil },
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil || signer != nil || len(services) != 0 {
@@ -652,10 +676,10 @@ func TestCardServiceValidationAndWiring(t *testing.T) {
 	// A valid helper beside the executable is found and wired.
 	exeDir := t.TempDir()
 	helper := filepath.Join(exeDir, "tara-cardsign")
-	if err := os.WriteFile(helper, []byte("#!/bin/sh\nprintf '1\\n'\n"), 0o755); err != nil {
+	if err := os.WriteFile(helper, []byte("#!/bin/sh\nprintf '2\\n'\n"), 0o755); err != nil {
 		t.Fatalf("writing the fake helper beside the executable: %v", err)
 	}
-	signer, services, err = cardOptionsFor([]string{"health", "fines"}, "", t.TempDir(), providers, policies,
+	signer, services, err = cardOptionsFor([]string{"health", "fines"}, "", t.TempDir(), nil, nil, nil, providers, policies,
 		func() (string, error) { return filepath.Join(exeDir, "tara-brokerd"), nil }, nil)
 	if err != nil {
 		t.Fatalf("cardOptionsFor with a valid helper: %v", err)
@@ -668,8 +692,8 @@ func TestCardServiceValidationAndWiring(t *testing.T) {
 	}
 
 	// An incompatible protocol hides card without failing the daemon.
-	badHelper := writeFakeCardHelper(t, "2\\n", "")
-	signer, services, err = cardOptionsFor([]string{"health"}, badHelper, t.TempDir(), providers, policies,
+	badHelper := writeFakeCardHelper(t, "1\\n", "")
+	signer, services, err = cardOptionsFor([]string{"health"}, badHelper, t.TempDir(), nil, nil, nil, providers, policies,
 		func() (string, error) { return "", nil }, nil)
 	if err != nil || signer != nil || len(services) != 0 {
 		t.Errorf("an incompatible helper: signer present %t, services count %d, err %v; want card hidden without error",
@@ -733,7 +757,7 @@ func TestHelperProtocolMismatch(t *testing.T) {
 	check := func(t *testing.T, name, helper string, wantCard bool) {
 		t.Helper()
 		dir := t.TempDir()
-		signer, services, err := cardOptionsFor([]string{"health"}, helper, dir, providers, policies,
+		signer, services, err := cardOptionsFor([]string{"health"}, helper, dir, nil, nil, nil, providers, policies,
 			func() (string, error) { return "", nil }, slog.New(slog.NewTextHandler(io.Discard, nil)))
 		if err != nil {
 			t.Fatalf("%s: cardOptionsFor returned an error", name)
@@ -758,7 +782,7 @@ func TestHelperProtocolMismatch(t *testing.T) {
 	}
 
 	t.Run("valid helper offers card and other methods", func(t *testing.T) {
-		helper := writeFakeCardHelper(t, "1\\n", "")
+		helper := writeFakeCardHelper(t, "2\\n", "")
 		check(t, "valid helper", helper, true)
 	})
 	t.Run("absent helper hides card only", func(t *testing.T) {
@@ -766,7 +790,7 @@ func TestHelperProtocolMismatch(t *testing.T) {
 		check(t, "absent helper", helper, false)
 	})
 	t.Run("incompatible protocol hides card only", func(t *testing.T) {
-		helper := writeFakeCardHelper(t, "2\\n", "")
+		helper := writeFakeCardHelper(t, "1\\n", "")
 		check(t, "incompatible protocol", helper, false)
 	})
 	t.Run("empty protocol hides card only", func(t *testing.T) {
@@ -790,8 +814,8 @@ func TestCardSetupDiscoversHelperWithEmptyFlag(t *testing.T) {
 		"plain": cardTestPolicy(plainCardTestAuthProvider{id: "govsso", binding: "govsso"},
 			[]authn.Method{authn.MethodSmartIDQR}),
 	}
-	helper := writeFakeCardHelper(t, "1\\n", "")
-	signer, flag, capable, err := cardSetupFor(nil, helper, t.TempDir(), providers, policies,
+	helper := writeFakeCardHelper(t, "2\\n", "")
+	signer, flag, capable, err := cardSetupFor(nil, helper, t.TempDir(), nil, nil, nil, providers, policies,
 		func() (string, error) { return "", nil }, nil)
 	if err != nil {
 		t.Fatalf("cardSetupFor with an empty flag: %v", err)
@@ -805,7 +829,7 @@ func TestCardSetupDiscoversHelperWithEmptyFlag(t *testing.T) {
 	if want := []string{"health"}; !reflect.DeepEqual(capable, want) {
 		t.Errorf("card-capable services = %q, want %q", capable, want)
 	}
-	if _, _, _, err := cardSetupFor([]string{"nope"}, helper, t.TempDir(), providers, policies,
+	if _, _, _, err := cardSetupFor([]string{"nope"}, helper, t.TempDir(), nil, nil, nil, providers, policies,
 		func() (string, error) { return "", nil }, nil); err == nil {
 		t.Fatal("cardSetupFor accepted an unknown flag service")
 	}
@@ -816,8 +840,10 @@ func TestCardSetupDiscoversHelperWithEmptyFlag(t *testing.T) {
 // reading the durable lock marker.
 func TestCardSignerReportsOwnerOutcome(t *testing.T) {
 	dir := t.TempDir()
-	helper := writeFakeCardHelper(t, "1\\n", "printf '%s\\n' '{\"error\":\"wrong_pin\"}'; exit 1\n")
-	signer, err := newCardSigner(helper, dir)
+	helper := writeFakeCardHelper(t, "2\\n", "printf '%s\\n' '{\"error\":\"wrong_pin\"}'; exit 1\n")
+	st, keys := newCardTestStore(t, dir)
+	seedTestCardPIN(t, st, keys, cardTestPIN)
+	signer, err := newCardSigner(helper, dir, st, keys, time.Now)
 	if err != nil {
 		t.Fatalf("newCardSigner: %v", err)
 	}
@@ -833,7 +859,7 @@ func TestCardSignerReportsOwnerOutcome(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "card.lock"), []byte("tara-brokerd\n"), 0o600); err != nil {
 		t.Fatalf("writing card.lock: %v", err)
 	}
-	restarted, err := newCardSigner(writeFakeCardHelper(t, "1\\n", ""), dir)
+	restarted, err := newCardSigner(writeFakeCardHelper(t, "2\\n", ""), dir, st, keys, time.Now)
 	if err != nil {
 		t.Fatalf("newCardSigner after restart: %v", err)
 	}
@@ -848,7 +874,7 @@ func TestCardSignerReportsOwnerOutcome(t *testing.T) {
 // false global lock or enrollment.
 func TestDaemonMissingHelperHidesCard(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "missing-tara-cardsign")
-	incompatible := writeFakeCardHelper(t, "2\\n", "")
+	incompatible := writeFakeCardHelper(t, "1\\n", "")
 	cases := []struct {
 		name   string
 		helper string

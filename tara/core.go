@@ -711,6 +711,7 @@ func (c *Core) Disable(service, by string) error {
 		if loginAttemptActiveLocked(s, s.login) {
 			c.recordCardCancellationLocked(s, s.login)
 		}
+		clearCardPIN(s.login)
 		s.login.cancel()
 		s.login = nil
 	}
@@ -771,6 +772,7 @@ func (c *Core) SetCardEnabled(service, by string, enabled bool) error {
 	if !enabled && loginAttemptActiveLocked(s, s.login) && s.login.offer.LocalCard {
 		c.recordCardCancellationLocked(s, s.login)
 		c.closeLoginAuditLocked(s.login, "cancelled", "")
+		clearCardPIN(s.login)
 		s.login.cancel()
 		s.login = nil
 		s.state = StateNotConnected

@@ -5,7 +5,7 @@
 ## Decisions (owner, 2026-12-16)
 
 - GovSSO has a 12 h cap. A portal on another route has its own policy. The owner leaves an Estonian ID or supported residence permit card in a reader on a Linux host. Machines without a reader retain E16. Only explicitly opted-in, previously enrolled services can reconnect automatically after expiry. E17-T1a extends the existing authn placeholder with the Web eID token JSON tags and wire validation.
-- PIN1 is in `<StateDir>/card.pin` (0600, 4–12 digits). **Never request, store or use PIN2.** No PIN in DB, environment, flags, dashboard, socket, agent, audit, logs or errors. No APDU dumps, certificate identifiers, proof payloads or helper stderr. No agent card invocation.
+- PIN1 (4–12 digits) is entered on the dashboard and stored encrypted inside the broker only after a successful card login, using the password-wrapped data key of task 062 (one row in `card_pin` with associated data naming purpose and format version). **Never request, store or use PIN2.** No PIN in plain form in the database, environment, flags, dashboard, socket, agent, audit, logs or errors. Old `<StateDir>/card.pin` is never read or taken over; while it exists the dashboard says PIN1 has to be entered and the old file can be deleted. `card set-pin` stores nothing and fails; `card status` reads nothing from the database and reports no PIN file. No APDU dumps, certificate identifiers, proof payloads or helper stderr. No agent card invocation.
 - A separate Linux/cgo helper uses direct exclusive PC/SC, a fresh verified 3/3 retry count and a durable lock before a single VERIFY. Failed counter reads cannot be inferred from clear PKCS#11 flags. The daemon stays cgo-free. The provider owns challenge and proof format. No signing code in portals.
 - SENIOR supplies the pinned dependency offline, a build host with pcsc-lite headers and reviewed offline profile references before T2. No live hardware in CODER tasks.
 
@@ -21,13 +21,13 @@
 
 ### Helper contract
 
-`tara-cardsign -pin-file FILE -lock-file FILE`. Reads one JSON line on stdin `{"origin":"…","nonce":"…"}`; writes one JSON line on stdout: `{"certificate":"<base64 DER>","signature":"<base64 96 bytes>"}` or `{"error":"<code>"}`, exit 0 or 1. Codes: `no_reader`, `no_card`, `card_busy`, `unsupported_card`, `locked_by_us` (lock file present), `pin_tries_low` (counter not exactly 3, or unreadable), `pin_file` (missing, not 0600, not 4–12 digits), `wrong_pin`, `card_removed`, `bad_request`, `internal`. Nothing else ever reaches stdout or stderr: no APDU, no PIN, no certificate subject.
+`tara-cardsign -lock-file FILE` with helper protocol version 2. Reads one JSON line on stdin `{"origin":"…","nonce":"…","pin":"…","version":2}`; the PIN1 is carried only in this request, never as an argument, environment value or file. Writes one JSON line on stdout: `{"certificate":"<base64 DER>","signature":"<base64 96 bytes>"}` or `{"error":"<code>"}`, exit 0 or 1. Codes: `no_reader`, `no_card`, `card_busy`, `unsupported_card`, `locked_by_us` (lock file present), `pin_tries_low` (counter not exactly 3, or unreadable), `wrong_pin`, `card_removed`, `bad_request` (including a missing or invalid PIN value), `internal`. A helper of the old protocol version 1 is refused cleanly and card login is not offered. Nothing else ever reaches stdout or stderr: no APDU, no PIN, no certificate subject.
 
-Order, all inside one exclusive connection (`SCARD_SHARE_EXCLUSIVE`) and one transaction (`BeginTransaction`/`EndTransaction`): check the lock file (present → `locked_by_us`, no card access at all); validate input (origin `https://…` without path; nonce 44–128 characters); connect, detect the profile by ATR and application select (IDEMIA, Thales; else `unsupported_card`); read the authentication certificate; read the PIN1 retry counter (must succeed and be 3); read and check the PIN file; **write the lock file and fsync it and its directory**; VERIFY PIN1 once; compute the digest of E17's step 3; sign with the authentication key; convert to `r || s` 96 bytes and verify it locally with the certificate's public key; **only then remove the lock file**; output. Any card error after the lock file was written leaves it. PIN bytes are zeroed after use.
+Order: check the lock file (present → `locked_by_us`, no card access at all); read and validate the request (version 2, origin `https://…` without path, nonce 44–128 characters, PIN 4–12 digits); then all card work inside one exclusive connection (`SCARD_SHARE_EXCLUSIVE`) and one transaction (`BeginTransaction`/`EndTransaction`): connect, detect the profile by ATR and application select (IDEMIA, Thales; else `unsupported_card`); read the authentication certificate; read the PIN1 retry counter (must succeed and be 3); **write the lock file and fsync it and its directory**; VERIFY PIN1 once; compute the digest of E17's step 3; sign with the authentication key; convert to `r || s` 96 bytes and verify it locally with the certificate's public key; **only then remove the lock file**; output. Any card error after the lock file was written leaves it. PIN bytes are zeroed after use where Go allows.
 
 APDUs: port the sequences of RIA's libelectronic-id at commit `97cb1344101ddb3d2f40752f200bde3e48e2486c` (`src/electronic-ids/pcsc/EIDIDEMIA.cpp`, `EIDThales.cpp`, `PcscElectronicID.hpp`): application select, authentication certificate file, PIN retry counter, VERIFY, security environment and signature for the authentication key. Put the source file and line of each APDU in a comment next to it (MIT licence: keep its copyright notice in `cmd/tara-cardsign/NOTICE`).
 
-Include `EstEIDThales.hpp` for the Estonian profile. Confirm the authentication certificate is P-384 before verification. A wrong PIN leaves two attempts. Removal, reset, protocol error, timeout or crash after lock acquisition leaves automation suspended. A separate shared OS guard serializes unlock and set-pin with signing. The durable marker is independent of that guard.
+Include `EstEIDThales.hpp` for the Estonian profile. Confirm the authentication certificate is P-384 before verification. A wrong PIN leaves two attempts. Removal, reset, protocol error, timeout or crash after lock acquisition leaves automation suspended. A separate shared OS guard serializes unlock with signing. The durable marker is independent of that guard.
 
 ---
 
@@ -56,10 +56,10 @@ Include `EstEIDThales.hpp` for the Estonian profile. Confirm the authentication 
 
 **Do**
 
-1. Use the one approved scard pin per §1, Linux cgo build constraints and a stub elsewhere printing the Linux-only sentence and exiting 2. Add -protocol reporting 1 without card access. Implement bounded strict line I/O and allowlisted errors.
+1. Use the one approved scard pin per §1, Linux cgo build constraints and a stub elsewhere printing the Linux-only sentence and exiting 2. Add -protocol reporting 2 without card access. Implement bounded strict line I/O and allowlisted errors.
 2. Implement the helper contract above over a scripted transport interface with ATR, transaction and transmit. No real profile accepted until T2b. Open private regular files without following symlinks. Use exclusive marker creation, durable creation and removal. Abort on any error or ambiguous device response. Zero PIN buffers.
 
-**Tests:** `TestNoVerifyWhenLocked` observes no connection. `TestNoVerifyBadPinFile` covers missing, 0644, symlink and letters. `TestWrongPinKeepsLock` observes one attempt. `TestRemovedAfterLockKeepsLock` checks marker after removal. `TestLockWrittenBeforeVerify` covers fsync failure. `TestOutputHasNoSecrets` scans stdout and stderr. `TestBadInput` covers extra line, illegal origin, nonce and unsupported version.
+**Tests:** `TestNoVerifyWhenLocked` observes no connection. `TestNoVerifyBadPinValue` covers missing, short, long and letter PIN values with no card access. `TestWrongPinKeepsLock` observes one attempt. `TestRemovedAfterLockKeepsLock` checks marker after removal. `TestLockWrittenBeforeVerify` covers fsync failure. `TestOutputHasNoSecrets` scans stdout and stderr. `TestBadInput` covers extra line, illegal origin, nonce, unsupported version and invalid PIN.
 
 **Accept:** `GOPROXY=off CGO_ENABLED=1 go test -race -count=1 ./cmd/tara-cardsign && GOPROXY=off CGO_ENABLED=0 go build -o /dev/null ./cmd/tara-brokerd && sh scripts/check-imports.sh`
 
@@ -91,7 +91,7 @@ Include `EstEIDThales.hpp` for the Estonian profile. Confirm the authentication 
 **Do**
 
 1. Implement only the identified EstEID Thales authentication sequence with the profile-specific PIN1 reference. Cite sources. Reject unknown, mixed and unsupported profiles before verification.
-2. Run all counter, lock, removal, invalid certificate, bad signature and PIN-file cases on both profiles under a common table.
+2. Run all counter, lock, removal, invalid certificate, bad signature and invalid-PIN cases on both profiles under a common table.
 
 **Tests:** `TestSignHappyThales` verifies one VERIFY, exact proof and cleanup. `TestResetAborts` simulates reset after counter and after lock. `TestUnknownCard` sees no verification. `TestBothProfileGuards` checks 2, unreadable and wrong PIN for each.
 
@@ -107,10 +107,10 @@ Include `EstEIDThales.hpp` for the Estonian profile. Confirm the authentication 
 
 **Do**
 
-1. Add -card-helper defaulting beside the executable and -card-services with TARA_BROKERD_CARD_SERVICES comma list. Validate known enabled-capable IDs and protocol. Serialize helper across services with cancelable wait, recheck eligibility and run with -pin-file and -lock-file for at most 60 seconds or remaining deadline. Strictly bound and validate reply. Suppress stderr. Ambiguous execution suspends globally.
-2. Implement card set-pin twice without echo on terminal or once via pipe, atomic 0600 write, status for helper, file mode, lock and services, unlock with explicit default-no confirmation of checked PIN1. Guard file changes against concurrent invocation. Changing PIN never removes a marker.
+1. Add -card-helper defaulting beside the executable and -card-services with TARA_BROKERD_CARD_SERVICES comma list. Validate known enabled-capable IDs and protocol 2. Serialize helper across services with cancelable wait, recheck eligibility and run with -lock-file and the PIN in the stdin request for at most 60 seconds or remaining deadline. Strictly bound and validate reply. Suppress stderr. Ambiguous execution suspends globally.
+2. `card set-pin` stores nothing and fails with the dashboard instruction; `card status` reads no database and reports helper, lock and services (no PIN file); `card unlock` with explicit default-no confirmation of checked PIN1. Guard file changes against concurrent invocation. Changing PIN never removes a marker; PIN storage happens only in the running daemon after a successful dashboard login.
 
-**Tests:** `TestCardSignerRunsHelper` verifies fake binary arguments and mapping. `TestCardSignerTimeout` stops and suppresses diagnostics. `TestOneCardAcrossServices` serializes and checks canceled wait. `TestCardSetPin` covers mode, mismatch and pipe. `TestCardStatus` shows no values. `TestCardUnlockAsks` rejects default and busy.
+**Tests:** `TestCardSignerRunsHelper` verifies fake binary arguments and mapping. `TestCardSignerTimeout` stops and suppresses diagnostics. `TestOneCardAcrossServices` serializes and checks canceled wait. `TestCardSetPin` covers the dashboard instruction, exit failure and leaving old files untouched. `TestCardStatus` shows no values and no database read. `TestCardUnlockAsks` rejects default and busy.
 
 **Accept:** `GOPROXY=off go test -race -count=1 ./daemon ./cmd/tara-brokerd && sh scripts/check-imports.sh`
 
@@ -141,8 +141,8 @@ Include `EstEIDThales.hpp` for the Estonian profile. Confirm the authentication 
 
 **Do**
 
-1. Scan on injected clock every minute, stagger services and allow one active card operation. Skip disabled, recovering, suspended, fresh, busy or locked cases. Transient errors back off 5, 10, 20, 40, 60 min capped. wrong_pin, locked_by_us, pin_tries_low, pin_file, unsupported_card and ambiguous proof stop until owner action. Preserve stop across restart.
-2. Audit each attempt as admin, agent card, fixed outcome. Log only service and stable reason. Show Logs in by ID card, eligibility, owner-only manual method and warning with unlock or set-pin instructions. Cancel and join on shutdown.
+1. Scan on injected clock every minute, stagger services and allow one active card operation. Skip disabled, recovering, suspended, fresh, busy or locked cases. Transient errors back off 5, 10, 20, 40, 60 min capped. wrong_pin, locked_by_us, pin_tries_low, pin_file, pin_missing, pin_unreadable, unsupported_card and ambiguous proof stop until owner action. Preserve stop across restart.
+2. Audit each attempt as admin, agent card, fixed outcome. Log only service and stable reason. Show Logs in by ID card, eligibility, owner-only manual method and warning with unlock or dashboard PIN instructions. Cancel and join on shutdown.
 
 **Tests:** `TestCardLoopStartsLogin` runs once for eligible expiry. `TestCardLoopSkipsWhenLocked` covers all services. `TestCardLoopStopsOnWrongPin` survives restart. `TestCardLoopBacksOffOnUpstream` checks exact next times. `TestCardLoopNotForOtherServices` covers opt-out and 500. `TestOwnerWinsRace` checks cancellation and late proof. `TestCardWarning` checks both dashboard texts.
 
@@ -159,7 +159,7 @@ Include `EstEIDThales.hpp` for the Estonian profile. Confirm the authentication 
 **Do**
 
 1. Build Linux amd64 on ubuntu-latest and arm64 on ubuntu-24.04-arm with libpcsclite-dev and CGO_ENABLED=1. Add helper and NOTICE to signed Linux archives, retain cgo-free daemon. Keep macOS daemon only.
-2. Document pcsclite, ccid, pcscd.socket or Debian pcscd, set-pin, service opt-in, physical custody and recovery. E15 replaces only the daemon. Document separate signed helper installation and compatibility checks.
+2. Document pcsclite, ccid, pcscd.socket or Debian pcscd, dashboard PIN entry and delete/replace, service opt-in, physical custody, encryption limits and recovery. E15 replaces only the daemon. Document separate signed helper installation and compatibility checks.
 
 **Tests:** `TestArchiveWithHelper` verifies daemon-only extraction and existing signature checks. `TestHelperProtocolMismatch` disables absent or incompatible helper without breaking other methods. `TestHelperPackagedForLinux` checks workflow matrix and release contents.
 
@@ -198,7 +198,7 @@ Include `EstEIDThales.hpp` for the Estonian profile. Confirm the authentication 
 
 - **Offer visibility (option a).** Add `tara/svc.go` and `tara/core.go` to E17-T1a's files, only for the card-offer eligibility filter (tested adapter, enabled service, configured `CardServices` entry, `Options.Card` set) and the `Options.Card`/`CardServices` plumbing into the offer snapshot. `Options` stays in `tara/broker.go`.
 - **Wire validation (option b).** `authn` gets only the JSON tags on `WebEIDToken`; no new exported `authn` names and no contracts change. The token checks (ES384, `web-eid:1.0`, standard Base64, 96-byte signature, bounded appVersion) and the digest live unexported in `providers/govsso/card.go`. `TestIDCardDigest` tests that govsso digest against a fixed vector; the fake portal keeps its own verifier and imports no module package.
-- **nativeAppVersion.** The fixed literal `tara-cardsign 1` (helper protocol version 1, as `cmd/tara-cardsign` speaks). No build-info lookup.
+- **nativeAppVersion.** The fixed literal `tara-cardsign 1` stays as the value sent to TARA. No build-info lookup.
 - **Eligibility (option a).** T1a admits `Owner` card attempts only; `AutomaticCard` stays refused in `BeginLogin` until E17-T3b adds durable eligibility. The runtime may already accept the source so T3b only opens the gate.
 - **Scope amendment (E17-T1a rework).** Add `daemon/identity_test.go` and `services/eesti/portal_test.go`, `services/fines/portal_test.go`, `services/health/portal_test.go` to E17-T1a's files for the manifest and wrapper fixtures that assert the newly declared GovSSO card capability.
 

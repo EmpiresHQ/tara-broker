@@ -57,7 +57,8 @@ func (c *Core) GuardAutomaticCardStop(service, attemptID, stop string) (bool, er
 
 func validCardTerminalStop(stop string) bool {
 	switch stop {
-	case "wrong_pin", "locked_by_us", "pin_tries_low", "pin_file", "unsupported_card", "ambiguous_proof":
+	case "wrong_pin", "locked_by_us", "pin_tries_low", "pin_file", "pin_missing",
+		"pin_unreadable", "unsupported_card", "ambiguous_proof":
 		return true
 	}
 	return false
@@ -68,7 +69,8 @@ func validCardTerminalStop(stop string) bool {
 func validCardResult(result string) bool {
 	switch result {
 	case "ok", "failed", "timeout", "cancelled", "owner_changed", "unreadable",
-		"wrong_pin", "locked_by_us", "pin_tries_low", "pin_file", "unsupported_card",
+		"wrong_pin", "locked_by_us", "pin_tries_low", "pin_file", "pin_missing",
+		"pin_unreadable", "unsupported_card",
 		"no_reader", "no_card", "card_busy", "card_removed", "bad_request", "internal",
 		"ambiguous_proof":
 		return true
@@ -140,6 +142,57 @@ func (c *Core) recordCardResultLocked(s *svc, a *loginAttempt, result string) {
 		if c.opts.Logger != nil {
 			c.opts.Logger.Error("card result not saved", "service", name)
 		}
+	}
+}
+
+// validCardPINBytes reports whether pin has the PIN1 shape: 4 to 12 digits.
+func validCardPINBytes(pin []byte) bool {
+	if len(pin) < 4 || len(pin) > 12 {
+		return false
+	}
+	for _, b := range pin {
+		if b < '0' || b > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// clearCardPIN zeroes and drops an attempt's newly entered PIN.
+func clearCardPIN(a *loginAttempt) {
+	if a == nil {
+		return
+	}
+	for i := range a.cardPIN {
+		a.cardPIN[i] = 0
+	}
+	a.cardPIN = nil
+}
+
+// cardPINSaver is the optional signer capability that stores the PIN of a
+// successful owner card login. It is invoked only after the session published.
+type cardPINSaver interface {
+	CardPINLoginSucceeded(context.Context) error
+}
+
+// saveOwnerCardPINLocked asks the signer to store the newly entered PIN after
+// a successful owner card login. Call it with the service mutex held.
+func (c *Core) saveOwnerCardPINLocked(s *svc, a *loginAttempt) {
+	if c == nil || c.opts.Card == nil || s == nil || s.def == nil || a == nil {
+		return
+	}
+	if a.view.Source != Owner || !a.offer.LocalCard || len(a.cardPIN) == 0 {
+		return
+	}
+	saver, ok := c.opts.Card.(cardPINSaver)
+	if !ok {
+		return
+	}
+	ctx := context.WithValue(context.Background(), cardAttemptContextKey{}, CardAttempt{
+		Service: s.def.Name(), AttemptID: a.id, Source: a.view.Source, PIN: string(a.cardPIN),
+	})
+	if err := saver.CardPINLoginSucceeded(ctx); err != nil && c.opts.Logger != nil {
+		c.opts.Logger.Error("card PIN not stored", "service", s.def.Name())
 	}
 }
 

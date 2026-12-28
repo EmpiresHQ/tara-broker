@@ -261,7 +261,7 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 		}
 	}
 	cardSigner, cardServices, cardCapable, err := cardSetupFor(cfg.CardServices, cfg.CardHelper, cfg.StateDir,
-		providers, policies, d.executable, logger)
+		st, keys, d.clock.Now, providers, policies, d.executable, logger)
 	if err != nil {
 		return err
 	}
@@ -294,12 +294,13 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	var cards *cardLoop
 	if cardSigner != nil && len(cardCapable) > 0 {
 		cards, err = newCardLoop(cardLoopOptions{
-			broker:   core,
-			store:    st,
-			clock:    d.clock,
-			logger:   logger,
-			services: cardCapable,
-			card:     cardSigner,
+			broker:    core,
+			store:     st,
+			clock:     d.clock,
+			logger:    logger,
+			services:  cardCapable,
+			card:      cardSigner,
+			keyLocked: locker.Locked,
 		})
 		if err != nil {
 			return err

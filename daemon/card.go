@@ -23,16 +23,16 @@ import (
 
 	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/service"
+	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 )
 
 // The private card files in the state directory and the helper contract.
 const (
 	cardHelperName    = "tara-cardsign"
-	cardPINName       = "card.pin"
 	cardLockName      = "card.lock"
 	cardGuardName     = "card.guard"
-	cardHelperVersion = 1
+	cardHelperVersion = 2
 
 	cardHelperTimeout = 60 * time.Second
 	cardProtocolLimit = 16
@@ -76,8 +76,6 @@ func (e *cardHelperFailure) Error() string {
 		return "the card is locked by an earlier attempt; run tara-brokerd card unlock"
 	case "pin_tries_low":
 		return "the PIN1 retry counter is not three"
-	case "pin_file":
-		return "the card PIN file is missing or invalid"
 	case "wrong_pin":
 		return "the PIN1 was wrong"
 	case "card_removed":
@@ -136,6 +134,12 @@ func cardResultCodeFor(err error) string {
 		return helper.code
 	}
 	switch {
+	case errors.Is(err, errCardPINMissing):
+		return "pin_missing"
+	case errors.Is(err, errCardPINUnreadable):
+		return "pin_unreadable"
+	case errors.Is(err, errCardPINInvalid):
+		return "bad_request"
 	case errors.Is(err, errCardCancelled):
 		return "cancelled"
 	case errors.Is(err, errCardSuspended):
@@ -169,7 +173,7 @@ func annotateCardResult(err error) error {
 func allowedCardHelperCode(code string) bool {
 	switch code {
 	case "no_reader", "no_card", "card_busy", "unsupported_card", "locked_by_us",
-		"pin_tries_low", "pin_file", "wrong_pin", "card_removed", "bad_request", "internal":
+		"pin_tries_low", "wrong_pin", "card_removed", "bad_request", "internal":
 		return true
 	}
 	return false
@@ -179,10 +183,12 @@ func allowedCardHelperCode(code string) bool {
 // card automation when an execution is ambiguous.
 type cardSigner struct {
 	helper    string
-	pinFile   string
 	lockFile  string
 	guardFile string
 	slot      chan struct{}
+	store     *store.Store
+	keys      *store.Keyring
+	now       func() time.Time
 
 	susMu  sync.Mutex
 	sticky bool // marker creation itself failed; stay suspended until restart
@@ -219,7 +225,7 @@ func classifyCardSignOutcome(err error) string {
 	var helper *cardHelperFailure
 	if errors.As(err, &helper) {
 		switch helper.code {
-		case "wrong_pin", "locked_by_us", "pin_tries_low", "pin_file", "unsupported_card":
+		case "wrong_pin", "locked_by_us", "pin_tries_low", "unsupported_card":
 			return helper.code
 		case "no_reader", "no_card", "card_busy":
 			return cardOutcomeRetry
@@ -228,6 +234,14 @@ func classifyCardSignOutcome(err error) string {
 		}
 	}
 	switch {
+	case errors.Is(err, errCardPINMissing):
+		return "pin_missing"
+	case errors.Is(err, errCardPINUnreadable):
+		return "pin_unreadable"
+	case errors.Is(err, errCardPINInvalid):
+		return "bad_request"
+	case errors.Is(err, errCardBrokerLocked):
+		return cardOutcomeCancelled
 	case errors.Is(err, errCardAmbiguous), errors.Is(err, errCardTimeout):
 		return cardOutcomeAmbiguousProof
 	case errors.Is(err, errCardSuspended):
@@ -250,7 +264,12 @@ func (s *cardSigner) recordCardOutcome(ctx context.Context, kind string) {
 	}
 	s.outMu.Lock()
 	s.outSeq++
-	s.outcomes = append(s.outcomes, cardSignOutcome{seq: s.outSeq, attempt: attempt, kind: kind})
+	recorded := tara.CardAttempt{
+		Service:   attempt.Service,
+		AttemptID: attempt.AttemptID,
+		Source:    attempt.Source,
+	}
+	s.outcomes = append(s.outcomes, cardSignOutcome{seq: s.outSeq, attempt: recorded, kind: kind})
 	if len(s.outcomes) > 32 {
 		s.outcomes = append([]cardSignOutcome(nil), s.outcomes[len(s.outcomes)-32:]...)
 	}
@@ -392,7 +411,7 @@ func validateCardServices(names []string, providers []service.Provider, policies
 
 // discoverCardSigner resolves the helper and verifies its protocol. A missing
 // or incompatible helper hides card login without breaking the daemon.
-func discoverCardSigner(helper, stateDir string, executable func() (string, error), logger *slog.Logger) *cardSigner {
+func discoverCardSigner(helper, stateDir string, st *store.Store, keys *store.Keyring, now func() time.Time, executable func() (string, error), logger *slog.Logger) *cardSigner {
 	if helper == "" {
 		if executable == nil {
 			return nil
@@ -406,7 +425,7 @@ func discoverCardSigner(helper, stateDir string, executable func() (string, erro
 	if helper == "" {
 		return nil
 	}
-	signer, err := newCardSigner(helper, stateDir)
+	signer, err := newCardSigner(helper, stateDir, st, keys, now)
 	if err != nil {
 		if logger != nil {
 			logger.Warn("the card helper is unavailable; local card login is off")
@@ -420,8 +439,8 @@ func discoverCardSigner(helper, stateDir string, executable func() (string, erro
 // signer. An empty flag list performs no executable lookup and returns nothing;
 // unknown service names are an error; a missing or incompatible helper hides
 // card login without breaking the rest of the daemon.
-func cardOptionsFor(services []string, helper, stateDir string, providers []service.Provider,
-	policies map[string]tara.Policy, executable func() (string, error), logger *slog.Logger) (*cardSigner, []string, error) {
+func cardOptionsFor(services []string, helper, stateDir string, st *store.Store, keys *store.Keyring, now func() time.Time,
+	providers []service.Provider, policies map[string]tara.Policy, executable func() (string, error), logger *slog.Logger) (*cardSigner, []string, error) {
 	if len(services) == 0 {
 		return nil, nil, nil
 	}
@@ -429,7 +448,7 @@ func cardOptionsFor(services []string, helper, stateDir string, providers []serv
 	if err != nil {
 		return nil, nil, err
 	}
-	signer := discoverCardSigner(helper, stateDir, executable, logger)
+	signer := discoverCardSigner(helper, stateDir, st, keys, now, executable, logger)
 	if signer == nil {
 		return nil, nil, nil
 	}
@@ -460,20 +479,20 @@ func cardCapableServiceNames(providers []service.Provider, policies map[string]t
 // cardSetupFor is the daemon's card wiring: validate the flag names, discover
 // a compatible helper even when the flag is empty, and list every card-capable
 // service so the background loop can follow the stored dashboard switches.
-func cardSetupFor(services []string, helper, stateDir string, providers []service.Provider,
-	policies map[string]tara.Policy, executable func() (string, error), logger *slog.Logger) (*cardSigner, []string, []string, error) {
+func cardSetupFor(services []string, helper, stateDir string, st *store.Store, keys *store.Keyring, now func() time.Time,
+	providers []service.Provider, policies map[string]tara.Policy, executable func() (string, error), logger *slog.Logger) (*cardSigner, []string, []string, error) {
 	names, err := validateCardServices(services, providers, policies)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	capable := cardCapableServiceNames(providers, policies)
-	signer := discoverCardSigner(helper, stateDir, executable, logger)
+	signer := discoverCardSigner(helper, stateDir, st, keys, now, executable, logger)
 	return signer, names, capable, nil
 }
 
 // newCardSigner resolves the helper path (no PATH lookup) and verifies that it
 // speaks the supported protocol version.
-func newCardSigner(helper, stateDir string) (*cardSigner, error) {
+func newCardSigner(helper, stateDir string, st *store.Store, keys *store.Keyring, now func() time.Time) (*cardSigner, error) {
 	if strings.TrimSpace(helper) == "" || strings.TrimSpace(stateDir) == "" {
 		return nil, errCardHelperUnavailable
 	}
@@ -489,12 +508,17 @@ func newCardSigner(helper, stateDir string) (*cardSigner, error) {
 	if err != nil || version != cardHelperVersion {
 		return nil, errCardHelperUnavailable
 	}
+	if now == nil {
+		now = func() time.Time { return time.Time{} }
+	}
 	return &cardSigner{
 		helper:    absHelper,
-		pinFile:   filepath.Join(absState, cardPINName),
 		lockFile:  filepath.Join(absState, cardLockName),
 		guardFile: filepath.Join(absState, cardGuardName),
 		slot:      make(chan struct{}, 1),
+		store:     st,
+		keys:      keys,
+		now:       now,
 	}, nil
 }
 
@@ -535,7 +559,7 @@ func probeCardHelper(ctx context.Context, helper string) (int, error) {
 	if probeCtx.Err() != nil || readErr != nil || waitErr != nil {
 		return 0, errCardHelperUnavailable
 	}
-	if string(data) != "1\n" && string(data) != "1" {
+	if string(data) != "2\n" && string(data) != "2" {
 		return 0, errCardHelperUnavailable
 	}
 	return cardHelperVersion, nil
@@ -587,8 +611,13 @@ func (s *cardSigner) Sign(ctx context.Context, origin, nonce string) (cert []byt
 	if err := s.checkEligible(); err != nil {
 		return nil, nil, err
 	}
+	pin, usedCipher, err := s.resolveCardPIN(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer clearCardPIN(pin)
 
-	result := s.invoke(ctx, origin, nonce)
+	result := s.invoke(ctx, origin, nonce, pin)
 	if result.suspend {
 		s.suspend()
 	}
@@ -596,6 +625,17 @@ func (s *cardSigner) Sign(ctx context.Context, origin, nonce string) (cert []byt
 		return nil, nil, result.err
 	}
 	if result.code != "" {
+		if result.code == "wrong_pin" {
+			s.suspend()
+			if usedCipher != "" && s.store != nil {
+				if _, derr := s.store.DeleteCardPINIfMatch(usedCipher); derr != nil {
+					return nil, nil, &cardResultError{
+						err:  errors.New("could not update the stored ID card PIN1"),
+						code: "wrong_pin",
+					}
+				}
+			}
+		}
 		return nil, nil, &cardHelperFailure{code: result.code}
 	}
 	return result.cert, result.sig, nil
@@ -651,23 +691,25 @@ type helperResult struct {
 }
 
 // invoke runs the helper once with the strict bounded line protocol.
-func (s *cardSigner) invoke(ctx context.Context, origin, nonce string) helperResult {
+func (s *cardSigner) invoke(ctx context.Context, origin, nonce string, pin []byte) helperResult {
 	req, err := json.Marshal(struct {
-		Origin string `json:"origin"`
-		Nonce  string `json:"nonce"`
-	}{Origin: origin, Nonce: nonce})
+		Origin  string `json:"origin"`
+		Nonce   string `json:"nonce"`
+		Pin     string `json:"pin"`
+		Version int    `json:"version"`
+	}{Origin: origin, Nonce: nonce, Pin: string(pin), Version: cardHelperVersion})
 	if err != nil {
 		return helperResult{err: errCardInvalidInput}
 	}
 	req = append(req, '\n')
+	defer clearCardPIN(req)
 	if len(req) > cardRequestLimit {
 		return helperResult{err: errCardInvalidInput}
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, cardHelperTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(runCtx, s.helper,
-		"-pin-file", s.pinFile, "-lock-file", s.lockFile)
+	cmd := exec.CommandContext(runCtx, s.helper, "-lock-file", s.lockFile)
 	configureCardCommand(cmd)
 	cmd.Stderr = io.Discard
 	cmd.Stdin = bytes.NewReader(req)

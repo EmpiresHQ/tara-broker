@@ -27,7 +27,6 @@ const (
 	codeUnsupportedCard = "unsupported_card"
 	codeLockedByUs      = "locked_by_us"
 	codePINTriesLow     = "pin_tries_low"
-	codePINFile         = "pin_file"
 	codeWrongPIN        = "wrong_pin"
 	codeCardRemoved     = "card_removed"
 	codeBadRequest      = "bad_request"
@@ -50,7 +49,7 @@ func (f *failure) Error() string {
 func allowedCode(code string) bool {
 	switch code {
 	case codeNoReader, codeNoCard, codeCardBusy, codeUnsupportedCard,
-		codeLockedByUs, codePINTriesLow, codePINFile, codeWrongPIN,
+		codeLockedByUs, codePINTriesLow, codeWrongPIN,
 		codeCardRemoved, codeBadRequest, codeInternal:
 		return true
 	}
@@ -78,6 +77,7 @@ func codeOf(err error) string {
 type signRequest struct {
 	Origin  string
 	Nonce   string
+	Pin     []byte
 	Version int
 }
 
@@ -178,7 +178,7 @@ func parseRequestLine(line []byte) (signRequest, error) {
 	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
 		return signRequest{}, fail(codeBadRequest)
 	}
-	seen := make(map[string]bool, 3)
+	seen := make(map[string]bool, 4)
 	for dec.More() {
 		tok, err := dec.Token()
 		if err != nil {
@@ -198,6 +198,12 @@ func parseRequestLine(line []byte) (signRequest, error) {
 			if err := dec.Decode(&req.Nonce); err != nil {
 				return signRequest{}, fail(codeBadRequest)
 			}
+		case "pin":
+			var text string
+			if err := dec.Decode(&text); err != nil {
+				return signRequest{}, fail(codeBadRequest)
+			}
+			req.Pin = []byte(text)
 		case "version":
 			var raw json.RawMessage
 			if err := dec.Decode(&raw); err != nil {
@@ -268,8 +274,20 @@ func validNonce(nonce string) bool {
 	return true
 }
 
+func validPIN(pin []byte) bool {
+	if len(pin) < 4 || len(pin) > 12 {
+		return false
+	}
+	for _, b := range pin {
+		if b < '0' || b > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func validateRequest(req signRequest) error {
-	if req.Version != 1 || !validOrigin(req.Origin) || !validNonce(req.Nonce) {
+	if req.Version != 2 || !validOrigin(req.Origin) || !validNonce(req.Nonce) || !validPIN(req.Pin) {
 		return fail(codeBadRequest)
 	}
 	return nil
@@ -357,7 +375,9 @@ func writeSuccess(w io.Writer, cert, sig []byte) error {
 	return err
 }
 
-func signWithCard(req signRequest, pinFile, lockFile string, ops *lockOps, open openTransport, profiles []cardProfile) ([]byte, []byte, string) {
+func signWithCard(req signRequest, lockFile string, ops *lockOps, open openTransport, profiles []cardProfile) ([]byte, []byte, string) {
+	pin := req.Pin
+	defer clearBytes(pin)
 	if open == nil {
 		return nil, nil, codeInternal
 	}
@@ -426,12 +446,6 @@ func signWithCard(req signRequest, pinFile, lockFile string, ops *lockOps, open 
 		return nil, nil, codePINTriesLow
 	}
 
-	pin, err := readPINFile(pinFile, ops)
-	if err != nil {
-		return nil, nil, codePINFile
-	}
-	defer clearBytes(pin)
-
 	if err := createLock(lockFile, ops); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return nil, nil, codeLockedByUs
@@ -478,19 +492,18 @@ func runHelper(args []string, stdin io.Reader, stdout, stderr io.Writer, deps he
 	fs := flag.NewFlagSet("tara-cardsign", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	protocol := fs.Bool("protocol", false, "report the helper protocol version")
-	pinFile := fs.String("pin-file", "", "PIN1 file")
 	lockFile := fs.String("lock-file", "", "durable lock marker")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
 		writeFailure(stdout, codeBadRequest)
 		return 1
 	}
 	if *protocol {
-		if _, err := io.WriteString(stdout, "1\n"); err != nil {
+		if _, err := io.WriteString(stdout, "2\n"); err != nil {
 			return 1
 		}
 		return 0
 	}
-	if *pinFile == "" || *lockFile == "" {
+	if *lockFile == "" {
 		writeFailure(stdout, codeBadRequest)
 		return 1
 	}
@@ -508,16 +521,18 @@ func runHelper(args []string, stdin io.Reader, stdout, stderr io.Writer, deps he
 		writeFailure(stdout, codeBadRequest)
 		return 1
 	}
+	defer clearBytes(line)
 	req, err := parseRequestLine(line)
 	if err != nil {
 		writeFailure(stdout, codeBadRequest)
 		return 1
 	}
+	defer clearBytes(req.Pin)
 	if err := validateRequest(req); err != nil {
 		writeFailure(stdout, codeBadRequest)
 		return 1
 	}
-	cert, sig, code := signWithCard(req, *pinFile, *lockFile, deps.ops, deps.open, deps.profiles)
+	cert, sig, code := signWithCard(req, *lockFile, deps.ops, deps.open, deps.profiles)
 	if code != "" {
 		writeFailure(stdout, code)
 		return 1

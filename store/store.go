@@ -27,8 +27,9 @@ var (
 // Store is the one connection to broker.db in the state directory. Every query
 // goes through conn; mu guards all of it, the flags included.
 type Store struct {
-	db   *sql.DB
-	conn *sql.Conn
+	db       *sql.DB
+	conn     *sql.Conn
+	stateDir string
 
 	mu      sync.Mutex
 	healthy bool
@@ -108,7 +109,7 @@ func Open(stateDir string) (*Store, error) {
 		return nil, err
 	}
 
-	s := &Store{db: db, conn: conn, healthy: true}
+	s := &Store{db: db, conn: conn, stateDir: stateDir, healthy: true}
 	if err := s.prepare(); err != nil {
 		s.closeHandles()
 		if isBusy(err) {
@@ -292,6 +293,7 @@ func (s *Store) migrate() error {
 		{from: 10, to: 11, sql: schemaV11},
 		{from: 11, to: 12, sql: schemaV12},
 		{from: 12, to: 13, sql: schemaV13},
+		{from: 13, to: 14, sql: schemaV14},
 	}
 	latest := steps[len(steps)-1].to
 	if version > latest {
