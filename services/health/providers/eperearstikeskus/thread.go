@@ -253,7 +253,7 @@ func readThreadDetail(ctx context.Context, c tara.Client, tables codeTables, exp
 	if err != nil {
 		return portalMessage{}, err
 	}
-	if err := validateListPage(answer, 1, 0); err != nil {
+	if _, err := validateListPage(answer, 1, 0, nil); err != nil {
 		return portalMessage{}, err
 	}
 	if answer.Pagination.TotalCount != nil && *answer.Pagination.TotalCount != 1 {

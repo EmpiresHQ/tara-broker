@@ -246,13 +246,15 @@ func (s *Service) handleConversations(ctx context.Context, op *tara.Op, args jso
 
 // fetchListStream scans one scoped canonical FETCH stream from offset 0 until
 // a short or empty page proves its end. It refuses duplicate ids with
-// conflicting rows and an exhausted scan bound.
+// conflicting rows, a total that conflicts with the first non-null total of
+// the stream and an exhausted scan bound.
 func fetchListStream(ctx context.Context, c tara.Client, tables codeTables, kind fetchKind, personID int64, pageLimit, maxPages int) ([]portalMessage, error) {
 	if pageLimit < 1 || maxPages < 1 {
 		return nil, errInvalidConversationArgs
 	}
 	seen := make(map[int64]portalMessage)
 	var out []portalMessage
+	var total *int64
 	for page := 0; page < maxPages; page++ {
 		spec := fetchRequestSpec{
 			Kind:     kind,
@@ -271,7 +273,8 @@ func fetchListStream(ctx context.Context, c tara.Client, tables codeTables, kind
 		if len(answer.Items) > pageLimit {
 			return nil, errUnreadableAnswer
 		}
-		if err := validateListPage(answer, pageLimit, page*pageLimit); err != nil {
+		total, err = validateListPage(answer, pageLimit, page*pageLimit, total)
+		if err != nil {
 			return nil, err
 		}
 		for _, raw := range answer.Items {
@@ -302,30 +305,41 @@ func fetchListStream(ctx context.Context, c tara.Client, tables codeTables, kind
 // contract and maps its numeric status to the code word. All errors are fixed
 // and never repeat portal text.
 // validateListPage refuses a page whose echoed offset or effective limit does
-// not match the request, and any contradictory count or total. A smaller
-// server-capped limit or shifted offset would otherwise hide rows.
-func validateListPage(answer fetchAnswer, wantLimit, wantOffset int) error {
+// not match the request, any contradictory count or total, and any total that
+// conflicts with the remembered one. It returns the first non-null total to
+// remember for later pages of the stream. A smaller server-capped limit or
+// shifted offset would otherwise hide rows.
+func validateListPage(answer fetchAnswer, wantLimit, wantOffset int, remembered *int64) (*int64, error) {
 	pagination := answer.Pagination
 	if pagination.Limit != int64(wantLimit) || pagination.Offset != int64(wantOffset) {
-		return errUnreadableAnswer
+		return nil, errUnreadableAnswer
 	}
 	if len(answer.Items) > wantLimit {
-		return errUnreadableAnswer
+		return nil, errUnreadableAnswer
 	}
 	if pagination.Count != nil && *pagination.Count != int64(len(answer.Items)) {
-		return errUnreadableAnswer
+		return nil, errUnreadableAnswer
 	}
 	if pagination.TotalCount != nil {
 		total := *pagination.TotalCount
-		seenEnd := int64(wantOffset + len(answer.Items))
-		if total < seenEnd {
-			return errUnreadableAnswer
+		if remembered != nil && total != *remembered {
+			return nil, errUnreadableAnswer
 		}
-		if len(answer.Items) < wantLimit && total > seenEnd {
-			return errUnreadableAnswer
+		if remembered == nil {
+			remembered = &total
 		}
 	}
-	return nil
+	if remembered != nil {
+		total := *remembered
+		seenEnd := int64(wantOffset + len(answer.Items))
+		if total < seenEnd {
+			return nil, errUnreadableAnswer
+		}
+		if len(answer.Items) < wantLimit && total > seenEnd {
+			return nil, errUnreadableAnswer
+		}
+	}
+	return remembered, nil
 }
 
 func parseListMessage(raw json.RawMessage, tables codeTables) (portalMessage, error) {
