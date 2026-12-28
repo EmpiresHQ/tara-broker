@@ -79,10 +79,32 @@ uiModule:"DESKTOP", mode:"INIT"}`, then the same with `mode:"STATUS"` →
 `mobileAuthenticateData`. Field names inside `mobileAuthenticateData`, the control code
 field and the terminal states: **unknown** (O6).
 
-### ID card (code only, never tried)
+### ID card (native local card, code only, never tried live)
 
-`/egp_core/rest/authenticate/id-card/challenge` then `/auth`, Web eID style. Method,
-bodies, nonce, origin binding: **unknown** (O7).
+O7 is closed by the portal's public page code (2026-12-28); no answer was seen live yet.
+
+| Step | Request | Response |
+| --- | --- | --- |
+| challenge | `GET /egp_core/rest/authenticate/id-card/challenge` with the attempt's cookies | JSON field `nonce` (44 to 128 printable ASCII characters) |
+| sign | the page's `web-eid.js` `authenticate(nonce)` | the same Web eID token (`web-eid:1.0`, ES384) as TARA, but the digest origin is the portal's own `https://eperearstikeskus.ee` |
+| auth | `POST /egp_core/rest/authenticate/id-card/auth` `{"application":"PATIENT","uiModule":"DESKTOP","authToken":"<the token as a JSON STRING, not an object>"}` | HTTP 200 and `acknowledgment.responseCode == "ACC"` |
+
+- `appServiceType` is undefined in the normal login and is not sent. The token is
+  serialized with the shared `authn.WebEIDToken` JSON tags and carried as the string value
+  of `authToken`.
+- The submit requires exactly HTTP 200 with ACC; HTTP 201, ERR, REJ and any other refusal
+  end the login without a context read. A bad or missing nonce ends before any signer
+  call.
+- The challenge and submit routes live under `/egp_core/rest/authenticate/id-card/` on the
+  pinned portal origin, declared as portal routes by the direct binding and called through
+  the runtime's JSON path. No TARA origin is involved.
+- Local card login uses the same per-portal switch, helper, guards, lock and enrolment as
+  every other card portal (task 051): self only, PIN1 only, no PIN/token/name/code/proof in
+  logs, audit, errors, MCP answers or fixtures. The plugin holds no signing code; the core
+  passes the nonce to `Runtime.CardProof` and the signer binds the proof to the portal
+  origin from the service declaration, never from a portal answer.
+- Tested against the local fake and the real core with a synthetic signer; the owner's
+  live check with a real card follows.
 
 ### Session lifetime
 
@@ -312,7 +334,7 @@ or route. No organizationRegCode has been independently verified, so none is cla
 | --- | --- | --- |
 | Smart-ID QR login | evidenced; status body from the site's code | owner login; O1 closed by code |
 | Mobile-ID login | blocked | O6 → T7 |
-| ID card login | blocked | O7 → T8a, T8b |
+| ID card login | code; local fake and core tests with a synthetic signer; not confirmed live | O7 closed by code; live check follows |
 | `doctor` | evidenced (context keys) | EVID self; needs T3a login |
 | `conversations` (list) | empty ACC evidenced; items synthetic-only | O3 |
 | `conversation` (thread) | synthetic-only; completeness blocked | O3, O4 |
@@ -331,7 +353,7 @@ or route. No organizationRegCode has been independently verified, so none is cla
 | O4 | Pagination totals, max limit, end-of-stream rule | T4b completeness claim, hence T6a, T6b |
 | O5 | Conversations on another platform? | T9 only |
 | O6 | Mobile-ID response and control-code fields | T7 |
-| O7 | Native ID card challenge/auth | T8a, T8b |
+| O7 | Closed by the site's public code on 2026-12-28 (see Login); live check follows | — |
 | O8 | `register.code`/`employeeCode` vs Health IDs; Perekliinik organizationRegCode | T3d live matching; T3c PracticeRegCodes (stay empty) |
 | O9 | Idle lifetime without requests; expired context shape | no E21 row (future keepalive policy) |
 | O10 | Estonian `crossCommunication.other` subject text | T-x2 |

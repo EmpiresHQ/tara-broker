@@ -343,10 +343,15 @@ func TestFullDirectLogin(t *testing.T) {
 	if len(b.ProviderRoutes) != 0 {
 		t.Fatal("the direct binding declares a non-native provider origin")
 	}
-	offers := b.Provider.Offers()
-	if len(offers) != 1 || offers[0].Method != authn.MethodSmartIDQR ||
-		offers[0].Surface != authn.SurfaceQRPNG || offers[0].Input != authn.InputNone {
-		t.Fatal("the binding does not offer only the direct Smart-ID QR picture")
+	var sawQR bool
+	for _, offer := range b.Provider.Offers() {
+		if offer.Method == authn.MethodSmartIDQR && offer.Surface == authn.SurfaceQRPNG &&
+			offer.Input == authn.InputNone {
+			sawQR = true
+		}
+	}
+	if !sawQR {
+		t.Fatal("the binding does not offer the direct Smart-ID QR picture")
 	}
 
 	recs := f.Requests()

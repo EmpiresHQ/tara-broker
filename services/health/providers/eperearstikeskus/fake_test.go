@@ -2,6 +2,9 @@ package eperearstikeskus
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/sha512"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -10,6 +13,7 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/cookiejar"
 	"os"
@@ -36,6 +40,8 @@ const (
 	opFetch          = "fetch"
 	opSave           = "save"
 	opSavePartial    = "save_partial"
+	opCardChallenge  = "card_challenge"
+	opCardAuth       = "card_auth"
 )
 
 type fakeContextMode int
@@ -73,6 +79,20 @@ const (
 	fakeQRSuccessLookingRefusal
 )
 
+type fakeCardMode int
+
+const (
+	fakeCardNormal fakeCardMode = iota
+	fakeCardChallengeMalformed
+	fakeCardChallengeMissingNonce
+	fakeCardChallengeShortNonce
+	fakeCardChallengeLongNonce
+	fakeCardAuthERR
+	fakeCardAuthREJ
+	fakeCardAuth201
+	fakeCardAuth500
+)
+
 type fakeGeneralOutcome int
 
 const (
@@ -95,6 +115,7 @@ type fakeSession struct {
 	authenticated bool
 	activeQR      bool
 	frame         int
+	cardNonce     string
 	principalID   int64
 }
 
@@ -111,18 +132,21 @@ type fakePortal struct {
 	last     *fakeSession
 	next     int
 
-	contextMode     fakeContextMode
-	contextSequence []fakeContextMode
-	contextSeqIndex int
-	qrMode          fakeQRMode
-	generalOutcome  fakeGeneralOutcome
-	generalSequence []fakeGeneralOutcome
-	generalSeqIndex int
-	refreshHold     chan struct{}
-	secondClass     bool
-	duplicateClass  bool
-	staleFrames     bool
-	termsOverride   *bool
+	contextMode       fakeContextMode
+	contextSequence   []fakeContextMode
+	cardMode          fakeCardMode
+	cardCertDER       []byte
+	contextSeqIndex   int
+	qrMode            fakeQRMode
+	generalOutcome    fakeGeneralOutcome
+	generalSequence   []fakeGeneralOutcome
+	generalSeqIndex   int
+	refreshHold       chan struct{}
+	cardChallengeHold chan struct{}
+	secondClass       bool
+	duplicateClass    bool
+	staleFrames       bool
+	termsOverride     *bool
 
 	contextBodies map[fakeContextMode][]byte
 	classA        []byte
@@ -141,6 +165,7 @@ func newFakePortal(t testing.TB) *fakePortal {
 		counts: map[string]int{
 			opInit: 0, opRefresh: 0, opStatus: 0, opContext: 0,
 			opClassificators: 0, opGeneral: 0, opFetch: 0, opSave: 0, opSavePartial: 0,
+			opCardChallenge: 0, opCardAuth: 0,
 		},
 		sessions:      make(map[string]*fakeSession),
 		contextBodies: make(map[fakeContextMode][]byte),
@@ -279,6 +304,10 @@ func (tr fakeTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		hold = f.refreshHold
 		f.refreshHold = nil
 	}
+	if r.URL.Path == cardChallengePath && f.cardChallengeHold != nil {
+		hold = f.cardChallengeHold
+		f.cardChallengeHold = nil
+	}
 	f.mu.Unlock()
 	if hold != nil {
 		select {
@@ -310,6 +339,16 @@ func (f *fakePortal) handleLocked(r *http.Request, body []byte) *http.Response {
 			return fakeTextResponse(http.StatusMethodNotAllowed, "method not allowed")
 		}
 		return f.handleStatusLocked(r, body)
+	case cardChallengePath:
+		if r.Method != http.MethodGet {
+			return fakeTextResponse(http.StatusMethodNotAllowed, "method not allowed")
+		}
+		return f.handleCardChallengeLocked(r, body)
+	case cardAuthPath:
+		if r.Method != http.MethodPost {
+			return fakeTextResponse(http.StatusMethodNotAllowed, "method not allowed")
+		}
+		return f.handleCardAuthLocked(r, body)
 	case contextPath:
 		if r.Method != http.MethodGet {
 			return fakeTextResponse(http.StatusMethodNotAllowed, "method not allowed")
@@ -502,6 +541,170 @@ func fakeFailureBody(messageCode, detailResponse, responseCode string, data any)
 func marshalJSONNoTest(v any) []byte {
 	raw, _ := json.Marshal(v)
 	return raw
+}
+
+func (f *fakePortal) handleCardChallengeLocked(r *http.Request, body []byte) *http.Response {
+	f.counts[opCardChallenge]++
+	if !f.headersOK(r) || len(body) != 0 {
+		return fakeJSONResponse(http.StatusBadRequest, map[string]any{"error": "request"})
+	}
+	switch f.cardMode {
+	case fakeCardChallengeMalformed:
+		return fakeJSONResponse(http.StatusOK, []byte(`{"`+malformedMarker+`":`))
+	case fakeCardChallengeMissingNonce:
+		return fakeJSONResponse(http.StatusOK, map[string]any{"other": "synthetic"})
+	case fakeCardChallengeShortNonce:
+		return fakeJSONResponse(http.StatusOK, map[string]any{"nonce": "short-nonce"})
+	case fakeCardChallengeLongNonce:
+		return fakeJSONResponse(http.StatusOK, map[string]any{"nonce": strings.Repeat("N", 129)})
+	}
+	f.next++
+	nonce := fmt.Sprintf("SYNTH-CARD-%03d-%s", f.next, strings.Repeat("N", 30))
+	s := &fakeSession{
+		number:      f.next,
+		cookie:      fmt.Sprintf("synthetic-session-%d", f.next),
+		cardNonce:   nonce,
+		principalID: testOwnerPersonID,
+	}
+	f.sessions[s.cookie] = s
+	f.order = append(f.order, s)
+	f.last = s
+	header := http.Header{}
+	header.Add("Set-Cookie", jsessionCookie+"="+s.cookie+"; Path="+cookiePath+"; Secure; HttpOnly")
+	return fakeJSONResponseWithHeader(http.StatusOK, header, marshalJSONNoTest(map[string]any{"nonce": nonce}))
+}
+
+func (f *fakePortal) handleCardAuthLocked(r *http.Request, body []byte) *http.Response {
+	f.counts[opCardAuth]++
+	if !f.headersOK(r) {
+		return fakeJSONResponse(http.StatusBadRequest, map[string]any{"error": "headers"})
+	}
+	s := f.sessionFromRequestLocked(r)
+	if s == nil || s.cardNonce == "" {
+		return fakeTextResponse(http.StatusForbidden, "forbidden")
+	}
+	nonce := s.cardNonce
+	s.cardNonce = ""
+	if !fakeCardAuthBodyValid(body, f.origin, nonce, f.cardCertDER) {
+		return fakeCardRefusalResponse(http.StatusForbidden, "REJ")
+	}
+	switch f.cardMode {
+	case fakeCardAuthERR:
+		return fakeJSONResponse(http.StatusOK, fakeFailureBody("CARD_ERR", "ERR", "ERR", nil))
+	case fakeCardAuthREJ:
+		return fakeJSONResponse(http.StatusOK, fakeFailureBody("CARD_REJ", "REJ", "REJ", nil))
+	case fakeCardAuth201:
+		s.authenticated = true
+		return fakeJSONResponse(http.StatusCreated, map[string]any{"acknowledgment": fakeACK("ACC")})
+	case fakeCardAuth500:
+		return fakeJSONResponse(http.StatusInternalServerError, map[string]any{"acknowledgment": fakeACK("ACC")})
+	}
+	s.authenticated = true
+	return fakeJSONResponse(http.StatusOK, map[string]any{"acknowledgment": fakeACK("ACC")})
+}
+
+func fakeCardRefusalResponse(status int, code string) *http.Response {
+	return fakeJSONResponse(status, map[string]any{
+		"acknowledgment": map[string]any{
+			"responseCode":             code,
+			"acknowledgmentDetailList": []any{fakeFailureDetail("CARD_REFUSED", code)},
+		},
+	})
+}
+
+func fakeCardAuthBodyValid(body []byte, origin, nonce string, certDER []byte) bool {
+	var outer map[string]json.RawMessage
+	if err := json.Unmarshal(body, &outer); err != nil || outer == nil {
+		return false
+	}
+	if !exactJSONKeys(outer, "application", "uiModule", "authToken") {
+		return false
+	}
+	app, ok := decodeJSONString(outer["application"])
+	if !ok || app != "PATIENT" {
+		return false
+	}
+	ui, ok := decodeJSONString(outer["uiModule"])
+	if !ok || ui != "DESKTOP" {
+		return false
+	}
+	tokenText, ok := decodeJSONString(outer["authToken"])
+	if !ok {
+		return false
+	}
+	var tokDoc map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(tokenText), &tokDoc); err != nil || tokDoc == nil {
+		return false
+	}
+	if !exactJSONKeys(tokDoc, "unverifiedCertificate", "algorithm", "signature", "format", "appVersion") {
+		return false
+	}
+	certText, ok := decodeJSONString(tokDoc["unverifiedCertificate"])
+	if !ok {
+		return false
+	}
+	algorithm, ok := decodeJSONString(tokDoc["algorithm"])
+	if !ok || algorithm != "ES384" {
+		return false
+	}
+	sigText, ok := decodeJSONString(tokDoc["signature"])
+	if !ok {
+		return false
+	}
+	format, ok := decodeJSONString(tokDoc["format"])
+	if !ok || format != "web-eid:1.0" {
+		return false
+	}
+	appVersion, ok := decodeJSONString(tokDoc["appVersion"])
+	if !ok || appVersion == "" {
+		return false
+	}
+	cert, err := base64.StdEncoding.Strict().DecodeString(certText)
+	if err != nil || len(cert) == 0 || len(certDER) == 0 || !bytes.Equal(cert, certDER) {
+		return false
+	}
+	sig, err := base64.StdEncoding.Strict().DecodeString(sigText)
+	if err != nil || len(sig) != 96 {
+		return false
+	}
+	parsed, err := x509.ParseCertificate(cert)
+	if err != nil {
+		return false
+	}
+	pub, ok := parsed.PublicKey.(*ecdsa.PublicKey)
+	if !ok {
+		return false
+	}
+	o := sha512.Sum384([]byte(origin))
+	n := sha512.Sum384([]byte(nonce))
+	joined := make([]byte, 0, 96)
+	joined = append(joined, o[:]...)
+	joined = append(joined, n[:]...)
+	digest := sha512.Sum384(joined)
+	r := new(big.Int).SetBytes(sig[:48])
+	s := new(big.Int).SetBytes(sig[48:])
+	return ecdsa.Verify(pub, digest[:], r, s)
+}
+
+func (f *fakePortal) SetCardMode(mode fakeCardMode) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cardMode = mode
+}
+
+func (f *fakePortal) SetCardCert(certDER []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cardCertDER = append([]byte(nil), certDER...)
+}
+
+func (f *fakePortal) HoldNextCardChallenge() func() {
+	f.mu.Lock()
+	hold := make(chan struct{})
+	f.cardChallengeHold = hold
+	f.mu.Unlock()
+	var once sync.Once
+	return func() { once.Do(func() { close(hold) }) }
 }
 
 func (f *fakePortal) handleContextLocked(r *http.Request) *http.Response {

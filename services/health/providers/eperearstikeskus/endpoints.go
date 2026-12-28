@@ -21,6 +21,9 @@ const (
 	qrInitPath    = restPrefix + "/authenticate/smart-id/qr/init"
 	qrRefreshPath = restPrefix + "/authenticate/smart-id/qr/refresh"
 	qrStatusPath  = restPrefix + "/authenticate/smart-id/qr/status"
+
+	cardChallengePath = restPrefix + "/authenticate/id-card/challenge"
+	cardAuthPath      = restPrefix + "/authenticate/id-card/auth"
 )
 
 // endpoints is every service operation this plugin declares through the
