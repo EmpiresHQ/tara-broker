@@ -48,11 +48,21 @@ blocked). Fixtures in `testdata/` are synthetic; their values prove nothing.
 - Terminal failures: `acknowledgment.responseCode` other than `ACC`, with codes
   `USER_REFUSED`, `SESSION_TIMEOUT`, `SMART_006` (RECON). A non-ACC acknowledgment wins
   over a success-looking payload.
-- **Unknown (O1):** the status request body; whether `sessionId` is ever sent back
-  (refresh works with the init body, so the jar carries the session); where the failure
-  code sits (`qr.json` assumes `acknowledgmentDetailList[].messageCode`, by analogy with
-  the measured fetch REJ envelope); whether a top-level `acknowledgment` wraps the auth
-  responses at all (assumed in `qr.json`).
+- **O1, code (2026-12-28, public script `main-54FNSEOJ.js`, no login):**
+  - `status` and `refresh` send the same body, `{"application":"PATIENT","uiModule":"DESKTOP"}`.
+    `sessionId` is never sent back: the jar carries the session.
+  - The site's `init` body now has a third key, `appServiceType`; its value was not
+    determined. The measured login of 2026-12-16 worked without it. Send the measured body.
+  - Every auth response has a top-level `acknowledgment`. It is a success only with HTTP
+    200 and `acknowledgment.responseCode == "ACC"`; the data is in `smartIdAuthenticateData`.
+  - The failure code is in `acknowledgment.acknowledgmentDetailList[].messageCode`.
+  - `SMART_006` on `status` means the server no longer holds the login state. The site then
+    reads `get-session-context` once and treats `isAuthorizedUser:true` with a
+    `personalCode` as a finished login; otherwise the login failed.
+  - The status enum also has `USER_CANCELLED`, `TIMEOUT`, `OTHER` and `SMART_1xx` codes.
+    Which of them the QR flow returns in `smartIdAuthenticateData.status` was not seen:
+    any value but `OUTSTANDING_TRANSACTION` and `USER_AUTHENTICATED` ends the login.
+  - Not confirmed live yet; the owner's first login through the broker confirms it.
 - Web2app (`…/smart-id/web2app/init|status`), Google and passkeys: out of scope; Google
   and WebAuthn are switched off on the web (RECON).
 
@@ -263,7 +273,7 @@ or route. No organizationRegCode has been independently verified, so none is cla
 
 | Item | Status | Evidence / gate |
 | --- | --- | --- |
-| Smart-ID QR login | evidenced, status body open | owner login; O1 |
+| Smart-ID QR login | evidenced; status body from the site's code | owner login; O1 closed by code |
 | Mobile-ID login | blocked | O6 → T7 |
 | ID card login | blocked | O7 → T8a, T8b |
 | `doctor` | evidenced (context keys) | EVID self; needs T3a login |
@@ -278,7 +288,7 @@ or route. No organizationRegCode has been independently verified, so none is cla
 
 | ID | Missing fact | Gates |
 | --- | --- | --- |
-| O1 | QR status request body, `sessionId` use, failure-code location, auth `acknowledgment` wrapper | T2 (QR handlers), T3a |
+| O1 | Closed by the site's code on 2026-12-28 (see Login); the first live login confirms it | — |
 | O2 | Cookie flags and AWS cookie paths/expiry | T3c (measured cookie policy) |
 | O3 | Real message item shape (types, time format, `threadTop`, relations) | T9; T4a/T4b stay synthetic until then |
 | O4 | Pagination totals, max limit, end-of-stream rule | T4b completeness claim, hence T6a, T6b |
@@ -290,8 +300,7 @@ or route. No organizationRegCode has been independently verified, so none is cla
 | O10 | Estonian `crossCommunication.other` subject text | T-x2 |
 | O11 | Attachment item fields | attachment names in T4b (omitted until then) |
 
-O1 needs one sanitized capture during the owner's next QR login; O10 one read of the
-public bundle's et translation. Neither sends a message.
+O10 needs one read of the public bundle's et translation. It sends no message.
 
 ## Fixtures (`testdata/`, synthetic)
 

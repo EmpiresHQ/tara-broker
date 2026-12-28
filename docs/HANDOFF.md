@@ -16,7 +16,7 @@ This page is for the next lead agent. It covers where the work stands, what to d
 | **E24-T4**: first live booking (SENIOR + owner) | Done on 2026-12-23, see "Measured by T4" in `docs/plan/E24-registry-booking.md`. **Never cancel the booked appointment**: the owner needs it. | — |
 | **E24-T5**: `book` tool (CODER) | Done. A paid time was booked and cancelled live on 2026-12-27; the portal's error answers are not measured. | — |
 | E24 "Later": change an appointment | Cancel is done (`cancel_appointment`). Change is not planned in detail. | — |
-| **E21** e-Perearstikeskus | Blocked on open item O1. | A HAR file of the owner's login from the browser: DevTools, Network, Preserve log, log in by QR, then Save all as HAR. |
+| **E21** e-Perearstikeskus | In work on `feature/eperearstikeskus`. Open item O1 was closed by the site's public code; no HAR file is needed. | The owner's first QR login, then a real conversation for O3 and O4 before replies. |
 | **E22-T9**: first live doctor message | Done in code. | The owner sends the first message in person. Never send a test message alone. |
 | E17-T4, E21-T8a/T8b (ID card) | Deferred. | The owner gets an ID card. |
 | E8 e-MTA; E23 settings and eID Easy | Later. | — |
