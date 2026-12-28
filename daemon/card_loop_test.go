@@ -41,6 +41,10 @@ const (
 
 var cardLoopStart = time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
 
+// cardLoopScanStep advances the fake clock in small steps so a parked scan is
+// not jumped over while the loop is still finishing one.
+const cardLoopScanStep = 200 * time.Millisecond
+
 // --- the fake card helper, running as the test binary under a symlink ---
 
 // TestMain lets a copy or symlink of the test binary act as the fake
@@ -1657,7 +1661,10 @@ func TestCardLoopStartsAfterSwitchOn(t *testing.T) {
 	}
 	h := startRun(t, cfg, cardDaemonDeps(p, &logs, func(st *store.Store) { liveStore = st }))
 	h.waitReady(t)
-	waitParkedDeadline(t, p.Clock, 1)
+	started := p.Clock.Now()
+	// The card loop's own parked deadline is one minute after start; waiting
+	// for it means its first scan, with the switch still off, has finished.
+	p.Clock.WaitTimer(t, started.Add(time.Minute), started.Add(time.Minute))
 	if got := fakeCardHelperCallCount(callsPath); got != 0 {
 		t.Fatalf("with nothing switched on the helper ran %d time(s), want 0", got)
 	}
@@ -1665,8 +1672,9 @@ func TestCardLoopStartsAfterSwitchOn(t *testing.T) {
 	if err := liveStore.SetCardEnabled("health", true, nil); err != nil {
 		t.Fatalf("turning the portal switch on: %v", err)
 	}
-	p.Clock.Advance(time.Minute)
-	waitCardCondition(t, func() bool { return fakeCardHelperCallCount(callsPath) == 1 })
+	p.Clock.AdvanceUntil(t, cardLoopScanStep, func() bool {
+		return fakeCardHelperCallCount(callsPath) == 1
+	})
 	waitCardCondition(t, func() bool {
 		cs, err := liveStore.CardState("health")
 		if err != nil || cs.State != "enrolled" || cs.Owner != cardLoopPersonCode {

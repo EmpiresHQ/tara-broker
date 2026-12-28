@@ -740,10 +740,20 @@ func TestCardLoopSkipsAutomaticLoginWithoutUsablePIN(t *testing.T) {
 			}
 			h := startRun(t, cfg, cardDaemonDeps(p, &logs, func(st *store.Store) { liveStore = st }))
 			h.waitReady(t)
-			waitParkedDeadline(t, p.Clock, 1)
+			started := p.Clock.Now()
 			if liveStore == nil {
 				t.Fatal("the live store was not observed")
 			}
+			wantReason := "pin_missing"
+			if mode != "absent" {
+				wantReason = "pin_unreadable"
+			}
+			reasonLog := "reason=" + wantReason
+			reasonCount := func() int { return strings.Count(logs.String(), reasonLog) }
+			fakeportal.Eventually(t, func() bool { return reasonCount() == 1 })
+			// The card loop's parked deadline after its first scan is one
+			// minute after start; waiting for it means that scan has finished.
+			p.Clock.WaitTimer(t, started.Add(time.Minute), started.Add(time.Minute))
 			checkNoAttempt := func(stage string) {
 				t.Helper()
 				if got := fakeCardHelperCallCount(callsPath); got != 0 {
@@ -762,7 +772,8 @@ func TestCardLoopSkipsAutomaticLoginWithoutUsablePIN(t *testing.T) {
 			}
 			checkNoAttempt("first scan")
 			p.Clock.Advance(time.Minute)
-			waitParkedDeadline(t, p.Clock, 1)
+			fakeportal.Eventually(t, func() bool { return reasonCount() == 2 })
+			p.Clock.WaitTimer(t, started.Add(2*time.Minute), started.Add(2*time.Minute))
 			checkNoAttempt("second scan")
 
 			replacement, err := seedKeys.EncryptCardPIN([]byte("246810"))
@@ -772,8 +783,9 @@ func TestCardLoopSkipsAutomaticLoginWithoutUsablePIN(t *testing.T) {
 			if err := liveStore.SetCardPIN(replacement, p.Clock.Now().Unix()); err != nil {
 				t.Fatalf("SetCardPIN replacement: %v", err)
 			}
-			p.Clock.Advance(time.Minute)
-			waitCardCondition(t, func() bool { return fakeCardHelperCallCount(callsPath) == 1 })
+			p.Clock.AdvanceUntil(t, cardLoopScanStep, func() bool {
+				return fakeCardHelperCallCount(callsPath) == 1
+			})
 			p.Clock.AdvanceUntil(t, tara.LoginPoll, func() bool {
 				return len(cardLoopAuditRows(t, liveStore)) == 1
 			})
