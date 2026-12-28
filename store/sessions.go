@@ -28,6 +28,14 @@ type Session struct {
 	CreatedAt      int64
 	Binding        string
 	AuthAt         int64
+	// LandingValue is the secret captured from the final login landing and
+	// sent by the core as a request header. It is never printed or returned in
+	// an error; it goes away with the session row.
+	LandingValue string
+	// LandingOrigin is the canonical portal origin that issued LandingValue.
+	// A session whose stored origin differs from the current service origin
+	// cannot send the secret and is dropped on recovery.
+	LandingOrigin string
 
 	// LoginPerson marks a login write whose CompleteLogin proved a person with
 	// a canonical Estonian code. It is write-only metadata and never persisted
@@ -664,15 +672,17 @@ func saveLoginTx(tx *sql.Tx, p Principal, sess Session) error {
 		return err
 	}
 	_, err = tx.Exec(
-		`INSERT INTO sessions(service, user_agent, cookies, expires_at, refreshed_at, unsettled_since, created_at, binding, auth_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO sessions(service, user_agent, cookies, expires_at, refreshed_at, unsettled_since, created_at, binding, auth_at, landing_value, landing_origin)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(service) DO UPDATE SET user_agent = excluded.user_agent, cookies = excluded.cookies,
 			expires_at = excluded.expires_at, refreshed_at = excluded.refreshed_at,
 			unsettled_since = excluded.unsettled_since, created_at = excluded.created_at,
-			binding = excluded.binding, auth_at = excluded.auth_at`,
+			binding = excluded.binding, auth_at = excluded.auth_at, landing_value = excluded.landing_value,
+			landing_origin = excluded.landing_origin`,
 		sess.Service, sess.UserAgent, cookies, sess.ExpiresAt, sess.RefreshedAt,
 		nullableSeconds(sess.UnsettledSince), sess.CreatedAt,
-		nullableText(sess.Binding), nullableSeconds(sess.AuthAt))
+		nullableText(sess.Binding), nullableSeconds(sess.AuthAt), nullableText(sess.LandingValue),
+		nullableText(sess.LandingOrigin))
 	return err
 }
 
@@ -685,11 +695,11 @@ func (s *Store) LoadSession(service string) (Session, error) {
 		// that a stored value that is not a number reads as ErrCorrupt instead
 		// of as a scan error.
 		var rawCookies string
-		var expiresAt, refreshedAt, unsettledSince, createdAt, binding, authAt any
+		var expiresAt, refreshedAt, unsettledSince, createdAt, binding, authAt, landingValue, landingOrigin any
 		if err := tx.QueryRow(
-			`SELECT user_agent, cookies, expires_at, refreshed_at, unsettled_since, created_at, binding, auth_at
+			`SELECT user_agent, cookies, expires_at, refreshed_at, unsettled_since, created_at, binding, auth_at, landing_value, landing_origin
 			 FROM sessions WHERE service = ?`, service).
-			Scan(&sess.UserAgent, &rawCookies, &expiresAt, &refreshedAt, &unsettledSince, &createdAt, &binding, &authAt); err != nil {
+			Scan(&sess.UserAgent, &rawCookies, &expiresAt, &refreshedAt, &unsettledSince, &createdAt, &binding, &authAt, &landingValue, &landingOrigin); err != nil {
 			return err
 		}
 		var ok bool
@@ -710,6 +720,12 @@ func (s *Store) LoadSession(service string) (Session, error) {
 		}
 		if sess.AuthAt, ok = optionalSeconds(authAt); !ok {
 			return corruptSession(service, "auth_at")
+		}
+		if sess.LandingValue, ok = optionalText(landingValue); !ok {
+			return corruptSession(service, "landing_value")
+		}
+		if sess.LandingOrigin, ok = optionalText(landingOrigin); !ok {
+			return corruptSession(service, "landing_origin")
 		}
 		cookies, err := decodeCookies(rawCookies)
 		if err != nil {
@@ -744,9 +760,9 @@ func (s *Store) LoadPrincipal(service string) (Principal, error) {
 
 // UpdateSessionState writes the mutable state of exactly one existing stored
 // session — its cookies, expiry, refresh time and unsettled flag — as one
-// snapshot. It preserves the row's original creation time, user agent, binding
-// and authentication anchor, and refuses a missing row instead of inserting
-// one.
+// snapshot. It preserves the row's original creation time, user agent, binding,
+// authentication anchor, landing secret and landing origin, and refuses a
+// missing row instead of inserting one.
 func (s *Store) UpdateSessionState(row Session) error {
 	if row.Service == "" {
 		return userError(errors.New("session update has no service"))

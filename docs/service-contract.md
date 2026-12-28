@@ -36,7 +36,7 @@ A portal implements service.Plugin. An identity provider implements authn.Provid
 | Piece | Interface | Required |
 | --- | --- | --- |
 | Name, title, origin, declared endpoints | `tara.Service` | yes |
-| Manifest, binding callbacks, cookie rules and session policy | `service.Plugin` | yes |
+| Manifest, binding callbacks, cookie rules, session policy, landing rule and constant headers | `service.Plugin` | yes |
 | CompleteLogin and Liveness | `tara.Service` | yes |
 | Refresh | `tara.Refresher` | Renew only |
 | VerifySelf | `tara.SelfVerifier` | self-only portals requiring an explicit current-person check |
@@ -65,7 +65,8 @@ A portal implements service.Plugin. An identity provider implements authn.Provid
 3. **`op.Subject` is verified.** When a tool handler runs, the core has just read from the portal that the session resolves to `op.Subject`.
 4. **A deadline.** The `ctx` of a tool handler and of actor discovery ends before the session's refresh reserve. `Liveness`, `Refresh` and `CompleteLogin` get a context limited to one request timeout. `Switch` gets a context that neither the caller nor a shutdown can cancel, with its own timeout. The client refuses requests once the operation is over, whatever `ctx` the plugin passes.
 5. **Arguments are passed through untouched.** `args` is exactly what the agent sent; the core does not validate it.
-6. **Persistence is the core's job.** Cookies, expiry and the actor cache are stored by the core. A plugin stores nothing.
+6. **Persistence is the core's job.** Cookies, expiry, the captured landing secret and the actor cache are stored by the core. A plugin stores nothing.
+7. **Declared portal headers are the core's job.** If a portal declares the supported landing rule (`/auth`, `TabId` into `tabId`), the core captures the secret once from the first successful landing on that exact path and portal origin, stores it and its canonical origin with the session, sends it only to that origin, and never sends it to a changed origin or port at completion or recovery. A plugin never sees the value, cannot set or override the header, and must not put it in logs, errors or results. Callback URLs and logs drop the whole query when it carries a protected value; every response is filtered with all values seen in the attempt, JSON is decoded before comparison so escaped strings and keys are caught, and an unremovable echo fails closed with a fixed error. The declared constant header `currentLanguage: et` is also sent by the core to the declaring portal origin only, and only that exact constant declaration is accepted; caller-supplied copies are removed before checking the destination. A login with the declared landing value missing, repeated, malformed or invalid fails with the fixed message `the portal did not return the required login landing value` before Finalize. Block warning logs never contain an unfiltered response header value. Portals that declare nothing keep their previous behavior, including their own response headers.
 
 ## What a plugin guarantees to the core
 
@@ -76,7 +77,7 @@ A portal implements service.Plugin. An identity provider implements authn.Provid
 5. **Strict arguments.** Every handler starts with `service.DecodeArgs`; an unknown argument is `bad_request` and no request is sent.
 6. **The status mapping below, without exceptions.**
 7. **Nothing from a response body in an error.** Error messages are fixed strings written in the plugin, plus at most a status code.
-8. **Bounded projected results.** Use contracts §7 whole-item paging and explicit delivery receipts. Never log clinical content, stored inputs or authentication data.
+8. **Bounded projected results.** Use contracts §7 whole-item paging and explicit delivery receipts. Never log clinical content, stored inputs or authentication data, including any landing value or portal header.
 9. **`Liveness` is the authority on expiry.** It returns `tara.ErrExpired` only when the portal's own session check says the session is dead.
 10. **`Current` is cheap and safe to repeat.** It is called several times per operation.
 

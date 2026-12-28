@@ -12,6 +12,7 @@ import (
 	"sync"
 	"unicode"
 
+	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/tara"
 )
 
@@ -38,11 +39,14 @@ type answerFunc func(req tara.Request) (*tara.Response, error)
 // response rules of contracts section 5, and records what it was asked. It is
 // safe for concurrent use.
 type FakeClient struct {
-	endpoints     []tara.Endpoint // fixed at construction
-	origin        string          // the declared portal origin, for SendOrigin
-	agent         bool            // agent mode: only agent-readable endpoints
-	toolAuthority tara.Authority  // selected tool authority when hasAuthority is true
-	hasAuthority  bool            // explicit tool authority overrides the agent flag
+	endpoints       []tara.Endpoint       // fixed at construction
+	origin          string                // the declared portal origin, for SendOrigin
+	agent           bool                  // agent mode: only agent-readable endpoints
+	landingQuery    string                // declared landing query parameter
+	secretHeader    string                // declared landing secret header, never plugin-settable
+	constantHeaders []tara.ConstantHeader // declared constant portal headers
+	toolAuthority   tara.Authority        // selected tool authority when hasAuthority is true
+	hasAuthority    bool                  // explicit tool authority overrides the agent flag
 
 	mu           sync.Mutex
 	answers      map[string]answerFunc // by endpoint name
@@ -94,13 +98,28 @@ func NewFakeClient(def tara.Service, agentMode bool) *FakeClient {
 		panic("taratest: NewFakeClient needs a service")
 	}
 	_, careSource := def.(tara.CareSource)
+	landingQuery, secretHeader, constantHeaders := fakePolicyHeaders(def)
 	return &FakeClient{
-		endpoints:   append([]tara.Endpoint(nil), def.Endpoints()...),
-		origin:      def.Origin(),
-		agent:       agentMode,
-		answers:     make(map[string]answerFunc),
-		careAllowed: careSource,
+		endpoints:       append([]tara.Endpoint(nil), def.Endpoints()...),
+		origin:          def.Origin(),
+		agent:           agentMode,
+		landingQuery:    landingQuery,
+		secretHeader:    secretHeader,
+		constantHeaders: constantHeaders,
+		answers:         make(map[string]answerFunc),
+		careAllowed:     careSource,
 	}
+}
+
+// fakePolicyHeaders copies the new declarations from a plugin's manifest when
+// the service has one. A service without a manifest declares none.
+func fakePolicyHeaders(def tara.Service) (string, string, []tara.ConstantHeader) {
+	plugin, ok := def.(interface{ Manifest() service.Manifest })
+	if !ok {
+		return "", "", nil
+	}
+	policy := plugin.Manifest().Policy
+	return policy.Landing.Query, policy.Landing.Header, append([]tara.ConstantHeader(nil), policy.ConstantHeaders...)
 }
 
 // authority returns the fake's derived request authority.
@@ -212,7 +231,11 @@ func (c *FakeClient) Do(ctx context.Context, req tara.Request) (*tara.Response, 
 	}
 	// Freeze the whole request, body included, before validation and sending.
 	req = copyRequest(req)
-	ep, path, err := tara.CheckAuthorized(c.endpoints, c.authority(), req)
+	policy := tara.Policy{
+		Landing:         tara.LandingRule{Header: c.secretHeader},
+		ConstantHeaders: c.constantHeaders,
+	}
+	ep, path, err := tara.CheckAuthorizedForPolicy(c.endpoints, c.authority(), req, policy)
 	if err != nil {
 		c.reject(req)
 		return nil, err
@@ -223,6 +246,17 @@ func (c *FakeClient) Do(ctx context.Context, req tara.Request) (*tara.Response, 
 			sent.Header = make(map[string][]string)
 		}
 		sent.Header.Set("Origin", c.origin)
+	}
+	for _, h := range c.constantHeaders {
+		if sent.Header == nil {
+			sent.Header = make(map[string][]string)
+		}
+		for name := range sent.Header {
+			if strings.EqualFold(name, h.Name) {
+				delete(sent.Header, name)
+			}
+		}
+		sent.Header.Set(h.Name, h.Value)
 	}
 	if fakeRequestHeaderBlockSize(ep, path, req, sent, c.origin) > maxHeaderBytes {
 		c.reject(req)
@@ -274,7 +308,7 @@ func (c *FakeClient) Do(ctx context.Context, req tara.Request) (*tara.Response, 
 		}
 		return nil, tara.Errf(tara.CodeUpstream, "no response")
 	}
-	return applyResponseRules(resp, ep.AgentWriteTool != "")
+	return applyResponseRules(resp, ep.AgentWriteTool != "", c.landingQuery, c.secretHeader)
 }
 
 // reject records one refused request on this client and its parent log.
@@ -311,6 +345,9 @@ func (c *FakeClient) forkWithAuthority(a *tara.Authority) *FakeClient {
 		endpoints:        append([]tara.Endpoint(nil), c.endpoints...),
 		origin:           c.origin,
 		agent:            c.agent,
+		landingQuery:     c.landingQuery,
+		secretHeader:     c.secretHeader,
+		constantHeaders:  append([]tara.ConstantHeader(nil), c.constantHeaders...),
 		toolAuthority:    c.toolAuthority,
 		hasAuthority:     c.hasAuthority,
 		answers:          answers,
@@ -396,7 +433,7 @@ func answerError(err error) error {
 // every other status is an answer. A named clinical write whose receipt cannot
 // be decoded, exceeds the header or body limit has lost its outcome, so it
 // answers the fixed delivery_unknown error like the real client.
-func applyResponseRules(resp *tara.Response, namedWrite bool) (*tara.Response, error) {
+func applyResponseRules(resp *tara.Response, namedWrite bool, landingQuery, secretHeader string) (*tara.Response, error) {
 	if headerSize(resp.Header) > maxHeaderBytes {
 		if namedWrite {
 			return nil, deliveryUnknownFailure()
@@ -419,7 +456,14 @@ func applyResponseRules(resp *tara.Response, namedWrite bool) (*tara.Response, e
 		}
 		return nil, tara.Errf(tara.CodeUpstream, "response too large")
 	}
-	header := cleanResponseHeader(resp.Header)
+	body, ok := tara.ScrubLandingResponseBytes(body, landingQuery, nil)
+	if !ok {
+		if namedWrite {
+			return nil, deliveryUnknownFailure()
+		}
+		return nil, tara.Errf(tara.CodeUpstream, "response carried a protected value")
+	}
+	header := tara.ScrubLandingResponseHeader(resp.Header, secretHeader, landingQuery, nil)
 	if decodedGzip {
 		deleteHeader(header, "Content-Encoding")
 		deleteHeader(header, "Content-Length")
@@ -464,36 +508,6 @@ func headerSize(header map[string][]string) int {
 		}
 	}
 	return total
-}
-
-// sensitiveResponseHeader reports whether name carries cookies, credentials
-// or a token and must be stripped before a plugin sees the answer.
-func sensitiveResponseHeader(name string) bool {
-	lower := strings.ToLower(name)
-	if strings.Contains(lower, "token") {
-		return true
-	}
-	switch lower {
-	case "set-cookie", "set-cookie2", "cookie", "authorization",
-		"proxy-authorization", "www-authenticate", "proxy-authenticate", "x-api-key":
-		return true
-	}
-	return false
-}
-
-// cleanResponseHeader copies header without sensitive fields.
-func cleanResponseHeader(header map[string][]string) map[string][]string {
-	if header == nil {
-		return nil
-	}
-	out := make(map[string][]string, len(header))
-	for name, values := range header {
-		if sensitiveResponseHeader(name) {
-			continue
-		}
-		out[name] = append([]string(nil), values...)
-	}
-	return out
 }
 
 // validSelfPhone reports whether phone is an E.164 number, as the real client

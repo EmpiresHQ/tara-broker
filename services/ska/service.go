@@ -178,7 +178,11 @@ func parseUserinfo(body []byte) (*userinfo, error) {
 // normalizePersonalCode strips one documented EE prefix and requires eleven
 // ASCII digits.
 func normalizePersonalCode(raw string) (string, bool) {
-	code := strings.TrimPrefix(raw, "EE")
+	code := raw
+	// The portal writes the country in lower case ("ee…") in personalCode.
+	if len(raw) > 2 && strings.EqualFold(raw[:2], "EE") {
+		code = raw[2:]
+	}
 	if len(code) != 11 {
 		return "", false
 	}

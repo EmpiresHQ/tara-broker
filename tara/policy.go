@@ -10,16 +10,44 @@ import (
 )
 
 // Policy is what a portal declares about itself before it is ever used: how a
-// person may log in, how the core keeps the session alive, and which cookies
-// the session may hold. It is pure data. service.Compile validates every
+// person may log in, how the core keeps the session alive, which cookies the
+// session may hold and which landing secret and constant headers its origin
+// needs. It is pure data. service.Compile validates every
 // declaration at startup and the frozen copy is what the core runs on; see
 // docs/plan/contracts.md section 6.
 type Policy struct {
-	Platforms PlatformClaims // E19-T10b, zero when this portal has no claims
-	Login     LoginPlan
-	Session   SessionPolicy
-	Cookies   []CookieRule
+	Platforms       PlatformClaims // E19-T10b, zero when this portal has no claims
+	Login           LoginPlan
+	Session         SessionPolicy
+	Cookies         []CookieRule
+	Landing         LandingRule
+	ConstantHeaders []ConstantHeader
 }
+
+// LandingRule declares the one query parameter of the final portal landing
+// whose value the core keeps as a session secret and sends back in Header.
+// Zero declares no landing secret.
+type LandingRule struct {
+	Path   string // "/auth"
+	Query  string // "TabId"
+	Header string // "tabId"
+}
+
+// ConstantHeader is one fixed header a portal declares for its own origin.
+type ConstantHeader struct {
+	Name, Value string
+}
+
+// The only constant header declarations the core supports, alongside the one
+// measured landing rule. They are kept narrow like the X-Correlation-Id
+// exception in check.go.
+const (
+	LandingPathAuth     = "/auth"
+	LandingQueryTabID   = "TabId"
+	LandingHeaderTabID  = "tabId"
+	CurrentLanguageName = "currentLanguage"
+	CurrentLanguageET   = "et"
+)
 
 // LoginPlan lists the authentication bindings a portal accepts: ordered, one
 // or more, and each attempt selects exactly one of them.
@@ -98,6 +126,12 @@ func ValidatePolicy(p Policy, portalOrigin string) error {
 	if err := validatePlatformClaims(p.Platforms); err != nil {
 		return err
 	}
+	if err := validateLandingRule(p.Landing); err != nil {
+		return err
+	}
+	if err := validateConstantHeaders(p.ConstantHeaders, p.Landing); err != nil {
+		return err
+	}
 	host, err := policyHost(portalOrigin)
 	if err != nil {
 		return err
@@ -108,6 +142,99 @@ func ValidatePolicy(p Policy, portalOrigin string) error {
 		}
 	}
 	return nil
+}
+
+// validateLandingRule checks a portal's landing declaration: both fields set
+// or both empty, a plain query parameter name, and a safe header name that no
+// transport header or constant header owns.
+func validateLandingRule(rule LandingRule) error {
+	if rule.Path == "" && rule.Query == "" && rule.Header == "" {
+		return nil
+	}
+	if rule.Path == "" || rule.Query == "" || rule.Header == "" {
+		return Errf(CodeBadRequest, "landing rule needs a path, a query parameter and a header")
+	}
+	if rule.Path != LandingPathAuth || rule.Query != LandingQueryTabID || rule.Header != LandingHeaderTabID {
+		return Errf(CodeBadRequest, "landing rule is not supported")
+	}
+	return nil
+}
+
+// validateConstantHeaders checks declared constant headers against the narrow
+// supported set, without duplicates and without colliding with the landing
+// header.
+func validateConstantHeaders(headers []ConstantHeader, landing LandingRule) error {
+	seen := make(map[string]bool, len(headers))
+	for _, h := range headers {
+		lower := strings.ToLower(h.Name)
+		if seen[lower] {
+			return Errf(CodeBadRequest, "duplicate constant header")
+		}
+		seen[lower] = true
+		if !validHeaderName(h.Name) || !validHeaderValue(h.Value) || portalHeaderReserved(h.Name) {
+			return Errf(CodeBadRequest, "constant header is not usable")
+		}
+		if landing.Header != "" && strings.EqualFold(h.Name, landing.Header) {
+			return Errf(CodeBadRequest, "constant header collides with the landing header")
+		}
+		switch {
+		case h.Name == CurrentLanguageName && h.Value == CurrentLanguageET:
+		default:
+			return Errf(CodeBadRequest, "constant header is not supported")
+		}
+	}
+	return nil
+}
+
+// portalHeaderReserved reports the headers the core owns on the wire: peer
+// selection, cookie transport, credentials and the built-in browser headers.
+func portalHeaderReserved(name string) bool {
+	switch strings.ToLower(name) {
+	case "host", "cookie", "set-cookie", "content-length", "transfer-encoding",
+		"connection", "keep-alive", "proxy-authorization", "proxy-connection",
+		"te", "trailer", "upgrade", "authorization", "accept", "content-type",
+		"user-agent", "origin", "accept-language", "referer":
+		return true
+	}
+	return false
+}
+
+// maxLandingValueBytes bounds the captured landing secret. Its characters are
+// URL-safe unreserved ASCII, so it is safe in a query and a header.
+const maxLandingValueBytes = 256
+
+// validLandingValue reports whether v may be kept and sent as the landing
+// header value.
+func validLandingValue(v string) bool {
+	if len(v) == 0 || len(v) > maxLandingValueBytes {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
+			c == '.', c == '_', c == '~', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// landingRuleOf returns the landing declaration of a policy, or zero.
+func landingRuleOf(p *Policy) LandingRule {
+	if p == nil {
+		return LandingRule{}
+	}
+	return p.Landing
+}
+
+// constantHeadersOf returns a copy of the constant headers of a policy.
+func constantHeadersOf(p *Policy) []ConstantHeader {
+	if p == nil || len(p.ConstantHeaders) == 0 {
+		return nil
+	}
+	return append([]ConstantHeader(nil), p.ConstantHeaders...)
 }
 
 // validateLoginPlan checks the ordered bindings: at least one, each one

@@ -52,6 +52,7 @@ var (
 	errLoginRuntimeStatus    = errors.New("login runtime: unexpected answer status")
 	errLoginRuntimeBlocked   = errors.New("login runtime: the portal's firewall refused the request")
 	errLoginRuntimeDecode    = errors.New("login runtime: could not read the answer")
+	errLoginRuntimeSecret    = errors.New("login runtime: answer carried a protected value")
 	errLoginRuntimeRequest   = errors.New("login runtime: could not build the request")
 	errLoginRuntimeTransport = errors.New("login runtime: the request failed")
 	errLoginRuntimePrompt    = errors.New("login runtime: invalid prompt")
@@ -104,7 +105,12 @@ type loginRuntimeConfig struct {
 	// for it. It is the test-only base override (TARABase and GovSSOHost);
 	// production runs with no alias at all.
 	OriginAliases map[string]string
-	Deadline      time.Time // zero means now + LoginTimeout
+	// Landing is the portal's declared landing secret rule and ConstantHeaders
+	// its declared fixed portal-origin headers. Both apply only to the portal
+	// origin, never to an issuer or a redirect to it.
+	Landing         LandingRule
+	ConstantHeaders []ConstantHeader
+	Deadline        time.Time // zero means now + LoginTimeout
 }
 
 // issuerRoute is one keyed operation of a provider origin rule.
@@ -142,31 +148,40 @@ type loginRuntime struct {
 	allowHTTPLanding bool
 	httpc            *http.Client
 
-	portalOrigin   string
-	portal         map[string]authn.Route      // portal keys only
-	issuer         map[string]issuerRoute      // issuer keys only; disjoint from portal
-	rules          map[string]issuerRule       // canonical issuer origin -> rule
-	frame          map[string]bool             // route keys whose replies are frames
-	require200     map[string]bool             // route keys that accept only HTTP 200
-	inputs         *loginPushInputs            // pinned owner push inputs, nil when none
-	inputsSeen     atomic.Bool                 // Inputs has handed personal data once
-	recheck        func(context.Context) error // guarded attempt authorization recheck
-	browser        *browserController          // one browser controller per attempt
-	browserOrigins map[string]bool             // separately approved browser integration origins
-	show           func(authn.Prompt) error
-	card           CardSigner                  // local signer adapter, nil when none
-	cardOrigin     string                      // pinned configured TARA base origin
-	cardAllowed    bool                        // selected offer/source may use the local card
-	beforeCard     func(context.Context) error // generation and deadline recheck before signing
+	portalOrigin    string
+	portal          map[string]authn.Route      // portal keys only
+	issuer          map[string]issuerRoute      // issuer keys only; disjoint from portal
+	rules           map[string]issuerRule       // canonical issuer origin -> rule
+	frame           map[string]bool             // route keys whose replies are frames
+	require200      map[string]bool             // route keys that accept only HTTP 200
+	inputs          *loginPushInputs            // pinned owner push inputs, nil when none
+	inputsSeen      atomic.Bool                 // Inputs has handed personal data once
+	recheck         func(context.Context) error // guarded attempt authorization recheck
+	browser         *browserController          // one browser controller per attempt
+	browserOrigins  map[string]bool             // separately approved browser integration origins
+	show            func(authn.Prompt) error
+	landingPath     string
+	landingQuery    string
+	landingHeader   string
+	constantHeaders []ConstantHeader
+	card            CardSigner                  // local signer adapter, nil when none
+	cardOrigin      string                      // pinned configured TARA base origin
+	cardAllowed     bool                        // selected offer/source may use the local card
+	beforeCard      func(context.Context) error // generation and deadline recheck before signing
 
 	aliases        map[string]string // declared issuer origin -> transport origin
 	reverseAliases map[string]string // transport origin -> declared issuer origin
 
-	mu           sync.Mutex
-	cardUsed     bool                         // one card proof per attempt
-	start        string                       // the one approved start URL, "" when none
-	redirects    map[string]*authorizedTarget // redirect targets the runtime approved
-	portalLanded bool                         // a successful landing on the portal was observed
+	mu            sync.Mutex
+	cardUsed      bool                         // one card proof per attempt
+	start         string                       // the one approved start URL, "" when none
+	redirects     map[string]*authorizedTarget // redirect targets the runtime approved
+	portalLanded  bool                         // a successful landing on the portal was observed
+	landingSeen   bool                         // the first declared landing path was answered
+	landingOK     bool                         // the bound landing value is valid
+	landingValue  string                       // the bound landing secret, never exposed
+	landingValues map[string]struct{}          // every landing value seen in this attempt
+	unfilterable  bool                         // a seen landing value could not be tracked
 
 	// firstRequestSent marks that the attempt's first request went out: only
 	// that request is ever repeated after an HTML 403. lastStep and lastStatus
@@ -219,6 +234,12 @@ func newLoginRuntime(parent context.Context, cfg loginRuntimeConfig) (*loginRunt
 	if err != nil {
 		return nil, errLoginRuntimeArgs
 	}
+	if err := validateLandingRule(cfg.Landing); err != nil {
+		return nil, errLoginRuntimeArgs
+	}
+	if err := validateConstantHeaders(cfg.ConstantHeaders, cfg.Landing); err != nil {
+		return nil, errLoginRuntimeArgs
+	}
 	cfg.Jar.requireExactIssuer()
 	if cfg.Card != nil {
 		if cfg.CardOrigin == "" {
@@ -250,6 +271,11 @@ func newLoginRuntime(parent context.Context, cfg loginRuntimeConfig) (*loginRunt
 		reverseAliases:   make(map[string]string),
 		show:             cfg.Show,
 		recheck:          cfg.Recheck,
+		landingPath:      cfg.Landing.Path,
+		landingQuery:     cfg.Landing.Query,
+		landingHeader:    cfg.Landing.Header,
+		landingValues:    make(map[string]struct{}),
+		constantHeaders:  append([]ConstantHeader(nil), cfg.ConstantHeaders...),
 		card:             cfg.Card,
 		cardOrigin:       cfg.CardOrigin,
 		cardAllowed:      cfg.CardAllowed,
@@ -897,6 +923,125 @@ func (rt *loginRuntime) landedOnPortal() bool {
 	return rt.portalLanded
 }
 
+// capturedLanding returns the landing secret bound at the declared landing
+// path. The value is for the core only and is never logged or rendered.
+func (rt *loginRuntime) capturedLanding() (string, bool) {
+	if rt == nil || rt.landingQuery == "" {
+		return "", false
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if !rt.landingSeen || !rt.landingOK || !validLandingValue(rt.landingValue) {
+		return "", false
+	}
+	return rt.landingValue, true
+}
+
+func (rt *loginRuntime) landingOrigin() string {
+	if rt == nil {
+		return ""
+	}
+	return rt.portalOrigin
+}
+
+func (rt *loginRuntime) learnProtectedURL(u *url.URL) {
+	if rt == nil || u == nil || rt.landingQuery == "" {
+		return
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.landingValues == nil {
+		rt.landingValues = make(map[string]struct{})
+	}
+	if !addURLProtectedValues(u, rt.landingQuery, rt.landingValues) {
+		rt.unfilterable = true
+	}
+}
+
+func (rt *loginRuntime) learnRawProtected(raw string) {
+	if rt == nil || raw == "" || rt.landingQuery == "" {
+		return
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.landingValues == nil {
+		rt.landingValues = make(map[string]struct{})
+	}
+	if !addRawProtectedValues(raw, rt.landingQuery, rt.landingValues) {
+		rt.unfilterable = true
+	}
+}
+
+func (rt *loginRuntime) noProtectedTracking() bool {
+	if rt == nil {
+		return false
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.unfilterable
+}
+
+func (rt *loginRuntime) seenValues() []string {
+	if rt == nil {
+		return nil
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return protectedValueList(rt.landingValues)
+}
+
+// sanitizedURL returns a URL safe to hand to a plugin callback: the whole
+// query is dropped when the URL carries the declared parameter or a captured
+// value.
+func (rt *loginRuntime) sanitizedURL(raw string) string {
+	if rt == nil || raw == "" {
+		return raw
+	}
+	query, values := rt.protectedValues()
+	return callbackURL(raw, query, values, rt.portalOrigin)
+}
+
+// landingQueryValue extracts one valid bounded landing value from a portal
+// URL. A missing, repeated, empty or malformed value reports false.
+func landingQueryValue(at *url.URL, name string) (string, bool) {
+	value, _, ok := landingQueryState(at, name)
+	return value, ok
+}
+
+// landingQueryState extracts the declared landing parameter from a portal URL.
+// A parse error counts as an explicitly unusable landing, not as absence.
+func landingQueryState(at *url.URL, name string) (value string, present, ok bool) {
+	if at == nil || name == "" {
+		return "", false, false
+	}
+	values, err := url.ParseQuery(at.RawQuery)
+	if err != nil {
+		return "", true, false
+	}
+	list, found := values[name]
+	if !found {
+		return "", false, false
+	}
+	if len(list) != 1 {
+		return "", true, false
+	}
+	if !validLandingValue(list[0]) {
+		return list[0], true, false
+	}
+	return list[0], true, true
+}
+
+// protectedValues returns the declared query name and a snapshot of every
+// value seen in this attempt for response filtering.
+func (rt *loginRuntime) protectedValues() (query string, values []string) {
+	if rt == nil {
+		return "", nil
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.landingQuery, protectedValueList(rt.landingValues)
+}
+
 // JSON performs one declared portal operation of the attempt (contracts
 // section 6): key names a portal route only, nil input sends no body, and out
 // receives the decoded answer. A nil out is status-only: the request is sent,
@@ -917,6 +1062,9 @@ func (rt *loginRuntime) JSON(ctx context.Context, key string, in, out any) error
 		return err
 	}
 	defer closeScope()
+	if rt.noProtectedTracking() {
+		return errLoginRuntimeSecret
+	}
 
 	var body []byte
 	if in != nil {
@@ -973,6 +1121,11 @@ func (rt *loginRuntime) JSON(ctx context.Context, key string, in, out any) error
 	}
 	if out == nil {
 		return nil
+	}
+	query, values := rt.protectedValues()
+	answer, ok = scrubProtectedJSON(answer, query, values)
+	if !ok {
+		return errLoginRuntimeSecret
 	}
 	if err := json.Unmarshal(answer, out); err != nil {
 		return errLoginRuntimeDecode
@@ -1061,6 +1214,10 @@ func (rt *loginRuntime) Request(ctx context.Context, q authn.Request) (authn.Rep
 		if requests > MaxLoginHops {
 			return authn.Reply{}, errLoginRuntimeRedirects
 		}
+		rt.learnProtectedURL(current)
+		if rt.noProtectedTracking() {
+			return authn.Reply{}, errLoginRuntimeSecret
+		}
 		header := http.Header{}
 		if requests == 1 {
 			for name, value := range q.Header {
@@ -1099,15 +1256,48 @@ func (rt *loginRuntime) Request(ctx context.Context, q authn.Request) (authn.Rep
 			}
 			return authn.Reply{}, errLoginRuntimeExpired
 		}
-		reply := authn.Reply{Status: resp.StatusCode, URL: current.String(), Body: body}
-		if !runtimeRedirect(resp.StatusCode) {
+		isRedirect := runtimeRedirect(resp.StatusCode)
+		location := resp.Header.Get("Location")
+		if location != "" {
+			rt.learnRawProtected(location)
+			if locURL, lerr := current.Parse(strings.TrimSpace(location)); lerr == nil {
+				rt.learnProtectedURL(rt.declaredURL(locURL))
+			}
+			if rt.noProtectedTracking() {
+				return authn.Reply{}, errLoginRuntimeSecret
+			}
+		}
+		if !isRedirect {
 			rt.recordLanding(current, resp.StatusCode)
+			if rt.noProtectedTracking() {
+				return authn.Reply{}, errLoginRuntimeSecret
+			}
+			query, values := rt.protectedValues()
+			cleanBody, ok := scrubProtectedBytes(body, query, values)
+			if !ok {
+				return authn.Reply{}, errLoginRuntimeSecret
+			}
+			reply := authn.Reply{
+				Status: resp.StatusCode,
+				URL:    rt.sanitizedURL(current.String()),
+				Body:   cleanBody,
+			}
 			return reply, nil
 		}
-		reply.Location = rt.declaredLocation(resp.Header.Get("Location"))
-		next, raw, rerr := rt.resolveRedirect(current, reply.Location)
+		declaredLoc := rt.declaredLocation(location)
+		reply := authn.Reply{Status: resp.StatusCode, Location: rt.sanitizedURL(declaredLoc)}
+		if !follow {
+			query, values := rt.protectedValues()
+			cleanBody, ok := scrubProtectedBytes(body, query, values)
+			if !ok {
+				return authn.Reply{}, errLoginRuntimeSecret
+			}
+			reply.URL = rt.sanitizedURL(current.String())
+			reply.Body = cleanBody
+		}
+		next, raw, rerr := rt.resolveRedirect(current, declaredLoc)
 		if rerr != nil {
-			if follow {
+			if errors.Is(rerr, errLoginRuntimeSecret) || follow {
 				return authn.Reply{}, rerr
 			}
 			return reply, nil
@@ -1115,7 +1305,7 @@ func (rt *loginRuntime) Request(ctx context.Context, q authn.Request) (authn.Rep
 		if !follow {
 			// The provider will ask for the redirect target next: authorise
 			// exactly that URL once instead of leaving unkeyed GETs open.
-			rt.recordRedirect(raw, next)
+			rt.recordRedirect(raw, next, reply.Location)
 			return reply, nil
 		}
 		current = next
@@ -1124,6 +1314,8 @@ func (rt *loginRuntime) Request(ctx context.Context, q authn.Request) (authn.Rep
 }
 
 // recordLanding notes a successful final answer on the exact portal origin.
+// The first successful answer on the declared landing path binds the value
+// once; later answers only add their values to the filtering set.
 func (rt *loginRuntime) recordLanding(at *url.URL, status int) {
 	if at == nil || status < 200 || status >= 300 {
 		return
@@ -1132,8 +1324,34 @@ func (rt *loginRuntime) recordLanding(at *url.URL, status int) {
 		return
 	}
 	rt.mu.Lock()
+	defer rt.mu.Unlock()
 	rt.portalLanded = true
-	rt.mu.Unlock()
+	if rt.landingQuery == "" {
+		return
+	}
+	if rt.landingValues == nil {
+		rt.landingValues = make(map[string]struct{})
+	}
+	if !addURLProtectedValues(at, rt.landingQuery, rt.landingValues) {
+		rt.unfilterable = true
+	}
+	if rt.landingPath == "" || at.EscapedPath() != rt.landingPath || rt.landingSeen {
+		return
+	}
+	rt.landingSeen = true
+	value, present, ok := landingQueryState(at, rt.landingQuery)
+	if present && value != "" {
+		if !addProtectedValue(rt.landingValues, value) {
+			rt.unfilterable = true
+		}
+	}
+	if present && ok {
+		rt.landingValue = value
+		rt.landingOK = true
+		return
+	}
+	rt.landingValue = ""
+	rt.landingOK = false
 }
 
 // doOnce sends one HTTP request of the attempt inside opCtx: it checks the
@@ -1174,6 +1392,14 @@ func (rt *loginRuntime) blockIfMatched(target *url.URL, resp *http.Response, bod
 	if rt == nil || resp == nil || !isCloudflareBlock(resp.StatusCode, resp.Header, body) {
 		return nil
 	}
+	if loc := resp.Header.Get("Location"); loc != "" {
+		rt.learnRawProtected(loc)
+		if target != nil {
+			if locURL, err := target.Parse(strings.TrimSpace(loc)); err == nil {
+				rt.learnProtectedURL(rt.declaredURL(locURL))
+			}
+		}
+	}
 	host, path := "", ""
 	if target != nil {
 		host = target.Host
@@ -1181,7 +1407,9 @@ func (rt *loginRuntime) blockIfMatched(target *url.URL, resp *http.Response, bod
 		path = rt.safePathLocked(target)
 		rt.mu.Unlock()
 	}
-	logPortalBlock(rt.logger, rt.service, host, path, resp.StatusCode, strings.TrimSpace(resp.Header.Get("cf-ray")))
+	_, values := rt.protectedValues()
+	logPortalBlock(rt.logger, rt.service, host, path, resp.StatusCode,
+		safeCFRay(resp.Header.Get("cf-ray"), values))
 	return errLoginRuntimeBlocked
 }
 
@@ -1333,7 +1561,7 @@ func (rt *loginRuntime) sendOnce(opCtx context.Context, method string, target *u
 		return nil, errLoginRuntimeRequest
 	}
 	for name, values := range header {
-		if !runtimeHeaderAllowed(name) {
+		if !runtimeHeaderAllowed(name) || rt.reservedPortalHeader(name) {
 			return nil, errLoginRuntimeRequest
 		}
 		for _, value := range values {
@@ -1343,6 +1571,7 @@ func (rt *loginRuntime) sendOnce(opCtx context.Context, method string, target *u
 			req.Header.Add(name, value)
 		}
 	}
+	rt.applyPortalHeaders(req, target)
 	if req.Header.Get("User-Agent") == "" {
 		req.Header.Set("User-Agent", DefaultUserAgent)
 	}
@@ -1495,6 +1724,43 @@ func runtimeHeaderAllowed(name string) bool {
 		return false
 	}
 	return true
+}
+
+// reservedPortalHeader reports whether a provider tries to set a header the
+// core owns: the landing secret or a declared constant header.
+func (rt *loginRuntime) reservedPortalHeader(name string) bool {
+	if rt == nil {
+		return false
+	}
+	if rt.landingHeader != "" && strings.EqualFold(name, rt.landingHeader) {
+		return true
+	}
+	for _, h := range rt.constantHeaders {
+		if strings.EqualFold(name, h.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// applyPortalHeaders adds the declared constant headers and the captured
+// landing secret, and only to a request on the exact portal origin.
+func (rt *loginRuntime) applyPortalHeaders(req *http.Request, target *url.URL) {
+	if rt == nil || req == nil || !rt.portalOriginMatches(target) {
+		return
+	}
+	for _, h := range rt.constantHeaders {
+		req.Header.Set(h.Name, h.Value)
+	}
+	if rt.landingHeader == "" {
+		return
+	}
+	rt.mu.Lock()
+	value, ok := rt.landingValue, rt.landingOK
+	rt.mu.Unlock()
+	if ok && validLandingValue(value) {
+		req.Header.Set(rt.landingHeader, value)
+	}
 }
 
 // runtimeRedirect reports whether status starts a redirect chain.
@@ -1713,17 +1979,61 @@ func (rt *loginRuntime) resolveRedirect(current *url.URL, location string) (*url
 	if err := rt.checkApprovedTarget(&next, true); err != nil {
 		return nil, nil, err
 	}
+	if rt.landingQuery != "" {
+		if rt.noProtectedTracking() {
+			return nil, nil, errLoginRuntimeSecret
+		}
+		_, values := rt.protectedValues()
+		if !rt.portalOriginMatches(&next) {
+			clean, _ := stripQueryFromURL(&next, rt.landingQuery)
+			next = *clean
+			if containsProtectedValue(next.String(), values) {
+				return nil, nil, errLoginRuntimeSecret
+			}
+		}
+		if raw != nil && !rt.portalOriginMatches(raw) {
+			clean, _ := stripQueryFromURL(raw, rt.landingQuery)
+			raw = clean
+			if containsProtectedValue(raw.String(), values) {
+				return nil, nil, errLoginRuntimeSecret
+			}
+		}
+	}
 	return &next, raw, nil
 }
 
 // recordRedirect authorises one redirect target the runtime approved: the raw
 // Location form and the upgraded form both lead to the same one-use record.
-func (rt *loginRuntime) recordRedirect(raw, next *url.URL) {
+func (rt *loginRuntime) recordRedirect(raw, next *url.URL, aliases ...string) {
 	rec := &authorizedTarget{target: next}
+	keys := make([]string, 0, 4+len(aliases))
+	for _, alias := range aliases {
+		if alias != "" {
+			keys = append(keys, alias)
+		}
+	}
+	add := func(u *url.URL) {
+		if u == nil {
+			return
+		}
+		key := u.String()
+		if key != "" {
+			keys = append(keys, key)
+		}
+		// A provider receives the sanitized Location and may ask for it next:
+		// that alias must authorize the same one-use target that carries the
+		// secret query.
+		if clean := rt.sanitizedURL(key); clean != "" {
+			keys = append(keys, clean)
+		}
+	}
+	add(raw)
+	add(next)
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
-	rt.redirects[raw.String()] = rec
-	rt.redirects[next.String()] = rec
+	for _, key := range keys {
+		rt.redirects[key] = rec
+	}
 }
 
 // unkeyedTarget reports whether an unkeyed request may be sent: it must be the
@@ -1736,11 +2046,11 @@ func (rt *loginRuntime) unkeyedTarget(u *url.URL) (*url.URL, bool) {
 	key := u.String()
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
-	if rt.start != "" && key == rt.start {
-		return u, true
-	}
 	rec, ok := rt.redirects[key]
 	if !ok {
+		if rt.start != "" && key == rt.start {
+			return u, true
+		}
 		return nil, false
 	}
 	for k, v := range rt.redirects {

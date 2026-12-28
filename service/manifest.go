@@ -260,6 +260,9 @@ func copyPolicy(p tara.Policy) tara.Policy {
 	if p.Cookies != nil {
 		out.Cookies = append([]tara.CookieRule(nil), p.Cookies...)
 	}
+	if p.ConstantHeaders != nil {
+		out.ConstantHeaders = append([]tara.ConstantHeader(nil), p.ConstantHeaders...)
+	}
 	if p.Platforms.Hosts != nil {
 		out.Platforms.Hosts = append([]string(nil), p.Platforms.Hosts...)
 	}
