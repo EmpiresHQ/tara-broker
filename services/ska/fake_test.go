@@ -1,0 +1,864 @@
+package ska
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/EmpiresHQ/tara-broker/authn"
+	"github.com/EmpiresHQ/tara-broker/tara"
+	"github.com/EmpiresHQ/tara-broker/tara/taratest"
+	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+)
+
+// The exact origins of the offline SKA fixture: the synthetic portal host,
+// the identity broker GovSSO and TARA. Every request must name one of them
+// exactly; the transport has no fallback.
+const (
+	fakeSKAOrigin       = "https://iseteenindus.ska.test"
+	fakeSKATARAOrigin   = "https://tara.test"
+	fakeSKAGovSSOOrigin = "https://govsso.test"
+	fakeSKAGovSSOHost   = "govsso.test"
+
+	fakeSKAPhone       = "+37250000000"
+	fakeSKAControlCode = "4321"
+	fakeSKASessionTTL  = 10 * time.Minute
+
+	fakeSKALoginStartPath   = "/auth/login"
+	fakeSKAAuthenticatePath = "/auth/authenticate"
+	fakeSKAUserinfoPath     = "/auth/session/userinfo"
+)
+
+// skaRecordedRequest is one request the fixture saw, including the injected
+// clock reading at arrival. Headers are a copy and are never printed.
+type skaRecordedRequest struct {
+	At     time.Time
+	Origin string
+	Method string
+	Path   string
+	Query  string
+	Header http.Header
+}
+
+type skaTARAAttempt struct {
+	csrf      string
+	confirmed bool
+	as        string
+}
+
+type skaPortalSession struct {
+	person string
+	expiry time.Time
+}
+
+// skaFake scripts the GovSSO/TARA login chain and the portal session answers
+// on exact origins, using the injected fake clock.
+type skaFake struct {
+	origin string
+	clock  *fakeportal.FakeClock
+	base   http.RoundTripper
+
+	mu        sync.Mutex
+	seq       int
+	requests  []skaRecordedRequest
+	arrived   chan struct{}
+	loginAs   string
+	current   string
+	attempts  map[string]*skaTARAAttempt
+	codes     map[string]string
+	sessions  map[string]*skaPortalSession
+	lastValue string
+	userMode  string
+}
+
+func newSkaFake(t *testing.T) *skaFake {
+	t.Helper()
+	f := &skaFake{
+		origin:   fakeSKAOrigin,
+		clock:    fakeportal.NewFakeClock(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)),
+		attempts: make(map[string]*skaTARAAttempt),
+		codes:    make(map[string]string),
+		sessions: make(map[string]*skaPortalSession),
+		arrived:  make(chan struct{}),
+		userMode: "live",
+	}
+	f.base = fakeportal.Transport(map[string]http.Handler{
+		fakeSKAOrigin:       http.HandlerFunc(f.servePortal),
+		fakeSKATARAOrigin:   http.HandlerFunc(f.serveTARA),
+		fakeSKAGovSSOOrigin: http.HandlerFunc(f.serveGovSSO),
+	})
+	return f
+}
+
+func (f *skaFake) Transport() http.RoundTripper { return skaFakeTransport{f} }
+
+type skaFakeTransport struct{ f *skaFake }
+
+func (tr skaFakeTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r == nil || r.URL == nil {
+		return nil, fmt.Errorf("ska fake: request without a URL")
+	}
+	f := tr.f
+	var header http.Header
+	if r.Header != nil {
+		header = r.Header.Clone()
+	}
+	origin := strings.ToLower(r.URL.Scheme) + "://" + strings.ToLower(r.URL.Host)
+	f.mu.Lock()
+	f.requests = append(f.requests, skaRecordedRequest{
+		At:     f.clock.Now(),
+		Origin: origin,
+		Method: r.Method,
+		Path:   r.URL.Path,
+		Query:  r.URL.RawQuery,
+		Header: header,
+	})
+	arrived := f.arrived
+	f.arrived = make(chan struct{})
+	f.mu.Unlock()
+	if arrived != nil {
+		close(arrived)
+	}
+	if r.Body != nil {
+		defer r.Body.Close()
+	}
+	return f.base.RoundTrip(r)
+}
+
+func (f *skaFake) tokenLocked(prefix string) string {
+	f.seq++
+	return fmt.Sprintf("%s-%d", prefix, f.seq)
+}
+
+func (f *skaFake) Requests() []skaRecordedRequest {
+	if f == nil {
+		return nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]skaRecordedRequest, len(f.requests))
+	for i, rec := range f.requests {
+		if rec.Header != nil {
+			rec.Header = rec.Header.Clone()
+		}
+		out[i] = rec
+	}
+	return out
+}
+
+func (f *skaFake) requestsTo(origin, method, path string) []skaRecordedRequest {
+	if f == nil {
+		return nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []skaRecordedRequest
+	for _, rec := range f.requests {
+		if rec.Origin == origin && rec.Method == method && rec.Path == path {
+			if rec.Header != nil {
+				rec.Header = rec.Header.Clone()
+			}
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+func (f *skaFake) requestsToQuery(origin, method, path, query string) []skaRecordedRequest {
+	if f == nil {
+		return nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []skaRecordedRequest
+	for _, rec := range f.requests {
+		if rec.Origin == origin && rec.Method == method && rec.Path == path && rec.Query == query {
+			if rec.Header != nil {
+				rec.Header = rec.Header.Clone()
+			}
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+func (f *skaFake) countOriginMethodPath(origin, method, path string) int {
+	return len(f.requestsTo(origin, method, path))
+}
+
+func (f *skaFake) WaitRequest(t *testing.T, method, path string) {
+	t.Helper()
+	if method == "" || path == "" {
+		t.Fatal("WaitRequest needs a method and a path")
+	}
+	var deadline <-chan time.Time
+	for {
+		f.mu.Lock()
+		arrived := f.arrived
+		seen := false
+		for _, rec := range f.requests {
+			if rec.Method == method && rec.Path == path {
+				seen = true
+				break
+			}
+		}
+		if arrived == nil {
+			arrived = make(chan struct{})
+			f.arrived = arrived
+		}
+		f.mu.Unlock()
+		if seen {
+			return
+		}
+		if deadline == nil {
+			deadline = time.After(2 * time.Second)
+		}
+		select {
+		case <-arrived:
+		case <-deadline:
+			t.Fatalf("no %s %s request arrived within 2s of real time", method, path)
+		}
+	}
+}
+
+func (f *skaFake) LoginAs(id string) {
+	if f == nil || id == "" {
+		return
+	}
+	f.mu.Lock()
+	f.loginAs = id
+	f.mu.Unlock()
+}
+
+func (f *skaFake) Confirm() {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.loginAs == "" || f.current == "" {
+		return
+	}
+	if a := f.attempts[f.current]; a != nil && !a.confirmed {
+		a.confirmed = true
+		a.as = f.loginAs
+	}
+}
+
+func (f *skaFake) SetUserinfoMode(t *testing.T, mode string) {
+	t.Helper()
+	if f == nil {
+		t.Fatal("SetUserinfoMode needs a fixture")
+	}
+	switch mode {
+	case "live", "expired", "html":
+	default:
+		t.Fatalf("unknown SKA userinfo mode %q", mode)
+	}
+	f.mu.Lock()
+	f.userMode = mode
+	f.mu.Unlock()
+}
+
+func (f *skaFake) latestSessionValue() string {
+	if f == nil {
+		return ""
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lastValue
+}
+
+func (f *skaFake) liveSessionLocked(r *http.Request, now time.Time) (*skaPortalSession, bool) {
+	c, err := r.Cookie(sessionCookie)
+	if err != nil || c.Value == "" {
+		return nil, false
+	}
+	s := f.sessions[c.Value]
+	if s == nil || !now.Before(s.expiry) {
+		return nil, false
+	}
+	return s, true
+}
+
+func (f *skaFake) servePortal(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKALoginStartPath:
+		f.servePortalLoginStart(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKAAuthenticatePath:
+		f.servePortalAuthenticate(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKAUserinfoPath:
+		f.serveUserinfo(w, r)
+	default:
+		// Measured: an unknown path may answer 200 with an HTML body.
+		skaWriteHTML(w, `<html><body>unknown path</body></html>`)
+	}
+}
+
+func (f *skaFake) servePortalLoginStart(w http.ResponseWriter, r *http.Request) {
+	if r.URL.RawQuery != "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	challenge := f.tokenLocked("challenge")
+	f.mu.Unlock()
+	skaRedirect(w, fakeSKAGovSSOOrigin+"/oauth2/auth?login_challenge="+url.QueryEscape(challenge))
+}
+
+func (f *skaFake) servePortalAuthenticate(w http.ResponseWriter, r *http.Request) {
+	code := r.URL.Query().Get("code")
+	if code == "" || r.URL.Query().Get("callback_url") != "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	person, ok := f.codes[code]
+	if ok {
+		delete(f.codes, code)
+	}
+	if !ok || person == "" {
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	value := f.tokenLocked("session")
+	f.sessions[value] = &skaPortalSession{
+		person: person,
+		expiry: f.clock.Now().Add(fakeSKASessionTTL),
+	}
+	f.lastValue = value
+	f.mu.Unlock()
+
+	w.Header().Add("Set-Cookie", (&http.Cookie{
+		Name: sessionCookie, Value: value, Path: "/", Secure: true, HttpOnly: true,
+	}).String())
+	w.Header().Add("Set-Cookie", (&http.Cookie{
+		Name: "XSRF-TOKEN", Value: "synthetic-xsrf", Path: "/", Secure: true,
+	}).String())
+	skaWriteHTML(w, "<html><body>SKA landing</body></html>")
+}
+
+func (f *skaFake) serveUserinfo(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Accept") != acceptJSON {
+		w.WriteHeader(http.StatusNotAcceptable)
+		return
+	}
+	if r.Header.Get("Represented-Id") != "" || r.Header.Get("X-XSRF-TOKEN") != "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	now := f.clock.Now()
+	f.mu.Lock()
+	mode := f.userMode
+	if mode == "html" {
+		f.mu.Unlock()
+		skaWriteHTML(w, `<html><body>`+testMarker+`</body></html>`)
+		return
+	}
+	if mode == "expired" {
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	sess, ok := f.liveSessionLocked(r, now)
+	if !ok {
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	query := r.URL.RawQuery
+	switch query {
+	case "":
+	case "userActive=true":
+		sess.expiry = now.Add(fakeSKASessionTTL)
+	default:
+		f.mu.Unlock()
+		skaWriteHTML(w, `<html><body>bad query</body></html>`)
+		return
+	}
+	person := sess.person
+	expiry := sess.expiry.UnixMilli()
+	f.mu.Unlock()
+
+	body := fmt.Sprintf(
+		`{"app":"iseteenindus","familyName":"MAASIKAS","givenName":"MARI",`+
+			`"name":%q,"personalCode":%q,"representations":[{"customer":`+
+			`{"code":%q,"id":123456,"name":%q,"type":"NATURAL"},"types":["SELF"]}],`+
+			`"roles":[],"scope":"SELF","sessionExpiry":%d,"userId":123456}`,
+		testSubjectName, "EE"+person, "EE"+person, testSubjectName, expiry)
+	skaWriteJSON(w, http.StatusOK, body)
+}
+
+func (f *skaFake) serveGovSSO(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/oauth2/auth":
+		if r.URL.Query().Get("login_challenge") == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		f.mu.Lock()
+		value := f.tokenLocked("govsso-auth")
+		f.mu.Unlock()
+		w.Header().Add("Set-Cookie", (&http.Cookie{
+			Name: "__Host-AUTH", Value: value, Path: "/", Secure: true, HttpOnly: true,
+		}).String())
+		skaRedirect(w, fakeSKATARAOrigin+"/auth/init?login_challenge="+
+			url.QueryEscape(r.URL.Query().Get("login_challenge")))
+	case r.Method == http.MethodGet && r.URL.Path == "/oauth2/callback":
+		code := r.URL.Query().Get("code")
+		if code == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		f.mu.Lock()
+		_, ok := f.codes[code]
+		f.mu.Unlock()
+		if !ok {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		skaRedirect(w, f.origin+fakeSKAAuthenticatePath+"?code="+url.QueryEscape(code))
+	default:
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+func (f *skaFake) serveTARA(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/auth/init":
+		f.serveTARAInit(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/auth/sid/qr-code/init":
+		f.serveQRInit(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == "/auth/sid/qr-code/poll":
+		f.serveQRPoll(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/auth/mid/init":
+		f.serveMIDInit(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == "/auth/mid/poll":
+		f.serveMIDPoll(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/auth/accept":
+		f.serveAccept(w, r)
+	default:
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+func (f *skaFake) serveTARAInit(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("login_challenge") == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	csrf := f.tokenLocked("tara-csrf")
+	session := f.tokenLocked("tara-session")
+	f.attempts[session] = &skaTARAAttempt{csrf: csrf}
+	f.current = session
+	f.mu.Unlock()
+	w.Header().Add("Set-Cookie", (&http.Cookie{
+		Name: sessionCookie, Value: session, Path: "/", Secure: true, HttpOnly: true,
+	}).String())
+	skaWriteHTML(w, `<!DOCTYPE html><html><body><form id="sidQrCodeForm" method="post">`+
+		`<input type="hidden" name="_csrf" value="`+csrf+`"/></form></body></html>`)
+}
+
+func (f *skaFake) attemptLocked(r *http.Request) (*skaTARAAttempt, bool) {
+	c, err := r.Cookie(sessionCookie)
+	if err != nil || c.Value == "" {
+		return nil, false
+	}
+	a := f.attempts[c.Value]
+	if a == nil {
+		return nil, false
+	}
+	return a, true
+}
+
+func (f *skaFake) postedAttemptLocked(r *http.Request) (*skaTARAAttempt, bool) {
+	a, ok := f.attemptLocked(r)
+	if !ok || a.csrf == "" || r.PostFormValue("_csrf") != a.csrf {
+		return nil, false
+	}
+	return a, true
+}
+
+func (f *skaFake) serveQRInit(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	_, ok := f.postedAttemptLocked(r)
+	f.mu.Unlock()
+	if !ok {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	skaWriteJSON(w, http.StatusOK, `{}`)
+}
+
+func (f *skaFake) serveQRPoll(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Requested-With") != "XMLHttpRequest" ||
+		r.Header.Get("Referer") != fakeSKATARAOrigin+"/auth/sid/qr-code/init" {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	f.mu.Lock()
+	a, ok := f.attemptLocked(r)
+	confirmed := ok && a.confirmed
+	f.mu.Unlock()
+	if !ok {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if confirmed {
+		skaWriteJSON(w, http.StatusOK, `{"status":"COMPLETED"}`)
+		return
+	}
+	skaWriteJSON(w, http.StatusOK, `{"status":"PENDING"}`)
+}
+
+func (f *skaFake) serveMIDInit(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	_, ok := f.postedAttemptLocked(r)
+	f.mu.Unlock()
+	if !ok {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if r.PostFormValue("telephone_number") == "" || r.PostFormValue("id_code") == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	skaWriteHTML(w, `<html><body><p>Kontrollkood: `+fakeSKAControlCode+`</p></body></html>`)
+}
+
+func (f *skaFake) serveMIDPoll(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("X-Requested-With") != "XMLHttpRequest" ||
+		r.Header.Get("Referer") != fakeSKATARAOrigin+"/auth/mid/init" {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	f.mu.Lock()
+	a, ok := f.attemptLocked(r)
+	confirmed := ok && a.confirmed
+	f.mu.Unlock()
+	if !ok {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if confirmed {
+		skaWriteJSON(w, http.StatusOK, `{"name":"COMPLETED"}`)
+		return
+	}
+	skaWriteJSON(w, http.StatusOK, `{"name":"PENDING"}`)
+}
+
+func (f *skaFake) serveAccept(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	a, ok := f.postedAttemptLocked(r)
+	confirmed := ok && a.confirmed && a.as != ""
+	var code string
+	if confirmed {
+		code = f.tokenLocked("accept-code")
+		f.codes[code] = a.as
+	}
+	f.mu.Unlock()
+	if !confirmed {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	skaRedirect(w, fakeSKAGovSSOOrigin+"/oauth2/callback?code="+url.QueryEscape(code))
+}
+
+func skaWriteJSON(w http.ResponseWriter, status int, body string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = io.WriteString(w, body)
+}
+
+func skaWriteHTML(w http.ResponseWriter, body string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, body)
+}
+
+func skaRedirect(w http.ResponseWriter, target string) {
+	w.Header().Set("Location", target)
+	w.WriteHeader(http.StatusFound)
+}
+
+func skaCookies(rec skaRecordedRequest) []*http.Cookie {
+	return (&http.Request{Header: rec.Header}).Cookies()
+}
+
+func requireSKAOnlySessionCookie(t *testing.T, what string, rec skaRecordedRequest, want string) {
+	t.Helper()
+	if want == "" {
+		t.Fatal("the fixture has no session cookie to compare with")
+	}
+	cookies := skaCookies(rec)
+	if len(cookies) != 1 {
+		t.Fatalf("%s carried %d cookie(s), want exactly the declared SESSION cookie", what, len(cookies))
+	}
+	if cookies[0].Name != sessionCookie {
+		t.Fatalf("%s carried cookie %q, want %q", what, cookies[0].Name, sessionCookie)
+	}
+	if cookies[0].Value != want {
+		t.Fatalf("%s did not carry the portal's own session cookie", what)
+	}
+}
+
+func requireSKANoForbiddenHeaders(t *testing.T, reqs []skaRecordedRequest) {
+	t.Helper()
+	for _, rec := range reqs {
+		if rec.Header == nil {
+			continue
+		}
+		if rec.Header.Get("Represented-Id") != "" {
+			t.Fatal("a request carried Represented-Id, want none")
+		}
+		if rec.Header.Get("X-XSRF-TOKEN") != "" {
+			t.Fatal("a request carried X-XSRF-TOKEN, want none")
+		}
+	}
+}
+
+func requireSKAOnlyOrigins(t *testing.T, f *skaFake, reqs []skaRecordedRequest) {
+	t.Helper()
+	if f == nil {
+		t.Fatal("requireSKAOnlyOrigins needs a fixture")
+	}
+	requireSKANoForbiddenHeaders(t, reqs)
+	for _, rec := range reqs {
+		switch rec.Origin {
+		case f.origin:
+			switch {
+			case rec.Method == http.MethodGet && rec.Path == fakeSKALoginStartPath:
+			case rec.Method == http.MethodGet && rec.Path == fakeSKAAuthenticatePath:
+			case rec.Method == http.MethodGet && rec.Path == fakeSKAUserinfoPath:
+			default:
+				t.Fatalf("the lifecycle sent an undeclared portal request %s %s", rec.Method, rec.Path)
+			}
+		case fakeSKAGovSSOOrigin:
+			switch {
+			case rec.Method == http.MethodGet && rec.Path == "/oauth2/auth":
+			case rec.Method == http.MethodGet && rec.Path == "/oauth2/callback":
+			default:
+				t.Fatalf("the lifecycle sent an undeclared GovSSO request %s %s", rec.Method, rec.Path)
+			}
+		case fakeSKATARAOrigin:
+			switch {
+			case rec.Method == http.MethodGet && rec.Path == "/auth/init":
+			case rec.Method == http.MethodPost && rec.Path == "/auth/sid/qr-code/init":
+			case rec.Method == http.MethodGet && rec.Path == "/auth/sid/qr-code/poll":
+			case rec.Method == http.MethodPost && rec.Path == "/auth/mid/init":
+			case rec.Method == http.MethodGet && rec.Path == "/auth/mid/poll":
+			case rec.Method == http.MethodPost && rec.Path == "/auth/accept":
+			default:
+				t.Fatalf("the lifecycle sent an undeclared TARA request %s %s", rec.Method, rec.Path)
+			}
+		default:
+			t.Fatalf("the lifecycle sent a request to an unexpected origin %q", rec.Origin)
+		}
+	}
+}
+
+func requireSKAIdentity(t *testing.T, what string, st tara.Status, wantRelation string) {
+	t.Helper()
+	if what == "" {
+		t.Fatal("requireSKAIdentity needs a description")
+	}
+	if st.State != tara.StateConnected {
+		t.Fatalf("%s: state is %q, want connected", what, st.State)
+	}
+	if st.Principal == nil {
+		t.Fatalf("%s: the connected service reports no principal", what)
+	}
+	if st.Principal.ID != testSubjectCode {
+		t.Fatalf("%s: the principal is not the logged-in person", what)
+	}
+	if st.Principal.Name != testSubjectName {
+		t.Fatalf("%s: the principal name does not match", what)
+	}
+	if st.Principal.Kind != "person" {
+		t.Fatalf("%s: the principal kind is %q, want person", what, st.Principal.Kind)
+	}
+	if wantRelation != "" && st.Principal.Relation != wantRelation {
+		t.Fatalf("%s: the principal relation is %q, want %q", what, st.Principal.Relation, wantRelation)
+	}
+}
+
+func skaLogin(t *testing.T, f *skaFake, broker tara.Broker, offer authn.Offer) {
+	t.Helper()
+	if f == nil || broker == nil {
+		t.Fatal("skaLogin needs a fake and a broker")
+	}
+	if offer.Binding != "govsso" {
+		t.Fatalf("the ska binding is %q, want %q", offer.Binding, "govsso")
+	}
+	switch offer.Method {
+	case tara.LoginSmartIDQR, tara.LoginMobileID:
+	default:
+		t.Fatalf("the ska login offered unsupported method %q", offer.Method)
+	}
+	f.LoginAs(testSubjectCode)
+	opts := tara.LoginOptions{Binding: offer.Binding, Method: offer.Method}
+	if offer.Method == tara.LoginMobileID {
+		opts.Phone = fakeSKAPhone
+		opts.IDCode = testSubjectCode
+	}
+	id, err := broker.BeginLogin("ska", opts)
+	if err != nil {
+		t.Fatalf("BeginLogin returned an error with code %q", tara.CodeOf(err))
+	}
+	if id == "" {
+		t.Fatal("BeginLogin returned an empty attempt id")
+	}
+	pollPath := "/auth/sid/qr-code/poll"
+	switch offer.Method {
+	case tara.LoginSmartIDQR:
+		f.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
+	case tara.LoginMobileID:
+		pollPath = "/auth/mid/poll"
+		f.WaitRequest(t, http.MethodPost, "/auth/mid/init")
+		fakeportal.Eventually(t, func() bool {
+			return broker.Login("ska").ControlCode == fakeSKAControlCode
+		})
+	}
+	f.Confirm()
+	pollDue := f.clock.Now().Add(tara.LoginPoll)
+	fakeportal.Eventually(t, func() bool {
+		for _, at := range f.clock.PendingDeadlines() {
+			if at.Equal(pollDue) {
+				return true
+			}
+		}
+		return false
+	})
+	f.clock.Advance(tara.LoginPoll)
+	f.WaitRequest(t, http.MethodGet, pollPath)
+	fakeportal.Eventually(t, func() bool {
+		view := broker.Login("ska")
+		if view.State != "done" && view.State != "failed" {
+			return false
+		}
+		st, err := broker.Status("ska")
+		return err == nil && st.State == tara.StateConnected &&
+			st.Principal != nil && st.Principal.ID == testSubjectCode && !st.ExpiresAt.IsZero()
+	})
+	if view := broker.Login("ska"); view.State != "done" {
+		t.Fatalf("the login ended in state %q with code %q, want done", view.State, view.Code)
+	}
+}
+
+func skaAttempt(t *testing.T, f *skaFake, broker tara.Broker, offer authn.Offer) tara.LoginView {
+	t.Helper()
+	if f == nil || broker == nil {
+		t.Fatal("skaAttempt needs a fake and a broker")
+	}
+	if offer.Binding != "govsso" {
+		t.Fatalf("the ska binding is %q, want %q", offer.Binding, "govsso")
+	}
+	f.LoginAs(testSubjectCode)
+	opts := tara.LoginOptions{Binding: offer.Binding, Method: offer.Method}
+	if offer.Method == tara.LoginMobileID {
+		opts.Phone = fakeSKAPhone
+		opts.IDCode = testSubjectCode
+	}
+	id, err := broker.BeginLogin("ska", opts)
+	if err != nil {
+		t.Fatalf("BeginLogin returned an error with code %q", tara.CodeOf(err))
+	}
+	if id == "" {
+		t.Fatal("BeginLogin returned an empty attempt id")
+	}
+	pollPath := "/auth/sid/qr-code/poll"
+	switch offer.Method {
+	case tara.LoginSmartIDQR:
+		f.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
+	case tara.LoginMobileID:
+		pollPath = "/auth/mid/poll"
+		f.WaitRequest(t, http.MethodPost, "/auth/mid/init")
+		fakeportal.Eventually(t, func() bool {
+			return broker.Login("ska").ControlCode == fakeSKAControlCode
+		})
+	}
+	f.Confirm()
+	pollDue := f.clock.Now().Add(tara.LoginPoll)
+	fakeportal.Eventually(t, func() bool {
+		for _, at := range f.clock.PendingDeadlines() {
+			if at.Equal(pollDue) {
+				return true
+			}
+		}
+		return false
+	})
+	f.clock.Advance(tara.LoginPoll)
+	f.WaitRequest(t, http.MethodGet, pollPath)
+	fakeportal.Eventually(t, func() bool {
+		view := broker.Login("ska")
+		return view.State == "done" || view.State == "failed"
+	})
+	return broker.Login("ska")
+}
+
+func skaStatusNow(t *testing.T, broker tara.Broker, what string) tara.Status {
+	t.Helper()
+	if broker == nil {
+		t.Fatal("skaStatusNow needs a broker")
+	}
+	st, err := broker.Status("ska")
+	if err != nil {
+		t.Fatalf("%s: Status returned an error with code %q", what, tara.CodeOf(err))
+	}
+	return st
+}
+
+func skaOffer(t *testing.T, broker tara.Broker, method tara.LoginMethod) authn.Offer {
+	t.Helper()
+	st := skaStatusNow(t, broker, "offer lookup")
+	for _, offer := range st.Offers {
+		if offer.Binding == "govsso" && offer.Method == method {
+			return offer
+		}
+	}
+	t.Fatalf("the ska service does not offer login method %q", method)
+	return authn.Offer{}
+}
+
+func skaRunTool(t *testing.T, broker tara.Broker, svc *Service, tool, args string) (any, tara.Actor, error, bool) {
+	t.Helper()
+	if broker == nil || svc == nil {
+		t.Fatal("skaRunTool needs a broker and the service")
+	}
+	if tool == "" {
+		t.Fatal("skaRunTool needs a tool name")
+	}
+	if args == "" {
+		t.Fatal("skaRunTool needs an explicit argument object")
+	}
+	chosen := taratest.ToolNamed(t, svc, tool)
+	ran := false
+	result, subject, err := broker.Run(context.Background(), svc.Name(), "",
+		tara.RunHooks{ToolName: tool, Write: chosen.Write},
+		func(ctx context.Context, op *tara.Op) (any, error) {
+			ran = true
+			return chosen.Handler(ctx, op, json.RawMessage(args))
+		})
+	return result, subject, err, ran
+}

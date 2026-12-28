@@ -1,0 +1,22 @@
+{
+  "app": "iseteenindus",
+  "familyName": "MAASIKAS",
+  "givenName": "MARI",
+  "name": "MARI MAASIKAS",
+  "personalCode": "EE48001010001",
+  "representations": [
+    {
+      "customer": {
+        "code": "EE48001010001",
+        "id": 123456,
+        "name": "MARI MAASIKAS",
+        "type": "NATURAL"
+      },
+      "types": ["SELF"]
+    }
+  ],
+  "roles": [],
+  "scope": "SELF",
+  "sessionExpiry": 1893456000000,
+  "userId": 123456
+}
