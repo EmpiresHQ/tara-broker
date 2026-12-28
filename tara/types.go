@@ -44,7 +44,10 @@ type Endpoint struct {
 	AgentWriteTool string   // the one declared write tool allowed to call this endpoint
 	OnlyTool       string   // narrows an AgentReadable endpoint to this one tool
 	SendOrigin     bool     // synthesize Origin from the declared portal origin
-	MaxBody        int      // request body limit in bytes; zero means 64 KiB
+	// MultipartJSONPart, when non-empty, sends Body as the only
+	// application/json part of a multipart/form-data request.
+	MultipartJSONPart string
+	MaxBody           int // request body limit in bytes; zero means 64 KiB
 	// ValidateBody validates the exact body of this operation before it is
 	// sent. Every endpoint sharing a POST path must declare its own validator,
 	// and one operation's validator must never accept another's payload.
