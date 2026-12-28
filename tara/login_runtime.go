@@ -899,15 +899,26 @@ func (rt *loginRuntime) effectiveHeaderValue(value string) string {
 	return rt.effectiveURL(u).String()
 }
 
-// declaredLocation rewrites one absolute Location from a transport alias back
-// to its declared origin; a relative Location stays as it is.
-func (rt *loginRuntime) declaredLocation(location string) string {
+// declaredLocation resolves one Location against current and rewrites it from
+// a transport alias back to its declared origin. A scheme-less Location becomes
+// absolute on current so the callback URL has an origin to sanitize against.
+func (rt *loginRuntime) declaredLocation(current *url.URL, location string) string {
 	if strings.TrimSpace(location) == "" {
 		return location
 	}
 	u, err := url.Parse(location)
-	if err != nil || u.Host == "" {
+	if err != nil {
 		return location
+	}
+	if u.Scheme == "" {
+		if current == nil {
+			return location
+		}
+		resolved, rerr := current.Parse(location)
+		if rerr != nil || resolved.Host == "" {
+			return location
+		}
+		u = resolved
 	}
 	return rt.declaredURL(u).String()
 }
@@ -1284,7 +1295,7 @@ func (rt *loginRuntime) Request(ctx context.Context, q authn.Request) (authn.Rep
 			}
 			return reply, nil
 		}
-		declaredLoc := rt.declaredLocation(location)
+		declaredLoc := rt.declaredLocation(current, location)
 		reply := authn.Reply{Status: resp.StatusCode, Location: rt.sanitizedURL(declaredLoc)}
 		if !follow {
 			query, values := rt.protectedValues()
