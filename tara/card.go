@@ -278,9 +278,10 @@ func (c *Core) cardBeforeSign(s *svc, a *loginAttempt) func(context.Context) err
 }
 
 // CardProof obtains exactly one issuer-bound card proof for the selected
-// local-card attempt. The origin is pinned to the configured TARA base, the
-// nonce is validated, generation and deadline are rechecked immediately before
-// the single signer call, and only fixed errors leave this method.
+// local-card attempt. The selected card adapter pins the origin, TARA being
+// the GovSSO case; the nonce is validated, generation and deadline are
+// rechecked immediately before the single signer call, and only fixed errors
+// leave this method.
 func (rt *loginRuntime) CardProof(ctx context.Context, nonce string) (authn.WebEIDToken, error) {
 	if rt == nil {
 		return authn.WebEIDToken{}, errLoginRuntimeArgs

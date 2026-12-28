@@ -165,7 +165,7 @@ type loginRuntime struct {
 	landingHeader   string
 	constantHeaders []ConstantHeader
 	card            CardSigner                  // local signer adapter, nil when none
-	cardOrigin      string                      // pinned configured TARA base origin
+	cardOrigin      string                      // origin pinned by the selected card adapter; TARA for GovSSO
 	cardAllowed     bool                        // selected offer/source may use the local card
 	beforeCard      func(context.Context) error // generation and deadline recheck before signing
 
