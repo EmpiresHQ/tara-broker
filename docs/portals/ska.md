@@ -52,6 +52,27 @@ Portal: `https://iseteenindus.sotsiaalkindlustusamet.ee`. Measured on 2026-12-28
 
 The body of an inquiry, a document (`documents/incoming/{id}`, files) and an offer (`combined-offering/{id}`). Opening one may count as receiving it. It needs the owner's word first.
 
+## Writes, from the page's code only (none was sent)
+
+| What | Request | Body |
+|---|---|---|
+| Send an inquiry | `POST /client-inquiry/portal/api/inbox/new` | multipart: `message` = JSON `{content, domain, subjectId, subject}`, files as `message.files` |
+| Reply to an inquiry | `POST /client-inquiry/portal/api/inbox/{id}/reply` | multipart: `reply` = JSON `{content}`, files as `reply.files` |
+| Plan a leave or benefit period | `POST /parental-benefit/portal/api/allowances` | `{period:{startOn,endOn}, allowanceType, receiverId, receiverIban, subjectId, employers:[{registryCode,name,email}]}`; the board writes to the employers |
+| Several periods at once | `POST …/allowances/multi-period-allowances` | not read yet |
+| Withdraw a planned period | `POST …/allowances/{id}/revoke` | `{}` |
+| Plan a paternity leave | `POST /familyallowance/portal/api/paternity-leave/new`, or `…/{id}/confirm` | not read yet |
+| Withdraw a paternity leave period | `DELETE …/paternity-leave/periods/{id}?notifyEmployers=bool` | none |
+| Answer an offer of benefits | `POST /pakkumus/portal/api/combined-offering` | multipart: `combinedOfferingResponse` = JSON `{id, taxFreeIncome, additionalDetails, bankAccount, offerings:[{id, decision}], employers…}` |
+| Take over or refuse a transfer of the right to a benefit | `POST …/receiver-transfer/accept`, `…/refuse` | `{initiatingParentId, otherParentId, birthId, allowanceType}` |
+| Tax-free income | `POST …/income-tax-exemptions-v2` | not read yet |
+| Contacts, address | `PUT /isik/portal/api/contacts`, `…/addresses` | `{email:{value}, mobile:{countryCode,value}}` |
+| Bank account | `PUT` on the bank account resource | an account of another person needs a digital signature |
+
+The response shapes, the error answers and what the board does after each request are not known.
+
+The exact path of the inbox writes is `resourceUrl + "/new"` and `"/{id}/reply"` in the code; that `resourceUrl` is `…/inbox` is an inference to confirm.
+
 ## Everything the pages can request
 
 ### `/benefit`

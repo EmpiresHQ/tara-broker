@@ -38,6 +38,24 @@ With the role `ROLE_DATAUPDATEREQUIRED` the register answers 403 to nearly every
 
 In the table `loe` means read and `lae` means save.
 
+## Writes, from the page's code only (none was sent)
+
+No digital signature was found in the page's code: the login is what confirms.
+
+| What | Request | Body |
+|---|---|---|
+| Consent to an application of another person (for example a registration at the owner's address) | `PUT /api/application/{type}/confirm/{id}` | the options object, no data |
+| Refuse it | `DELETE /api/application/{type}/cancel/{id}` | none |
+| Delete an unfinished application | `DELETE /api/application/{type}/delete/{id}` | none |
+| Ban or allow the use of data for advertising or research | `POST /api/access-restriction/lae` | the whole list object of `/api/access-restriction/all` with changed `startDate`, `endDate`, `unlimited` |
+| Mark a notice as read | `POST /api/notifications/markNotification/{id}` | none |
+| Register a residence | `POST /api/residence/lae/aadress` → `people` → `agreements` (multipart, files) → `confirmation` | each step returns `applicationId`; the last one submits |
+| End a residence of others at the owner's property | `POST /api/property/lae/…`, four steps | not read yet |
+| Order a certificate or an extract | `POST /api/certificate/lae/step1…`, `/api/extract-issuance/lae/step2…` | some cost money |
+| Contacts and statistics | `POST /api/personaldata/contactstatdata` | the whole object |
+
+Marriage, divorce, birth and name change exist too; they are not candidates for a tool.
+
 ## Everything the pages can request
 
 ### `access-restriction`
