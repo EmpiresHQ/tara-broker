@@ -22,13 +22,17 @@ const (
 
 // Tools returns the tools this plugin offers an agent, in a fixed order.
 func (s *Service) Tools() []service.Tool {
-	return []service.Tool{{
-		Name:         "whoami",
-		Description:  whoamiDescription,
-		InputSchema:  json.RawMessage(service.NoArguments),
-		OutputSchema: json.RawMessage(whoamiSchema),
-		Handler:      s.handleWhoami,
-	}}
+	return []service.Tool{
+		{
+			Name:         "whoami",
+			Description:  whoamiDescription,
+			InputSchema:  json.RawMessage(service.NoArguments),
+			OutputSchema: json.RawMessage(whoamiSchema),
+			Handler:      s.handleWhoami,
+		},
+		s.benefitsTool(),
+		s.paymentsTool(),
+	}
 }
 
 type whoamiResult struct {

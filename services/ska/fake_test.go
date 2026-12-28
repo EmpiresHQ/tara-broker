@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -34,6 +35,11 @@ const (
 	fakeSKALoginStartPath   = "/auth/login"
 	fakeSKAAuthenticatePath = "/auth/authenticate"
 	fakeSKAUserinfoPath     = "/auth/session/userinfo"
+
+	fakeSKABenefitsPath    = "/auth/gateway/benefit/portal/api/benefits"
+	fakeSKABenefitPathBase = "/auth/gateway/benefit/portal/api/benefits/"
+	fakeSKAPaymentsPath    = "/auth/gateway/parental-benefit/portal/api/payout-notice/all"
+	fakeSKAPaymentPathBase = "/auth/gateway/parental-benefit/portal/api/payout-notice/"
 )
 
 // skaRecordedRequest is one request the fixture saw, including the injected
@@ -65,17 +71,19 @@ type skaFake struct {
 	clock  *fakeportal.FakeClock
 	base   http.RoundTripper
 
-	mu        sync.Mutex
-	seq       int
-	requests  []skaRecordedRequest
-	arrived   chan struct{}
-	loginAs   string
-	current   string
-	attempts  map[string]*skaTARAAttempt
-	codes     map[string]string
-	sessions  map[string]*skaPortalSession
-	lastValue string
-	userMode  string
+	mu               sync.Mutex
+	seq              int
+	requests         []skaRecordedRequest
+	arrived          chan struct{}
+	loginAs          string
+	current          string
+	attempts         map[string]*skaTARAAttempt
+	codes            map[string]string
+	sessions         map[string]*skaPortalSession
+	lastValue        string
+	userMode         string
+	dataMode         string
+	paymentsPageBody string
 }
 
 func newSkaFake(t *testing.T) *skaFake {
@@ -88,6 +96,7 @@ func newSkaFake(t *testing.T) *skaFake {
 		sessions: make(map[string]*skaPortalSession),
 		arrived:  make(chan struct{}),
 		userMode: "live",
+		dataMode: "live",
 	}
 	f.base = fakeportal.Transport(map[string]http.Handler{
 		fakeSKAOrigin:       http.HandlerFunc(f.servePortal),
@@ -267,6 +276,31 @@ func (f *skaFake) SetUserinfoMode(t *testing.T, mode string) {
 	f.mu.Unlock()
 }
 
+func (f *skaFake) SetDataMode(t *testing.T, mode string) {
+	t.Helper()
+	if f == nil {
+		t.Fatal("SetDataMode needs a fixture")
+	}
+	switch mode {
+	case "live", "html":
+	default:
+		t.Fatalf("unknown SKA data mode %q", mode)
+	}
+	f.mu.Lock()
+	f.dataMode = mode
+	f.mu.Unlock()
+}
+
+func (f *skaFake) SetPaymentsPageBody(t *testing.T, body string) {
+	t.Helper()
+	if f == nil {
+		t.Fatal("SetPaymentsPageBody needs a fixture")
+	}
+	f.mu.Lock()
+	f.paymentsPageBody = body
+	f.mu.Unlock()
+}
+
 func (f *skaFake) latestSessionValue() string {
 	if f == nil {
 		return ""
@@ -296,6 +330,14 @@ func (f *skaFake) servePortal(w http.ResponseWriter, r *http.Request) {
 		f.servePortalAuthenticate(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == fakeSKAUserinfoPath:
 		f.serveUserinfo(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKABenefitsPath:
+		f.serveBenefitsList(w, r)
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, fakeSKABenefitPathBase):
+		f.serveBenefitDetail(w, r, strings.TrimPrefix(r.URL.Path, fakeSKABenefitPathBase))
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKAPaymentsPath:
+		f.servePaymentsList(w, r)
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, fakeSKAPaymentPathBase):
+		f.servePaymentDetail(w, r, strings.TrimPrefix(r.URL.Path, fakeSKAPaymentPathBase))
 	default:
 		// Measured: an unknown path may answer 200 with an HTML body.
 		skaWriteHTML(w, `<html><body>unknown path</body></html>`)
@@ -395,6 +437,88 @@ func (f *skaFake) serveUserinfo(w http.ResponseWriter, r *http.Request) {
 			`"roles":[],"scope":"SELF","sessionExpiry":%d,"userId":123456}`,
 		testSubjectName, "EE"+person, "EE"+person, testSubjectName, expiry)
 	skaWriteJSON(w, http.StatusOK, body)
+}
+
+func (f *skaFake) requireDataSession(w http.ResponseWriter, r *http.Request) bool {
+	if r.Header.Get("Accept") != acceptJSON {
+		w.WriteHeader(http.StatusNotAcceptable)
+		return false
+	}
+	if r.Header.Get("Represented-Id") != "" || r.Header.Get("X-XSRF-TOKEN") != "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return false
+	}
+	f.mu.Lock()
+	mode := f.dataMode
+	_, ok := f.liveSessionLocked(r, f.clock.Now())
+	f.mu.Unlock()
+	if !ok {
+		w.WriteHeader(http.StatusUnauthorized)
+		return false
+	}
+	if mode == "html" {
+		skaWriteHTML(w, `<html><body>`+fakeSKAAccount+` `+testMarker+`</body></html>`)
+		return false
+	}
+	return true
+}
+
+func (f *skaFake) serveBenefitsList(w http.ResponseWriter, r *http.Request) {
+	if !f.requireDataSession(w, r) {
+		return
+	}
+	skaWriteJSON(w, http.StatusOK, fakeSKABenefitsListJSON)
+}
+
+func (f *skaFake) serveBenefitDetail(w http.ResponseWriter, r *http.Request, id string) {
+	if !f.requireDataSession(w, r) {
+		return
+	}
+	if id != fakeSKABenefitID {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	skaWriteJSON(w, http.StatusOK, fakeSKABenefitDetailJSON)
+}
+
+func (f *skaFake) servePaymentsList(w http.ResponseWriter, r *http.Request) {
+	if !f.requireDataSession(w, r) {
+		return
+	}
+	q := r.URL.Query()
+	if q.Get("sort") != paymentSort {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	page, err := strconv.Atoi(q.Get("page"))
+	if err != nil || page < 0 {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	size, err := strconv.Atoi(q.Get("size"))
+	if err != nil || size < 1 || size > maxPaymentLimit {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	override := f.paymentsPageBody
+	f.mu.Unlock()
+	if override != "" {
+		skaWriteJSON(w, http.StatusOK, override)
+		return
+	}
+	skaWriteJSON(w, http.StatusOK, fakeSKAPaymentsPageJSON(page, size))
+}
+
+func (f *skaFake) servePaymentDetail(w http.ResponseWriter, r *http.Request, id string) {
+	if !f.requireDataSession(w, r) {
+		return
+	}
+	if id != fakeSKAPaymentID {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	skaWriteJSON(w, http.StatusOK, fakeSKAPaymentDetailJSON)
 }
 
 func (f *skaFake) serveGovSSO(w http.ResponseWriter, r *http.Request) {

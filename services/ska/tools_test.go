@@ -169,21 +169,26 @@ func TestWhoamiBadArgs(t *testing.T) {
 func TestToolsClosedAndReadOnly(t *testing.T) {
 	svc := newTestService()
 	tools := svc.Tools()
-	if len(tools) != 1 || tools[0].Name != "whoami" {
-		t.Fatalf("Tools() has %d tool(s), want just whoami", len(tools))
+	want := []string{"whoami", "benefits", "payments"}
+	if len(tools) != len(want) {
+		t.Fatalf("Tools() has %d tool(s), want %d", len(tools), len(want))
 	}
-	tool := tools[0]
-	if tool.Write {
-		t.Error("whoami declares Write, want read-only")
-	}
-	if tool.Effect != "" {
-		t.Errorf("whoami Effect = %q, want empty", tool.Effect)
-	}
-	if err := service.DecodeArgs([]byte(`{}`), &struct{}{}); err != nil {
-		t.Fatalf("DecodeArgs refused empty args: %v", err)
-	}
-	if got := string(tool.InputSchema); !strings.Contains(got, `"additionalProperties": false`) {
-		t.Error("whoami input schema is not closed")
+	for i, tool := range tools {
+		if tool.Name != want[i] {
+			t.Fatalf("Tools()[%d].Name = %q, want %q", i, tool.Name, want[i])
+		}
+		if tool.Write {
+			t.Errorf("%s declares Write, want read-only", tool.Name)
+		}
+		if tool.Effect != "" {
+			t.Errorf("%s Effect = %q, want empty", tool.Name, tool.Effect)
+		}
+		if err := service.DecodeArgs([]byte(`{}`), &struct{}{}); err != nil {
+			t.Fatalf("DecodeArgs refused empty args: %v", err)
+		}
+		if got := string(tool.InputSchema); !strings.Contains(got, `"additionalProperties": false`) {
+			t.Errorf("%s input schema is not closed", tool.Name)
+		}
 	}
 	for _, ep := range svc.Endpoints() {
 		if ep.AgentWriteTool != "" {

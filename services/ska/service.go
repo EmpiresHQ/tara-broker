@@ -207,12 +207,18 @@ func reportSelf(c tara.Client, info *userinfo) error {
 // doGet performs a GET on a declared endpoint and returns the response
 // whatever its status. A transport error is passed on unchanged.
 func doGet(ctx context.Context, c tara.Client, endpoint string, query url.Values) (*tara.Response, error) {
+	return doGetPath(ctx, c, endpoint, nil, query)
+}
+
+// doGetPath is doGet with path arguments for endpoints that name one record.
+func doGetPath(ctx context.Context, c tara.Client, endpoint string, pathArgs map[string]string, query url.Values) (*tara.Response, error) {
 	if c == nil {
 		return nil, errNoClient
 	}
 	header := http.Header{"Accept": []string{acceptJSON}}
 	resp, err := c.Do(ctx, tara.Request{
 		Endpoint: endpoint,
+		PathArgs: pathArgs,
 		Query:    query,
 		Header:   header,
 	})
