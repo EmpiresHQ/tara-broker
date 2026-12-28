@@ -35,9 +35,26 @@ func TestServiceContractAndBinding(t *testing.T) {
 		t.Fatal("the local fake origin was refused")
 	}
 	eps := svc.Endpoints()
-	if len(eps) != 1 || eps[0].Name != contextEndpoint || eps[0].Method != "GET" ||
-		eps[0].Path != contextPath || !eps[0].AgentReadable || !eps[0].SendOrigin {
-		t.Fatal("the declared service endpoint is not the one session context read")
+	wantEndpoints := []struct {
+		name, method, path string
+		validate           bool
+	}{
+		{contextEndpoint, "GET", contextPath, false},
+		{classificatorsEndpoint, "POST", classificatorsPath, true},
+		{fetchEndpoint, "POST", generalRequestPath, true},
+	}
+	if len(eps) != len(wantEndpoints) {
+		t.Fatalf("declared %d endpoints, want %d", len(eps), len(wantEndpoints))
+	}
+	for i, want := range wantEndpoints {
+		ep := eps[i]
+		if ep.Name != want.name || ep.Method != want.method || ep.Path != want.path ||
+			!ep.AgentReadable || !ep.SendOrigin || ep.StateChanging {
+			t.Errorf("endpoint %d is not the declared %s read", i, want.name)
+		}
+		if (ep.ValidateBody != nil) != want.validate {
+			t.Errorf("endpoint %s body validator presence is wrong", want.name)
+		}
 	}
 	wantPolicy := tara.SessionPolicy{Mode: tara.Passive, Estimate: 4 * time.Minute}
 	if sessionPolicy() != wantPolicy {
