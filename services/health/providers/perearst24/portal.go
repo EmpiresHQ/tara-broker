@@ -36,10 +36,11 @@ const (
 func Plugin() service.Plugin { return newService("") }
 
 // Manifest is the catalog entry of the perearst24 portal: one verified
-// headless classic Smart-ID binding (key dokobit-headless), the T7a passive
-// nine-hour session budget with no extend route, the two declared session
-// cookies on the root path of the portal host, and the two exact platform
-// hosts for care matching with no unmeasured codes or practice registrations.
+// headless Dokobit binding (key dokobit-headless) with classic Smart-ID and
+// the local ID card, the T7a passive nine-hour session budget with no extend
+// route, the two declared session cookies on the root path of the portal host,
+// and the two exact platform hosts for care matching with no unmeasured codes
+// or practice registrations.
 func (s *Service) Manifest() service.Manifest {
 	// Only an approved portal origin gets a login binding. Another brand or
 	// the matching-only bare alias exposes no offer at all.

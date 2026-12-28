@@ -14,12 +14,14 @@ import (
 // clamps every launch to the attempt's five-minute deadline.
 const widgetTimeout = 90 * time.Second
 
-// Portal is the configuration one portal supplies for the embedded Dokobit
-// browser binding: the declared mint and finish route keys, the finish token
-// field and locale, the separately approved wrapper origin and path, the
-// methods the portal supports and the portal's own config check.
+// Portal is the configuration one portal supplies for a Dokobit binding: the
+// declared mint and finish route keys, the finish token field and locale, the
+// separately approved wrapper origin and path for the embedded binding, the
+// portal origin and checked card finish route for the local card, the methods
+// the portal supports and the portal's own config check.
 type Portal struct {
 	Mint, Finish, ReturnField, Locale, FrameOrigin, FramePath string
+	Origin, CardFinish                                        string
 	Methods                                                   []authn.Method
 	Check                                                     func(context.Context, authn.PortalIO) error
 }

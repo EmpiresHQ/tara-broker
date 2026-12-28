@@ -12,7 +12,7 @@ Sources: the owner handoff `HANDOFF-perearst24.md` (recon 2026-12-16 with the ow
 - Every portal request sends `Accept: application/json`, `Content-Type: application/json` and `Origin: https://www.perearst24.ee`.
 - Config and login live under `/api`. Patient data lives under `/api/prm/patient`. Never call `/api/prm/clinic/*` or `/api/prm/misp/*` (staff side), `/api/persons`, the websocket `wss://<host>/api/ws-prm`, the AI questionnaire, upload or file URLs.
 - Dokobit origin: `https://id.dokobit.com`. The portal names it in config (`dokobitApiPath`).
-- Registered Dokobit `origin_host` for a broker widget page: **unknown**. No origin is registered or approved. One manual widget login worked from a throwaway page that was not on the portal's origin. That proves nothing per method or for a production origin. The headless path (below) needs no widget origin. Which `Origin`/`Referer` it sends to id.dokobit.com was not recorded. The handoff names only `X-Requested-With: XMLHttpRequest`.
+- Registered Dokobit `origin_host` for a broker widget page: **unknown**. No origin is registered or approved. One manual widget login worked from a throwaway page that was not on the portal's origin. That proves nothing per method or for a production origin. The headless path (below) needs no widget origin. For classic Smart-ID, which `Origin`/`Referer` id.dokobit.com receives was not recorded (the handoff names only `X-Requested-With: XMLHttpRequest`); the measured ID card exchange sends `Origin: https://www.perearst24.ee` on its Dokobit calls.
 
 ## Config: `GET /api/config`
 
@@ -24,8 +24,8 @@ Sources: the owner handoff `HANDOFF-perearst24.md` (recon 2026-12-16 with the ow
 ## Login: mint, Dokobit, finish
 
 1. `POST /api/dokobit-session` with no body. The Additions say "(empty JSON)". The plan fixes no body. Whether the portal accepts both is unknown. The response is `{sessionToken}`, and the portal sets a pre-auth `CERTIFIC_SESSION_ID` cookie in the attempt's jar.
-2. Dokobit approval with `sessionToken`. For the headless classic Smart-ID path and the widget, see the provider README. It ends with a one-time token: `secretToken` (headless status) or the widget callback's return token.
-3. `POST /api/login/dokobit` on **the same jar** with `{"dokobitReturnToken": <token>, "locale": "et"}`. The response is 200 and the cookies are `CERTIFIC_SESSION_ID` and `x-auth`. The response body is unknown, so do not parse it.
+2. Dokobit approval with `sessionToken`. For the headless classic Smart-ID path, the local ID card Web eID exchange and the widget, see the provider README. It ends with a one-time token: `secretToken` (headless status or card login) or the widget callback's return token.
+3. `POST /api/login/dokobit` on **the same jar** with `{"dokobitReturnToken": <token>, "locale": "et"}`. The response is 200 and the cookies are `CERTIFIC_SESSION_ID` and `x-auth`. For classic Smart-ID the body is unknown and the finish stays status-only. For the ID card the finish is checked: exactly HTTP 200 and a JSON object carrying all of `expiration`, `subject` and `userClaim`; an empty 200, a missing key, malformed JSON or any other status publishes no session.
 4. `GET /api/config` again. `loggedInUser` must be non-null, and `loggedInUser.personalCode` must equal the code used. That is the self proof (measured). Bind the principal to that verified personalCode.
 
 The pre-auth cookie is not proof of login. Never promote it. Whether `CERTIFIC_SESSION_ID` changes value at step 3 is **unknown**. So are the cookie paths, Domain, Secure, HttpOnly and SameSite. Promote only the two cookie names seen after step 3, and only once step 4 passes.
@@ -145,16 +145,16 @@ The fallback endpoint accepts exactly `{"eContactType": <type>, "patientPersonId
 | Smart-ID classic (personal code + compare) | **pass**: 3 live pushes, the third end to end with self proof | unknown: one manual login on a throwaway origin; no approved `origin_host` | **pass**: stored personal code, no browser, no re-entry |
 | Smart-ID QR | blocked: `data-smart-id-qr` is empty, QR is off for the tenant | blocked: no QR observed | blocked |
 | Mobile-ID | unknown: form shape known, not exercised | unknown | unknown |
-| ID card | unknown: `smartcard` and web-eid URLs advertised, not exercised | unknown | blocked: no push. A widget card cannot reach the E17 helper. No headless card flow has been measured |
+| ID card | pass: Web eID challenge/login on `id.dokobit.com`, signed over the portal origin, measured live once 2026-12-28; local card helper with the same switch, guards and PIN1 enrolment as other card portals | blocked: unchanged widget only; a widget card cannot reach the E17 helper | blocked: no stored push for the card |
 
-Production registration needs at least one proven method: **headless classic Smart-ID** is the only one. Offer nothing else until it is measured.
+Production registration has two proven methods: **headless classic Smart-ID** and the **local ID card through Dokobit Web eID** (measured live once 2026-12-28). QR and Mobile-ID stay unoffered until measured.
 
 ## Open items
 
 1. Contracts §6 has only `dokobit.Embedded` (widget), and says "the daemon never ... calls a guessed endpoint". The headless classic path calls id.dokobit.com from Go, using URLs taken from the form config. It needs a contracts change and a CODER binding row. Gates **T4a, T4b, T7a, T7c**.
 2. Registered `origin_host`, per-method restriction of the widget, and callback vs hosted return. Gates **T2b, T3, T4a, T5, T9**. Not needed for headless Smart-ID.
 3. Cookie flags and paths, `CERTIFIC_SESSION_ID` rotation at finish, and how the portal answers a swapped, replayed or fresh-jar token. Gates **T6, T7a**.
-4. Mobile-ID and ID card cells. Gate their offers in **T4a/T4b, T7c**.
+4. Mobile-ID cell. Gate its offer in **T4a/T4b, T7c**. The ID card cell is measured for the headless local card path (task 054).
 5. The page base, size limits and order of `/e-contacts`. Gates **T7b**.
 6. Whether the list can contain represented persons' conversations. Gates **T7b** (membership), **T7d, T8a–T8c**.
 7. ID JSON types. Gate **T7b, T7d, T7e, T8a–T8c**.

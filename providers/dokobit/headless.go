@@ -3,6 +3,7 @@ package dokobit
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/url"
@@ -12,43 +13,64 @@ import (
 	"github.com/EmpiresHQ/tara-broker/authn"
 )
 
-// The headless classic Smart-ID binding's fixed declarations.
+// The headless Dokobit binding's fixed declarations.
 const (
-	headlessOrigin      = "https://id.dokobit.com"
-	headlessConfigRoute = "dokobit-headless-config"
-	headlessStartRoute  = "dokobit-headless-start"
-	headlessStatusRoute = "dokobit-headless-status"
-	headlessPollEvery   = 3 * time.Second
-	maxHeadlessHTML     = 1 << 20
-	maxHeadlessArgBytes = 256
+	headlessOrigin              = "https://id.dokobit.com"
+	headlessConfigRoute         = "dokobit-headless-config"
+	headlessStartRoute          = "dokobit-headless-start"
+	headlessStatusRoute         = "dokobit-headless-status"
+	headlessCardChallengeRoute  = "dokobit-headless-card-challenge"
+	headlessCardLoginRoute      = "dokobit-headless-card-login"
+	headlessPollEvery           = 3 * time.Second
+	maxHeadlessHTML             = 1 << 20
+	maxHeadlessArgBytes         = 256
+	maxHeadlessCardTokenBytes   = 64 << 10
+	headlessCardSecretLength    = 64
+	headlessCardAttributeName   = "data-web-e-id-config"
+	headlessCardChallengeSuffix = "/web-eid/challenge"
+	headlessCardLoginSuffix     = "/web-eid/login"
 )
 
 // The fixed failures of the headless Dokobit binding. Every message is
-// written here: no token, session, control code, personal code or portal text
-// ever stands in one.
+// written here: no token, session, control code, personal code, nonce,
+// certificate, signature or portal text ever stands in one.
 var (
 	errHeadlessNoContext      = errors.New("dokobit: operation without a context")
 	errHeadlessNoRuntime      = errors.New("dokobit: the attempt has no runtime")
 	errHeadlessNoPortalIO     = errors.New("dokobit: the portal has no portal IO")
 	errHeadlessForeignOffer   = errors.New("dokobit: the offer is not this binding's")
-	errHeadlessBadOffer       = errors.New("dokobit: the offer is not the verified classic Smart-ID push")
+	errHeadlessBadOffer       = errors.New("dokobit: the offer is not a verified headless Dokobit method")
 	errHeadlessBadConfig      = errors.New("dokobit: the portal configuration is incomplete")
 	errHeadlessNoSessionToken = errors.New("dokobit: the mint answer has no session token")
-	errHeadlessBadStart       = errors.New("dokobit: the start is not for the headless classic binding")
+	errHeadlessBadStart       = errors.New("dokobit: the start is not for the headless Dokobit binding")
 	errHeadlessNoInput        = errors.New("dokobit: the saved personal code is missing or malformed")
 	errHeadlessConfigDiv      = errors.New("dokobit: the form config has no identity config div")
-	errHeadlessConfigShape    = errors.New("dokobit: the form config is not the measured Smart-ID shape")
+	errHeadlessConfigShape    = errors.New("dokobit: the form config is not the measured shape")
 	errHeadlessControlCode    = errors.New("dokobit: the start answer has no valid control code")
 	errHeadlessBadAnswer      = errors.New("dokobit: the Dokobit answer was not understood")
 	errHeadlessRejected       = errors.New("dokobit: the login was refused")
 	errHeadlessExpired        = errors.New("dokobit: the login timed out")
 	errHeadlessNoSecret       = errors.New("dokobit: the status answer has no opaque secret token")
 	errHeadlessBadProof       = errors.New("dokobit: the proof is not one return token")
+	errHeadlessCardNonce      = errors.New("dokobit: the card challenge answer has no usable nonce")
+	errHeadlessCardProof      = errors.New("dokobit: the ID card proof was not accepted")
+	errHeadlessCardSecret     = errors.New("dokobit: the card login answer has no opaque secret token")
+	errHeadlessCardFinish     = errors.New("dokobit: the card finish answer was not accepted")
 )
+
+func headlessSupports(methods []authn.Method, want authn.Method) bool {
+	for _, m := range methods {
+		if m == want {
+			return true
+		}
+	}
+	return false
+}
 
 // headlessConfigFieldsValid checks the portal-supplied route keys, finish
 // field, locale and config check of the headless binding. The widget frame
-// fields are not used by this binding.
+// fields are not used by this binding. A local card needs a canonical portal
+// origin and its own finish route key.
 func headlessConfigFieldsValid(key string, cfg Portal) bool {
 	if !validRouteKey(key) || !validRouteKey(cfg.Mint) || !validRouteKey(cfg.Finish) || cfg.Mint == cfg.Finish {
 		return false
@@ -56,22 +78,28 @@ func headlessConfigFieldsValid(key string, cfg Portal) bool {
 	if !validFieldName(cfg.ReturnField) || !validLocale(cfg.Locale) || cfg.Check == nil {
 		return false
 	}
-	supportsClassic := false
-	for _, m := range cfg.Methods {
-		if m == authn.MethodSmartIDCode {
-			supportsClassic = true
-			break
+	if !headlessSupports(cfg.Methods, authn.MethodSmartIDCode) {
+		return false
+	}
+	if headlessSupports(cfg.Methods, authn.MethodIDCard) {
+		if !validRouteKey(cfg.CardFinish) || cfg.CardFinish == cfg.Mint || cfg.CardFinish == cfg.Finish {
+			return false
+		}
+		origin, ok := canonicalFrameOrigin(cfg.Origin)
+		if !ok || origin == headlessOrigin {
+			return false
 		}
 	}
-	return supportsClassic
+	return true
 }
 
-// headlessProvider is one portal's immutable headless classic Smart-ID
-// binding. It holds no state between attempts.
+// headlessProvider is one portal's immutable headless Dokobit binding. It
+// holds no state between attempts.
 type headlessProvider struct {
 	key   string
 	cfg   Portal
 	valid bool
+	card  bool
 }
 
 var _ authn.Provider = headlessProvider{}
@@ -79,13 +107,13 @@ var _ authn.Provider = headlessProvider{}
 func (p headlessProvider) ID() string { return providerID }
 
 // Offers lists what this tenant has verified for the headless path: classic
-// Smart-ID alone, with the broker owning the stored personal code and showing
-// the comparison code. QR is off, Mobile-ID and the card are unmeasured.
+// Smart-ID with the stored personal code on the compare surface, and, when
+// configured, the local ID card with no input and no surface.
 func (p headlessProvider) Offers() []authn.Offer {
 	if !p.valid {
 		return nil
 	}
-	return []authn.Offer{{
+	offers := []authn.Offer{{
 		Binding:    p.key,
 		Provider:   providerID,
 		Method:     authn.MethodSmartIDCode,
@@ -93,40 +121,113 @@ func (p headlessProvider) Offers() []authn.Offer {
 		Surface:    authn.SurfaceCompare,
 		StoredPush: true,
 	}}
+	if p.card {
+		offers = append(offers, p.cardOffer())
+	}
+	return offers
+}
+
+func (p headlessProvider) cardOffer() authn.Offer {
+	return authn.Offer{
+		Binding:   p.key,
+		Provider:  providerID,
+		Method:    authn.MethodIDCard,
+		Input:     authn.InputNone,
+		Surface:   authn.SurfaceNone,
+		LocalCard: true,
+	}
 }
 
 func (p headlessProvider) offerError(o authn.Offer) error {
 	if o.Binding != p.key || o.Provider != providerID {
 		return errHeadlessForeignOffer
 	}
-	if o.Method != authn.MethodSmartIDCode || o.Input != authn.InputPersonalCode ||
-		o.Surface != authn.SurfaceCompare || !o.StoredPush || o.LocalCard || len(o.Choices) != 0 {
+	switch o.Method {
+	case authn.MethodSmartIDCode:
+		if o.Input != authn.InputPersonalCode || o.Surface != authn.SurfaceCompare ||
+			!o.StoredPush || o.LocalCard || len(o.Choices) != 0 {
+			return errHeadlessBadOffer
+		}
+	case authn.MethodIDCard:
+		if !p.card || o.Input != authn.InputNone || o.Surface != authn.SurfaceNone ||
+			o.StoredPush || !o.LocalCard || len(o.Choices) != 0 {
+			return errHeadlessBadOffer
+		}
+	default:
 		return errHeadlessBadOffer
 	}
 	return nil
 }
 
-// Headless returns the headless classic Smart-ID binding for one portal
-// (contracts section 6, binding key dokobit-headless): plain HTTP on the
-// attempt's jar with the stored personal code, no browser and no widget. It
-// declares only the three measured templated provider routes on the exact
-// Dokobit origin.
+// LocalCardOffer exposes the local ID card to the core adapter when the
+// portal configured it.
+func (p headlessProvider) LocalCardOffer() (authn.Offer, bool) {
+	if !p.valid || !p.card {
+		return authn.Offer{}, false
+	}
+	return p.cardOffer(), true
+}
+
+// LocalCardOrigin is the portal origin the card proof signs over.
+func (p headlessProvider) LocalCardOrigin() string {
+	if !p.valid || !p.card {
+		return ""
+	}
+	return p.cfg.Origin
+}
+
+// LocalCardRouteOrigin is the Dokobit origin that hosts the card routes.
+func (p headlessProvider) LocalCardRouteOrigin() string {
+	if !p.valid || !p.card {
+		return ""
+	}
+	return headlessOrigin
+}
+
+// LocalCardRoutes are the two measured Web eID routes on the Dokobit origin.
+func (p headlessProvider) LocalCardRoutes() []authn.Route {
+	if !p.valid || !p.card {
+		return nil
+	}
+	return []authn.Route{
+		{Key: headlessCardChallengeRoute, Method: "GET", Path: "/api/authentication/{token}" + headlessCardChallengeSuffix},
+		{Key: headlessCardLoginRoute, Method: "POST", Path: "/api/authentication/{token}" + headlessCardLoginSuffix},
+	}
+}
+
+// Headless returns the headless Dokobit binding for one portal (contracts
+// section 6, binding key dokobit-headless): plain HTTP on the attempt's jar,
+// no browser and no widget. It declares the measured templated provider routes
+// on the exact Dokobit origin, with the local card routes present beside the
+// classic Smart-ID ones.
 func Headless(key string, cfg Portal) authn.Binding {
 	copied := cfg
 	copied.Methods = append([]authn.Method(nil), cfg.Methods...)
+	if origin, ok := canonicalFrameOrigin(copied.Origin); ok {
+		copied.Origin = origin
+	}
+	valid := headlessConfigFieldsValid(key, copied)
+	card := valid && headlessSupports(copied.Methods, authn.MethodIDCard)
 	p := headlessProvider{
 		key:   key,
 		cfg:   copied,
-		valid: headlessConfigFieldsValid(key, copied),
+		valid: valid,
+		card:  card,
+	}
+	allowed := []authn.Method{authn.MethodSmartIDCode}
+	if card {
+		allowed = append(allowed, authn.MethodIDCard)
 	}
 	return authn.Binding{
 		Key:      key,
 		Provider: p,
-		Allowed:  []authn.Method{authn.MethodSmartIDCode},
+		Allowed:  allowed,
 		ProviderRoutes: []authn.OriginRule{{Origin: headlessOrigin, Routes: []authn.Route{
 			{Key: headlessConfigRoute, Method: "GET", Path: "/auth/{token}", HTML: true},
 			{Key: headlessStartRoute, Method: "POST", Path: "/api/authentication/{token}/smartid"},
 			{Key: headlessStatusRoute, Method: "GET", Path: "/api/authentication/{token}/smartid/status"},
+			{Key: headlessCardChallengeRoute, Method: "GET", Path: "/api/authentication/{token}" + headlessCardChallengeSuffix},
+			{Key: headlessCardLoginRoute, Method: "POST", Path: "/api/authentication/{token}" + headlessCardLoginSuffix},
 		}}},
 		Prepare:  p.prepare,
 		Finalize: p.finalize,
@@ -197,6 +298,9 @@ func (p headlessProvider) Run(ctx context.Context, rt authn.Runtime, offer authn
 		return authn.Proof{}, errHeadlessNoSessionToken
 	}
 	token := start.SessionToken
+	if offer.Method == authn.MethodIDCard {
+		return p.runCard(ctx, rt, start)
+	}
 
 	in, err := rt.Inputs(ctx)
 	if err != nil {
@@ -230,6 +334,262 @@ func (p headlessProvider) Run(ctx context.Context, rt authn.Runtime, offer authn
 		return authn.Proof{}, err
 	}
 	return authn.Proof{Kind: authn.ReturnToken, ReturnToken: secret}, nil
+}
+
+// runCard drives one local ID card attempt: card form config, challenge,
+// exactly one portal-origin proof through the runtime signer, the base64
+// Web eID token login and the checked portal finish.
+func (p headlessProvider) runCard(ctx context.Context, rt authn.Runtime, start authn.Start) (authn.Proof, error) {
+	token := start.SessionToken
+	if err := p.fetchCardFormConfig(ctx, rt, token); err != nil {
+		return authn.Proof{}, err
+	}
+	nonce, err := p.fetchCardChallenge(ctx, rt, token)
+	if err != nil {
+		return authn.Proof{}, err
+	}
+	cardProof, err := rt.CardProof(ctx, nonce)
+	if err != nil {
+		if ctx.Err() != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return authn.Proof{}, errHeadlessExpired
+			}
+			return authn.Proof{}, ctx.Err()
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return authn.Proof{}, errHeadlessExpired
+		}
+		return authn.Proof{}, errHeadlessCardProof
+	}
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return authn.Proof{}, errHeadlessExpired
+		}
+		return authn.Proof{}, err
+	}
+	if err := authn.ValidateWebEIDToken(cardProof); err != nil {
+		return authn.Proof{}, errHeadlessCardProof
+	}
+	secret, err := p.cardLogin(ctx, rt, token, cardProof)
+	if err != nil {
+		return authn.Proof{}, err
+	}
+	if err := p.cardFinish(ctx, rt, secret); err != nil {
+		return authn.Proof{}, err
+	}
+	return authn.Proof{Kind: authn.SessionInJar}, nil
+}
+
+// fetchCardFormConfig reads the Dokobit form config for the card and validates
+// the measured shape: smartcard is supported and the Web eID attribute names
+// exactly the challenge and login paths for the minted token.
+func (p headlessProvider) fetchCardFormConfig(ctx context.Context, rt authn.Runtime, token string) error {
+	reply, err := rt.Request(ctx, authn.Request{
+		Route:    headlessConfigRoute,
+		URL:      headlessOrigin,
+		PathArgs: map[string]string{"token": token},
+		Query:    url.Values{"locale": {"et"}, "version": {"2"}},
+		Header: map[string]string{
+			"X-Requested-With": "XMLHttpRequest",
+			"Origin":           p.cfg.Origin,
+		},
+	})
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return errHeadlessExpired
+		}
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return errHeadlessExpired
+		}
+		return err
+	}
+	if reply.Status != 200 {
+		return errHeadlessBadAnswer
+	}
+	if len(reply.Body) == 0 || len(reply.Body) > maxHeadlessHTML {
+		return errHeadlessConfigShape
+	}
+	attrs, err := parseIdentityConfigDiv(reply.Body)
+	if err != nil {
+		return err
+	}
+	rawMethods, ok := attrs["data-supported-methods"]
+	if !ok {
+		return errHeadlessConfigShape
+	}
+	var methods []struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(rawMethods), &methods); err != nil {
+		return errHeadlessConfigShape
+	}
+	supported := false
+	for _, m := range methods {
+		if m.ID == "smartcard" {
+			supported = true
+			break
+		}
+	}
+	if !supported {
+		return errHeadlessConfigShape
+	}
+	rawWebEID, ok := attrs[headlessCardAttributeName]
+	if !ok {
+		return errHeadlessConfigShape
+	}
+	var webEID struct {
+		LoginURL     string `json:"loginUrl"`
+		ChallengeURL string `json:"challengeUrl"`
+	}
+	if err := json.Unmarshal([]byte(rawWebEID), &webEID); err != nil {
+		return errHeadlessConfigShape
+	}
+	if webEID.ChallengeURL != "/api/authentication/"+token+headlessCardChallengeSuffix ||
+		webEID.LoginURL != "/api/authentication/"+token+headlessCardLoginSuffix {
+		return errHeadlessConfigShape
+	}
+	return nil
+}
+
+// fetchCardChallenge reads the one Web eID challenge nonce, validating the
+// measured answer before the signer can receive it.
+func (p headlessProvider) fetchCardChallenge(ctx context.Context, rt authn.Runtime, token string) (string, error) {
+	reply, err := rt.Request(ctx, authn.Request{
+		Route:    headlessCardChallengeRoute,
+		URL:      headlessOrigin,
+		PathArgs: map[string]string{"token": token},
+		Query:    url.Values{"locale": {"et"}},
+		Header: map[string]string{
+			"X-Requested-With": "XMLHttpRequest",
+			"Origin":           p.cfg.Origin,
+		},
+	})
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return "", errHeadlessExpired
+		}
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return "", errHeadlessExpired
+		}
+		return "", err
+	}
+	if reply.Status != 200 {
+		return "", errHeadlessBadAnswer
+	}
+	var answer struct {
+		Status string `json:"status"`
+		Nonce  string `json:"nonce"`
+	}
+	if err := json.Unmarshal(reply.Body, &answer); err != nil {
+		return "", errHeadlessBadAnswer
+	}
+	if answer.Status == "error" {
+		return "", errHeadlessRejected
+	}
+	if answer.Status != "ok" {
+		return "", errHeadlessBadAnswer
+	}
+	if !authn.ValidCardNonce(answer.Nonce) {
+		return "", errHeadlessCardNonce
+	}
+	return answer.Nonce, nil
+}
+
+// cardLogin posts the one Web eID token as a standard-base64 JSON string and
+// returns the opaque secret token only when the measured answer carries it.
+func (p headlessProvider) cardLogin(ctx context.Context, rt authn.Runtime, token string, proof authn.WebEIDToken) (string, error) {
+	rawToken, err := json.Marshal(proof)
+	if err != nil || len(rawToken) == 0 {
+		return "", errHeadlessCardProof
+	}
+	body, err := json.Marshal(struct {
+		AuthToken string `json:"authToken"`
+	}{AuthToken: base64.StdEncoding.EncodeToString(rawToken)})
+	if err != nil || len(body) > maxHeadlessCardTokenBytes {
+		return "", errHeadlessCardProof
+	}
+	reply, err := rt.Request(ctx, authn.Request{
+		Route:    headlessCardLoginRoute,
+		URL:      headlessOrigin,
+		PathArgs: map[string]string{"token": token},
+		Query:    url.Values{"locale": {"et"}},
+		Header: map[string]string{
+			"X-Requested-With": "XMLHttpRequest",
+			"Origin":           p.cfg.Origin,
+			"Content-Type":     "application/json",
+		},
+		Body: body,
+	})
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return "", errHeadlessExpired
+		}
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return "", errHeadlessExpired
+		}
+		return "", err
+	}
+	if reply.Status != 200 {
+		return "", errHeadlessBadAnswer
+	}
+	var answer struct {
+		Status      string `json:"status"`
+		SecretToken string `json:"secretToken"`
+	}
+	if err := json.Unmarshal(reply.Body, &answer); err != nil {
+		return "", errHeadlessBadAnswer
+	}
+	if answer.Status == "error" {
+		return "", errHeadlessRejected
+	}
+	if answer.Status != "ok" {
+		return "", errHeadlessBadAnswer
+	}
+	if !validCardSecret(answer.SecretToken) || answer.SecretToken == token {
+		return "", errHeadlessCardSecret
+	}
+	return answer.SecretToken, nil
+}
+
+// cardFinish submits the secret token to the card's own finish route and
+// requires the measured JSON object with all three card keys.
+func (p headlessProvider) cardFinish(ctx context.Context, rt authn.Runtime, secret string) error {
+	body := map[string]string{
+		p.cfg.ReturnField: secret,
+		"locale":          p.cfg.Locale,
+	}
+	var raw map[string]json.RawMessage
+	if err := rt.JSON(ctx, p.cfg.CardFinish, body, &raw); err != nil {
+		if ctx.Err() != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return errHeadlessExpired
+			}
+			return ctx.Err()
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return errHeadlessExpired
+		}
+		return errHeadlessCardFinish
+	}
+	if raw == nil {
+		return errHeadlessCardFinish
+	}
+	for _, key := range []string{"expiration", "subject", "userClaim"} {
+		value, ok := raw[key]
+		if !ok || len(value) == 0 || string(value) == "null" {
+			return errHeadlessCardFinish
+		}
+	}
+	return nil
 }
 
 // fetchFormConfig reads the Dokobit form config and validates the measured
@@ -442,6 +802,12 @@ func (p headlessProvider) finalize(ctx context.Context, pio authn.PortalIO, proo
 	if !p.valid {
 		return errHeadlessBadConfig
 	}
+	if proof.Kind == authn.SessionInJar && p.card {
+		if err := authn.ValidateProof(proof); err != nil {
+			return errHeadlessBadProof
+		}
+		return nil
+	}
 	if proof.Kind != authn.ReturnToken {
 		return errHeadlessBadProof
 	}
@@ -475,6 +841,12 @@ func validRouteToken(s string) bool {
 		}
 	}
 	return true
+}
+
+// validCardSecret reports whether s is the measured 64-character opaque
+// secret token.
+func validCardSecret(s string) bool {
+	return len(s) == headlessCardSecretLength && validOpaque(s)
 }
 
 // validPersonalCode reports whether s is one Estonian personal code: eleven
