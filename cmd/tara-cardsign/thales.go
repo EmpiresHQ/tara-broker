@@ -257,7 +257,9 @@ func (thalesProfile) pinRetries(tr cardTransport) (int, error) {
 		return 0, err
 	}
 	retries, ok := idemiaTLVValue(fields, []byte{0xDF, 0x21})
-	if !ok || len(retries) != 1 {
+	// EIDThales.cpp:62 takes the first byte. A 2025 card answers with four
+	// bytes; any other length is unknown.
+	if !ok || len(retries) != 1 && len(retries) != 4 {
 		return 0, fail(codeInternal)
 	}
 	if changed, ok := idemiaTLVValue(fields, []byte{0xDF, 0x2F}); ok {
