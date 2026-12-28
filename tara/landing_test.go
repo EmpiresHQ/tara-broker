@@ -1572,6 +1572,82 @@ func TestLandingCallbackQueryWithoutParameter(t *testing.T) {
 	if got := callbackURL("https://tara.test/auth?login_challenge=x", LandingQueryTabID, nil, "https://portal.test"); got != "https://tara.test/auth?login_challenge=x" {
 		t.Fatalf("issuer callback URL lost protocol query: %q", got)
 	}
+
+	cases := []struct {
+		name      string
+		location  string
+		callback  string
+		wantQuery string
+	}{
+		{
+			name:      "relative",
+			location:  "/auth?keep=1",
+			callback:  "https://portal.test/auth",
+			wantQuery: "keep=1",
+		},
+		{
+			name:      "relative declared parameter",
+			location:  "/auth?" + LandingQueryTabID + "=" + landingTestSecret + "&keep=1",
+			callback:  "https://portal.test/auth",
+			wantQuery: LandingQueryTabID + "=" + landingTestSecret + "&keep=1",
+		},
+		{
+			name:      "scheme relative",
+			location:  "//portal.test/auth?keep=1",
+			callback:  "https://portal.test/auth",
+			wantQuery: "keep=1",
+		},
+		{
+			name:      "query only",
+			location:  "?keep=1",
+			callback:  "https://portal.test/start",
+			wantQuery: "keep=1",
+		},
+		{
+			name:      "query only declared parameter",
+			location:  "?" + LandingQueryTabID + "=" + landingTestSecret + "&keep=1",
+			callback:  "https://portal.test/start",
+			wantQuery: LandingQueryTabID + "=" + landingTestSecret + "&keep=1",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			internalQuery := ""
+			tr := &scriptedTransport{handle: func(r *http.Request) (*http.Response, error) {
+				if r.URL.Hostname() != "portal.test" ||
+					(r.URL.Path != "/start" && r.URL.Path != "/auth") {
+					return nil, fmt.Errorf("unexpected URL %s", r.URL.String())
+				}
+				if r.URL.RawQuery == "" {
+					return runtimeReply(http.StatusFound, "", nil, http.Header{"Location": {tc.location}}), nil
+				}
+				internalQuery = r.URL.RawQuery
+				return runtimeReply(http.StatusOK, "text/html", []byte("landing"), nil), nil
+			}}
+			rt := newLandingRuntime(t, tr, testLandingRule(), nil)
+			start := "https://portal.test/start"
+			if err := rt.approveStart(start); err != nil {
+				t.Fatalf("approveStart returned an error: %v", err)
+			}
+			first, err := rt.Request(context.Background(), authn.Request{URL: start})
+			if err != nil {
+				t.Fatalf("redirect Request returned an error: %v", err)
+			}
+			if first.Location != tc.callback {
+				t.Fatalf("portal callback Location = %q, want %q", first.Location, tc.callback)
+			}
+			second, err := rt.Request(context.Background(), authn.Request{URL: first.Location, Follow: true})
+			if err != nil {
+				t.Fatalf("following the internal target returned an error: %v", err)
+			}
+			if internalQuery != tc.wantQuery {
+				t.Fatalf("authorized internal request carried query %q, want %q", internalQuery, tc.wantQuery)
+			}
+			if second.URL != tc.callback {
+				t.Fatalf("portal callback reply URL = %q, want %q", second.URL, tc.callback)
+			}
+		})
+	}
 }
 
 // TestLandingJSONFilterLimits checks the parser budgets and the undeclared skip.
