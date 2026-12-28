@@ -199,3 +199,30 @@ func TestDoctor(t *testing.T) {
 		}
 	})
 }
+
+func TestConversationsToolDeclaration(t *testing.T) {
+	svc := newService("")
+	tool, ok := service.FindTool(svc.Tools(), "conversations")
+	if !ok {
+		t.Fatal("conversations tool is not registered")
+	}
+	if tool.Write || len(tool.OutputSchema) == 0 || tool.Handler == nil {
+		t.Fatal("conversations is not a closed read-only tool with an output schema")
+	}
+	var input map[string]any
+	if err := json.Unmarshal(tool.InputSchema, &input); err != nil {
+		t.Fatal("conversations input schema is not JSON")
+	}
+	if input["additionalProperties"] != false {
+		t.Fatal("conversations input schema is not closed")
+	}
+	props, ok := input["properties"].(map[string]any)
+	if !ok || len(props) != 3 {
+		t.Fatal("conversations input schema does not name inbox, limit and offset only")
+	}
+	for _, name := range []string{"inbox", "limit", "offset"} {
+		if _, ok := props[name]; !ok {
+			t.Errorf("conversations input schema lacks %s", name)
+		}
+	}
+}

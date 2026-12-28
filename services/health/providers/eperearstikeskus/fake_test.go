@@ -94,6 +94,7 @@ type fakeSession struct {
 	authenticated bool
 	activeQR      bool
 	frame         int
+	principalID   int64
 }
 
 type fakePortal struct {
@@ -344,9 +345,10 @@ func (f *fakePortal) handleInitLocked(r *http.Request, body []byte) *http.Respon
 	f.counts[opInit]++
 	f.next++
 	s := &fakeSession{
-		number:   f.next,
-		cookie:   fmt.Sprintf("synthetic-session-%d", f.next),
-		activeQR: true,
+		number:      f.next,
+		cookie:      fmt.Sprintf("synthetic-session-%d", f.next),
+		activeQR:    true,
+		principalID: testOwnerPersonID,
 	}
 	f.sessions[s.cookie] = s
 	f.order = append(f.order, s)
@@ -542,7 +544,33 @@ func (f *fakePortal) handleContextLocked(r *http.Request) *http.Response {
 			}
 		}
 	}
+	if session := f.sessionFromRequestLocked(r); session != nil {
+		if principalID, ok := contextPrincipalID(body); ok {
+			session.principalID = principalID
+		}
+	}
 	return fakeJSONResponse(http.StatusOK, body)
+}
+
+func contextPrincipalID(body []byte) (int64, bool) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(body, &top); err != nil || top == nil {
+		return 0, false
+	}
+	principalRaw, ok := top["principal"]
+	if !ok || !isJSONObject(principalRaw) {
+		return 0, false
+	}
+	var principal map[string]json.RawMessage
+	if err := json.Unmarshal(principalRaw, &principal); err != nil || principal == nil {
+		return 0, false
+	}
+	idRaw, ok := principal["id"]
+	if !ok {
+		return 0, false
+	}
+	id, ok := decodeJSONInteger(idRaw)
+	return id, ok && id > 0
 }
 
 func (f *fakePortal) handleClassificatorsLocked(r *http.Request, body []byte) *http.Response {
@@ -612,7 +640,7 @@ func (f *fakePortal) handleGeneralLocked(r *http.Request, body []byte) *http.Res
 	valid := false
 	switch mode {
 	case "FETCH":
-		valid = validateFetchRequest(doc)
+		valid = f.validateFetchRequest(doc, s.principalID)
 	default:
 		valid = validateSaveRequest(doc, mode)
 	}
@@ -730,7 +758,24 @@ func fetchSortValid(raw json.RawMessage) bool {
 	return ok && order == "desc"
 }
 
-func fetchAndValid(raw json.RawMessage) bool {
+type fakeFetchIDs struct {
+	inboundDirection  string
+	outboundDirection string
+	inProgressStatus  string
+}
+
+func (f *fakePortal) fetchIDs() fakeFetchIDs {
+	if f.secondClass {
+		return fakeFetchIDs{inboundDirection: "311", outboundDirection: "310", inProgressStatus: "317"}
+	}
+	return fakeFetchIDs{inboundDirection: "111", outboundDirection: "110", inProgressStatus: "117"}
+}
+
+// fetchAndValid accepts only the exact and-group of each canonical read:
+// one recipient field for inbound, one sender field for outbound, or the two
+// inbox constraints beside the recipient field. Both person fields together
+// and every partial inbox combination are refused.
+func fetchAndValid(raw json.RawMessage, direction, personID string, ids fakeFetchIDs) bool {
 	if !isJSONObject(raw) {
 		return false
 	}
@@ -749,28 +794,38 @@ func fetchAndValid(raw json.RawMessage) bool {
 	if err := json.Unmarshal(doc["element"], &elements); err != nil || len(elements) == 0 {
 		return false
 	}
-	hasPerson := false
-	for _, element := range elements {
-		name, value, ok := fetchField(element)
-		if !ok {
+	if personID == "" {
+		return false
+	}
+	switch len(elements) {
+	case 1:
+		name, value, ok := fetchField(elements[0])
+		if !ok || value != personID {
 			return false
 		}
 		switch name {
-		case "Message.sentToPersonId", "Message.sentByPersonId":
-			hasPerson = true
-		case "Message.threadTop":
-			if value != "true" {
-				return false
-			}
-		case "Message.statusCodeId":
+		case "Message.sentToPersonId":
+			return direction == ids.inboundDirection
+		case "Message.sentByPersonId":
+			return direction == ids.outboundDirection
 		default:
 			return false
 		}
+	case 3:
+		name1, value1, ok1 := fetchField(elements[0])
+		name2, value2, ok2 := fetchField(elements[1])
+		name3, value3, ok3 := fetchField(elements[2])
+		return ok1 && ok2 && ok3 &&
+			direction == ids.inboundDirection &&
+			name1 == "Message.sentToPersonId" && value1 == personID &&
+			name2 == "Message.threadTop" && value2 == "true" &&
+			name3 == "Message.statusCodeId" && value3 == ids.inProgressStatus
+	default:
+		return false
 	}
-	return hasPerson
 }
 
-func validateFetchRequest(doc map[string]json.RawMessage) bool {
+func (f *fakePortal) validateFetchRequest(doc map[string]json.RawMessage, principalID int64) bool {
 	if !exactJSONKeys(doc, "mode", "application", "filter", "pagination") {
 		return false
 	}
@@ -806,16 +861,21 @@ func validateFetchRequest(doc map[string]json.RawMessage) bool {
 	if err := json.Unmarshal(filter["element"], &elements); err != nil {
 		return false
 	}
+	ids := f.fetchIDs()
+	personID := ""
+	if principalID > 0 {
+		personID = fmt.Sprintf("%d", principalID)
+	}
 	switch len(elements) {
 	case 2:
 		name, value, ok := fetchField(elements[0])
-		if !ok || name != "Message.id" || value == "" || !fetchSortValid(elements[1]) {
+		if !ok || name != "Message.id" || !positiveDecimal(value) || !fetchSortValid(elements[1]) {
 			return false
 		}
 	case 3:
 		name, value, ok := fetchField(elements[0])
-		if !ok || name != "Message.directionCodeId" || value == "" ||
-			!fetchAndValid(elements[1]) || !fetchSortValid(elements[2]) {
+		if !ok || name != "Message.directionCodeId" || !positiveDecimal(value) ||
+			!fetchAndValid(elements[1], value, personID, ids) || !fetchSortValid(elements[2]) {
 			return false
 		}
 	default:
@@ -1423,6 +1483,108 @@ func TestFakeGeneralRejectsShapes(t *testing.T) {
 	if f.Count(opSavePartial) != 1 {
 		t.Fatal("rejected SAVE_PARTIAL did not increment its attempt counter")
 	}
+}
+
+func TestFakeFetchExactReadCombinations(t *testing.T) {
+	f := newFakePortal(t)
+	c := f.newClient(t)
+	resp := fakeDo(t, f, c, http.MethodPost, qrInitPath, []byte(fakeQRBody))
+	resp.Body.Close()
+	f.Approve()
+
+	check := func(name string, body []byte, wantCode string) {
+		t.Helper()
+		resp := fakeDo(t, f, c, http.MethodPost, generalRequestPath, body)
+		raw := fakeReadBody(t, resp)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s status = %d, want 200 envelope", name, resp.StatusCode)
+		}
+		ack, _ := fakeHeaderValue(raw, "acknowledgment")
+		if !bytes.Contains(ack, []byte(`"`+wantCode+`"`)) {
+			t.Fatalf("%s acknowledgment = %s, want %s", name, ack, wantCode)
+		}
+	}
+	mutate := func(raw []byte, fn func(map[string]any)) []byte {
+		t.Helper()
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal("fetch fixture is not JSON")
+		}
+		fn(doc)
+		return marshalJSON(t, doc)
+	}
+	andGroup := func(doc map[string]any) []any {
+		return doc["filter"].(map[string]any)["element"].([]any)[1].(map[string]any)["element"].([]any)
+	}
+
+	for _, name := range []string{"request_inbound", "request_outbound", "request_inbox", "request_detail"} {
+		check(name, fetchRequestFixture(t, name), "ACC")
+	}
+
+	both := mutate(fetchRequestFixture(t, "request_inbound"), func(doc map[string]any) {
+		group := andGroup(doc)
+		group = append(group, map[string]any{
+			"type": "field", "name": "Message.sentByPersonId", "value": []any{"500001"}, "partial": nil,
+		})
+		doc["filter"].(map[string]any)["element"].([]any)[1].(map[string]any)["element"] = group
+	})
+	check("both person fields in one group", both, "REJ")
+
+	incompleteStatus := mutate(fetchRequestFixture(t, "request_inbox"), func(doc map[string]any) {
+		group := andGroup(doc)
+		doc["filter"].(map[string]any)["element"].([]any)[1].(map[string]any)["element"] = group[:2]
+	})
+	check("incomplete inbox without status", incompleteStatus, "REJ")
+
+	incompleteTop := mutate(fetchRequestFixture(t, "request_inbox"), func(doc map[string]any) {
+		group := andGroup(doc)
+		doc["filter"].(map[string]any)["element"].([]any)[1].(map[string]any)["element"] = []any{group[0], group[2]}
+	})
+	check("incomplete inbox without thread top", incompleteTop, "REJ")
+
+	inboxSender := mutate(fetchRequestFixture(t, "request_inbox"), func(doc map[string]any) {
+		andGroup(doc)[0].(map[string]any)["name"] = "Message.sentByPersonId"
+	})
+	check("inbox with sender field", inboxSender, "REJ")
+
+	wrongDirection := mutate(fetchRequestFixture(t, "request_inbound"), func(doc map[string]any) {
+		doc["filter"].(map[string]any)["element"].([]any)[0].(map[string]any)["value"] = []any{"110"}
+	})
+	check("inbound with outbound direction", wrongDirection, "REJ")
+
+	foreignInbound := mutate(fetchRequestFixture(t, "request_inbound"), func(doc map[string]any) {
+		andGroup(doc)[0].(map[string]any)["value"] = []any{"500002"}
+	})
+	check("foreign person on inbound", foreignInbound, "REJ")
+	foreignOutbound := mutate(fetchRequestFixture(t, "request_outbound"), func(doc map[string]any) {
+		andGroup(doc)[0].(map[string]any)["value"] = []any{"500002"}
+	})
+	check("foreign person on outbound", foreignOutbound, "REJ")
+	foreignInbox := mutate(fetchRequestFixture(t, "request_inbox"), func(doc map[string]any) {
+		andGroup(doc)[0].(map[string]any)["value"] = []any{"500002"}
+	})
+	check("foreign person on inbox", foreignInbox, "REJ")
+
+	f.UseSecondClassificators(true)
+	secondInbound := mutate(fetchRequestFixture(t, "request_inbound"), func(doc map[string]any) {
+		doc["filter"].(map[string]any)["element"].([]any)[0].(map[string]any)["value"] = []any{"311"}
+	})
+	check("second session inbound", secondInbound, "ACC")
+	secondInbox := mutate(fetchRequestFixture(t, "request_inbox"), func(doc map[string]any) {
+		elements := doc["filter"].(map[string]any)["element"].([]any)
+		elements[0].(map[string]any)["value"] = []any{"311"}
+		andGroup(doc)[2].(map[string]any)["value"] = []any{"317"}
+	})
+	check("second session inbox", secondInbox, "ACC")
+
+	f.UseSecondClassificators(false)
+	f.SetContextRole(fakeContextOtherSelf)
+	resp = fakeDo(t, f, c, http.MethodGet, contextPath, nil)
+	resp.Body.Close()
+	otherInbound := mutate(fetchRequestFixture(t, "request_inbound"), func(doc map[string]any) {
+		andGroup(doc)[0].(map[string]any)["value"] = []any{"500002"}
+	})
+	check("active session principal on inbound", otherInbound, "ACC")
 }
 
 func TestFakeStaleFrames(t *testing.T) {
