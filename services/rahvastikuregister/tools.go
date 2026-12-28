@@ -86,6 +86,192 @@ const (
 			"left_out": {"type": "array", "items": {"type": "string"}}
 		}
 	}`
+
+	applicationsDescription = "Rahvastikuregister applications with status words and those waiting for consent; " +
+		"one request per call. Types unchanged: A01 residence registration, A02 residence termination, " +
+		"A04 certificate, A05 birth, A06 name, A10 marriage, A11 extract, A12 divorce, A14 name change. " +
+		"Status: 1 on hold, 2 incomplete, 3 signing, 5 cancelled, 6 in review, 7 finished, 8 returned."
+	applicationsOutputSchema = `{
+		"type": "object",
+		"properties": {
+			"applications": {
+				"type": "array",
+				"items": {
+					"type": "object",
+					"properties": {
+						"application_id": {"type": "integer"},
+						"application_nr": {},
+						"application_type": {"type": "string"},
+						"application_status": {"type": "string"},
+						"application_subtype": {},
+						"application_info": {},
+						"applicant": {
+							"type": "object",
+							"properties": {
+								"code": {"type": "string"},
+								"first_name": {"type": "string"},
+								"last_name": {"type": "string"},
+								"valid": {"type": "boolean"}
+							}
+						},
+						"submit_date": {"type": "string"},
+						"last_update": {"type": "string"},
+						"issue_date": {},
+						"application_closed_date": {},
+						"authority": {},
+						"comments": {"type": "array", "items": {"type": "string"}},
+						"current_user_application": {"type": "boolean"},
+						"deletable": {"type": "boolean"},
+						"standard_form_type": {}
+					}
+				}
+			},
+			"applications_waiting_for_approval": {
+				"type": "object",
+				"properties": {
+					"not_described": {"type": "boolean"},
+					"items": {"type": "array", "items": {}}
+				}
+			},
+			"document_applications": {
+				"type": "object",
+				"properties": {
+					"not_described": {"type": "boolean"},
+					"items": {"type": "array", "items": {}}
+				}
+			}
+		}
+	}`
+
+	noticesInputSchema = `{
+		"type": "object",
+		"properties": {
+			"page": {
+				"type": "integer",
+				"minimum": 1,
+				"description": "Page number, from 1; the default is 1."
+			},
+			"page_size": {
+				"type": "integer",
+				"minimum": 1,
+				"maximum": 100,
+				"description": "Notices per page, 1 to 100; the default is 20."
+			},
+			"only_unread": {
+				"type": "boolean",
+				"description": "Return only unread notices; the default is false."
+			}
+		},
+		"additionalProperties": false
+	}`
+	noticesDescription = "Lists Rahvastikuregister notices in pages, each with title, text, dates and ids. " +
+		"Set only_unread to get only unread notices; reading here never marks a notice as read."
+	noticesOutputSchema = `{
+		"type": "object",
+		"properties": {
+			"items": {
+				"type": "array",
+				"items": {
+					"type": "object",
+					"properties": {
+						"id": {},
+						"date": {},
+						"read_date": {},
+						"title": {"type": "string"},
+						"text": {"type": "string"},
+						"notice_id": {}
+					}
+				}
+			},
+			"total": {"type": "integer"},
+			"page": {"type": "integer"},
+			"page_size": {"type": "integer"},
+			"has_next": {"type": "boolean"}
+		}
+	}`
+
+	dataUseInputSchema = `{
+		"type": "object",
+		"properties": {
+			"limit": {
+				"type": "integer",
+				"minimum": 1,
+				"maximum": 1000,
+				"description": "Maximum number of rows to return, 1 to 1000; the default is 200."
+			}
+		},
+		"additionalProperties": false
+	}`
+	dataUseDescription = "Lists who looked at the logged-in person's data in Rahvastikuregister, newest " +
+		"first, with time, receiver and action. limit is 1 to 1000; the default is 200."
+	dataUseOutputSchema = `{
+		"type": "object",
+		"properties": {
+			"items": {
+				"type": "array",
+				"items": {
+					"type": "object",
+					"properties": {
+						"time": {"type": "string"},
+						"receiver": {"type": "string"},
+						"action": {"type": "string"}
+					}
+				}
+			},
+			"total": {"type": "integer"}
+		}
+	}`
+
+	restrictionsDescription = "Reads Rahvastikuregister bans on using the person's and children's data for " +
+		"advertising (ADVERT) and research (RESEARCH). Returns type and restrictions for both branches; " +
+		"dates pass through unchanged."
+	restrictionsOutputSchema = `{
+		"type": "object",
+		"properties": {
+			"advert_person_restrictions": {
+				"type": "object",
+				"properties": {
+					"type": {"type": "string"},
+					"restrictions": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"properties": {
+								"code": {"type": "string"},
+								"first_name": {"type": "string"},
+								"last_name": {"type": "string"},
+								"start_date": {},
+								"end_date": {},
+								"unlimited": {"type": "boolean"},
+								"valid": {"type": "boolean"}
+							}
+						}
+					}
+				}
+			},
+			"research_person_restrictions": {
+				"type": "object",
+				"properties": {
+					"type": {"type": "string"},
+					"restrictions": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"properties": {
+								"code": {"type": "string"},
+								"first_name": {"type": "string"},
+								"last_name": {"type": "string"},
+								"start_date": {},
+								"end_date": {},
+								"unlimited": {"type": "boolean"},
+								"valid": {"type": "boolean"}
+							}
+						}
+					}
+				}
+			}
+		}
+	}`
 )
 
 // Tools returns the tools this plugin offers an agent, in a fixed order.
@@ -111,6 +297,34 @@ func (s *Service) Tools() []service.Tool {
 			InputSchema:  json.RawMessage(service.NoArguments),
 			OutputSchema: json.RawMessage(propertiesOutputSchema),
 			Handler:      s.handleProperties,
+		},
+		{
+			Name:         "applications",
+			Description:  applicationsDescription,
+			InputSchema:  json.RawMessage(service.NoArguments),
+			OutputSchema: json.RawMessage(applicationsOutputSchema),
+			Handler:      s.handleApplications,
+		},
+		{
+			Name:         "notices",
+			Description:  noticesDescription,
+			InputSchema:  json.RawMessage(noticesInputSchema),
+			OutputSchema: json.RawMessage(noticesOutputSchema),
+			Handler:      s.handleNotices,
+		},
+		{
+			Name:         "data_use",
+			Description:  dataUseDescription,
+			InputSchema:  json.RawMessage(dataUseInputSchema),
+			OutputSchema: json.RawMessage(dataUseOutputSchema),
+			Handler:      s.handleDataUse,
+		},
+		{
+			Name:         "restrictions",
+			Description:  restrictionsDescription,
+			InputSchema:  json.RawMessage(service.NoArguments),
+			OutputSchema: json.RawMessage(restrictionsOutputSchema),
+			Handler:      s.handleRestrictions,
 		},
 	}
 }

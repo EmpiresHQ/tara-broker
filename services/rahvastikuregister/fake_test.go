@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -36,6 +37,10 @@ const (
 	fakeRRApplicantsPath   = "/api/personaldata/applicant-people"
 	fakeRRPersonDataPrefix = "/api/personaldata/data/"
 	fakeRRPropertiesPath   = "/api/property/all"
+	fakeRRApplicationsPath = "/api/application/all"
+	fakeRRNoticesPath      = "/api/notifications/get"
+	fakeRRRestrictionsPath = "/api/access-restriction/all"
+	fakeRRDataTrackerPath  = "/api/data-tracker"
 	fakeRRRenewPath        = "/jwt/applyrefreshtoken"
 
 	fakeRRSessionCookie = "__Host-sessionHandle"
@@ -89,9 +94,13 @@ type rrFake struct {
 	nextRenewMode []string
 	renewCalls    int
 
-	applicants string
-	personData map[string]string
-	properties string
+	applicants   string
+	personData   map[string]string
+	properties   string
+	applications string
+	notices      string
+	restrictions string
+	dataTracker  string
 }
 
 func newRRFake(t *testing.T) *rrFake {
@@ -334,6 +343,46 @@ func (f *rrFake) SetProperties(t *testing.T, body string) {
 	f.mu.Unlock()
 }
 
+func (f *rrFake) SetApplications(t *testing.T, body string) {
+	t.Helper()
+	if f == nil {
+		t.Fatal("SetApplications needs a fixture")
+	}
+	f.mu.Lock()
+	f.applications = body
+	f.mu.Unlock()
+}
+
+func (f *rrFake) SetNotices(t *testing.T, body string) {
+	t.Helper()
+	if f == nil {
+		t.Fatal("SetNotices needs a fixture")
+	}
+	f.mu.Lock()
+	f.notices = body
+	f.mu.Unlock()
+}
+
+func (f *rrFake) SetRestrictions(t *testing.T, body string) {
+	t.Helper()
+	if f == nil {
+		t.Fatal("SetRestrictions needs a fixture")
+	}
+	f.mu.Lock()
+	f.restrictions = body
+	f.mu.Unlock()
+}
+
+func (f *rrFake) SetDataTracker(t *testing.T, body string) {
+	t.Helper()
+	if f == nil {
+		t.Fatal("SetDataTracker needs a fixture")
+	}
+	f.mu.Lock()
+	f.dataTracker = body
+	f.mu.Unlock()
+}
+
 func (f *rrFake) QueueRenewModes(t *testing.T, modes ...string) {
 	t.Helper()
 	if f == nil {
@@ -404,6 +453,14 @@ func (f *rrFake) servePortal(w http.ResponseWriter, r *http.Request) {
 		f.servePersonData(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == fakeRRPropertiesPath:
 		f.serveProperties(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == fakeRRApplicationsPath:
+		f.serveApplications(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == fakeRRNoticesPath:
+		f.serveNotices(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == fakeRRRestrictionsPath:
+		f.serveRestrictions(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == fakeRRDataTrackerPath:
+		f.serveDataTracker(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == fakeRRRenewPath:
 		f.serveRenew(w, r)
 	default:
@@ -548,6 +605,72 @@ func (f *rrFake) servePersonData(w http.ResponseWriter, r *http.Request) {
 func (f *rrFake) serveProperties(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	body := f.properties
+	f.mu.Unlock()
+	f.serveReadAnswer(w, r, body)
+}
+
+func (f *rrFake) serveApplications(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	body := f.applications
+	f.mu.Unlock()
+	f.serveReadAnswer(w, r, body)
+}
+
+func (f *rrFake) serveNotices(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Accept") != acceptJSON {
+		w.WriteHeader(http.StatusNotAcceptable)
+		return
+	}
+	q := r.URL.Query()
+	if len(q) != 3 || len(q["page"]) != 1 || len(q["pageSize"]) != 1 || len(q["filter"]) != 1 {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	page, err := strconv.Atoi(q.Get("page"))
+	if err != nil || page < 1 {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	size, err := strconv.Atoi(q.Get("pageSize"))
+	if err != nil || size < 1 || size > maxNoticesPageSize {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	filter := q.Get("filter")
+	if filter != "" && filter != unreadNoticesFilter {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	body := f.notices
+	_, ok := f.liveSessionLocked(r)
+	headersOK := false
+	if ok {
+		sess, _ := f.liveSessionLocked(r)
+		headersOK = hasPortalHeaders(r, sess)
+	}
+	f.mu.Unlock()
+	if !ok || !headersOK {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if body == "" {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	rrWriteJSON(w, http.StatusOK, body)
+}
+
+func (f *rrFake) serveRestrictions(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	body := f.restrictions
+	f.mu.Unlock()
+	f.serveReadAnswer(w, r, body)
+}
+
+func (f *rrFake) serveDataTracker(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	body := f.dataTracker
 	f.mu.Unlock()
 	f.serveReadAnswer(w, r, body)
 }

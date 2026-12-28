@@ -197,7 +197,7 @@ func TestDataCheckRoleRefusesBothToolsThroughCore(t *testing.T) {
 	t.Cleanup(func() { c.Close(); _ = st.Close() })
 	rrLogin(t, f, c, rrOffer(t, c, tara.LoginSmartIDQR))
 
-	for _, tool := range []string{"person", "properties"} {
+	for _, tool := range []string{"person", "properties", "applications", "notices", "data_use", "restrictions"} {
 		mark := len(f.Requests())
 		res, _, err, ran := rrRunTool(t, c, svc, tool, `{}`)
 		if res != nil || !ran {
