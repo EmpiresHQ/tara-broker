@@ -1,6 +1,9 @@
 package ska
 
 import (
+	"encoding/json"
+	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -517,6 +520,15 @@ func TestDataToolsRejectNestedAccountInListedFields(t *testing.T) {
 				`"subjectNames": [{"accountNumber":"`+fakeSKAAccount+`"}]`),
 		},
 		{
+			name:     "payment subject names null element",
+			tool:     "payments",
+			args:     paymentArgs,
+			endpoint: "payment",
+			body: replaceOnce(t, fakeSKAPaymentDetailJSON,
+				`"subjectNames": ["MARI MAASIKAS"]`,
+				`"subjectNames": [null]`),
+		},
+		{
 			name:     "payment payout amount container",
 			tool:     "payments",
 			args:     `{"limit":2}`,
@@ -612,6 +624,141 @@ func TestDataToolsPreserveNullableFields(t *testing.T) {
 	}
 	if !strings.Contains(text, `"document_number":null`) {
 		t.Errorf("benefits detail did not preserve null document_number")
+	}
+}
+
+// schemaAcceptsType reports whether a decoded JSON value kind is allowed by
+// the schema's type. An absent type accepts every kind.
+func schemaAcceptsType(schema map[string]any, kind string) bool {
+	raw, ok := schema["type"]
+	if !ok {
+		return true
+	}
+	matches := func(want string) bool {
+		return want == kind || want == "number" && kind == "integer"
+	}
+	switch typ := raw.(type) {
+	case string:
+		return matches(typ)
+	case []any:
+		for _, entry := range typ {
+			if value, ok := entry.(string); ok && matches(value) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func decodedJSONKind(value any) string {
+	switch value := value.(type) {
+	case nil:
+		return "null"
+	case bool:
+		return "boolean"
+	case string:
+		return "string"
+	case float64:
+		if value == math.Trunc(value) {
+			return "integer"
+		}
+		return "number"
+	case []any:
+		return "array"
+	case map[string]any:
+		return "object"
+	default:
+		return "unknown"
+	}
+}
+
+func requireValueFitsSchema(t *testing.T, path string, schema map[string]any, value any) {
+	t.Helper()
+	kind := decodedJSONKind(value)
+	if !schemaAcceptsType(schema, kind) {
+		t.Errorf("%s: value kind %q is not allowed by the output schema", path, kind)
+		return
+	}
+	switch value := value.(type) {
+	case map[string]any:
+		props, _ := schema["properties"].(map[string]any)
+		for name, child := range value {
+			childSchema, ok := props[name].(map[string]any)
+			if !ok {
+				continue
+			}
+			requireValueFitsSchema(t, path+"."+name, childSchema, child)
+		}
+	case []any:
+		items, ok := schema["items"].(map[string]any)
+		if !ok {
+			return
+		}
+		for i, element := range value {
+			requireValueFitsSchema(t, fmt.Sprintf("%s[%d]", path, i), items, element)
+		}
+	}
+}
+
+func TestOutputSchemasAcceptNullableFields(t *testing.T) {
+	benefitsBody := fakeSKABenefitDetailJSON
+	benefitsBody = replaceOnce(t, benefitsBody, `"statusFrom": "2026-01-01"`, `"statusFrom": null`)
+	benefitsBody = replaceOnce(t, benefitsBody, `"startOn": "2026-01-01"`, `"startOn": null`)
+	benefitsBody = replaceOnce(t, benefitsBody, `"endOn": "2026-12-31"`, `"endOn": null`)
+	benefitsBody = replaceOnce(t, benefitsBody,
+		`"payoutInfo": {
+    "bank": "TEST BANK",
+    "owner": "MARI MAASIKAS",
+    "value": "EE001234567890123456",
+    "unlistedAccount": "EE001234567890123456"
+  }`,
+		`"payoutInfo": null`)
+	paymentsBody := fakeSKAPaymentDetailJSON
+	paymentsBody = replaceOnce(t, paymentsBody, `"confirmedDate": "2026-02-10"`, `"confirmedDate": null`)
+	paymentsBody = replaceOnce(t, paymentsBody, `"personName": "MARI MAASIKAS"`, `"personName": null`)
+
+	cases := []struct {
+		name     string
+		tool     string
+		args     string
+		endpoint string
+		body     string
+		want     []string
+	}{
+		{
+			name: "benefits detail", tool: "benefits",
+			args: `{"id":"` + fakeSKABenefitID + `"}`, endpoint: "benefit", body: benefitsBody,
+			want: []string{`"status_from":null`, `"start_on":null`, `"end_on":null`, `"payout_info":null`},
+		},
+		{
+			name: "payments detail", tool: "payments",
+			args: `{"id":"` + fakeSKAPaymentID + `"}`, endpoint: "payment", body: paymentsBody,
+			want: []string{`"confirmed_date":null`, `"person_name":null`},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := callFakeTool(t, tc.tool, tc.args, map[string]string{tc.endpoint: tc.body})
+			if err != nil {
+				t.Fatalf("%s rejected legitimately nullable fields with code %q", tc.name, tara.CodeOf(err))
+			}
+			text := taratest.JSONText(t, got)
+			for _, want := range tc.want {
+				if !strings.Contains(text, want) {
+					t.Errorf("%s did not preserve %s", tc.name, want)
+				}
+			}
+			tool := taratest.ToolNamed(t, newTestService(), tc.tool)
+			var schema map[string]any
+			if err := json.Unmarshal(tool.OutputSchema, &schema); err != nil {
+				t.Fatalf("%s output schema is not a JSON object", tc.name)
+			}
+			var decoded any
+			if err := json.Unmarshal([]byte(text), &decoded); err != nil {
+				t.Fatalf("%s result is not valid JSON", tc.name)
+			}
+			requireValueFitsSchema(t, tc.tool, schema, decoded)
+		})
 	}
 }
 
