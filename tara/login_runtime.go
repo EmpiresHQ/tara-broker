@@ -147,6 +147,7 @@ type loginRuntime struct {
 	issuer         map[string]issuerRoute      // issuer keys only; disjoint from portal
 	rules          map[string]issuerRule       // canonical issuer origin -> rule
 	frame          map[string]bool             // route keys whose replies are frames
+	require200     map[string]bool             // route keys that accept only HTTP 200
 	inputs         *loginPushInputs            // pinned owner push inputs, nil when none
 	inputsSeen     atomic.Bool                 // Inputs has handed personal data once
 	recheck        func(context.Context) error // guarded attempt authorization recheck
@@ -240,6 +241,7 @@ func newLoginRuntime(parent context.Context, cfg loginRuntimeConfig) (*loginRunt
 		issuer:           make(map[string]issuerRoute),
 		rules:            make(map[string]issuerRule),
 		frame:            make(map[string]bool),
+		require200:       make(map[string]bool),
 		redirects:        make(map[string]*authorizedTarget),
 		safeSegments:     make(map[string]bool),
 		safePatterns:     nil,
@@ -312,6 +314,9 @@ func newLoginRuntime(parent context.Context, cfg loginRuntimeConfig) (*loginRunt
 			return nil, errLoginRuntimeArgs
 		}
 		rt.portal[r.Key] = r
+		if r.Require200 {
+			rt.require200[r.Key] = true
+		}
 		rt.addSafePathLocked(r.Path)
 	}
 	for _, rule := range cfg.ProviderRoutes {
@@ -959,7 +964,11 @@ func (rt *loginRuntime) JSON(ctx context.Context, key string, in, out any) error
 	if !rt.clock.Now().Before(rt.deadline) || rt.ctx.Err() != nil {
 		return errLoginRuntimeExpired
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if rt.require200[key] {
+		if resp.StatusCode != http.StatusOK {
+			return errLoginRuntimeStatus
+		}
+	} else if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return errLoginRuntimeStatus
 	}
 	if out == nil {

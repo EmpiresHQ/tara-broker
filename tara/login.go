@@ -924,7 +924,18 @@ func (l *loginRun) validateProof(proof authn.Proof) error {
 		}
 	case authn.SessionInJar:
 		u, err := url.Parse(l.rt.portalOrigin)
-		if err != nil || u.Hostname() == "" || len(l.jar.Cookies(u)) == 0 {
+		if err != nil || u.Hostname() == "" {
+			return errProofLanding
+		}
+		issuer := originOf(u)
+		found := false
+		for _, c := range l.jar.Snapshot() {
+			if c.Issuer == issuer {
+				found = true
+				break
+			}
+		}
+		if !found {
 			return errProofLanding
 		}
 	}
@@ -1118,20 +1129,80 @@ func (l *loginRun) handleError(ctx context.Context, err error) {
 	var msg string
 	switch {
 	case errors.Is(err, errLoginRuntimeLateLanding):
-		msg = loginMsgNotCompleted
+		msg = loginStepFailureMessage(err, loginMsgNotCompleted)
 	case errors.Is(err, errLoginRuntimeContact):
-		msg = loginMsgDetailsChanged
+		msg = loginStepFailureMessage(err, loginMsgDetailsChanged)
 	case l.c.clock != nil && !l.c.clock.Now().Before(l.deadline):
-		msg = loginMsgTimedOut
+		msg = loginStepFailureMessage(err, loginMsgTimedOut)
 	default:
 		msg = loginFailureMessage(err)
 	}
 	l.fail(msg, err)
 }
 
+// loginStepReporter names the fixed step of a failed login. Only the four
+// allowlisted names init, refresh, status and context are accepted.
+type loginStepReporter interface {
+	LoginStep() string
+}
+
+// loginStepOf returns the allowlisted step an error names, or "" when it names
+// none or a value outside the fixed set.
+func loginStepOf(err error) string {
+	if err == nil {
+		return ""
+	}
+	var reporter loginStepReporter
+	if !errors.As(err, &reporter) {
+		return ""
+	}
+	switch step := reporter.LoginStep(); step {
+	case "init", "refresh", "status", "context":
+		return step
+	}
+	return ""
+}
+
 // loginFailureMessage maps a runtime or provider failure to the fixed message
 // the view may show. No portal text is ever carried over.
 func loginFailureMessage(err error) string {
+	msg := loginBaseFailureMessage(err)
+	if step := loginStepOf(err); step != "" {
+		return msg + " (" + step + ")"
+	}
+	return msg
+}
+
+// loginStepFailureMessage appends an allowlisted step name to a fixed fallback
+// message when err names one.
+func loginStepFailureMessage(err error, fallback string) string {
+	if step := loginStepOf(err); step != "" {
+		return fallback + " (" + step + ")"
+	}
+	return fallback
+}
+
+// loginStepError keeps one fixed step name attached to a replacement error.
+type loginStepError struct {
+	step string
+	err  error
+}
+
+func (e loginStepError) Error() string     { return e.err.Error() }
+func (e loginStepError) Unwrap() error     { return e.err }
+func (e loginStepError) LoginStep() string { return e.step }
+
+// preserveLoginStep reattaches step to err unless err already names one.
+func preserveLoginStep(step string, err error) error {
+	if err == nil || step == "" || loginStepOf(err) != "" {
+		return err
+	}
+	return loginStepError{step: step, err: err}
+}
+
+// loginBaseFailureMessage is the fixed message before an allowlisted step name
+// is added.
+func loginBaseFailureMessage(err error) string {
 	switch {
 	case err == nil:
 		return loginMsgNotCompleted

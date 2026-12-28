@@ -49,6 +49,9 @@ const (
 	Pending StepResult = iota + 1
 	Authenticated
 	Rejected
+	// ContextCheck stops the exchange without claiming authentication: the
+	// portal's session context is the only proof and CompleteLogin reads it.
+	ContextCheck
 )
 
 // LoginFailure is the enumerated reason of a rejected attempt. It is one of
@@ -89,6 +92,37 @@ var (
 	errExpired      = errors.New("direct: the login session expired")
 	errInvalid      = errors.New("direct: the login was invalid")
 )
+
+// stepError marks the fixed exchange phase that failed. Its message never
+// carries portal text. The login error mapping reads LoginStep.
+type stepError struct {
+	step string
+	err  error
+}
+
+func (e stepError) Error() string     { return e.err.Error() }
+func (e stepError) Unwrap() error     { return e.err }
+func (e stepError) LoginStep() string { return e.step }
+
+func withStep(phase Phase, err error) error {
+	if err == nil {
+		return nil
+	}
+	return stepError{step: phaseName(phase), err: err}
+}
+
+func phaseName(phase Phase) string {
+	switch phase {
+	case Init:
+		return "init"
+	case RefreshFrame:
+		return "refresh"
+	case PollStatus:
+		return "status"
+	default:
+		return ""
+	}
+}
 
 // runExchange validates the fresh exchange against the binding's declared
 // routes and drives one attempt.
@@ -162,11 +196,11 @@ func (a *attempt) run(ctx context.Context) (authn.Proof, error) {
 		return proof, err
 	}
 	if err := a.initialPending(step); err != nil {
-		return authn.Proof{}, err
+		return authn.Proof{}, withStep(Init, err)
 	}
 	now := a.rt.Now()
 	if err := a.show(step, now); err != nil {
-		return authn.Proof{}, err
+		return authn.Proof{}, withStep(Init, err)
 	}
 
 	nextStatus := now.Add(a.pollEvery)
@@ -220,7 +254,7 @@ func (a *attempt) run(ctx context.Context) (authn.Proof, error) {
 			nextFrame = now.Add(a.refreshEvery)
 		}
 		if err := a.show(step, now); err != nil {
-			return authn.Proof{}, err
+			return authn.Proof{}, withStep(phase, err)
 		}
 	}
 }
@@ -269,24 +303,24 @@ func (a *attempt) call(ctx context.Context, phase Phase) (Step, error) {
 	if a.ex.Body != nil {
 		built, err := a.ex.Body(phase, a.input)
 		if err != nil {
-			return Step{}, err
+			return Step{}, withStep(phase, err)
 		}
 		body = built
 	}
 	key, err := a.endpoint(phase)
 	if err != nil {
-		return Step{}, err
+		return Step{}, withStep(phase, err)
 	}
 	var raw json.RawMessage
 	if err := a.rt.JSON(ctx, key, body, &raw); err != nil {
-		return Step{}, err
+		return Step{}, withStep(phase, err)
 	}
 	step, err := a.ex.Parse(phase, []byte(raw))
 	if err != nil {
-		return Step{}, err
+		return Step{}, withStep(phase, err)
 	}
 	if err := a.validateStep(step); err != nil {
-		return Step{}, err
+		return Step{}, withStep(phase, err)
 	}
 	return step, nil
 }
@@ -315,7 +349,7 @@ func (a *attempt) endpoint(phase Phase) (string, error) {
 // surface.
 func (a *attempt) validateStep(st Step) error {
 	switch st.Result {
-	case Pending, Authenticated, Rejected:
+	case Pending, Authenticated, Rejected, ContextCheck:
 	default:
 		return errBadStep
 	}
@@ -350,6 +384,12 @@ func (a *attempt) validateStep(st Step) error {
 			return errBadStep
 		}
 	}
+	if st.Result == ContextCheck {
+		if a.method != authn.MethodSmartIDQR || st.DeviceLink != "" || st.PNGDataURI != "" ||
+			st.ControlCode != "" || st.RefreshEvery != 0 || st.PollEvery != 0 {
+			return errBadStep
+		}
+	}
 	return nil
 }
 
@@ -362,11 +402,16 @@ func (a *attempt) terminal(phase Phase, st Step) (authn.Proof, bool, error) {
 	switch st.Result {
 	case Authenticated:
 		if phase == Init && a.compare() {
-			return authn.Proof{}, true, errBadStep
+			return authn.Proof{}, true, withStep(phase, errBadStep)
+		}
+		return authn.Proof{Kind: authn.SessionInJar}, true, nil
+	case ContextCheck:
+		if phase != PollStatus {
+			return authn.Proof{}, true, withStep(phase, errBadStep)
 		}
 		return authn.Proof{Kind: authn.SessionInJar}, true, nil
 	case Rejected:
-		return authn.Proof{}, true, rejectionError(st.Failure)
+		return authn.Proof{}, true, withStep(phase, rejectionError(st.Failure))
 	default:
 		return authn.Proof{}, false, nil
 	}

@@ -131,6 +131,8 @@ func verifySelfActor(ctx context.Context, def Service, sess *session, principal 
 	if self == nil {
 		return principal, false, nil
 	}
+	step := selfCheckStep(def)
+	wrap := func(err error) error { return preserveLoginStep(step, err) }
 	if ctx == nil {
 		return Actor{}, false, Errf(CodeBadRequest, "context is nil")
 	}
@@ -152,20 +154,38 @@ func verifySelfActor(ctx context.Context, def Service, sess *session, principal 
 	}()
 	report, hasReport, reportConflict := cl.takeSelf()
 	if reportConflict {
-		return Actor{}, true, selfConflictError()
+		return Actor{}, true, wrap(selfConflictError())
 	}
 	if hasReport {
 		if herr := validateSelfReport(def.Name(), principal, report); herr != nil {
-			return Actor{}, true, herr
+			return Actor{}, true, wrap(herr)
 		}
 	}
 	if verr != nil {
-		return Actor{}, false, identityErr(verr)
+		return Actor{}, false, wrap(identityErr(verr))
 	}
 	if !selfActorMatches(def.Name(), principal, actor) {
-		return Actor{}, true, Errf(CodeUpstream, "identity could not be verified")
+		return Actor{}, true, wrap(Errf(CodeUpstream, "identity could not be verified"))
 	}
 	return actor, false, nil
+}
+
+// selfCheckStep returns the fixed step name a portal attaches to core-side
+// self verification failures, when its service opts in with an allowlisted
+// name.
+func selfCheckStep(def Service) string {
+	if def == nil {
+		return ""
+	}
+	stepper, ok := def.(interface{ SelfCheckStep() string })
+	if !ok {
+		return ""
+	}
+	switch step := stepper.SelfCheckStep(); step {
+	case "init", "refresh", "status", "context":
+		return step
+	}
+	return ""
 }
 
 // quarantineSelf ends a session whose current person no longer matches the
@@ -585,17 +605,18 @@ func identityErr(err error) error {
 	if err == nil {
 		return nil
 	}
+	step := loginStepOf(err)
 	if errors.Is(err, ErrMaybeExpired) || errors.Is(err, ErrExpired) {
-		return err
+		return preserveLoginStep(step, err)
 	}
 	var own *Error
 	if errors.As(err, &own) && own != nil {
 		if own.Code == CodeTimeout || own.Code == CodeStorage ||
 			own.Code == CodeBlocked || own.Code == CodeResourceDenied {
-			return canonicalOwn(own)
+			return preserveLoginStep(step, canonicalOwn(own))
 		}
 	}
-	return Errf(CodeUpstream, "identity check failed")
+	return preserveLoginStep(step, Errf(CodeUpstream, "identity check failed"))
 }
 
 // passThrough reports whether an identity error is returned to the caller as it

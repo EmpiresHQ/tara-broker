@@ -78,11 +78,11 @@ func (c *Core) completePortalAttempt(ctx context.Context, s *svc, a *loginAttemp
 	expired := cctx.Err() != nil
 	cancel()
 	if CodeOf(err) == CodeBlocked && !expired {
-		c.loginFail(s, a, loginMsgFirewallBlocked)
+		c.loginFail(s, a, loginStepFailureMessage(err, loginMsgFirewallBlocked))
 		return false, loginClientDetail(proved, err)
 	}
 	if err != nil || expired || principal.ID == "" {
-		c.loginFail(s, a, loginMsgNotCompleted)
+		c.loginFail(s, a, loginStepFailureMessage(err, loginMsgNotCompleted))
 		if expired {
 			return false, loginClientTimeoutDetail(proved)
 		}
@@ -93,7 +93,8 @@ func (c *Core) completePortalAttempt(ctx context.Context, s *svc, a *loginAttemp
 		return false, loginClientDetail(proved, nil)
 	}
 	if reportConflict {
-		c.loginFail(s, a, loginMsgNotCompleted)
+		msg := loginStepFailureMessage(preserveLoginStep(selfCheckStep(s.def), selfConflictError()), loginMsgNotCompleted)
+		c.loginFail(s, a, msg)
 		return false, loginClientDetail(proved, nil)
 	}
 	now := c.clock.Now()
@@ -111,7 +112,8 @@ func (c *Core) completePortalAttempt(ctx context.Context, s *svc, a *loginAttemp
 	// candidate carries it: a contradiction rejects the login.
 	if hasReport {
 		if verr := validateSelfReport(s.def.Name(), principal, report); verr != nil {
-			c.loginFail(s, a, loginMsgNotCompleted)
+			msg := loginStepFailureMessage(preserveLoginStep(selfCheckStep(s.def), verr), loginMsgNotCompleted)
+			c.loginFail(s, a, msg)
 			return false, loginClientDetail(proved, verr)
 		}
 		if report.actor.Name != "" && (principal.Name == "" || report.actor.Name < principal.Name) {

@@ -1977,3 +1977,46 @@ func TestAutoWrongPrincipal(t *testing.T) {
 			registryOwnerCode, "enrolled", "")
 	})
 }
+
+// stepFailService is the test service whose CompleteLogin fails with a fixed
+// step-tagged error, proving the completion view keeps the allowed step name.
+type stepFailService struct {
+	*testService
+	err error
+}
+
+func (s stepFailService) CompleteLogin(context.Context, Client) (Actor, time.Time, error) {
+	return Actor{}, time.Time{}, s.err
+}
+
+// TestCompleteLoginStepMessage checks that a context error from the plugin
+// appears in the owner-visible failure with its allowlisted step name and no
+// portal value.
+func TestCompleteLoginStepMessage(t *testing.T) {
+	p := fakeportal.New(t)
+	p.AddPerson(testPrincipalID, runPrincipalName)
+	st := testStore(t)
+	def := stepFailService{
+		testService: newTestService(p),
+		err:         stepTestError{step: "context", err: Errf(CodeUpstream, "unreadable answer")},
+	}
+	c := newTestCore(t, st, p, def)
+	if err := c.Enable(runService, "admin"); err != nil {
+		t.Fatalf("enabling the service: %v", err)
+	}
+	p.LoginAs(testPrincipalID)
+	beginTestLogin(t, c)
+	p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
+	p.Confirm()
+	p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
+	view := loginOf(c)
+	if view.State != loginStateFailed {
+		t.Fatalf("failed completion ended in state %q, want failed", view.State)
+	}
+	if view.Error != loginMsgNotCompleted+" (context)" {
+		t.Fatalf("completion view error = %q, want fixed context step message", view.Error)
+	}
+	if _, ok := storedRow(t, st); ok {
+		t.Fatal("failed completion stored a session")
+	}
+}

@@ -2654,3 +2654,49 @@ func TestHeadlessNoSecretsLoggedThroughCore(t *testing.T) {
 		})
 	}
 }
+
+// TestStrict200Routes checks the opt-in strict HTTP status of selected portal
+// routes: only exactly 200 is accepted when Require200 is set, while other
+// routes keep accepting any 2xx answer.
+func TestStrict200Routes(t *testing.T) {
+	clock := fakeportal.NewFakeClock(runtimeBaseTime)
+	tr := &scriptedTransport{handle: func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/portal/strict":
+			return runtimeReply(http.StatusCreated, "application/json", []byte(`{"acknowledgment":{"responseCode":"ACC"}}`), nil), nil
+		case "/portal/strict204":
+			return runtimeReply(http.StatusNoContent, "application/json", nil, nil), nil
+		case "/portal/strict200":
+			return runtimeReply(http.StatusOK, "application/json", []byte(`{"acknowledgment":{"responseCode":"ACC"}}`), nil), nil
+		case "/portal/loose":
+			return runtimeReply(http.StatusCreated, "application/json", []byte(`{"acknowledgment":{"responseCode":"ACC"}}`), nil), nil
+		default:
+			return nil, errors.New("scriptedTransport: unexpected path")
+		}
+	}}
+	routes := []authn.Route{
+		{Key: "strict", Method: "POST", Path: "/portal/strict", Require200: true},
+		{Key: "strict204", Method: "POST", Path: "/portal/strict204", Require200: true},
+		{Key: "strict200", Method: "POST", Path: "/portal/strict200", Require200: true},
+		{Key: "loose", Method: "POST", Path: "/portal/loose"},
+	}
+	rt := newRuntimeForTest(t, clock, tr, routes, taraRule())
+	ctx := context.Background()
+	var out struct {
+		Acknowledgment struct {
+			ResponseCode string `json:"responseCode"`
+		} `json:"acknowledgment"`
+	}
+	if err := rt.JSON(ctx, "strict", nil, &out); !errors.Is(err, errLoginRuntimeStatus) {
+		t.Fatalf("strict route accepted 201 with %v, want %v", err, errLoginRuntimeStatus)
+	}
+	if err := rt.JSON(ctx, "strict204", nil, &out); !errors.Is(err, errLoginRuntimeStatus) {
+		t.Fatalf("strict route accepted 204 with %v, want %v", err, errLoginRuntimeStatus)
+	}
+	if err := rt.JSON(ctx, "strict200", nil, &out); err != nil {
+		t.Fatalf("strict route refused 200: %v", err)
+	}
+	if err := rt.JSON(ctx, "loose", nil, &out); err != nil {
+		t.Fatalf("other routes stopped accepting 2xx: %v", err)
+	}
+}
