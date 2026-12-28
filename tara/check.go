@@ -56,14 +56,22 @@ func ValidateService(def Service, allowInsecureHTTP bool) error {
 			return Errf(CodeBadRequest, "duplicate endpoint name %q", ep.Name)
 		}
 		names[ep.Name] = true
-		if ep.Method != "GET" && ep.Method != "PUT" && ep.Method != "POST" {
-			return Errf(CodeBadRequest, "endpoint %q: method must be GET, PUT or POST", ep.Name)
+		if ep.Method != "GET" && ep.Method != "PUT" && ep.Method != "POST" && ep.Method != "DELETE" {
+			return Errf(CodeBadRequest, "endpoint %q: method must be GET, PUT, POST or DELETE", ep.Name)
 		}
 		if !strings.HasPrefix(ep.Path, "/") {
 			return Errf(CodeBadRequest, "endpoint %q: path must start with /", ep.Name)
 		}
 		if problem := pathArgProblem(ep.Path); problem != "" {
 			return Errf(CodeBadRequest, "endpoint %q: %s", ep.Name, problem)
+		}
+		if ep.Method == "DELETE" {
+			if ep.AgentWriteTool == "" {
+				return Errf(CodeBadRequest, "endpoint %q: DELETE endpoint requires a write tool", ep.Name)
+			}
+			if ep.ValidateBody != nil {
+				return Errf(CodeBadRequest, "endpoint %q: DELETE endpoint takes no body", ep.Name)
+			}
 		}
 		if ep.AgentWriteTool != "" {
 			if ep.AgentReadable {
@@ -284,6 +292,9 @@ func checkAuthorized(endpoints []Endpoint, a Authority, req Request, hp requestH
 	}
 	if err := checkRequestHeaders(req.Header, ep, hp); err != nil {
 		return Endpoint{}, "", err
+	}
+	if ep.Method == "DELETE" && len(req.Body) > 0 {
+		return Endpoint{}, "", Errf(CodeBadRequest, "DELETE endpoint takes no body")
 	}
 	maxBody := ep.MaxBody
 	if maxBody <= 0 {

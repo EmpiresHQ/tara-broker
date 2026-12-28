@@ -215,8 +215,8 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	hc.Jar = nil
 	resp, err := c.send(&hc, httpReq)
 	if err != nil {
-		// A named clinical write has left the process: its answer is lost, so
-		// the portal may already have carried it out.
+		// A named write has left the process: its answer is lost, so the
+		// portal may already have carried it out.
 		if ep.AgentWriteTool != "" {
 			return nil, deliveryUnknownError()
 		}
@@ -229,13 +229,20 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 			c.sess.jar.SetCookies(httpReq.URL, cookies)
 		}
 	}
+	namedWrite := ep.AgentWriteTool != ""
+	// Once a named write has left the process, a 5xx is delivery unknown
+	// before the generic block, cookie and read handling.
+	writeFailed := namedWrite && resp.StatusCode >= 500
 	if c.sess.jar != nil && (c.sess.jar.Invalid() || c.sess.jar.RequiredMissing()) {
+		if namedWrite {
+			return nil, deliveryUnknownError()
+		}
 		return nil, ErrExpired
 	}
 	if headerSize(resp.Header) > maxHeaderBytes {
 		// A named write whose answer header block is discarded has lost its
 		// receipt; ordinary reads keep their upstream error.
-		if ep.AgentWriteTool != "" {
+		if namedWrite {
 			return nil, deliveryUnknownError()
 		}
 		return nil, Errf(CodeUpstream, "response headers too large")
@@ -247,6 +254,9 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	// not be turned into a body-limit error or handed to the plugin.
 	if isCloudflareBlockHeader(resp.StatusCode, resp.Header) {
 		c.logBlocked(ep.Path, resp)
+		if namedWrite {
+			return nil, deliveryUnknownError()
+		}
 		return nil, Errf(CodeBlocked, "the portal's firewall refused the request; retry later")
 	}
 	body, err := readReplyBody(resp, maxResponseBody)
@@ -254,7 +264,7 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 		// The write was answered but its body could not be decoded or read:
 		// the receipt is lost, so the outcome is unknown. Ordinary reads keep
 		// their own upstream error.
-		if ep.AgentWriteTool != "" {
+		if namedWrite {
 			return nil, deliveryUnknownError()
 		}
 		if _, own := err.(*Error); own {
@@ -264,10 +274,13 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	}
 	if isCloudflareBlockPage(resp.StatusCode, resp.Header, body) {
 		c.logBlocked(ep.Path, resp)
+		if namedWrite {
+			return nil, deliveryUnknownError()
+		}
 		return nil, Errf(CodeBlocked, "the portal's firewall refused the request; retry later")
 	}
 	if len(body) > maxResponseBody {
-		if ep.AgentWriteTool != "" {
+		if namedWrite {
 			return nil, deliveryUnknownError()
 		}
 		return nil, Errf(CodeUpstream, "response too large")
@@ -275,10 +288,13 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	values := c.sess.protectedValues()
 	cleanBody, ok := scrubProtectedBytes(body, c.sess.landingQuery, values)
 	if !ok {
-		if ep.AgentWriteTool != "" {
+		if namedWrite {
 			return nil, deliveryUnknownError()
 		}
 		return nil, Errf(CodeUpstream, "response carried a protected value")
+	}
+	if writeFailed {
+		return nil, deliveryUnknownError()
 	}
 	header := sanitizeResponseHeader(resp.Header, c.sess.landingHeader, c.sess.landingQuery, values)
 	c.recordOutcome(ep.Name, resp.StatusCode)

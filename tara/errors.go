@@ -49,6 +49,10 @@ const BookingUnknownMessage = "the booking may or may not exist; check the appoi
 // CancelUnknownMessage is the answer of a cancellation whose result was lost.
 const CancelUnknownMessage = "the appointment may or may not be cancelled; check the appointments tool"
 
+// PortalUnknownMessage is the answer of a lost write to a portal without a
+// conversation: check the portal itself before sending again.
+const PortalUnknownMessage = "delivery unknown, check on the portal before sending again"
+
 // deliveryUnknownError is the fixed answer of a named clinical write whose
 // result was lost after dispatch: the portal may already have carried it out.
 func deliveryUnknownError() error {
@@ -399,6 +403,9 @@ var safeMessages = map[errorKey]bool{
 var safePortalMessages = map[errorKey]bool{
 	{code: CodeBadRequest, msg: "the register asks you to check and save your data on https://www.rahvastikuregister.ee, then log in again here"}: true,
 	{code: CodeBadRequest, msg: "renew estimate requires zero margin"}:                                                                            true,
+	{code: CodeBadRequest, msg: "DELETE endpoint takes no body"}:                                                                                  true,
+	{code: CodeBadRequest, msg: "DELETE endpoint requires a write tool"}:                                                                          true,
+	{code: CodeDeliveryUnknown, msg: PortalUnknownMessage}:                                                                                        true,
 }
 
 // safeStatusPrefixes are the fixed phrases whose message is the phrase and a
