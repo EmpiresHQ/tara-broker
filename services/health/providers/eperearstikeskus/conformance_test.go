@@ -128,6 +128,39 @@ func conformanceCases(t *testing.T, cur *conformanceCurrent) []taratest.ToolCase
 			}
 		})
 	}
+	conversationScript := func(c *taratest.FakeClient) {
+		script(c)
+		c.OnFunc(fetchEndpoint, func(req tara.Request) (*tara.Response, error) {
+			personID := testOwnerPersonID
+			if cur.get() != testOwnerCode {
+				personID = int64(500002)
+			}
+			rootID := int64(910001)
+			root := makeRow(t, codesA, rowSpec{
+				id: 910001, at: "2026-03-01T09:00:00.000+0000",
+				subject: "Synthetic subject A", content: "Synthetic question text one.",
+				outbound: true, status: codesA.statusDone, sentBy: personID, sentTo: 500101,
+			})
+			reply := makeRow(t, codesA, rowSpec{
+				id: 910004, at: "2026-03-02T09:00:00.000+0000",
+				subject: "Synthetic subject A", content: "Synthetic answer text two.",
+				status: codesA.statusIn, master: &rootID, threadTop: true,
+				sentBy: 500101, sentTo: personID,
+			})
+			kind, limit, offset := parseFetchForTest(t, req.Body)
+			switch kind {
+			case fetchInbound:
+				return &tara.Response{Status: http.StatusOK, Body: pageRows(t, []map[string]any{reply}, limit, offset)}, nil
+			case fetchOutbound:
+				return &tara.Response{Status: http.StatusOK, Body: pageRows(t, []map[string]any{root}, limit, offset)}, nil
+			case fetchDetail:
+				return &tara.Response{Status: http.StatusOK, Body: acceptedItemsBody(t, limit, offset, []map[string]any{reply})}, nil
+			default:
+				t.Fatalf("conversation conformance sent fetch kind %d", kind)
+				return nil, nil
+			}
+		})
+	}
 	return []taratest.ToolCase{
 		{
 			Name:      "doctor",
@@ -147,6 +180,18 @@ func conformanceCases(t *testing.T, cur *conformanceCurrent) []taratest.ToolCase
 				fetchEndpoint:          emptyBody,
 			},
 			Script:    script,
+			SubjectID: testOwnerCode,
+		},
+		{
+			Name: "conversation",
+			Tool: "conversation",
+			Args: `{"thread_id":"910001"}`,
+			Responses: map[string]string{
+				contextEndpoint:        ownerBody,
+				classificatorsEndpoint: classBody,
+				fetchEndpoint:          emptyBody,
+			},
+			Script:    conversationScript,
 			SubjectID: testOwnerCode,
 		},
 	}

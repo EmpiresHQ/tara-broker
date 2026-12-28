@@ -226,3 +226,55 @@ func TestConversationsToolDeclaration(t *testing.T) {
 		}
 	}
 }
+
+func TestConversationToolDeclaration(t *testing.T) {
+	svc := newService("")
+	tool, ok := service.FindTool(svc.Tools(), "conversation")
+	if !ok {
+		t.Fatal("conversation tool is not registered")
+	}
+	if tool.Write || len(tool.OutputSchema) == 0 || tool.Handler == nil {
+		t.Fatal("conversation is not a closed read-only tool with an output schema")
+	}
+	if !strings.Contains(tool.Description, "active patient platform") ||
+		!strings.Contains(tool.Description, "threadComplete") {
+		t.Fatal("conversation description does not state platform coverage and thread completeness")
+	}
+	var input map[string]any
+	if err := json.Unmarshal(tool.InputSchema, &input); err != nil {
+		t.Fatal("conversation input schema is not JSON")
+	}
+	if input["additionalProperties"] != false {
+		t.Fatal("conversation input schema is not closed")
+	}
+	props, ok := input["properties"].(map[string]any)
+	if !ok || len(props) != 3 {
+		t.Fatal("conversation input schema does not name thread_id, limit and offset only")
+	}
+	for _, name := range []string{"thread_id", "limit", "offset"} {
+		if _, ok := props[name]; !ok {
+			t.Errorf("conversation input schema lacks %s", name)
+		}
+	}
+	required, ok := input["required"].([]any)
+	if !ok || len(required) != 1 || required[0] != "thread_id" {
+		t.Fatal("conversation input schema does not require thread_id only")
+	}
+	var output map[string]any
+	if err := json.Unmarshal(tool.OutputSchema, &output); err != nil {
+		t.Fatal("conversation output schema is not JSON")
+	}
+	outRequired, ok := output["required"].([]any)
+	if !ok {
+		t.Fatal("conversation output schema has no required list")
+	}
+	found := false
+	for _, value := range outRequired {
+		if value == "threadComplete" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("conversation output schema does not require threadComplete")
+	}
+}

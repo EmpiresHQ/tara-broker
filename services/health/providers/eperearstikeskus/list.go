@@ -1,6 +1,7 @@
 package eperearstikeskus
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"sort"
@@ -123,21 +124,40 @@ type conversationsResult struct {
 // portalMessage is one strictly validated synthetic message row. Relation
 // objects, message bodies and personal data stay out of the projection.
 type portalMessage struct {
-	id            int64
-	subject       string
-	content       string
-	insertTime    time.Time
-	insertTimeRaw string
-	directionID   int64
-	statusID      int64
-	status        string
-	sentByID      int64
-	sentToID      int64
-	hasMaster     bool
-	masterID      int64
-	threadTop     bool
-	closed        bool
-	archived      bool
+	id                    int64
+	subject               string
+	content               string
+	insertTime            time.Time
+	insertTimeRaw         string
+	sendTime              time.Time
+	sendTimeRaw           string
+	directionID           int64
+	statusID              int64
+	status                string
+	sentByID              int64
+	sentToID              int64
+	hasMaster             bool
+	masterID              int64
+	masterSubject         string
+	masterCanonical       string
+	threadTop             bool
+	closed                bool
+	archived              bool
+	attachmentsExist      bool
+	typeCodeID            int64
+	typeCodeWord          string
+	registerID            int64
+	crossCommunication    bool
+	hasOrderedService     bool
+	orderedServiceID      int64
+	hasPrescriptionStatus bool
+	prescriptionStatusID  int64
+	hasRequiredTest       bool
+	requiredTestID        int64
+	sentByPersonCanonical string
+	sentToPersonCanonical string
+	insertedByCanonical   string
+	attachmentsCanonical  string
 }
 
 type conversationGroup struct {
@@ -340,7 +360,8 @@ func parseListMessage(raw json.RawMessage, tables codeTables) (portalMessage, er
 	if err != nil {
 		return portalMessage{}, err
 	}
-	if _, err := time.Parse(listTimeLayout, sendRaw); err != nil {
+	sendTime, err := time.Parse(listTimeLayout, sendRaw)
+	if err != nil {
 		return portalMessage{}, errUnreadableAnswer
 	}
 	directionID, err := requiredPositiveIntField(doc, "directionCodeId")
@@ -389,6 +410,14 @@ func parseListMessage(raw json.RawMessage, tables codeTables) (portalMessage, er
 	if err := validatePersonRelation(doc, "sentToPerson", sentToID); err != nil {
 		return portalMessage{}, err
 	}
+	sentByCanonical, err := canonicalJSONString(doc["sentByPerson"])
+	if err != nil {
+		return portalMessage{}, err
+	}
+	sentToCanonical, err := canonicalJSONString(doc["sentToPerson"])
+	if err != nil {
+		return portalMessage{}, err
+	}
 	hasMaster, masterID, err := optionalPositiveIDField(doc, "masterMessageId")
 	if err != nil {
 		return portalMessage{}, err
@@ -400,6 +429,7 @@ func parseListMessage(raw json.RawMessage, tables codeTables) (portalMessage, er
 	if !ok {
 		return portalMessage{}, errUnreadableAnswer
 	}
+	var masterSubject, masterCanonical string
 	if hasMaster {
 		if !isJSONObject(masterRaw) {
 			return portalMessage{}, errUnreadableAnswer
@@ -412,8 +442,18 @@ func parseListMessage(raw json.RawMessage, tables codeTables) (portalMessage, er
 		if err != nil || relationID != masterID {
 			return portalMessage{}, errUnreadableAnswer
 		}
+		masterSubject, err = requiredStringField(masterDoc, "subject")
+		if err != nil {
+			return portalMessage{}, err
+		}
+		masterCanonical, err = canonicalJSONString(masterRaw)
+		if err != nil {
+			return portalMessage{}, err
+		}
 	} else if !isJSONNull(masterRaw) {
 		return portalMessage{}, errUnreadableAnswer
+	} else {
+		masterCanonical = "null"
 	}
 	threadTop, err := requiredBoolField(doc, "threadTop")
 	if err != nil {
@@ -427,49 +467,103 @@ func parseListMessage(raw json.RawMessage, tables codeTables) (portalMessage, er
 	if err != nil {
 		return portalMessage{}, err
 	}
-	if _, err := requiredPositiveIntField(doc, "registerId"); err != nil {
+	registerID, err := requiredPositiveIntField(doc, "registerId")
+	if err != nil {
 		return portalMessage{}, err
 	}
-	if _, err := requiredBoolField(doc, "crossCommunicationStatus"); err != nil {
+	crossCommunication, err := requiredBoolField(doc, "crossCommunicationStatus")
+	if err != nil {
 		return portalMessage{}, err
 	}
-	if _, _, err := optionalPositiveIDField(doc, "orderedServiceId"); err != nil {
+	hasOrderedService, orderedServiceID, err := optionalPositiveIDField(doc, "orderedServiceId")
+	if err != nil {
 		return portalMessage{}, err
 	}
-	if _, err := requiredBoolField(doc, "attachmentsExist"); err != nil {
+	attachmentsExist, err := requiredBoolField(doc, "attachmentsExist")
+	if err != nil {
 		return portalMessage{}, err
 	}
 	attachmentsRaw, ok := doc["attachmentList"]
 	if !ok || !isJSONArray(attachmentsRaw) {
 		return portalMessage{}, errUnreadableAnswer
 	}
-	if _, _, err := optionalPositiveIDField(doc, "prescriptionStatusId"); err != nil {
+	var attachments []json.RawMessage
+	if err := json.Unmarshal(attachmentsRaw, &attachments); err != nil || attachments == nil {
+		return portalMessage{}, errUnreadableAnswer
+	}
+	if (len(attachments) > 0) != attachmentsExist {
+		return portalMessage{}, errUnreadableAnswer
+	}
+	attachmentsCanonical, err := canonicalJSONString(attachmentsRaw)
+	if err != nil {
 		return portalMessage{}, err
 	}
-	if _, _, err := optionalPositiveIDField(doc, "requiredTestId"); err != nil {
+	hasPrescriptionStatus, prescriptionStatusID, err := optionalPositiveIDField(doc, "prescriptionStatusId")
+	if err != nil {
+		return portalMessage{}, err
+	}
+	hasRequiredTest, requiredTestID, err := optionalPositiveIDField(doc, "requiredTestId")
+	if err != nil {
 		return portalMessage{}, err
 	}
 	insertedRaw, ok := doc["insertedBy"]
 	if !ok || (!isJSONNull(insertedRaw) && !isJSONObject(insertedRaw)) {
 		return portalMessage{}, errUnreadableAnswer
 	}
+	insertedByCanonical, err := canonicalJSONString(insertedRaw)
+	if err != nil {
+		return portalMessage{}, err
+	}
 	return portalMessage{
-		id:            id,
-		subject:       subject,
-		content:       content,
-		insertTime:    insertTime.UTC(),
-		insertTimeRaw: insertRaw,
-		directionID:   directionID,
-		statusID:      statusID,
-		status:        statusCode,
-		sentByID:      sentByID,
-		sentToID:      sentToID,
-		hasMaster:     hasMaster,
-		masterID:      masterID,
-		threadTop:     threadTop,
-		closed:        closed,
-		archived:      archived,
+		id:                    id,
+		subject:               subject,
+		content:               content,
+		insertTime:            insertTime.UTC(),
+		insertTimeRaw:         insertRaw,
+		sendTime:              sendTime.UTC(),
+		sendTimeRaw:           sendRaw,
+		directionID:           directionID,
+		statusID:              statusID,
+		status:                statusCode,
+		sentByID:              sentByID,
+		sentToID:              sentToID,
+		hasMaster:             hasMaster,
+		masterID:              masterID,
+		masterSubject:         masterSubject,
+		masterCanonical:       masterCanonical,
+		threadTop:             threadTop,
+		closed:                closed,
+		archived:              archived,
+		attachmentsExist:      attachmentsExist,
+		typeCodeID:            typeID,
+		typeCodeWord:          typeCode,
+		registerID:            registerID,
+		crossCommunication:    crossCommunication,
+		hasOrderedService:     hasOrderedService,
+		orderedServiceID:      orderedServiceID,
+		hasPrescriptionStatus: hasPrescriptionStatus,
+		prescriptionStatusID:  prescriptionStatusID,
+		hasRequiredTest:       hasRequiredTest,
+		requiredTestID:        requiredTestID,
+		sentByPersonCanonical: sentByCanonical,
+		sentToPersonCanonical: sentToCanonical,
+		insertedByCanonical:   insertedByCanonical,
+		attachmentsCanonical:  attachmentsCanonical,
 	}, nil
+}
+
+func canonicalJSONString(raw json.RawMessage) (string, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var value any
+	if err := dec.Decode(&value); err != nil {
+		return "", errUnreadableAnswer
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return "", errUnreadableAnswer
+	}
+	return string(encoded), nil
 }
 
 func requiredField(doc map[string]json.RawMessage, key string) (json.RawMessage, error) {
@@ -620,6 +714,37 @@ func validateListMessageScope(message portalMessage, kind fetchKind, tables code
 	return nil
 }
 
+// validateMasterLinks refuses duplicate ids, self links, nested replies and
+// embedded root subjects that differ from the visible root row.
+func validateMasterLinks(messages []portalMessage) error {
+	byID := make(map[int64]portalMessage, len(messages))
+	for _, message := range messages {
+		if _, duplicate := byID[message.id]; duplicate {
+			return errUnreadableAnswer
+		}
+		byID[message.id] = message
+	}
+	for _, message := range messages {
+		if !message.hasMaster {
+			continue
+		}
+		if message.masterID == message.id {
+			return errUnreadableAnswer
+		}
+		rootRow, visible := byID[message.masterID]
+		if !visible {
+			continue
+		}
+		if rootRow.hasMaster {
+			return errUnreadableAnswer
+		}
+		if message.masterSubject != rootRow.subject {
+			return errUnreadableAnswer
+		}
+	}
+	return nil
+}
+
 func mergeListMessages(streams ...[]portalMessage) ([]portalMessage, error) {
 	seen := make(map[int64]portalMessage)
 	var out []portalMessage
@@ -645,35 +770,24 @@ func newerListMessage(a, b portalMessage) bool {
 	return a.id > b.id
 }
 
+func (m portalMessage) rootID() int64 {
+	if m.hasMaster {
+		return m.masterID
+	}
+	return m.id
+}
+
 func buildConversationItems(messages []portalMessage, tables codeTables) ([]conversationItem, error) {
 	inboundDirection, err := tables.lookup("MESSAGE_DIRECTION", "HCP_PATIENT")
 	if err != nil {
 		return nil, err
 	}
-	byID := make(map[int64]portalMessage, len(messages))
-	for _, message := range messages {
-		if _, duplicate := byID[message.id]; duplicate {
-			return nil, errUnreadableAnswer
-		}
-		byID[message.id] = message
-	}
-	for _, message := range messages {
-		if !message.hasMaster {
-			continue
-		}
-		if message.masterID == message.id {
-			return nil, errUnreadableAnswer
-		}
-		if rootRow, visible := byID[message.masterID]; visible && rootRow.hasMaster {
-			return nil, errUnreadableAnswer
-		}
+	if err := validateMasterLinks(messages); err != nil {
+		return nil, err
 	}
 	groups := make(map[int64]*conversationGroup)
 	for _, message := range messages {
-		rootID := message.id
-		if message.hasMaster {
-			rootID = message.masterID
-		}
+		rootID := message.rootID()
 		group, ok := groups[rootID]
 		if !ok {
 			group = &conversationGroup{rootID: rootID, latest: message}
