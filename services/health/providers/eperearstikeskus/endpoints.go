@@ -4,7 +4,8 @@ import "github.com/EmpiresHQ/tara-broker/tara"
 
 // The portal's REST paths live below /egp_core. The three Smart-ID QR posts
 // are login routes declared by the binding; the service endpoints are the
-// session context, the code tables and the canonical FETCH operation.
+// session context, the code tables, the canonical FETCH operation and the
+// named SAVE operation for a new question.
 const (
 	restPrefix = "/egp_core/rest"
 
@@ -14,6 +15,7 @@ const (
 	classificatorsEndpoint = "classificators"
 	classificatorsPath     = restPrefix + "/fetch-all-classificators/"
 	fetchEndpoint          = "fetch"
+	questionEndpoint       = "question"
 	generalRequestPath     = restPrefix + "/general-request/"
 
 	qrInitPath    = restPrefix + "/authenticate/smart-id/qr/init"
@@ -46,5 +48,14 @@ var endpoints = []tara.Endpoint{
 		AgentReadable: true,
 		SendOrigin:    true,
 		ValidateBody:  validateFetchBody,
+	},
+	{
+		Name:           questionEndpoint,
+		Method:         "POST",
+		Path:           generalRequestPath,
+		StateChanging:  true,
+		AgentWriteTool: questionToolName,
+		SendOrigin:     true,
+		ValidateBody:   validateQuestionBody,
 	},
 }

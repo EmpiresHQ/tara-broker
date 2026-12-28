@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 )
 
 const (
@@ -642,7 +643,7 @@ func (f *fakePortal) handleGeneralLocked(r *http.Request, body []byte) *http.Res
 	case "FETCH":
 		valid = f.validateFetchRequest(doc, s.principalID)
 	default:
-		valid = validateSaveRequest(doc, mode)
+		valid = f.validateSaveRequest(doc, mode)
 	}
 	if !valid {
 		if mode == "FETCH" {
@@ -899,7 +900,14 @@ func (f *fakePortal) validateFetchRequest(doc map[string]json.RawMessage, princi
 	return ok && offset >= 0
 }
 
-func validateSaveRequest(doc map[string]json.RawMessage, mode string) bool {
+func (f *fakePortal) questionTypeID() int64 {
+	if f.secondClass {
+		return 301
+	}
+	return 101
+}
+
+func (f *fakePortal) validateSaveRequest(doc map[string]json.RawMessage, mode string) bool {
 	if !exactJSONKeys(doc, "mode", "items") || !isJSONArray(doc["items"]) {
 		return false
 	}
@@ -922,16 +930,16 @@ func validateSaveRequest(doc map[string]json.RawMessage, mode string) bool {
 	if !ok || itemType != "message" {
 		return false
 	}
-	if raw, ok := item["attachmentList"]; ok {
-		if !isJSONArray(raw) {
-			return false
-		}
-		var files []json.RawMessage
-		if err := json.Unmarshal(raw, &files); err != nil || len(files) != 0 {
-			return false
-		}
-	}
 	if mode == "SAVE_PARTIAL" {
+		if raw, ok := item["attachmentList"]; ok {
+			if !isJSONArray(raw) {
+				return false
+			}
+			var files []json.RawMessage
+			if err := json.Unmarshal(raw, &files); err != nil || len(files) != 0 {
+				return false
+			}
+		}
 		idRaw, ok := item["id"]
 		if !ok {
 			return false
@@ -947,8 +955,27 @@ func validateSaveRequest(doc map[string]json.RawMessage, mode string) bool {
 		status, ok := decodeJSONInteger(statusRaw)
 		return ok && status > 0
 	}
-	_, hasAttachments := item["attachmentList"]
-	return hasAttachments
+	if !exactJSONKeys(item, "type", "typeCodeId", "subject", "content", "attachmentList") {
+		return false
+	}
+	typeCodeID, ok := decodeJSONInteger(item["typeCodeId"])
+	if !ok || typeCodeID != f.questionTypeID() {
+		return false
+	}
+	subject, ok := decodeJSONString(item["subject"])
+	if !ok || !utf8.ValidString(subject) || len(subject) > 256 || strings.TrimSpace(subject) == "" {
+		return false
+	}
+	content, ok := decodeJSONString(item["content"])
+	if !ok || !utf8.ValidString(content) || len(content) > 8192 || strings.TrimSpace(content) == "" {
+		return false
+	}
+	attachmentRaw, ok := item["attachmentList"]
+	if !ok || !isJSONArray(attachmentRaw) {
+		return false
+	}
+	var files []json.RawMessage
+	return json.Unmarshal(attachmentRaw, &files) == nil && len(files) == 0
 }
 
 func (f *fakePortal) sessionFromRequestLocked(r *http.Request) *fakeSession {
@@ -1329,7 +1356,7 @@ func TestFakeDistinguishesModes(t *testing.T) {
 	if !bytes.Contains(ack, []byte(`"ACC"`)) {
 		t.Fatal("valid FETCH did not return ACC")
 	}
-	saveBody := `{"mode":"SAVE","items":[{"type":"message","subject":"Synthetic","content":"Synthetic","attachmentList":[]}]}`
+	saveBody := `{"mode":"SAVE","items":[{"type":"message","typeCodeId":101,"subject":"Synthetic","content":"Synthetic","attachmentList":[]}]}`
 	resp = fakeDo(t, f, c, http.MethodPost, generalRequestPath, []byte(saveBody))
 	body = fakeReadBody(t, resp)
 	ack, _ = fakeHeaderValue(body, "acknowledgment")
@@ -1483,6 +1510,72 @@ func TestFakeGeneralRejectsShapes(t *testing.T) {
 	if f.Count(opSavePartial) != 1 {
 		t.Fatal("rejected SAVE_PARTIAL did not increment its attempt counter")
 	}
+}
+
+func TestFakeQuestionSaveExactShape(t *testing.T) {
+	f := newFakePortal(t)
+	c := f.newClient(t)
+	resp := fakeDo(t, f, c, http.MethodPost, qrInitPath, []byte(fakeQRBody))
+	resp.Body.Close()
+	f.Approve()
+
+	validItem := map[string]any{
+		"type": "message", "typeCodeId": 101,
+		"subject": "Synthetic subject", "content": "Synthetic question text.",
+		"attachmentList": []any{},
+	}
+	maybeSend := func(name string, body []byte) {
+		t.Helper()
+		attempts := f.Count(opSave)
+		resp := fakeDo(t, f, c, http.MethodPost, generalRequestPath, body)
+		raw := fakeReadBody(t, resp)
+		ack, _ := fakeHeaderValue(raw, "acknowledgment")
+		if resp.StatusCode == http.StatusOK || bytes.Contains(ack, []byte(`"ACC"`)) {
+			t.Fatalf("%s was accepted", name)
+		}
+		if f.Count(opSave) != attempts+1 {
+			t.Fatalf("%s did not count exactly one SAVE attempt", name)
+		}
+	}
+
+	body := marshalJSON(t, map[string]any{"mode": "SAVE", "items": []any{validItem}})
+	resp = fakeDo(t, f, c, http.MethodPost, generalRequestPath, body)
+	raw := fakeReadBody(t, resp)
+	ack, _ := fakeHeaderValue(raw, "acknowledgment")
+	if resp.StatusCode != http.StatusOK || !bytes.Contains(ack, []byte(`"ACC"`)) {
+		t.Fatal("valid new-question SAVE did not return ACC")
+	}
+
+	keys := []string{"type", "typeCodeId", "subject", "content", "attachmentList"}
+	for _, key := range keys {
+		item := make(map[string]any, len(validItem))
+		for k, v := range validItem {
+			if k != key {
+				item[k] = v
+			}
+		}
+		maybeSend("SAVE missing "+key,
+			marshalJSON(t, map[string]any{"mode": "SAVE", "items": []any{item}}))
+	}
+	for _, key := range []string{
+		"masterMessageId", "sentToPersonId", "registerId", "personWardId",
+		"crossCommunicationStatus", "extra",
+	} {
+		item := make(map[string]any, len(validItem)+1)
+		for k, v := range validItem {
+			item[k] = v
+		}
+		item[key] = "Synthetic extra"
+		maybeSend("SAVE extra "+key,
+			marshalJSON(t, map[string]any{"mode": "SAVE", "items": []any{item}}))
+	}
+	wrongType := make(map[string]any, len(validItem))
+	for k, v := range validItem {
+		wrongType[k] = v
+	}
+	wrongType["typeCodeId"] = 102
+	maybeSend("SAVE with a non-question type code",
+		marshalJSON(t, map[string]any{"mode": "SAVE", "items": []any{wrongType}}))
 }
 
 func TestFakeFetchExactReadCombinations(t *testing.T) {

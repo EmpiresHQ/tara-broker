@@ -278,3 +278,68 @@ func TestConversationToolDeclaration(t *testing.T) {
 		t.Fatal("conversation output schema does not require threadComplete")
 	}
 }
+
+func TestSendQuestionToolDeclaration(t *testing.T) {
+	svc := newService("")
+	tool, ok := service.FindTool(svc.Tools(), "send_question")
+	if !ok {
+		t.Fatal("send_question tool is not registered")
+	}
+	if !tool.Write || len(tool.OutputSchema) == 0 || tool.Handler == nil {
+		t.Fatal("send_question is not a write tool with an output schema and handler")
+	}
+	if !strings.Contains(tool.Description, "conversations") {
+		t.Fatal("send_question description does not point at conversations after delivery_unknown")
+	}
+	var input map[string]any
+	if err := json.Unmarshal(tool.InputSchema, &input); err != nil {
+		t.Fatal("send_question input schema is not JSON")
+	}
+	if input["additionalProperties"] != false {
+		t.Fatal("send_question input schema is not closed")
+	}
+	props, ok := input["properties"].(map[string]any)
+	if !ok || len(props) != 4 {
+		t.Fatal("send_question input schema does not name gp_id, register_id, subject and text only")
+	}
+	for _, name := range []string{"gp_id", "register_id", "subject", "text"} {
+		prop, ok := props[name].(map[string]any)
+		if !ok {
+			t.Errorf("send_question input schema lacks %s", name)
+			continue
+		}
+		if description, _ := prop["description"].(string); description == "" {
+			t.Errorf("send_question input property %s has no description", name)
+		}
+	}
+	required, ok := input["required"].([]any)
+	if !ok || len(required) != 4 {
+		t.Fatal("send_question input schema does not require all four fields")
+	}
+	seen := map[string]bool{}
+	for _, value := range required {
+		name, ok := value.(string)
+		if !ok {
+			t.Fatal("send_question required list has a non-string member")
+		}
+		seen[name] = true
+	}
+	for _, name := range []string{"gp_id", "register_id", "subject", "text"} {
+		if !seen[name] {
+			t.Errorf("send_question input schema does not require %s", name)
+		}
+	}
+	var output map[string]any
+	if err := json.Unmarshal(tool.OutputSchema, &output); err != nil {
+		t.Fatal("send_question output schema is not JSON")
+	}
+	outProps, ok := output["properties"].(map[string]any)
+	if !ok {
+		t.Fatal("send_question output schema has no properties")
+	}
+	for _, name := range []string{"status", "message_id"} {
+		if _, ok := outProps[name]; !ok {
+			t.Errorf("send_question output schema lacks %s", name)
+		}
+	}
+}

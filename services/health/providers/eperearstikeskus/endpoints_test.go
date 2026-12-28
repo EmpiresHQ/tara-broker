@@ -38,19 +38,28 @@ func TestServiceContractAndBinding(t *testing.T) {
 	wantEndpoints := []struct {
 		name, method, path string
 		validate           bool
+		stateChanging      bool
+		writeTool          string
 	}{
-		{contextEndpoint, "GET", contextPath, false},
-		{classificatorsEndpoint, "POST", classificatorsPath, true},
-		{fetchEndpoint, "POST", generalRequestPath, true},
+		{contextEndpoint, "GET", contextPath, false, false, ""},
+		{classificatorsEndpoint, "POST", classificatorsPath, true, false, ""},
+		{fetchEndpoint, "POST", generalRequestPath, true, false, ""},
+		{questionEndpoint, "POST", generalRequestPath, true, true, questionToolName},
 	}
 	if len(eps) != len(wantEndpoints) {
 		t.Fatalf("declared %d endpoints, want %d", len(eps), len(wantEndpoints))
 	}
 	for i, want := range wantEndpoints {
 		ep := eps[i]
-		if ep.Name != want.name || ep.Method != want.method || ep.Path != want.path ||
-			!ep.AgentReadable || !ep.SendOrigin || ep.StateChanging {
-			t.Errorf("endpoint %d is not the declared %s read", i, want.name)
+		if ep.Name != want.name || ep.Method != want.method || ep.Path != want.path || !ep.SendOrigin {
+			t.Errorf("endpoint %d is not the declared %s operation", i, want.name)
+		}
+		if want.stateChanging {
+			if ep.AgentReadable || !ep.StateChanging || ep.AgentWriteTool != want.writeTool {
+				t.Errorf("endpoint %s is not the declared %s named write", want.name, want.writeTool)
+			}
+		} else if !ep.AgentReadable || ep.StateChanging || ep.AgentWriteTool != "" {
+			t.Errorf("endpoint %s is not a read-only operation", want.name)
 		}
 		if (ep.ValidateBody != nil) != want.validate {
 			t.Errorf("endpoint %s body validator presence is wrong", want.name)
@@ -244,5 +253,39 @@ func TestQRParseErrorsAreFixed(t *testing.T) {
 				t.Fatal("QR parse error carried a portal value")
 			}
 		})
+	}
+}
+func TestQuestionEndpointAuthorization(t *testing.T) {
+	eps := newService("").Endpoints()
+	body, err := buildQuestionBody(101, "Synthetic subject", "Synthetic question.")
+	if err != nil {
+		t.Fatalf("building the question body returned an error: %v", err)
+	}
+	readAuthority := tara.Authority{Agent: true}
+	if _, _, err := tara.CheckAuthorized(eps, readAuthority, tara.Request{
+		Endpoint: questionEndpoint, Body: body,
+	}); err == nil || tara.CodeOf(err) != tara.CodeBadRequest {
+		t.Errorf("a read-only authority was allowed to call the question write (code %q)", tara.CodeOf(err))
+	}
+	wrongTool := tara.Authority{Agent: true, ToolName: "doctor", Write: true}
+	if _, _, err := tara.CheckAuthorized(eps, wrongTool, tara.Request{
+		Endpoint: questionEndpoint, Body: body,
+	}); err == nil || tara.CodeOf(err) != tara.CodeBadRequest {
+		t.Errorf("a sibling tool authority was allowed to call the question write (code %q)", tara.CodeOf(err))
+	}
+	writeAuthority := tara.Authority{Agent: true, ToolName: questionToolName, Write: true}
+	ep, path, err := tara.CheckAuthorized(eps, writeAuthority, tara.Request{
+		Endpoint: questionEndpoint, Body: body,
+	})
+	if err != nil {
+		t.Errorf("the named send_question authority was refused the question write (code %q)", tara.CodeOf(err))
+	} else if ep.Method != "POST" || path != generalRequestPath {
+		t.Error("question write did not resolve to the generalized POST path")
+	}
+	badBody := []byte(`{"mode":"SAVE","items":[{"type":"message","typeCodeId":101,"subject":"Synthetic subject","content":"Synthetic question.","attachmentList":[],"sentToPersonId":500101}]}`)
+	if _, _, err := tara.CheckAuthorized(eps, writeAuthority, tara.Request{
+		Endpoint: questionEndpoint, Body: badBody,
+	}); err == nil || tara.CodeOf(err) != tara.CodeBadRequest {
+		t.Errorf("question write accepted a routing override (code %q)", tara.CodeOf(err))
 	}
 }
