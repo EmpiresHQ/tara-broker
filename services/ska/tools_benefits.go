@@ -37,9 +37,9 @@ const (
 			"type_group": {"type": "string"},
 			"domain": {"type": "string"},
 			"status": {"type": "string"},
-			"status_from": {"type": "string"},
-			"start_on": {"type": "string"},
-			"end_on": {"type": "string"},
+			"status_from": {"type": ["string", "null"]},
+			"start_on": {"type": ["string", "null"]},
+			"end_on": {"type": ["string", "null"]},
 			"amount": {"type": "string"},
 			"amount_type": {"type": "string"},
 			"currency": {"type": "string"},
@@ -48,7 +48,7 @@ const (
 			"combined_offerings": {"type": "array", "items": {"type": "object"}},
 			"migrated": {"type": "boolean"},
 			"decisions": {"type": "array", "items": {"type": "object"}},
-			"payout_info": {"type": "object"}
+			"payout_info": {"type": ["object", "null"]}
 		}
 	}`
 	benefitsDescription = "Lists the Sotsiaalkindlustusamet benefits of the person logged in, " +

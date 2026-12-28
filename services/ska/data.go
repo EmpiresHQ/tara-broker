@@ -183,6 +183,9 @@ func validLeaf(raw json.RawMessage, kind leafKind) bool {
 			return false
 		}
 		for _, element := range list {
+			if isJSONNull(element) {
+				return false
+			}
 			var value string
 			if json.Unmarshal(element, &value) != nil {
 				return false

@@ -56,8 +56,8 @@ const (
 			"receiver_id": {},
 			"total_payable_amount": {},
 			"payout_notice_details": {"type": "object"},
-			"confirmed_date": {"type": "string"},
-			"person_name": {"type": "string"}
+			"confirmed_date": {"type": ["string", "null"]},
+			"person_name": {"type": ["string", "null"]}
 		}
 	}`
 	paymentsDescription = "Lists Sotsiaalkindlustusamet family benefit payments newest first, or with " +
