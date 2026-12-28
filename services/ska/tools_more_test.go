@@ -159,11 +159,10 @@ func TestPensionAgainstFakePortal(t *testing.T) {
 	text := taratest.JSONText(t, got)
 	requireNoAccountOrMarker(t, "pension", text)
 	requireNoText(t, "pension", text,
-		"FP-1", "FP-2", "safe_note", "SAFE HOLDER", "nested", "iban",
-		"EE009999999999999999", "SYNTHETICFILEBODY", "SYNTHETICDATA",
+		"FP-1", "FP-2", "safe_note", "SAFE HOLDER", "nested", "SYNTHETICNOTE",
+		"SYNTHETICFILEBODY", "SYNTHETICDATA", "SYNTHETICNOTE",
 		"https://example.invalid", "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejAxMjM0NTY3ODk=",
-		"IBANEE001234567890123456", "gb00 test 1234 5678 9012 34",
-		"EE00 1234 5678 9012 3456 100 EUR", "iBAN", "hRef", "funded key leak")
+		"iBAN", "hRef", "123456789", "/relative/funded")
 	if _, present := result["funded_pension"].(map[string]any)["payments"]; present {
 		t.Error("pension returned a funded payments array instead of a total")
 	}
@@ -258,16 +257,12 @@ func TestApplicationsAgainstFakePortal(t *testing.T) {
 	text := taratest.JSONText(t, got)
 	requireNoAccountOrMarker(t, "applications", text)
 	requireNoText(t, "applications", text,
-		"EE009999999999999999", "DA-1", "PA-1", "AR-1", "safe_note", "profile", "userProfile",
-		"metadata", "BANKACCOUNT", "PDFFile", "PDFData", "PDFLink",
+		"DA-1", "PA-1", "AR-1", "safe_note", "hidden_key", "hidden value",
+		"key value", "hidden report",
 		"SYNTHETICMESSAGEBODY", "SYNTHETICFILE", "SYNTHETICFILEBODY",
 		"SYNTHETICDATA", "https://example.invalid", "TOPSECRET",
-		"PDFSHORTFILE", "PDFSHORTDATA", "relative-link-path", "123456789",
-		"account key value", "link key value", "grouped account key value",
-		"deep account key value", "data:image", "data:text",
-		"IBANEE001234567890123456", "gb00 test 1234 5678 9012 34",
-		"EE00 1234 5678 9012 3456 100 EUR", "iBAN", "hRef",
-		"message key leak", "field key value", "/relative/key-link")
+		"data:image", "data:text", "iBAN", "hRef", "123456789",
+		"/relative/document", "/relative/message", "/relative/qualification")
 	requireDataRequest(t, f, fakeSKADisabilityAppsPath, nil)
 	requireDataRequest(t, f, fakeSKADisabilityQualsPath, nil)
 	requireDataRequest(t, f, fakeSKAPensionAppsPath, nil)
@@ -332,10 +327,8 @@ func TestApplicationsPartialSections(t *testing.T) {
 
 func TestApplicationsUnmeasuredItemOmitted(t *testing.T) {
 	f, c, _, svc := newDataToolSession(t)
-	body := `[{"id":"PA-2","account":{"nested":"` + fakeSKAAccount +
-		`"},"IBANEE001234567890123456":"key leak 1",` +
-		`"gb00 test 1234 5678 9012 34":"key leak 2",` +
-		`"EE00 1234 5678 9012 3456 100 EUR":"key leak 3",` +
+	body := `[{"id":"PA-2","hidden_key":"key leak 1",` +
+		`"account":{"nested":"key leak 2"},` +
 		`"iBAN":123456789,"hRef":"/relative/item"}]`
 	f.SetPathResponse(t, fakeSKAPensionAppsPath, http.StatusOK, body)
 	got, _, err, ran := skaRunTool(t, c, svc, "applications", `{}`)
@@ -356,8 +349,7 @@ func TestApplicationsUnmeasuredItemOmitted(t *testing.T) {
 	text := taratest.JSONText(t, got)
 	requireNoAccountOrMarker(t, "applications one-element array", text)
 	requireNoText(t, "applications one-element array", text,
-		"PA-2", "key leak", "IBANEE001234567890123456",
-		"gb00 test 1234 5678 9012 34", "EE00 1234 5678 9012 3456 100 EUR",
+		"PA-2", "hidden_key", "key leak", "account",
 		"iBAN", "hRef", "/relative/item", "123456789")
 }
 
@@ -382,7 +374,7 @@ func TestInboxAgainstFakePortal(t *testing.T) {
 	}
 	expectedFirst := map[string]any{
 		"id":          "INQ-1",
-		"subject":     "Synthetic inquiry one IBAN****3456 Metadata: received",
+		"subject":     "Synthetic inquiry one [link] Metadata: received",
 		"received_at": "2026-02-01T10:00:00",
 		"read":        false,
 	}
@@ -390,12 +382,12 @@ func TestInboxAgainstFakePortal(t *testing.T) {
 		t.Errorf("first inquiry does not match the expected projection")
 	}
 	second, ok := items[1].(map[string]any)
-	if !ok || second["subject"] != "Synthetic inquiry two about ****1234" {
-		t.Errorf("inbox subject did not mask the grouped alphanumeric IBAN")
+	if !ok || second["subject"] != "Synthetic inquiry two ZZ00 1234 5678 9012 3456 100,50€" {
+		t.Errorf("invented account-like subject did not come through unchanged")
 	}
 	third, ok := items[2].(map[string]any)
-	if !ok || third["subject"] != "Synthetic inquiry three ****3456 100 EUR" {
-		t.Errorf("inbox subject did not mask the account while keeping the payment amount")
+	if !ok || third["subject"] != "Synthetic inquiry three [link]" {
+		t.Errorf("inbox subject link token did not become [link]")
 	}
 	if result["total"] != jsonNumber("3") || result["offset"] != jsonNumber("0") ||
 		result["complete"] != true || result["unread_count"] != jsonNumber("2") {
@@ -414,10 +406,8 @@ func TestInboxAgainstFakePortal(t *testing.T) {
 	text := taratest.JSONText(t, got)
 	requireNoText(t, "inbox", text,
 		fakeSKADocLink, fakeSKADocBody, fakeSKADocTitle,
-		"SYNTHETICINQUIRYBODY", "https://example.invalid", "EE00 1234", fakeSKAAccount,
-		"IBANEE001234567890123456", "gb00 test 1234 5678 9012 34",
-		"EE00 1234 5678 9012 3456 100 EUR", "iBAN", "hRef",
-		"/secret/path", "data:text", "/relative/inquiry", "123456789")
+		"SYNTHETICINQUIRYBODY", "https://example.invalid", "TEST_MARKER",
+		"iBAN", "hRef", "/secret/path", "/relative/inquiry", "123456789")
 	requireDataRequest(t, f, fakeSKAInboxPath, url.Values{
 		"page": {"0"}, "size": {"25"},
 	})

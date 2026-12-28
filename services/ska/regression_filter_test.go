@@ -1,6 +1,7 @@
 package ska
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/EmpiresHQ/tara-broker/tara"
@@ -8,17 +9,13 @@ import (
 )
 
 func TestRegressionFilteringExamples(t *testing.T) {
-	const (
-		exampleA = "IBANEE001234567890123456"
-		exampleB = "gb00 test 1234 5678 9012 34"
-		exampleC = "EE00 1234 5678 9012 3456 100 EUR"
-	)
+	const accountLike = "ZZ00 1234 5678 9012 3456 100,50€"
 
 	t.Run("subject", func(t *testing.T) {
 		inbox := `{"unreadCount":0,"items":[` +
-			`{"id":"I-1","subject":"` + exampleA + `","receivedAt":"2026-02-01T10:00:00","read":false},` +
-			`{"id":"I-2","subject":"` + exampleB + `","receivedAt":"2026-02-01T10:00:01","read":false},` +
-			`{"id":"I-3","subject":"` + exampleC + `","receivedAt":"2026-02-01T10:00:02","read":false}]}`
+			`{"id":"I-1","subject":"` + accountLike + `","receivedAt":"2026-02-01T10:00:00","read":false},` +
+			`{"id":"I-2","subject":"see (details?token=TEST_MARKER) Metadata: received","receivedAt":"2026-02-01T10:00:01","read":false},` +
+			`{"id":"I-3","subject":"see /relative/path","receivedAt":"2026-02-01T10:00:02","read":false}]}`
 		docs := `{"content":[],"totalElements":0,"totalPages":0}`
 		got, err := callFakeTool(t, "inbox", `{}`, map[string]string{
 			"inbox":              inbox,
@@ -33,7 +30,11 @@ func TestRegressionFilteringExamples(t *testing.T) {
 		if !ok || len(items) != 3 {
 			t.Fatalf("inbox items has %d item(s), want 3", len(items))
 		}
-		want := []string{"IBAN****3456", "****1234", "****3456 100 EUR"}
+		want := []string{
+			accountLike,
+			"see [link] Metadata: received",
+			"see [link]",
+		}
 		for i, subject := range want {
 			item, ok := items[i].(map[string]any)
 			if !ok || item["subject"] != subject {
@@ -41,20 +42,22 @@ func TestRegressionFilteringExamples(t *testing.T) {
 			}
 		}
 		text := taratestJSONText(t, got)
-		requireNoText(t, "inbox regression subjects", text, exampleA, exampleB, exampleC)
+		requireNoText(t, "inbox regression subjects", text, "(details?token=TEST_MARKER)", "/relative/path")
+		if !strings.Contains(text, accountLike) {
+			t.Error("invented account-like subject did not come through unchanged")
+		}
 	})
 
 	t.Run("nested text and fields", func(t *testing.T) {
 		planning := `{` +
 			`"customerPlanningAllowed":true,` +
 			`"allowancePlans":[{"type":"CHILD_LEAVE",` +
-			`"child":{"id":"50001010002","name":"JURI ` + exampleA + ` ` + exampleB + ` ` + exampleC + `",` +
+			`"child":{"id":"50001010002","name":"JURI ` + accountLike + ` /relative/document",` +
 			`"iBAN":123456789,"hRef":"/relative/document","safe_field":"SAFE"},` +
 			`"unusedDays":120,"lastPlannableDate":"2026-12-31",` +
 			`"monthlyAmount":"1000.50","monthlyRate":1.5,` +
 			`"period":{"startOn":"2026-01-01","endOn":"2026-12-31"},` +
-			`"` + exampleA + `":"key leak A","` + exampleB + `":"key leak B",` +
-			`"` + exampleC + `":"key leak C"}]}`
+			`"hidden_key":"key leak"}]}`
 		births := `{"births":[]}`
 		got, err := callFakeTool(t, "leave_days", `{}`, map[string]string{
 			"allowance_planning": planning,
@@ -80,7 +83,7 @@ func TestRegressionFilteringExamples(t *testing.T) {
 		if !ok {
 			t.Fatal("child is not an object")
 		}
-		wantName := "JURI IBAN****3456 ****1234 ****3456 100 EUR"
+		wantName := "JURI " + accountLike + " [link]"
 		if child["id"] != "50001010002" || child["name"] != wantName {
 			t.Errorf("nested child fields were not projected and filtered as expected")
 		}
@@ -94,26 +97,19 @@ func TestRegressionFilteringExamples(t *testing.T) {
 		}
 		text := taratestJSONText(t, got)
 		requireNoText(t, "leave_days regression", text,
-			exampleA, exampleB, exampleC, "key leak", "iBAN", "hRef",
-			"123456789", "/relative/document")
+			"key leak", "iBAN", "hRef", "123456789",
+			"/relative/document", "safe_field", "hidden_key")
 	})
 
 	t.Run("map keys", func(t *testing.T) {
-		item := `[{"` + exampleA + `":"leak A","` + exampleB + `":"leak B",` +
-			`"` + exampleC + `":"leak C","iBAN":123456789,"hRef":"/relative/leak",` +
-			`"safe_note":"APP ITEM"}]`
+		item := `[{"iBAN":123456789,"hRef":"/relative/leak","hidden_key":"APP ITEM"}]`
 		quals := `{` +
-			`"messages":[{"` + exampleA + `":"msg leak A","` + exampleB + `":"msg leak B",` +
-			`"` + exampleC + `":"msg leak C","iBAN":123456789,"hRef":"/relative/msg"}],` +
+			`"messages":[{"iBAN":123456789,"hRef":"/relative/msg","hidden_key":"MSG ITEM"}],` +
 			`"qualifications":[{"applicationCode":"DIS-1","applicationSystemSource":"SKA",` +
-			`"messages":[{"` + exampleA + `":"q leak A","` + exampleB + `":"q leak B",` +
-			`"` + exampleC + `":"q leak C","iBAN":123456789,"hRef":"/relative/q"}],` +
-			`"validUntil":"2027-01-01",` +
-			`"` + exampleA + `":"qual key leak A","` + exampleB + `":"qual key leak B",` +
-			`"` + exampleC + `":"qual key leak C","iBAN":123456789,"hRef":"/relative/qual"}]}`
+			`"messages":[{"iBAN":123456789,"hRef":"/relative/q","hidden_key":"Q ITEM"}],` +
+			`"validUntil":"2027-01-01","iBAN":123456789,"hRef":"/relative/qual"}]}`
 		eligibility := `{"eligible":true}`
-		reports := `[{"` + exampleA + `":"report leak A","` + exampleB + `":"report leak B",` +
-			`"` + exampleC + `":"report leak C","iBAN":123456789,"hRef":"/relative/report"}]`
+		reports := `[{"iBAN":123456789,"hRef":"/relative/report","hidden_key":"REPORT ITEM"}]`
 		got, err := callFakeTool(t, "applications", `{}`, map[string]string{
 			"disability_applications":   item,
 			"disability_qualifications": quals,
@@ -146,10 +142,8 @@ func TestRegressionFilteringExamples(t *testing.T) {
 		}
 		text := taratestJSONText(t, got)
 		requireNoText(t, "applications regression keys", text,
-			exampleA, exampleB, exampleC, "iBAN", "hRef",
-			"leak A", "leak B", "leak C", "msg leak", "q leak",
-			"qual key leak", "report leak", "APP ITEM", "safe_note",
-			"123456789", "/relative/")
+			"iBAN", "hRef", "hidden_key", "APP ITEM", "MSG ITEM",
+			"Q ITEM", "REPORT ITEM", "123456789", "/relative/")
 	})
 }
 

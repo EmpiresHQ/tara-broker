@@ -37,10 +37,12 @@ English snake_case names.
   funded pension payment list, alimony reports, and both qualification message
   lists) return only their counts, never their entries.
 - Returned free text (subjects, child names, type words, codes and ids) goes
-  through the account and link filters. Amounts and dates are checked as typed
-  fields and never go through the text filter. Account numbers are masked
-  including grouped and embedded forms; links are removed. A full account
-  number never reaches the assistant.
+  through the link filter only: whitespace-delimited link-shaped words
+  (containing `://`, a leading `/` after punctuation, or `=` after `?`, `#`,
+  `&` or `;`) are replaced by `[link]`. Text otherwise goes through as the
+  portal wrote it, including amounts and account numbers (owner decision).
+  Amounts and dates are checked as typed fields and never go through the
+  text filter.
 - Acting for another person is not supported: the plugin never sends the
   `Represented-Id` header.
 - Full bank account numbers are also masked in `payout_info` and

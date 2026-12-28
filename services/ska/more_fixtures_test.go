@@ -6,7 +6,7 @@ import (
 )
 
 // Synthetic values for the leave, pension, applications and inbox tools. None
-// of them is a real record, account number or document.
+// of them is a real record or document.
 const (
 	fakeSKAAllowancePlanningPath = "/auth/gateway/dashboard/portal/api/allowance-planning"
 	fakeSKAPaternityLeavePath    = "/auth/gateway/familyallowance/portal/api/paternity-leave"
@@ -83,20 +83,15 @@ const fakeSKAFundedPensionJSON = `[
     "amount": 100,
     "status": "PAID",
     "safe_note": "keep this funded note",
-    "accountNumber": "EE001234567890123456",
     "nested": {
-      "iban": "EE009999999999999999",
       "holder": "SAFE HOLDER",
       "fileContent": "SYNTHETICFILEBODY",
       "url": "https://example.invalid/funded-link",
-      "note": "pay EE001234567890123456 now"
+      "note": "SYNTHETICNOTE"
     },
     "link": "https://example.invalid/second-link",
     "data": "SYNTHETICDATA",
     "longBase64": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejAxMjM0NTY3ODk=",
-    "IBANEE001234567890123456": "funded key leak 1",
-    "gb00 test 1234 5678 9012 34": "funded key leak 2",
-    "EE00 1234 5678 9012 3456 100 EUR": "funded key leak 3",
     "iBAN": 123456789,
     "hRef": "/relative/funded"
   },
@@ -112,15 +107,11 @@ const fakeSKADisabilityQualsJSON = `{
     {
       "id": "MSG-1",
       "title": "Safe qualification message",
-      "account": "EE001234567890123456",
       "content": "SYNTHETICMESSAGEBODY",
       "file": "SYNTHETICFILE",
       "caption": "Metadata: received",
       "description": "data:text/plain,hello",
       "url": "https://example.invalid/message-link",
-      "IBANEE001234567890123456": "message key leak 1",
-      "gb00 test 1234 5678 9012 34": "message key leak 2",
-      "EE00 1234 5678 9012 3456 100 EUR": "message key leak 3",
       "iBAN": 123456789,
       "hRef": "/relative/message"
     },
@@ -133,10 +124,9 @@ const fakeSKADisabilityQualsJSON = `{
       "applicationSystemSource": "SKA",
       "messages": [
         {
-          "text": "qualification note EE00\u00a01234\u00a05678\u00a09012\u00a03456 keep this",
+          "text": "qualification note keep this",
           "caption": "Metadata: received",
           "description": "data:image/png;base64,AAAA",
-          "iban": "EE001234567890123456",
           "data": "SYNTHETICDATA"
         }
       ],
@@ -154,34 +144,11 @@ const fakeSKAPensionAppsJSON = `[
     "id": "PA-1",
     "status": "SUBMITTED",
     "safe_note": "keep this pension application",
-    "profile": "safe profile",
-    "userProfile": "safe user profile",
-    "metadata": "safe metadata field",
-    "accountNumber": "EE001234567890123456",
+    "hidden_key": "hidden value",
     "iBAN": 123456789,
     "hRef": "/relative/document",
-    "PDFFile": "PDFSHORTFILE",
-    "PDFData": "PDFSHORTDATA",
-    "PDFLink": "relative-link-path",
-    "BANKACCOUNT": 123456789,
-    "nested": {
-      "iban": "EE009999999999999999",
-      "holder": "SAFE HOLDER",
-      "fileContent": "SYNTHETICFILEBODY",
-      "url": "https://example.invalid/pension-link",
-      "note": "pay EE00 1234 5678 9012 3456 now"
-    },
     "keyed": {
-      "IBANEE001234567890123456": "account key value",
-      "gb00 test 1234 5678 9012 34": "link key value",
-      "EE00 1234 5678 9012 3456 100 EUR": "grouped account key value",
-      "iBAN": "field key value",
-      "hRef": "/relative/key-link",
-      "inner": {
-        "EE00\u00a01234\u00a05678\u00a09012\u00a03456": "deep account key value",
-        "safe_deep": "safe deep value"
-      },
-      "safe_key": "safe key value"
+      "hidden_key": "key value"
     }
   }
 ]`
@@ -191,17 +158,16 @@ const fakeSKAAlimonyReportsJSON = `[
     "id": "AR-1",
     "status": "SUBMITTED",
     "safe_note": "keep this alimony report",
-    "accountNumber": "EE001234567890123456",
-    "link": "https://example.invalid/alimony-link"
+    "hidden_key": "hidden report"
   }
 ]`
 
 const fakeSKAEligibilityJSON = `{"eligible":true,"Dropped":"TOPSECRET"}`
 
 var fakeSKAInquiries = []string{
-	`{"id":"INQ-1","subject":"Synthetic inquiry one IBANEE001234567890123456 /secret/path data:text/plain,secret Metadata: received","receivedAt":"2026-02-01T10:00:00","read":false,"body":"SYNTHETICINQUIRYBODY","url":"https://example.invalid/inquiry-link","iBAN":123456789,"hRef":"/relative/inquiry"}`,
-	`{"id":"INQ-2","subject":"Synthetic inquiry two about gb00 test 1234 5678 9012 34","receivedAt":"2026-02-02T11:00:00","read":true}`,
-	`{"id":"INQ-3","subject":"Synthetic inquiry three EE00 1234 5678 9012 3456 100 EUR","receivedAt":"2026-02-03T12:30:00","read":false}`,
+	`{"id":"INQ-1","subject":"Synthetic inquiry one /secret/path Metadata: received","receivedAt":"2026-02-01T10:00:00","read":false,"body":"SYNTHETICINQUIRYBODY","url":"https://example.invalid/inquiry-link","iBAN":123456789,"hRef":"/relative/inquiry"}`,
+	`{"id":"INQ-2","subject":"Synthetic inquiry two ZZ00 1234 5678 9012 3456 100,50€","receivedAt":"2026-02-02T11:00:00","read":true}`,
+	`{"id":"INQ-3","subject":"Synthetic inquiry three details?token=TEST_MARKER","receivedAt":"2026-02-03T12:30:00","read":false}`,
 }
 
 func fakeSKAInboxPageJSON(page, size int) string {

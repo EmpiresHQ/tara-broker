@@ -100,8 +100,8 @@ sure that there is no booking. The table below is for reading.
   opened because the portal may count reading them as received. Document
   titles are not supported yet because no document has been seen.
 - The four tools return only named typed fields; unmeasured array entries are
-  represented by counts only. Free text is filtered for account numbers and
-  links.
+  represented by counts only. Free text is returned as written except
+  link-shaped words, which become `[link]`.
 
 ## Booking an appointment
 
