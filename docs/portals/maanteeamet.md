@@ -30,8 +30,14 @@ A click on a menu entry is `POST /pages/main.jsf` with the hidden fields of the 
 |---|---|---|
 | `Minu dokumendid »` | `/pages/juht/minudokumendid/dokumendid.jsf` | `div.asset` per document: `h2` kind (`Juhiluba`), `div.asset-details` with `p` (number, authority) and rows `Sünniaeg:`, `Kehtivuse algus:`, `Kehtivuse lõpp:` (dates `dd.mm.yyyy`), `Kategooria:`; `ul.asset-info` the state; a datatable `…:kategooriad` with a row per category: category, date or text, text, restrictions |
 | `Minu sõidukid »` | `/pages/soiduk/minusoidukid/minuSoidukid.jsf` | `div#minusoidukid:dataTable` with a `div.asset.asset-2` per vehicle: `h2` plate, `div.asset-status`, `div.asset-details p` (make and model, VIN), `table.soiduk-yldinfo` with `Esmane registreerimine:`, `Kategooria:`, `Kere nimetus:`, `Kere värvus:`, `Mootor:`, `Mootori võimsus:`, `Kütus:`, `Käigukast:`, `Veoskeem:`, `Registreerimistunnistus:`, `Registreerimistasu:`; `ul.asset-info` notices |
-| `Minu riigilõivud »` | `/pages/juht/riigiloivud/riigiloivudeVaatamine.jsf` | the balance, and a datatable `…:riigiloivuEttemaksud` with `Kuupäev`, `Makse number`, `Summa`, `Makse jääk`; it has pages |
+| `Minu riigilõivud »` | `/pages/juht/riigiloivud/riigiloivudeVaatamine.jsf` | the balance (see below), and a datatable `…:riigiloivuEttemaksud` with `Kuupäev`, `Makse number`, `Summa`, `Makse jääk`; it can have pages |
 
 The order and meaning of the two `p` lines of a vehicle is a guess from their look. Not every vehicle has the same rows (a trailer or another category has a different plate form).
 
 Not opened on purpose: messages (`Minu teated`, reading may count as receipt), applications, contact data, roles, everything that changes the register. The menu entry for finished vehicle operations was not found by its public text.
+
+### State fees: balance and pages
+
+- Balance: `div.titleTooltipsContainer`, before the table. `span.nowrap` holds `<name> ettemaksu jääk on`; the amount is the text right after the span, inside the div, as `9,99 €`. The label holds the person's name: match its end, never return it.
+- Pager: `div#…:riigiloivuEttemaksud_paginator_bottom` with `a.ui-paginator-page` per page (`ui-state-active` is the current one) and `a.ui-paginator-next`, which has `ui-state-disabled` when there is no next page.
+- The size stands in the page's script: `PrimeFaces.cw("DataTable","widget_…_riigiloivuEttemaksud",{…paginator:{…rows:N,rowCount:M,page:0,…}…})`. The list is complete when `rowCount` is not above `rows` and equals the number of `tr[data-ri]`. Only one page was seen, so the request for a second page is not measured: with more rows, say that the list is incomplete.
