@@ -45,6 +45,13 @@ type servicesPage struct {
 	Error string
 	// Update is the update box at the top of the page.
 	Update updateBoxView
+	// Locked is true while the data key is closed; the page then shows the
+	// locked state and the owner's recovery choices.
+	Locked        bool
+	LockedText    string
+	KeyStatus     string
+	KeyStatusText string
+	CanPrevious   bool
 	// NextStep is true when at least one service is connected and the store
 	// holds no token that is not revoked: the owner's next step is then to
 	// connect an agent.
@@ -351,6 +358,25 @@ func (d *Dashboard) servicesPage() servicesPage {
 		d.logger.Error("dashboard: cannot read service preferences")
 	}
 	page := servicesPage{Update: d.updateBox(), Alphabetical: list.Alphabetical}
+	if d.lock != nil && d.lock.Locked() {
+		page.Locked = true
+		page.LockedText = store.LockedMessage
+		status := d.lock.KeyStatus()
+		page.KeyStatus = string(status)
+		switch status {
+		case store.KeyStatusMissing:
+			page.KeyStatusText = recoveryMissingKeyText
+		case store.KeyStatusDamaged:
+			page.KeyStatusText = recoveryDamagedKeyText
+		case store.KeyStatusUnopenable:
+			page.KeyStatusText = "The data key cannot be opened with the current password."
+			page.CanPrevious = true
+		case store.KeyStatusStepFailed:
+			page.KeyStatusText = "An unlock step failed; the broker stays locked."
+		default:
+			page.KeyStatusText = "The broker is locked until the password opens the key."
+		}
+	}
 	grants, noTokens := d.serviceGrants()
 	views := make(map[string]serviceView, len(statuses))
 	people := d.registryPeople()

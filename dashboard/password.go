@@ -26,6 +26,10 @@ const (
 	passwordMinLen        = 12
 )
 
+// DefaultPasswordIterations is the production PBKDF2 count the dashboard uses
+// and the data-key wrapper uses by default.
+func DefaultPasswordIterations() int { return passwordIterations }
+
 // HashPassword returns the stored form of password. A password shorter than
 // passwordMinLen is refused; the message never contains the password.
 func HashPassword(password string) (string, error) {

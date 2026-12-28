@@ -74,6 +74,9 @@ type Options struct {
 	// password-change handlers use. Zero means the production count. Tests
 	// pass 1000; values below 1000 are refused by New.
 	PasswordIterations int
+	// Lock is the daemon's unlock function. Nil builds one from Store and
+	// Clock for unit tests.
+	Lock Unlocker
 }
 
 // UpdateStatus is the update state the dashboard shows, ready to print: the
@@ -101,6 +104,8 @@ type Dashboard struct {
 	hosts              []string // lower case, for the host check
 	mcpURL             string   // the address agents connect to, as the daemon reports it
 	logger             *slog.Logger
+	lock               Unlocker
+	localKeys          *store.Keyring
 	update             func() UpdateStatus // nil: no update status to show
 	live               liveViewer
 	livePage           *template.Template
@@ -165,6 +170,13 @@ func New(opt Options) (*Dashboard, error) {
 		return nil, fmt.Errorf("dashboard: PasswordIterations %d must be 0 or at least %d", opt.PasswordIterations, passwordMinIterations)
 	}
 
+	lock := opt.Lock
+	var localKeys *store.Keyring
+	if lock == nil {
+		localKeys = store.NewKeyring(opt.Store, func() time.Time { return opt.Clock.Now() }, iterations, CheckPassword)
+		lock = localKeys
+	}
+
 	pages, err := parsePages(templateFS)
 	if err != nil {
 		return nil, err
@@ -206,6 +218,8 @@ func New(opt Options) (*Dashboard, error) {
 		hosts:              hosts,
 		mcpURL:             opt.MCPURL,
 		logger:             logger,
+		lock:               lock,
+		localKeys:          localKeys,
 		update:             opt.Update,
 		services:           services,
 		pages:              pages,
@@ -277,6 +291,8 @@ func (d *Dashboard) routes() {
 	d.mux.HandleFunc("POST /setup", d.postSetup)
 	d.mux.HandleFunc("GET /password", d.getPassword)
 	d.mux.HandleFunc("POST /password", d.postPassword)
+	d.mux.HandleFunc("POST /recovery/previous", d.postRecoveryPrevious)
+	d.mux.HandleFunc("POST /recovery/new-key", d.postRecoveryNewKey)
 	d.mux.HandleFunc("GET /login-details", d.getLoginDetails)
 	d.mux.HandleFunc("POST /login-details", d.postLoginDetails)
 
@@ -371,6 +387,9 @@ type pageData struct {
 	// Version is the running version shown in the footer of every page. It is
 	// empty when no update accessor was given.
 	Version string
+	// Locked is true while the data key is closed.
+	Locked     bool
+	LockedText string
 }
 
 // render writes one page through its template. The page is executed into a
@@ -391,6 +410,10 @@ func (d *Dashboard) render(w http.ResponseWriter, r *http.Request, status int, p
 	if sess, ok := sessionFrom(r.Context()); ok {
 		pd.CSRF = sess.csrf
 		pd.Flash = d.takeFlash(sess.id)
+		if page != "login" && page != "setup" && d.lock != nil && d.lock.Locked() {
+			pd.Locked = true
+			pd.LockedText = store.LockedMessage
+		}
 	}
 	if !d.store.Healthy() {
 		pd.StorageFailure = storageFailureText

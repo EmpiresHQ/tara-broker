@@ -2,6 +2,24 @@
 {{define "content"}}
 <div class="service-heading"><h1>Services</h1>{{if .Data.Catalog.Show}}<a href="#add-portal">Browse portals ↓</a>{{end}}</div>
 {{if .Data.Error}}<p class="failure" role="alert">Error: {{.Data.Error}}</p>
+{{end}}{{if .Data.Locked}}<section class="panel locked-panel">
+<h2>The broker is locked</h2>
+<p class="warning locked" role="alert">{{.Data.LockedText}}</p>
+{{if .Data.KeyStatusText}}<p class="meta">{{.Data.KeyStatusText}}</p>
+{{end}}{{if .Data.CanPrevious}}<form method="post" action="/recovery/previous">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<p><label>Current password <input type="password" name="current" autocomplete="current-password" required></label></p>
+<p><label>Previous password <input type="password" name="password" autocomplete="off" required></label></p>
+<p><button type="submit">Use previous password</button></p>
+</form>
+{{end}}<form method="post" action="/recovery/new-key">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<p><label>Current password <input type="password" name="current" autocomplete="current-password" required></label></p>
+<p class="meta">Creating a new data key deletes nothing. Rows encrypted with the old key stay until they are replaced.</p>
+<label><input type="checkbox" name="confirm" value="yes" required> I understand and want to create a new data key</label>
+<p><button type="submit">Create a new key</button></p>
+</form>
+</section>
 {{end}}<script src="/static/copy.js" defer></script>
 {{if .Data.Update.Show}}<section class="update">
 {{if .Data.Update.Summary}}<p>{{.Data.Update.Summary}}</p>

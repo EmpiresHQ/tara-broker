@@ -7,12 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"math"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/EmpiresHQ/tara-broker/tara"
 )
@@ -278,7 +276,7 @@ func (d *Dashboard) postAPILogin(w http.ResponseWriter, r *http.Request) {
 
 	res := d.tryLogin(*req.Password)
 	if res.err != nil {
-		if errors.Is(res.err, errAdminHashUnavailable) {
+		if errors.Is(res.err, errAdminHashUnavailable) || errors.Is(res.err, errUnlockUnavailable) {
 			writeAPIError(w, http.StatusServiceUnavailable, storageFailureText)
 			return
 		}
@@ -288,39 +286,22 @@ func (d *Dashboard) postAPILogin(w http.ResponseWriter, r *http.Request) {
 
 	switch res.result {
 	case loginThrottled:
+		retry := res.waitSeconds
+		if retry < 1 {
+			retry = 1
+		}
 		writeAPIJSON(w, http.StatusTooManyRequests, apiThrottleResponse{
 			Error:             apiTooManyText,
-			RetryAfterSeconds: d.apiRetryAfter(res.at),
+			RetryAfterSeconds: retry,
 		})
 	case loginFailed:
 		writeAPIError(w, http.StatusUnauthorized, apiWrongPasswordText)
+	case loginNoPassword:
+		writeAPIError(w, http.StatusServiceUnavailable, noPasswordText)
 	default:
 		setSessionCookie(w, res.sess.id)
 		writeAPIJSON(w, http.StatusOK, apiLoginResponse{CSRF: res.sess.csrf})
 	}
-}
-
-// apiRetryAfter reports how many whole seconds remain until the login throttle
-// admits another attempt. It reads the same failure list under the same mutex
-// the throttle uses, at the moment the throttled attempt was decided.
-func (d *Dashboard) apiRetryAfter(at time.Time) int {
-	d.auth.mu.Lock()
-	defer d.auth.mu.Unlock()
-	if len(d.auth.failures) < throttleLimit {
-		return 1
-	}
-	// The failure whose expiry brings the count below the limit is the oldest
-	// one that still has to leave.
-	oldest := d.auth.failures[len(d.auth.failures)-throttleLimit]
-	left := oldest.Add(throttleWindow).Sub(at)
-	if left <= 0 {
-		return 1
-	}
-	secs := int(math.Ceil(left.Seconds()))
-	if secs < 1 {
-		return 1
-	}
-	return secs
 }
 
 // getAPIGrants is GET /api/grants: the services and identities the Tokens

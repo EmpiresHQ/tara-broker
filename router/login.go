@@ -200,6 +200,9 @@ func (r *Router) handleLoginStatus(ctx context.Context, req *mcp.CallToolRequest
 	if r.opt.Live == nil {
 		return deny(auditService, tara.Errf(tara.CodeDenied, loginUnavailableText))
 	}
+	if r.locked() {
+		return deny(auditService, lockedRefusal())
+	}
 
 	auditID, aerr := r.opt.Store.AuditBegin(store.AuditRow{
 		At:      r.opt.Clock.Now().Unix(),
@@ -504,6 +507,9 @@ func (r *Router) handleLogin(ctx context.Context, req *mcp.CallToolRequest) (*mc
 	}
 	if r.opt.Live == nil {
 		return deny(auditService, tara.Errf(tara.CodeDenied, loginUnavailableText))
+	}
+	if r.locked() {
+		return deny(auditService, lockedRefusal())
 	}
 
 	if st.State == tara.StateConnected {

@@ -76,6 +76,8 @@ const (
 	loginThrottled
 	// loginAccepted: a session was started.
 	loginAccepted
+	// loginNoPassword: no admin password is stored.
+	loginNoPassword
 )
 
 // adminAuth holds the admin sessions and the login throttle. One mutex guards
@@ -215,10 +217,14 @@ func (a *adminAuth) verifyLocked(hash, password string) (loginResult, time.Time)
 // just stored the password it was given, and the owner should not be asked for
 // it twice.
 func (a *adminAuth) open() (sessionInfo, time.Time, error) {
+	return a.openAt(a.clock.Now())
+}
+
+// openAt starts a session stamped at at, the moment the password check decided.
+func (a *adminAuth) openAt(at time.Time) (sessionInfo, time.Time, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	at := a.clock.Now()
 	sess, err := a.startSessionLocked(at)
 	if err != nil {
 		return sessionInfo{}, at, err
@@ -373,46 +379,65 @@ func (d *Dashboard) getLogin(w http.ResponseWriter, r *http.Request) {
 // password hash. No password was checked and no session or audit row exists.
 var errAdminHashUnavailable = errors.New("admin password hash unavailable")
 
+// errUnlockUnavailable marks an unlock answer that did not verify the password
+// and therefore must not open a session.
+var errUnlockUnavailable = errors.New("broker unlock unavailable")
+
 // loginTry is what one d.tryLogin led to. On loginFailed and loginAccepted the
 // audit row is already written and at is the moment the decision was taken.
 type loginTry struct {
-	sess   sessionInfo
-	result loginResult
-	at     time.Time
-	err    error
+	sess        sessionInfo
+	result      loginResult
+	at          time.Time
+	waitSeconds int
+	err         error
 }
 
 // tryLogin runs one admin login attempt for both the form and the JSON route:
-// it holds auth.cred from the hash read until the attempt ends, runs the
-// throttle and password check and writes the audit row of a checked password.
-// The caller only writes its own answer.
+// it holds auth.cred from the hash read until the attempt ends and calls the
+// daemon's one unlock function. The caller only writes its own answer.
 func (d *Dashboard) tryLogin(password string) loginTry {
 	// The password is read by the caller before it reaches here: everything
 	// after that is slow, and the throttle must measure when the owner tried,
 	// not how long the store took to answer.
 	d.auth.cred.Lock()
 	defer d.auth.cred.Unlock()
-	hash, err := d.store.AdminHash()
-	if err != nil {
+	if _, err := d.store.AdminHash(); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return loginTry{result: loginNoPassword, at: d.clock.Now()}
+		}
 		d.logger.Error("dashboard: cannot read the admin password", "error", err)
 		return loginTry{err: errAdminHashUnavailable}
 	}
 
 	d.auth.pauseAfterHashRead()
-	sess, result, at, err := d.auth.attempt(hash, password)
-	if err != nil {
-		// The only failure here is the random source; the password is not in
-		// the log, and neither is the error's own text, which cannot say more.
-		d.logger.Error("dashboard: cannot start an admin session", "error", err)
-		return loginTry{at: at, err: err}
+	res := d.lock.Unlock(password)
+	if res.Err != nil {
+		d.logger.Error("dashboard: cannot unlock the broker")
 	}
-	switch result {
-	case loginFailed:
-		d.auditLogin(at, "denied")
-	case loginAccepted:
-		d.auditLogin(at, "ok")
+	switch res.Status {
+	case store.UnlockWait:
+		return loginTry{result: loginThrottled, at: res.At, waitSeconds: res.WaitSeconds}
+	case store.UnlockWrongPassword:
+		d.auditLogin(res.At, "denied")
+		return loginTry{result: loginFailed, at: res.At}
+	case store.UnlockNoPassword:
+		return loginTry{result: loginNoPassword, at: res.At}
+	case store.UnlockUnlocked, store.UnlockRecoveryNeeded:
+		if !res.Verified {
+			d.logger.Error("dashboard: unlock did not verify the password")
+			return loginTry{at: res.At, err: errUnlockUnavailable}
+		}
+		sess, _, err := d.auth.openAt(res.At)
+		if err != nil {
+			d.logger.Error("dashboard: cannot start an admin session", "error", err)
+			return loginTry{at: res.At, err: err}
+		}
+		d.auditLogin(res.At, "ok")
+		return loginTry{sess: sess, result: loginAccepted, at: res.At}
+	default:
+		return loginTry{result: loginFailed, at: res.At}
 	}
-	return loginTry{sess: sess, result: result, at: at}
 }
 
 // postLogin checks the admin password and starts a session, or explains why not.
@@ -422,7 +447,7 @@ func (d *Dashboard) tryLogin(password string) loginTry {
 func (d *Dashboard) postLogin(w http.ResponseWriter, r *http.Request) {
 	res := d.tryLogin(r.PostFormValue("password"))
 	if res.err != nil {
-		if errors.Is(res.err, errAdminHashUnavailable) {
+		if errors.Is(res.err, errAdminHashUnavailable) || errors.Is(res.err, errUnlockUnavailable) {
 			writeText(w, http.StatusServiceUnavailable, storageFailureText)
 			return
 		}
@@ -435,6 +460,8 @@ func (d *Dashboard) postLogin(w http.ResponseWriter, r *http.Request) {
 		d.render(w, r, http.StatusTooManyRequests, "login", loginPage{Error: tooManyText})
 	case loginFailed:
 		d.render(w, r, http.StatusUnauthorized, "login", loginPage{Error: wrongPasswordText})
+	case loginNoPassword:
+		redirect(w, "/setup")
 	default:
 		setSessionCookie(w, res.sess.id)
 		redirect(w, "/")

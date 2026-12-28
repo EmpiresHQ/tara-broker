@@ -8,6 +8,7 @@
 </head>
 <body data-page="{{block "section" .}}{{end}}">
 {{if .StorageFailure}}<p class="failure" role="alert">{{.StorageFailure}}</p>
+{{end}}{{if .Locked}}<p class="warning locked" role="status">{{.LockedText}}</p>
 {{end}}<header class="bar">
 <div class="brand">
 <svg aria-hidden="true" width="32" height="34" viewBox="0 0 32 34" fill="none">

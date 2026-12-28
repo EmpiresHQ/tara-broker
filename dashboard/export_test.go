@@ -6,6 +6,9 @@ package dashboard
 // CheckPassword.
 func (d *Dashboard) SetPasswordCheck(fn func(hash, password string) bool) {
 	d.auth.setPasswordCheck(fn)
+	if d.localKeys != nil {
+		d.localKeys.SetPasswordCheck(fn)
+	}
 }
 
 // SessionCount reports how many admin sessions the dashboard keeps in memory,

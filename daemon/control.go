@@ -102,10 +102,12 @@ func listenControlSocket(stateDir string, logger *slog.Logger) (net.Listener, er
 	return ln, nil
 }
 
-// controlSettings are the daemon facts GET /v1/about reports.
+// controlSettings are the daemon facts GET /v1/about and GET /v1/services
+// report.
 type controlSettings struct {
 	update        func() UpdateStatus
 	dashboardAddr string
+	locked        func() bool
 }
 
 // control is the handler of the control socket's five routes. It shares the
@@ -118,6 +120,7 @@ type control struct {
 	logger        *slog.Logger
 	update        func() UpdateStatus
 	dashboardAddr string
+	locked        func() bool
 }
 
 // newControl returns the HTTP handler of the daemon's control socket. It
@@ -133,7 +136,7 @@ func newControlWith(b tara.Broker, st *store.Store, clock tara.Clock, live *live
 	}
 	c := &control{
 		broker: b, store: st, clock: clock, live: live, logger: logger,
-		update: settings.update, dashboardAddr: settings.dashboardAddr,
+		update: settings.update, dashboardAddr: settings.dashboardAddr, locked: settings.locked,
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/services", c.getServices)
@@ -146,13 +149,15 @@ func newControlWith(b tara.Broker, st *store.Store, clock tara.Clock, live *live
 
 // controlService is one service in the answer of GET /v1/services.
 type controlService struct {
-	Service   string         `json:"service"`
-	Title     string         `json:"title"`
-	State     string         `json:"state"`
-	Reason    string         `json:"reason"`
-	ExpiresAt string         `json:"expires_at"`
-	LastError string         `json:"last_error"`
-	Offers    []controlOffer `json:"offers"`
+	Service       string         `json:"service"`
+	Title         string         `json:"title"`
+	State         string         `json:"state"`
+	Reason        string         `json:"reason"`
+	ExpiresAt     string         `json:"expires_at"`
+	LastError     string         `json:"last_error"`
+	Offers        []controlOffer `json:"offers"`
+	Locked        bool           `json:"locked,omitempty"`
+	LockedMessage string         `json:"locked_message,omitempty"`
 }
 
 // controlAbout is the answer of GET /v1/about.
@@ -259,7 +264,8 @@ func (c *control) getServices(w http.ResponseWriter, r *http.Request) {
 				StoredPush: offer.StoredPush,
 			})
 		}
-		out = append(out, controlService{
+		locked := c.locked != nil && c.locked()
+		item := controlService{
 			Service:   st.Service,
 			Title:     st.Title,
 			State:     string(st.State),
@@ -267,7 +273,12 @@ func (c *control) getServices(w http.ResponseWriter, r *http.Request) {
 			ExpiresAt: controlTime(st.ExpiresAt),
 			LastError: string(st.LastError),
 			Offers:    offers,
-		})
+		}
+		if locked {
+			item.Locked = true
+			item.LockedMessage = store.LockedMessage
+		}
+		out = append(out, item)
 	}
 	c.writeJSON(w, http.StatusOK, out)
 }

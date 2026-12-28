@@ -26,6 +26,9 @@ const (
 	wrongCurrentText = "Wrong current password"
 	// passwordChangedText is the notice of a successful change.
 	passwordChangedText = "Password changed."
+	// keyRewrapFailedText is shown when the existing data key cannot be wrapped
+	// again with the new password; the password is not changed then.
+	keyRewrapFailedText = "The data key could not be wrapped again. The password was not changed."
 )
 
 // setupPage is what setup.html renders.
@@ -95,7 +98,7 @@ func (d *Dashboard) postSetup(w http.ResponseWriter, r *http.Request) {
 	defer d.auth.cred.Unlock()
 
 	now := d.clock.Now()
-	inserted, err := d.store.InitAdminHash(hash, now.Unix(), &store.AuditRow{
+	inserted, err := d.store.InitAdminHashWithKey(hash, password, d.passwordIterations, now.Unix(), &store.AuditRow{
 		At:      now.Unix(),
 		Kind:    "admin",
 		Agent:   adminAgent,
@@ -112,8 +115,16 @@ func (d *Dashboard) postSetup(w http.ResponseWriter, r *http.Request) {
 		redirect(w, "/login")
 		return
 	}
-
-	sess, _, err := d.auth.open()
+	res := d.lock.Unlock(password)
+	if res.Err != nil {
+		d.logger.Error("dashboard: cannot unlock the new data key")
+	}
+	if (res.Status != store.UnlockUnlocked && res.Status != store.UnlockRecoveryNeeded) || !res.Verified {
+		d.logger.Error("dashboard: the new data key is not open")
+		writeText(w, http.StatusServiceUnavailable, storageFailureText)
+		return
+	}
+	sess, _, err := d.auth.openAt(res.At)
 	if err != nil {
 		d.logger.Error("dashboard: cannot start an admin session", "error", err)
 		writeText(w, http.StatusInternalServerError, "Internal Server Error")
@@ -137,7 +148,7 @@ func (d *Dashboard) postPassword(w http.ResponseWriter, r *http.Request) {
 	repeat := r.PostFormValue("repeat")
 	current := r.PostFormValue("current")
 
-	// Everything from here through SetAdminHash and removeOthers runs under
+	// Everything from here through ChangeAdminPassword and removeOthers runs under
 	// the credential mutex. The session is checked again after taking it: a
 	// concurrent password change may have ended this session while this
 	// request waited.
@@ -162,21 +173,27 @@ func (d *Dashboard) postPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	stored, err := d.store.AdminHash()
-	if err != nil {
+	if _, err := d.store.AdminHash(); err != nil {
 		d.logger.Error("dashboard: cannot read the admin password", "error", err)
 		writeText(w, http.StatusServiceUnavailable, storageFailureText)
 		return
 	}
-
-	result, at := d.auth.verify(stored, current)
-	switch result {
-	case loginThrottled:
+	result := d.lock.VerifyPassword(current)
+	switch result.Status {
+	case store.UnlockWait:
 		d.render(w, r, http.StatusTooManyRequests, "password", passwordPage{Error: tooManyText})
 		return
-	case loginFailed:
-		d.auditPassword(at, "denied")
+	case store.UnlockWrongPassword:
+		d.auditPassword(result.At, "denied")
 		d.render(w, r, http.StatusUnauthorized, "password", passwordPage{Error: wrongCurrentText})
+		return
+	case store.UnlockNoPassword:
+		writeText(w, http.StatusServiceUnavailable, storageFailureText)
+		return
+	case store.UnlockUnlocked:
+	default:
+		d.logger.Error("dashboard: cannot check the current password")
+		writeText(w, http.StatusServiceUnavailable, storageFailureText)
 		return
 	}
 
@@ -187,7 +204,7 @@ func (d *Dashboard) postPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := d.clock.Now()
-	err = d.store.SetAdminHash(hash, now.Unix(), &store.AuditRow{
+	err = d.store.ChangeAdminPassword(hash, current, password, d.passwordIterations, now.Unix(), &store.AuditRow{
 		At:      now.Unix(),
 		Kind:    "admin",
 		Agent:   adminAgent,
@@ -195,6 +212,10 @@ func (d *Dashboard) postPassword(w http.ResponseWriter, r *http.Request) {
 		Outcome: "ok",
 	})
 	if err != nil {
+		if errors.Is(err, store.ErrKeyDoesNotMatch) || errors.Is(err, store.ErrKeyDamaged) {
+			d.render(w, r, http.StatusConflict, "password", passwordPage{Error: keyRewrapFailedText})
+			return
+		}
 		d.logger.Error("dashboard: cannot store the admin password", "error", err)
 		writeText(w, http.StatusServiceUnavailable, storageFailureText)
 		return

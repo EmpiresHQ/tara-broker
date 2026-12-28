@@ -1125,7 +1125,18 @@ ALTER TABLE sessions ADD COLUMN landing_origin TEXT;
 ALTER TABLE services ADD COLUMN card_enabled INTEGER NOT NULL DEFAULT 0 CHECK(card_enabled IN (0,1));
 ALTER TABLE services ADD COLUMN card_last_at INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE services ADD COLUMN card_last_result TEXT NOT NULL DEFAULT '';
+-- v13, task 062: the password-wrapped data key
+CREATE TABLE data_key (
+	key_id     TEXT NOT NULL,
+	iterations INTEGER NOT NULL,
+	salt       BLOB NOT NULL,
+	nonce      BLOB NOT NULL,
+	wrapped    BLOB NOT NULL,
+	id         INTEGER PRIMARY KEY CHECK (id = 1)
+);
 ```
+
+Version 13 also writes the durable marker `meta.data_key_initialized = '1'` in the same transaction as the first `data_key` row. A missing marker with existing encrypted rows still counts as initialized. Encrypted values carry the prefix `tbenc:v1:` and every table and column that holds one is registered in `store.encryptedColumns`; a test scans the schema and fails on an unregistered encrypted value. The open 32-byte data key lives only in daemon memory through `store.Keyring` (`Encrypt(plaintext, aad)`, `Decrypt(payload, aad)`, `Locked()`); associated data names the purpose and row. No OS secret store is used. The daemon's one unlock function returns only these fixed results: unlocked, wrong password, wait N seconds, no password set, recovery needed; "unlocked" is reported only after every registered unlock step succeeded, and a failing step leaves the broker locked without counting as a wrong password try.
 
 ```go
 // store, add MayLogin bool to Token, Binding string, AuthAt int64, LandingValue string and LandingOrigin string to Session.
@@ -1309,6 +1320,7 @@ RecordCare accepts only observation fields in data. Core supplies service, princ
   func HashAgentToken(token string) []byte
   ```
 - Admin password hash (functions `dashboard.HashPassword` and `dashboard.CheckPassword`): PBKDF2-HMAC-SHA256 from the standard library package `crypto/pbkdf2`, 600000 iterations, 16-byte random salt, 32-byte key. Stored as the string `pbkdf2-sha256$600000$<salt base64 raw std>$<key base64 raw std>`. Compared with `subtle.ConstantTimeCompare`.
+- Data key and lock (task 062): one random 32-byte data key is wrapped with AES-256-GCM under PBKDF2-SHA256 of the admin password with its own random salt, iteration count and key identifier, all stored in `data_key`. The password hash salt and output are never reused. The key is created at first setup or first unlock after an update only when the store has no encrypted value anywhere; afterward it is opened only by a successful password login (the daemon's one unlock function) and stays in memory only, so every start, update or reboot begins locked. Automatic creation never runs when the marker exists or any registered encrypted row exists: a missing wrapper then needs explicit authenticated recovery with CSRF and confirmation, and never deletes encrypted rows. Password change while the old password is known re-wraps the same key in the same transaction as the new hash. A CLI reset after confirmation leaves the old wrapper so the previous password can rewrap it, or the owner can confirm the current password and explicitly create a new key that deletes nothing. The locked state is shown on the dashboard, in `GET /v1/services` and in MCP answers that need a secret, with the fixed sentence `the broker is locked, the owner must enter the password`; grants, audit, settings and `list_services` keep working. A copy of the database can be attacked offline by guessing the password, so its strength matters; root on the running machine can read the open data key. The password is never logged, stored or put in audit.
 
 ## 11. MCP surface
 
