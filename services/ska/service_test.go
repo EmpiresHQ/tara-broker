@@ -26,7 +26,13 @@ const (
 func newTestService() *Service { return New(Options{}) }
 
 // declaredEndpoints are the endpoints these tests configure answers for.
-var declaredEndpoints = []string{"userinfo", "extend", "benefits", "benefit", "payments", "payment"}
+var declaredEndpoints = []string{
+	"userinfo", "extend", "benefits", "benefit", "payments", "payment",
+	"allowance_planning", "paternity_leave", "seniority", "pension_data",
+	"funded_visibility", "funded_pension", "disability_applications",
+	"disability_qualifications", "pension_applications", "alimony_reports",
+	"maintenance_eligibility", "inbox", "documents_incoming", "documents_other",
+}
 
 // requireDeclared fails before a fake client can panic on an unknown endpoint.
 func requireDeclared(t *testing.T, svc *Service) {
@@ -119,6 +125,51 @@ func TestEndpointsValid(t *testing.T) {
 			Query: []string{"page", "size", "sort"}, AgentReadable: true, OnlyTool: "payments"},
 		{Name: "payment", Method: "GET", Path: "/auth/gateway/parental-benefit/portal/api/payout-notice/{id}",
 			AgentReadable: true, OnlyTool: "payments"},
+		{Name: "allowance_planning", Method: "GET",
+			Path:          "/auth/gateway/dashboard/portal/api/allowance-planning",
+			AgentReadable: true, OnlyTool: "leave_days"},
+		{Name: "paternity_leave", Method: "GET",
+			Path:          "/auth/gateway/familyallowance/portal/api/paternity-leave",
+			AgentReadable: true, OnlyTool: "leave_days"},
+		{Name: "seniority", Method: "GET",
+			Path:          "/auth/gateway/pension-seniority/portal/api/qualifying-periods/seniority-total",
+			AgentReadable: true, OnlyTool: "pension"},
+		{Name: "pension_data", Method: "GET",
+			Path:          "/auth/gateway/pension-application/portal/api/applicant/pension-data",
+			AgentReadable: true, OnlyTool: "pension"},
+		{Name: "funded_visibility", Method: "GET",
+			Path:          "/auth/gateway/funded-pension-payments/portal/api/benefit/visibility",
+			AgentReadable: true, OnlyTool: "pension"},
+		{Name: "funded_pension", Method: "GET",
+			Path:          "/auth/gateway/funded-pension-payments/portal/api/benefit/list",
+			AgentReadable: true, OnlyTool: "pension"},
+		{Name: "disability_applications", Method: "GET",
+			Path:          "/auth/gateway/disability-application/portal/api/applications",
+			AgentReadable: true, OnlyTool: "applications"},
+		{Name: "disability_qualifications", Method: "GET",
+			Path:          "/auth/gateway/disability-application/portal/api/qualifications",
+			AgentReadable: true, OnlyTool: "applications"},
+		{Name: "pension_applications", Method: "GET",
+			Path:          "/auth/gateway/pension-application/portal/api/applications",
+			AgentReadable: true, OnlyTool: "applications"},
+		{Name: "alimony_reports", Method: "GET",
+			Path:          "/auth/gateway/maintenance-allowance/portal/api/alimony-reports",
+			AgentReadable: true, OnlyTool: "applications"},
+		{Name: "maintenance_eligibility", Method: "GET",
+			Path:          "/auth/gateway/maintenance-allowance/portal/api/alimony-reports/eligibility",
+			AgentReadable: true, OnlyTool: "applications"},
+		{Name: "inbox", Method: "GET",
+			Path:          "/auth/gateway/client-inquiry/portal/api/inbox",
+			Query:         []string{"page", "size"},
+			AgentReadable: true, OnlyTool: "inbox"},
+		{Name: "documents_incoming", Method: "GET",
+			Path:          "/auth/gateway/document-management/portal/api/documents/incoming",
+			Query:         []string{"page", "size"},
+			AgentReadable: true, OnlyTool: "inbox"},
+		{Name: "documents_other", Method: "GET",
+			Path:          "/auth/gateway/document-management/portal/api/documents/other",
+			Query:         []string{"page", "size"},
+			AgentReadable: true, OnlyTool: "inbox"},
 	}
 	got := svc.Endpoints()
 	if len(got) != len(want) {

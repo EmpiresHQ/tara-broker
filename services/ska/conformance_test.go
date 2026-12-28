@@ -51,6 +51,44 @@ func conformanceCases(t *testing.T) []taratest.ToolCase {
 				"payment": fakeSKAPaymentDetailJSON,
 			},
 		},
+		{
+			Name: "leave_days",
+			Tool: "leave_days",
+			Responses: map[string]string{
+				"allowance_planning": fakeSKAAllowancePlanningJSON,
+				"paternity_leave":    fakeSKAPaternityLeaveJSON,
+			},
+		},
+		{
+			Name: "pension",
+			Tool: "pension",
+			Responses: map[string]string{
+				"seniority":         fakeSKASeniorityJSON,
+				"pension_data":      fakeSKAPensionDataJSON,
+				"funded_visibility": fakeSKAFundedVisibilityJSON,
+				"funded_pension":    fakeSKAFundedPensionJSON,
+			},
+		},
+		{
+			Name: "applications",
+			Tool: "applications",
+			Responses: map[string]string{
+				"disability_applications":   fakeSKADisabilityAppsJSON,
+				"disability_qualifications": fakeSKADisabilityQualsJSON,
+				"pension_applications":      fakeSKAPensionAppsJSON,
+				"alimony_reports":           fakeSKAAlimonyReportsJSON,
+				"maintenance_eligibility":   fakeSKAEligibilityJSON,
+			},
+		},
+		{
+			Name: "inbox",
+			Tool: "inbox",
+			Responses: map[string]string{
+				"inbox":              fakeSKAInboxPageJSON(0, inboxPageSize),
+				"documents_incoming": fakeSKADocumentsPageJSON("incoming", 0, 1),
+				"documents_other":    fakeSKADocumentsPageJSON("other", 0, 1),
+			},
+		},
 	}
 }
 

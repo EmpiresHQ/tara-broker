@@ -23,6 +23,7 @@ An assistant talks to it over MCP and sees three commands, however many portals 
 | Portal | State | What can be read |
 | --- | --- | --- |
 | Terviseportaal, `minu.terviseportaal.ee` | works | appointments, referrals, prescriptions, visit history and documents, test results, vaccinations, certificates, free appointment times — [full list](services/health/README.md) |
+| Sotsiaalkindlustusamet, `iseteenindus.sotsiaalkindlustusamet.ee` | works | benefits and family benefit payments, leave days and paternity leave, pension seniority and funded pension, disability qualifications and application counts, client inquiry subjects and document counts — [full list](services/ska/README.md) |
 | e-Perearstikeskus, `eperearstikeskus.ee` | in development | the current family doctor, conversations, and sending a question to the family doctor with write access; login, reading and sending are not yet confirmed live |
 | e-MTA, the tax office | planned | — |
 

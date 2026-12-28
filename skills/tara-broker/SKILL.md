@@ -1,6 +1,6 @@
 ---
 name: tara-broker
-description: Use when the owner asks about their own or their children's data in Estonian state portals (health records, prescriptions, referrals, vaccinations, appointments, certificates from Terviseportaal). Reads through the tara-broker MCP server and books appointments when the owner agrees.
+description: Use when the owner asks about their own or their children's data in Estonian state portals (health records, prescriptions, referrals, vaccinations, appointments, certificates from Terviseportaal; benefits, leave days, pensions and applications from Sotsiaalkindlustusamet). Reads through the tara-broker MCP server and books appointments when the owner agrees.
 ---
 
 # tara-broker
@@ -85,6 +85,23 @@ sure that there is no booking. The table below is for reading.
   `validFrom`/`validUntil`, `isExpired` and `isBookableReferral`. Whether a
   visit happened comes from the appointment and visit tools, never from the
   referral. If the fields do not settle it, say so instead of guessing.
+
+## Reading Sotsiaalkindlustusamet fields
+
+- `leave_days` returns allowance planning and paternity leave in one answer;
+  `failed_sections` names a part that did not answer.
+- `pension` returns the seniority total, pension date and funded pension
+  visibility with the number of payments.
+- `applications` returns disability qualifications, maintenance eligibility
+  and counts of applications in separate sections; `failed_sections` names a
+  section that did not answer.
+- `inbox` lists inquiry subjects, dates and read flags, and only the total
+  counts of the two document lists. Inquiry text and document bodies are not
+  opened because the portal may count reading them as received. Document
+  titles are not supported yet because no document has been seen.
+- The four tools return only named typed fields; unmeasured array entries are
+  represented by counts only. Free text is returned as written except
+  link-shaped words, which become `[link]`.
 
 ## Booking an appointment
 
