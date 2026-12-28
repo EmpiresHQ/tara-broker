@@ -30,10 +30,13 @@ const (
 	fakeRRRoleUser    = "ROLE_USER"
 	fakeRRRoleCheck   = "ROLE_DATAUPDATEREQUIRED"
 
-	fakeRRLoginStartPath = "/oauth2/authorization/oidc"
-	fakeRRLandingPath    = "/auth"
-	fakeRRAccountPath    = "/api/account"
-	fakeRRRenewPath      = "/jwt/applyrefreshtoken"
+	fakeRRLoginStartPath   = "/oauth2/authorization/oidc"
+	fakeRRLandingPath      = "/auth"
+	fakeRRAccountPath      = "/api/account"
+	fakeRRApplicantsPath   = "/api/personaldata/applicant-people"
+	fakeRRPersonDataPrefix = "/api/personaldata/data/"
+	fakeRRPropertiesPath   = "/api/property/all"
+	fakeRRRenewPath        = "/jwt/applyrefreshtoken"
 
 	fakeRRSessionCookie = "__Host-sessionHandle"
 )
@@ -85,6 +88,10 @@ type rrFake struct {
 	renewMode     string
 	nextRenewMode []string
 	renewCalls    int
+
+	applicants string
+	personData map[string]string
+	properties string
 }
 
 func newRRFake(t *testing.T) *rrFake {
@@ -100,6 +107,8 @@ func newRRFake(t *testing.T) *rrFake {
 		role:        fakeRRRoleUser,
 		accountMode: "ok",
 		renewMode:   "true",
+		applicants:  "[]",
+		personData:  make(map[string]string),
 	}
 	f.base = fakeportal.Transport(map[string]http.Handler{
 		fakeRROrigin:       http.HandlerFunc(f.servePortal),
@@ -292,6 +301,39 @@ func (f *rrFake) SetRenewMode(t *testing.T, mode string) {
 	f.mu.Unlock()
 }
 
+func (f *rrFake) SetApplicants(t *testing.T, body string) {
+	t.Helper()
+	if f == nil {
+		t.Fatal("SetApplicants needs a fixture")
+	}
+	f.mu.Lock()
+	f.applicants = body
+	f.mu.Unlock()
+}
+
+func (f *rrFake) SetPersonData(t *testing.T, code, body string) {
+	t.Helper()
+	if f == nil || code == "" {
+		t.Fatal("SetPersonData needs a fixture and a code")
+	}
+	f.mu.Lock()
+	if f.personData == nil {
+		f.personData = make(map[string]string)
+	}
+	f.personData[code] = body
+	f.mu.Unlock()
+}
+
+func (f *rrFake) SetProperties(t *testing.T, body string) {
+	t.Helper()
+	if f == nil {
+		t.Fatal("SetProperties needs a fixture")
+	}
+	f.mu.Lock()
+	f.properties = body
+	f.mu.Unlock()
+}
+
 func (f *rrFake) QueueRenewModes(t *testing.T, modes ...string) {
 	t.Helper()
 	if f == nil {
@@ -356,6 +398,12 @@ func (f *rrFake) servePortal(w http.ResponseWriter, r *http.Request) {
 		f.serveLanding(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == fakeRRAccountPath:
 		f.serveAccount(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == fakeRRApplicantsPath:
+		f.serveApplicants(w, r)
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, fakeRRPersonDataPrefix):
+		f.servePersonData(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == fakeRRPropertiesPath:
+		f.serveProperties(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == fakeRRRenewPath:
 		f.serveRenew(w, r)
 	default:
@@ -448,6 +496,60 @@ func (f *rrFake) serveAccount(w http.ResponseWriter, r *http.Request) {
 			`"authorities":[%q],"activated":true,"extra":null}`,
 		person, "EE"+person, role)
 	rrWriteJSON(w, http.StatusOK, body)
+}
+
+func (f *rrFake) serveReadAnswer(w http.ResponseWriter, r *http.Request, body string) {
+	if r.Header.Get("Accept") != acceptJSON {
+		w.WriteHeader(http.StatusNotAcceptable)
+		return
+	}
+	if r.URL.RawQuery != "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	_, ok := f.liveSessionLocked(r)
+	headersOK := false
+	if ok {
+		sess, _ := f.liveSessionLocked(r)
+		headersOK = hasPortalHeaders(r, sess)
+	}
+	f.mu.Unlock()
+	if !ok || !headersOK {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if body == "" {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	rrWriteJSON(w, http.StatusOK, body)
+}
+
+func (f *rrFake) serveApplicants(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	body := f.applicants
+	f.mu.Unlock()
+	f.serveReadAnswer(w, r, body)
+}
+
+func (f *rrFake) servePersonData(w http.ResponseWriter, r *http.Request) {
+	code := strings.TrimPrefix(r.URL.Path, fakeRRPersonDataPrefix)
+	if code == "" || strings.Contains(code, "/") {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	f.mu.Lock()
+	body := f.personData[code]
+	f.mu.Unlock()
+	f.serveReadAnswer(w, r, body)
+}
+
+func (f *rrFake) serveProperties(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	body := f.properties
+	f.mu.Unlock()
+	f.serveReadAnswer(w, r, body)
 }
 
 func (f *rrFake) serveRenew(w http.ResponseWriter, r *http.Request) {
