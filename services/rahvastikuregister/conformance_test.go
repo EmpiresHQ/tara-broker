@@ -21,6 +21,22 @@ func conformanceCases(t *testing.T) []taratest.ToolCase {
 				"account": taratest.Testdata(t, "account.json"),
 			},
 		},
+		{
+			Name: "person",
+			Tool: "person",
+			Responses: map[string]string{
+				"account":     taratest.Testdata(t, "account.json"),
+				"person_data": syntheticPersonBody(testSubjectCode, 0),
+			},
+		},
+		{
+			Name: "properties",
+			Tool: "properties",
+			Responses: map[string]string{
+				"account":    taratest.Testdata(t, "account.json"),
+				"properties": syntheticPropertiesBody,
+			},
+		},
 	}
 }
 

@@ -28,8 +28,41 @@ returns it in a short, useful form. It only reads.
   fixed message asking the person to check and save their data on
   https://www.rahvastikuregister.ee and log in again. The broker never saves the
   data itself.
-- The service name is `rahvastikuregister` and its one tool for now is
-  `whoami`: the logged-in person's personal code and name.
+- `GET /api/personaldata/applicant-people` answers the people related to the
+  logged-in person: rows with `code`, `firstName`, `lastName`, `fullName`,
+  `role` and `valid`. The roles are `R0` self, `R1` mother, `R2` father, `R4`
+  child, `R5` ward and `R6` guardian.
+- `GET /api/personaldata/data/{code}` answers one person's record. It is about
+  400 KB and takes about 8 seconds, most of it the top-level `classifiers`
+  array. The core's limits (8 MiB and 30 seconds per request) already allow
+  it; this plugin raises no limit. The `contactStatDTO` object holds contact
+  data and is dropped too.
+- `GET /api/property/all` answers the owner's properties with their residents
+  and a `residentsListPdf` field. The PDF field is dropped.
+
+## Tools
+
+- `whoami`: the logged-in person's personal code and name. It still works
+  when the register requires a data check.
+- `person`: one person's record with main data, current address, address
+  history, documents with their end dates and family. It returns only the
+  measured fields in snake_case, leaves out `classifiers` and
+  `contactStatDTO`, and masks or drops sensitive content inside the
+  unmeasured pass-through fields. Without an argument it reads the logged-in
+  person. `personal_code` selects a child only after the plugin checks the
+  code locally, reads `/api/account` once, reads `applicant-people` in the same
+  call and finds exactly one row with that code, role `R4` and `valid` true.
+  Any other code is refused before `/api/personaldata/data/{code}` is
+  requested. A grant to the owner includes the owner's children; there is no
+  separate grant per child.
+- `properties`: the owner's properties and the people registered at each
+  address, with `residentsListPdf` left out.
+- Every read is GET only. With `ROLE_DATAUPDATEREQUIRED`, `person` and
+  `properties` answer with the fixed message asking the person to check and
+  save their data on https://www.rahvastikuregister.ee and log in again here.
+- An answer over the tool result limit is never silently cut: `left_out`
+  names every omitted field or count. A malformed required part is a clear
+  `unreadable person` or `unreadable properties` error, never a partial result.
 
 The tests are synthetic: `MARI MAASIKAS`, `48001010001`, and a local fake on
 exact origins. No live traffic was recorded in the repository.
