@@ -168,7 +168,11 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	// Freeze the body before validation and sending: a later mutation of the
 	// caller's slice cannot change the exact bytes that go on the wire.
 	req.Body = bytes.Clone(req.Body)
-	hp := requestHeaderPolicy{secretHeader: c.sess.landingHeader, constants: c.sess.constantHeaders}
+	hp := requestHeaderPolicy{
+		secretHeader: c.sess.landingHeader,
+		csrfHeader:   c.sess.csrfHeader,
+		constants:    c.sess.constantHeaders,
+	}
 	ep, path, err := checkAuthorized(c.def.Endpoints(), c.authority(), req, hp)
 	if err != nil {
 		return nil, err
@@ -198,11 +202,27 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	c.sess.applyDeclaredHeaders(httpReq.URL, httpReq.Header)
 	// Attach the jar's cookies ourselves once and validate the exact headers
 	// that will leave; the send uses a client without a jar so it cannot read a
-	// concurrently rotated jar a second time.
+	// concurrently rotated jar a second time. A declared CSRF value comes from
+	// this same cookie snapshot.
+	csrfValue := ""
 	if c.sess.jar != nil {
-		for _, ck := range c.sess.jar.Cookies(httpReq.URL) {
+		cookies := c.sess.jar.Cookies(httpReq.URL)
+		for _, ck := range cookies {
 			httpReq.AddCookie(ck)
 		}
+		if c.sess.csrfCookie != "" {
+			if value, ok := csrfValueFromCookies(cookies, c.sess.csrfCookie); ok && validHeaderValue(value) {
+				csrfValue = value
+			}
+			if ep.AgentWriteTool != "" {
+				if csrfValue == "" || c.sess.csrfHeader == "" || !c.sess.csrfMatchesTarget(httpReq.URL) {
+					return nil, csrfMissingError()
+				}
+				httpReq.Header.Set(c.sess.csrfHeader, csrfValue)
+			}
+		}
+	} else if ep.AgentWriteTool != "" && (c.sess.csrfCookie != "" || c.sess.csrfHeader != "") {
+		return nil, csrfMissingError()
 	}
 	if requestHeaderBlockSize(httpReq) > maxHeaderBytes {
 		return nil, Errf(CodeBadRequest, "request headers too large")
@@ -224,11 +244,19 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	}
 	c.recordAnswer(resp.StatusCode)
 	defer resp.Body.Close()
-	if c.sess.jar != nil {
-		if cookies := resp.Cookies(); len(cookies) > 0 {
-			c.sess.jar.SetCookies(httpReq.URL, cookies)
-		}
+	responseCookies := resp.Cookies()
+	var responseCSRFValues []string
+	if c.sess.csrfCookie != "" {
+		responseCSRFValues = csrfValuesFromCookies(responseCookies, c.sess.csrfCookie)
 	}
+	if c.sess.jar != nil && len(responseCookies) > 0 {
+		c.sess.jar.SetCookies(httpReq.URL, responseCookies)
+	}
+	extraProtected := make([]string, 0, 1+len(responseCSRFValues))
+	if csrfValue != "" {
+		extraProtected = append(extraProtected, csrfValue)
+	}
+	extraProtected = append(extraProtected, responseCSRFValues...)
 	namedWrite := ep.AgentWriteTool != ""
 	// Once a named write has left the process, a 5xx is delivery unknown
 	// before the generic block, cookie and read handling.
@@ -253,7 +281,7 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	// A block carrying cf-mitigated is known from the headers alone; it must
 	// not be turned into a body-limit error or handed to the plugin.
 	if isCloudflareBlockHeader(resp.StatusCode, resp.Header) {
-		c.logBlocked(ep.Path, resp)
+		c.logBlocked(ep.Path, resp, extraProtected...)
 		if namedWrite {
 			return nil, deliveryUnknownError()
 		}
@@ -273,7 +301,7 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 		return nil, requestError(rctx, err)
 	}
 	if isCloudflareBlockPage(resp.StatusCode, resp.Header, body) {
-		c.logBlocked(ep.Path, resp)
+		c.logBlocked(ep.Path, resp, extraProtected...)
 		if namedWrite {
 			return nil, deliveryUnknownError()
 		}
@@ -285,7 +313,7 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 		}
 		return nil, Errf(CodeUpstream, "response too large")
 	}
-	values := c.sess.protectedValues()
+	values := c.sess.protectedValues(extraProtected...)
 	cleanBody, ok := scrubProtectedBytes(body, c.sess.landingQuery, values)
 	if !ok {
 		if namedWrite {
@@ -296,7 +324,7 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	if writeFailed {
 		return nil, deliveryUnknownError()
 	}
-	header := sanitizeResponseHeader(resp.Header, c.sess.landingHeader, c.sess.landingQuery, values)
+	header := sanitizeResponseHeader(resp.Header, c.sess.landingHeader, c.sess.landingQuery, values, c.sess.csrfHeader)
 	c.recordOutcome(ep.Name, resp.StatusCode)
 	return &Response{Status: resp.StatusCode, Header: header, Body: cleanBody}, nil
 }
@@ -377,7 +405,7 @@ func requestHeaderBlockSize(httpReq *http.Request) int {
 }
 
 // logBlocked writes the block warning line of the client's last request.
-func (c *client) logBlocked(path string, resp *http.Response) {
+func (c *client) logBlocked(path string, resp *http.Response, extraValues ...string) {
 	if c == nil || c.def == nil || c.sess == nil || resp == nil {
 		return
 	}
@@ -386,7 +414,41 @@ func (c *client) logBlocked(path string, resp *http.Response) {
 		host = u.Host
 	}
 	logPortalBlock(c.sess.logger, c.def.Name(), host, path,
-		resp.StatusCode, safeCFRay(resp.Header.Get("cf-ray"), c.sess.protectedValues()))
+		resp.StatusCode, safeCFRay(resp.Header.Get("cf-ray"), c.sess.protectedValues(extraValues...)))
+}
+
+// csrfValueFromCookies returns the single non-empty value of one cookie name
+// in a request's cookie snapshot.
+func csrfValueFromCookies(cookies []*http.Cookie, name string) (string, bool) {
+	value := ""
+	found := false
+	for _, ck := range cookies {
+		if ck == nil || ck.Name != name {
+			continue
+		}
+		if found || ck.Value == "" {
+			return "", false
+		}
+		found = true
+		value = ck.Value
+	}
+	return value, found
+}
+
+// csrfValuesFromCookies returns every non-empty value of one cookie name in a
+// response's Set-Cookie headers, regardless of whether the jar will store it.
+func csrfValuesFromCookies(cookies []*http.Cookie, name string) []string {
+	if name == "" {
+		return nil
+	}
+	var out []string
+	for _, ck := range cookies {
+		if ck == nil || ck.Name != name || ck.Value == "" {
+			continue
+		}
+		out = append(out, ck.Value)
+	}
+	return out
 }
 
 // recordOutcome remembers the endpoint and status of a request the portal

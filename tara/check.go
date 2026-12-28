@@ -222,10 +222,11 @@ func pathArgNames(path string) []string {
 }
 
 // requestHeaderPolicy is what a portal's policy adds to the request header
-// allowlist: the secret landing header (never settable by a plugin) and the
-// declared constant headers with their exact values.
+// allowlist: the secret landing header and CSRF header (never settable by a
+// plugin) and the declared constant headers with their exact values.
 type requestHeaderPolicy struct {
 	secretHeader string
+	csrfHeader   string
 	constants    []ConstantHeader
 }
 
@@ -243,6 +244,7 @@ func CheckAuthorized(endpoints []Endpoint, a Authority, req Request) (ep Endpoin
 func CheckAuthorizedForPolicy(endpoints []Endpoint, a Authority, req Request, p Policy) (ep Endpoint, path string, err error) {
 	hp := requestHeaderPolicy{
 		secretHeader: p.Landing.Header,
+		csrfHeader:   p.CSRF.Header,
 		constants:    append([]ConstantHeader(nil), p.ConstantHeaders...),
 	}
 	return checkAuthorized(endpoints, a, req, hp)
@@ -477,6 +479,9 @@ func checkRequestHeaders(header map[string][]string, ep Endpoint, hp requestHead
 // the plugin sends.
 func requestHeaderAllowed(name, value string, ep Endpoint, hp requestHeaderPolicy) bool {
 	if hp.secretHeader != "" && strings.EqualFold(name, hp.secretHeader) {
+		return false
+	}
+	if hp.csrfHeader != "" && strings.EqualFold(name, hp.csrfHeader) {
 		return false
 	}
 	if baseRequestHeaderAllowed(name, ep) {

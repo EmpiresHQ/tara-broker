@@ -22,6 +22,14 @@ type Policy struct {
 	Cookies         []CookieRule
 	Landing         LandingRule
 	ConstantHeaders []ConstantHeader
+	CSRF            CSRFPolicy
+}
+
+// CSRFPolicy declares the cookie whose value is copied into the header on
+// named agent writes. Both fields are empty when a portal declares nothing.
+type CSRFPolicy struct {
+	Cookie string // exact cookie name
+	Header string // header sent on AgentWriteTool endpoints
 }
 
 // LandingRule declares the one query parameter of the final portal landing
@@ -133,6 +141,9 @@ func ValidatePolicy(p Policy, portalOrigin string) error {
 	if err := validateConstantHeaders(p.ConstantHeaders, p.Landing); err != nil {
 		return err
 	}
+	if err := validateCSRFPolicy(p); err != nil {
+		return err
+	}
 	host, err := policyHost(portalOrigin)
 	if err != nil {
 		return err
@@ -187,6 +198,83 @@ func validateConstantHeaders(headers []ConstantHeader, landing LandingRule) erro
 	return nil
 }
 
+// validateCSRFPolicy checks the optional cookie/header pair: both fields or
+// neither, a usable cookie name and a core-owned header name that collides
+// with no other declaration, and an optional cookie rule when one is declared.
+func validateCSRFPolicy(p Policy) error {
+	c := p.CSRF
+	if c.Cookie == "" && c.Header == "" {
+		return nil
+	}
+	if c.Cookie == "" || c.Header == "" {
+		return Errf(CodeBadRequest, "csrf rule needs a cookie name and a header name")
+	}
+	if !validCookieName(c.Cookie) {
+		return Errf(CodeBadRequest, "csrf rule has no usable cookie name")
+	}
+	if !validHeaderName(c.Header) || !validHeaderValue(c.Header) || csrfHeaderReserved(c.Header) {
+		return Errf(CodeBadRequest, "csrf header is not usable")
+	}
+	if p.Landing.Header != "" && strings.EqualFold(c.Header, p.Landing.Header) {
+		return Errf(CodeBadRequest, "csrf header collides with the landing header")
+	}
+	for _, h := range p.ConstantHeaders {
+		if strings.EqualFold(c.Header, h.Name) {
+			return Errf(CodeBadRequest, "csrf header collides with a constant header")
+		}
+	}
+	matches := 0
+	for _, rule := range p.Cookies {
+		if rule.Name != c.Cookie {
+			continue
+		}
+		matches++
+		if rule.Required {
+			return Errf(CodeBadRequest, "csrf cookie must be optional")
+		}
+	}
+	if matches > 1 {
+		return Errf(CodeBadRequest, "csrf cookie is declared more than once")
+	}
+	return nil
+}
+
+// csrfHeaderReserved reports the headers the core or the plugin request
+// allowlist already owns; a CSRF header may use none of them.
+func csrfHeaderReserved(name string) bool {
+	if portalHeaderReserved(name) {
+		return true
+	}
+	switch strings.ToLower(name) {
+	case "x-upp-personal-code", "x-correlation-id":
+		return true
+	}
+	return false
+}
+
+// cookieRulesOf returns the effective cookie rules of a policy: its declared
+// rules plus one implicit optional root cookie for a CSRF declaration that
+// names no rule of its own.
+func cookieRulesOf(p *Policy) []CookieRule {
+	if p == nil {
+		return nil
+	}
+	rules := append([]CookieRule(nil), p.Cookies...)
+	if p.CSRF.Cookie == "" {
+		return rules
+	}
+	for _, r := range rules {
+		if r.Name == p.CSRF.Cookie {
+			return rules
+		}
+	}
+	return append(rules, CookieRule{
+		Name:          p.CSRF.Cookie,
+		Path:          "/",
+		UpgradeSecure: true,
+	})
+}
+
 // portalHeaderReserved reports the headers the core owns on the wire: peer
 // selection, cookie transport, credentials and the built-in browser headers.
 func portalHeaderReserved(name string) bool {
@@ -228,6 +316,14 @@ func landingRuleOf(p *Policy) LandingRule {
 		return LandingRule{}
 	}
 	return p.Landing
+}
+
+// csrfPolicyOf returns the CSRF declaration of a policy, or zero.
+func csrfPolicyOf(p *Policy) CSRFPolicy {
+	if p == nil {
+		return CSRFPolicy{}
+	}
+	return p.CSRF
 }
 
 // constantHeadersOf returns a copy of the constant headers of a policy.

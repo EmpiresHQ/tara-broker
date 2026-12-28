@@ -94,9 +94,10 @@ func newScopedJar(now func() time.Time, allowInsecure bool, origin string, polic
 func newScopedJarWithLegacy(now func() time.Time, allowInsecure bool, origin string, policy *Policy, legacy bool) *Jar {
 	j := NewJar(now, allowInsecure)
 	issuer, host, ok := normalizeOrigin(origin)
-	scope := &jarScope{issuer: issuer, host: host, legacy: legacy && (policy == nil || len(policy.Cookies) == 0)}
+	rules := cookieRulesOf(policy)
+	scope := &jarScope{issuer: issuer, host: host, legacy: legacy && len(rules) == 0}
 	if policy != nil {
-		scope.rules = append([]CookieRule(nil), policy.Cookies...)
+		scope.rules = rules
 		for i := range scope.rules {
 			scope.rules[i].Domain = strings.ToLower(scope.rules[i].Domain)
 		}
@@ -439,6 +440,29 @@ func (j *Jar) Cookies(u *url.URL) []*http.Cookie {
 	return out
 }
 
+// cookieValues returns every live stored value of one cookie name. It is used
+// to keep a declared CSRF value out of responses and logs.
+func (j *Jar) cookieValues(name string) []string {
+	if j == nil || name == "" {
+		return nil
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	now := j.now()
+	var out []string
+	for _, c := range j.cookies {
+		if c.Name != name {
+			continue
+		}
+		if c.Expires != 0 && c.Expires <= now.Unix() {
+			continue
+		}
+		out = append(out, c.Value)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // requiredSatisfiedLocked reports whether every required declared rule has a
 // live cookie in the jar. Call it with the mutex held.
 func (j *Jar) requiredSatisfiedLocked(now time.Time) bool {
@@ -683,7 +707,7 @@ func legacyCookiePolicy(policy *Policy, def Service) bool {
 	if policy == nil {
 		return true
 	}
-	if len(policy.Cookies) != 0 {
+	if len(cookieRulesOf(policy)) != 0 {
 		return false
 	}
 	fixture, ok := def.(interface{ LegacyCookieFixture() bool })
@@ -699,7 +723,7 @@ func validateStoredShape(policy *Policy, cookies []store.Cookie, now time.Time, 
 	if policy == nil {
 		return cookies, true
 	}
-	rules := policy.Cookies
+	rules := cookieRulesOf(policy)
 	if len(rules) == 0 {
 		if legacy {
 			return cookies, true
@@ -830,7 +854,7 @@ func admitStoredCookiesAt(origin string, policy *Policy, cookies []store.Cookie,
 	if !originOK {
 		return nil, false
 	}
-	rules := policy.Cookies
+	rules := cookieRulesOf(policy)
 	if len(rules) == 0 {
 		if legacy {
 			out := append([]store.Cookie(nil), cookies...)
@@ -946,7 +970,7 @@ func admitStoredCookies(policy *Policy, cookies []store.Cookie, now time.Time, l
 	if policy == nil {
 		return cookies, true
 	}
-	if len(policy.Cookies) == 0 {
+	if len(cookieRulesOf(policy)) == 0 {
 		legacy := len(legacyFlag) > 0 && legacyFlag[0]
 		if legacy {
 			return cookies, true
@@ -1008,13 +1032,10 @@ func promoteCookies(origin string, policy *Policy, cookies []store.Cookie, now t
 	if !ok {
 		return nil, false
 	}
-	legacy := len(legacyFlag) > 0 && legacyFlag[0] && (policy == nil || len(policy.Cookies) == 0)
-	var rules []CookieRule
-	if policy != nil {
-		rules = append([]CookieRule(nil), policy.Cookies...)
-		for i := range rules {
-			rules[i].Domain = strings.ToLower(rules[i].Domain)
-		}
+	rules := cookieRulesOf(policy)
+	legacy := len(legacyFlag) > 0 && legacyFlag[0] && len(rules) == 0
+	for i := range rules {
+		rules[i].Domain = strings.ToLower(rules[i].Domain)
 	}
 	scope := &jarScope{issuer: issuer, host: host, rules: rules, legacy: legacy}
 	out := make([]store.Cookie, 0, len(cookies))

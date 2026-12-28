@@ -388,6 +388,7 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 		CardAllowed:     localCardAttempt(offer, opt.Source),
 		Landing:         landingRuleOf(s.policy),
 		ConstantHeaders: constantHeadersOf(s.policy),
+		CSRF:            csrfPolicyOf(s.policy),
 		BeforeCard: func(ctx context.Context) error {
 			if err := c.checkCardBeforeSign(s, a); err != nil {
 				return errLoginRuntimeNoCard

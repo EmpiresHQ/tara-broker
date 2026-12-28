@@ -66,7 +66,7 @@ func readStoredSession(st *store.Store, name string, havePrincipal bool, policy 
 			provenHardCap: storedHardCapDue(name, row, policy, now),
 		}, nil
 	}
-	if policy != nil && len(policy.Cookies) > 0 {
+	if policy != nil && len(cookieRulesOf(policy)) > 0 {
 		accepted, ok := validateStoredShape(policy, row.Cookies, now, false)
 		if !ok {
 			return storedSession{reason: "unreadable", drop: true}, nil

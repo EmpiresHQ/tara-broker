@@ -14,6 +14,11 @@ import (
 // be filtered safely and make the attempt fail closed.
 const maxProtectedValues = 1024
 
+// maxProtectedCookieValueBytes is the full cookie jar size limit including the
+// cookie name; a CSRF cookie value is bounded by this separately from landing
+// values.
+const maxProtectedCookieValueBytes = jarCookieBytes
+
 // addProtectedValue records one non-empty landing value for response
 // filtering. It reports false when the value is too large to track.
 func addProtectedValue(set map[string]struct{}, value string) bool {
@@ -21,6 +26,19 @@ func addProtectedValue(set map[string]struct{}, value string) bool {
 		return true
 	}
 	if len(value) > maxProtectedValues || set == nil {
+		return false
+	}
+	set[value] = struct{}{}
+	return true
+}
+
+// addCookieProtectedValue records one non-empty cookie value for response
+// filtering within the full cookie size limit.
+func addCookieProtectedValue(set map[string]struct{}, value string) bool {
+	if value == "" {
+		return true
+	}
+	if len(value) > maxProtectedCookieValueBytes || set == nil {
 		return false
 	}
 	set[value] = struct{}{}
@@ -628,7 +646,7 @@ func scrubProtectedBytes(body []byte, query string, values []string) ([]byte, bo
 // sanitizeResponseHeader filters sensitive headers and scrubs echoed landing
 // URLs or values from every remaining header value. A value that cannot be
 // scrubbed safely is dropped.
-func sanitizeResponseHeader(header map[string][]string, secretHeader, query string, values []string) map[string][]string {
+func sanitizeResponseHeader(header map[string][]string, secretHeader, query string, values []string, extraHeaders ...string) map[string][]string {
 	if header == nil {
 		return nil
 	}
@@ -637,7 +655,7 @@ func sanitizeResponseHeader(header map[string][]string, secretHeader, query stri
 		if secretHeader != "" && strings.EqualFold(name, secretHeader) {
 			continue
 		}
-		if sensitiveResponseHeader(name) {
+		if sensitiveResponseHeader(name, extraHeaders...) {
 			continue
 		}
 		kept := make([]string, 0, len(headerValues))
@@ -703,7 +721,8 @@ func ScrubLandingResponseBytes(body []byte, query string, values []string) ([]by
 }
 
 // ScrubLandingResponseHeader applies the core's response header filtering for
-// test fakes that must match the real data client.
-func ScrubLandingResponseHeader(header map[string][]string, secretHeader, query string, values []string) map[string][]string {
-	return sanitizeResponseHeader(header, secretHeader, query, values)
+// test fakes that must match the real data client. extraHeaders are additional
+// core-owned header names stripped in any casing.
+func ScrubLandingResponseHeader(header map[string][]string, secretHeader, query string, values []string, extraHeaders ...string) map[string][]string {
+	return sanitizeResponseHeader(header, secretHeader, query, values, extraHeaders...)
 }
