@@ -26,7 +26,7 @@ const (
 func newTestService() *Service { return New(Options{}) }
 
 // declaredEndpoints are the endpoints these tests configure answers for.
-var declaredEndpoints = []string{"userinfo", "extend"}
+var declaredEndpoints = []string{"userinfo", "extend", "benefits", "benefit", "payments", "payment"}
 
 // requireDeclared fails before a fake client can panic on an unknown endpoint.
 func requireDeclared(t *testing.T, svc *Service) {
@@ -111,6 +111,14 @@ func TestEndpointsValid(t *testing.T) {
 		{Name: "userinfo", Method: "GET", Path: "/auth/session/userinfo", AgentReadable: true},
 		{Name: "extend", Method: "GET", Path: "/auth/session/userinfo",
 			Query: []string{"userActive"}, StateChanging: true},
+		{Name: "benefits", Method: "GET", Path: "/auth/gateway/benefit/portal/api/benefits",
+			AgentReadable: true, OnlyTool: "benefits"},
+		{Name: "benefit", Method: "GET", Path: "/auth/gateway/benefit/portal/api/benefits/{id}",
+			AgentReadable: true, OnlyTool: "benefits"},
+		{Name: "payments", Method: "GET", Path: "/auth/gateway/parental-benefit/portal/api/payout-notice/all",
+			Query: []string{"page", "size", "sort"}, AgentReadable: true, OnlyTool: "payments"},
+		{Name: "payment", Method: "GET", Path: "/auth/gateway/parental-benefit/portal/api/payout-notice/{id}",
+			AgentReadable: true, OnlyTool: "payments"},
 	}
 	got := svc.Endpoints()
 	if len(got) != len(want) {
