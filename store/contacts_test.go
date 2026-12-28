@@ -106,8 +106,8 @@ func TestContactMigration(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Open of a version-%d database: %v", version, err)
 			}
-			if v := metaValue(t, s, "schema_version"); v != "11" {
-				t.Fatalf("schema_version is %q after the upgrade, want \"11\"", v)
+			if v := metaValue(t, s, "schema_version"); v != "12" {
+				t.Fatalf("schema_version is %q after the upgrade, want \"12\"", v)
 			}
 			for _, name := range []string{
 				"meta", "services", "principals", "sessions", "actors", "tokens",
@@ -210,8 +210,8 @@ func TestContactMigration(t *testing.T) {
 				t.Fatalf("reopen: %v", err)
 			}
 			defer s2.Close()
-			if v := metaValue(t, s2, "schema_version"); v != "11" {
-				t.Errorf("schema_version is %q after a reopen, want \"11\"", v)
+			if v := metaValue(t, s2, "schema_version"); v != "12" {
+				t.Errorf("schema_version is %q after a reopen, want \"12\"", v)
 			}
 			var gotRevision int64
 			if err := queryOne(s2, []any{&gotRevision}, `SELECT revision FROM owner_contact WHERE id = 1`); err != nil {
@@ -883,8 +883,8 @@ func TestMigrateV8ToV9(t *testing.T) {
 		t.Fatalf("Open of a version-8 database: %v", err)
 	}
 	defer s.Close()
-	if v := metaValue(t, s, "schema_version"); v != "11" {
-		t.Errorf("schema_version is %q after the upgrade, want \"11\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "12" {
+		t.Errorf("schema_version is %q after the upgrade, want \"12\"", v)
 	}
 	var email string
 	if err := queryOne(s, []any{&email}, `SELECT email FROM owner_contact WHERE id = 1`); err != nil {

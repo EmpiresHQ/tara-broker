@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -24,6 +25,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
+	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
 
 func fakeCardSigBytes() []byte {
@@ -771,4 +773,165 @@ func TestHelperProtocolMismatch(t *testing.T) {
 		helper := writeFakeCardHelper(t, "", "")
 		check(t, "empty protocol", helper, false)
 	})
+}
+
+// TestCardSetupDiscoversHelperWithEmptyFlag covers the separate helper
+// discovery for card-capable bindings: an empty flag still finds a compatible
+// helper and lists the card-capable services, while flag validation stays on
+// the legacy flag path.
+func TestCardSetupDiscoversHelperWithEmptyFlag(t *testing.T) {
+	providers := []service.Provider{
+		cardTestProvider{name: "health"},
+		cardTestProvider{name: "plain"},
+	}
+	cardProvider := cardTestAuthProvider{id: "govsso", binding: "govsso"}
+	policies := map[string]tara.Policy{
+		"health": cardTestPolicy(cardProvider, []authn.Method{authn.MethodSmartIDQR, authn.MethodIDCard}),
+		"plain": cardTestPolicy(plainCardTestAuthProvider{id: "govsso", binding: "govsso"},
+			[]authn.Method{authn.MethodSmartIDQR}),
+	}
+	helper := writeFakeCardHelper(t, "1\\n", "")
+	signer, flag, capable, err := cardSetupFor(nil, helper, t.TempDir(), providers, policies,
+		func() (string, error) { return "", nil }, nil)
+	if err != nil {
+		t.Fatalf("cardSetupFor with an empty flag: %v", err)
+	}
+	if signer == nil {
+		t.Fatal("an empty flag still did not discover the compatible helper")
+	}
+	if len(flag) != 0 {
+		t.Fatalf("cardSetupFor returned flag services %q with an empty flag", flag)
+	}
+	if want := []string{"health"}; !reflect.DeepEqual(capable, want) {
+		t.Errorf("card-capable services = %q, want %q", capable, want)
+	}
+	if _, _, _, err := cardSetupFor([]string{"nope"}, helper, t.TempDir(), providers, policies,
+		func() (string, error) { return "", nil }, nil); err == nil {
+		t.Fatal("cardSetupFor accepted an unknown flag service")
+	}
+}
+
+// TestCardSignerReportsOwnerOutcome covers the owner attempt result carried
+// out of daemon/card.go instead of being dropped, and survives a fresh signer
+// reading the durable lock marker.
+func TestCardSignerReportsOwnerOutcome(t *testing.T) {
+	dir := t.TempDir()
+	helper := writeFakeCardHelper(t, "1\\n", "printf '%s\\n' '{\"error\":\"wrong_pin\"}'; exit 1\n")
+	signer, err := newCardSigner(helper, dir)
+	if err != nil {
+		t.Fatalf("newCardSigner: %v", err)
+	}
+	if _, _, err := signer.Sign(context.Background(), "https://tara.ria.ee", strings.Repeat("n", 44)); err == nil {
+		t.Fatal("the helper failure returned no error")
+	} else {
+		var coder interface{ CardResultCode() string }
+		if !errors.As(err, &coder) || coder.CardResultCode() != "wrong_pin" {
+			t.Fatal("the signer failure dropped its fixed result code")
+		}
+	}
+	// A fresh signer sees a durable lock marker in the state directory.
+	if err := os.WriteFile(filepath.Join(dir, "card.lock"), []byte("tara-brokerd\n"), 0o600); err != nil {
+		t.Fatalf("writing card.lock: %v", err)
+	}
+	restarted, err := newCardSigner(writeFakeCardHelper(t, "1\\n", ""), dir)
+	if err != nil {
+		t.Fatalf("newCardSigner after restart: %v", err)
+	}
+	if !restarted.CardLocked() {
+		t.Fatal("a fresh signer did not report an existing card.lock marker")
+	}
+}
+
+// TestDaemonMissingHelperHidesCard covers daemon startup with a stored switch
+// or forced -card-services opt-in when the helper is missing or incompatible:
+// Core must receive no signer, and the dashboard must show no switch, offer,
+// false global lock or enrollment.
+func TestDaemonMissingHelperHidesCard(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing-tara-cardsign")
+	incompatible := writeFakeCardHelper(t, "2\\n", "")
+	cases := []struct {
+		name   string
+		helper string
+		stored bool
+		forced bool
+	}{
+		{"stored switch, missing helper", missing, true, false},
+		{"stored switch, incompatible helper", incompatible, true, false},
+		{"forced flag, missing helper", missing, false, true},
+		{"forced flag, incompatible helper", incompatible, false, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := fakeportal.New(t)
+			dir := seedDir(t, func(st *store.Store) {
+				if err := st.SetAdminHash(e2eAdminHash, p.Clock.Now().Unix(), nil); err != nil {
+					t.Fatalf("SetAdminHash: %v", err)
+				}
+				if err := st.SetServiceEnabled("health", true, nil); err != nil {
+					t.Fatalf("SetServiceEnabled: %v", err)
+				}
+				if tc.stored {
+					if err := st.SetCardEnabled("health", true, nil); err != nil {
+						t.Fatalf("SetCardEnabled: %v", err)
+					}
+				}
+			})
+			var liveStore *store.Store
+			var gotCard tara.CardSigner
+			d := testDepsWith(p, func(st *store.Store) { liveStore = st })
+			baseHook := d.core
+			d.core = func(o *tara.Options) {
+				baseHook(o)
+				gotCard = o.Card
+			}
+			cfg := testConfig(dir)
+			cfg.CardHelper = tc.helper
+			if tc.forced {
+				cfg.CardServices = []string{"health"}
+			}
+			h := startRun(t, cfg, d)
+			info := h.waitReady(t)
+			if gotCard != nil {
+				t.Fatal("the daemon wired a nil signer into Options.Card")
+			}
+			page := newE2EDashboard(t, info.DashboardURL)
+			page.login()
+			servicesPage := page.page("/")
+			for _, notWant := range []string{
+				`action="/services/health/card"`,
+				"Log in by ID card",
+				"locked for all portals",
+				"the shared card lock",
+			} {
+				if strings.Contains(servicesPage, notWant) {
+					t.Errorf("the services page contains %q without a helper", notWant)
+				}
+			}
+			loginPage := page.page("/services/health/login")
+			for _, notWant := range []string{
+				`value="id-card"`,
+				"Log in by ID card",
+				"Only the owner can start an ID card login",
+				"locked for all portals",
+				"the shared card lock",
+			} {
+				if strings.Contains(loginPage, notWant) {
+					t.Errorf("the connect page contains %q without a helper", notWant)
+				}
+			}
+			cs, err := liveStore.CardState("health")
+			if err != nil {
+				t.Fatalf("CardState: %v", err)
+			}
+			if cs.Owner != "" || cs.State != "off" || cs.Stop != "" || cs.LastResult != "" {
+				t.Fatal("a missing helper left card enrollment or a result behind")
+			}
+			if cs.Enabled != tc.stored {
+				t.Errorf("stored switch = %v, want %v", cs.Enabled, tc.stored)
+			}
+			if err := h.stop(t); err != nil {
+				t.Fatalf("daemon stop: %v", err)
+			}
+		})
+	}
 }

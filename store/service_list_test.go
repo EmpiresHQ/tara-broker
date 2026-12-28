@@ -16,7 +16,7 @@ func TestServiceListMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	list, err := s.ServiceList()
-	if err != nil || metaValue(t, s, "schema_version") != "11" || list.Alphabetical || list.Favorites["alpha"] || list.Favorites["beta"] {
+	if err != nil || metaValue(t, s, "schema_version") != "12" || list.Alphabetical || list.Favorites["alpha"] || list.Favorites["beta"] {
 		t.Fatal("unexpected migrated preferences")
 	}
 	for _, name := range []string{"alpha", "beta", "new"} {

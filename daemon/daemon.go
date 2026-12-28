@@ -240,7 +240,7 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 			return err
 		}
 	}
-	cardSigner, cardServices, err := cardOptionsFor(cfg.CardServices, cfg.CardHelper, cfg.StateDir,
+	cardSigner, cardServices, cardCapable, err := cardSetupFor(cfg.CardServices, cfg.CardHelper, cfg.StateDir,
 		providers, policies, d.executable, logger)
 	if err != nil {
 		return err
@@ -249,9 +249,13 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	for i, p := range providers {
 		defs[i] = p
 	}
+	var card tara.CardSigner
+	if cardSigner != nil {
+		card = cardSigner
+	}
 	opts := tara.Options{
 		Store: st, Services: defs, Policies: policies, Clock: d.clock,
-		Card: cardSigner, CardServices: cardServices,
+		Card: card, CardServices: cardServices,
 	}
 	hook(&opts)
 	if opts.Transport == nil {
@@ -268,13 +272,13 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	}
 	cleanup = append(cleanup, core.Close)
 	var cards *cardLoop
-	if cardSigner != nil && len(cardServices) > 0 {
+	if cardSigner != nil && len(cardCapable) > 0 {
 		cards, err = newCardLoop(cardLoopOptions{
 			broker:   core,
 			store:    st,
 			clock:    d.clock,
 			logger:   logger,
-			services: cardServices,
+			services: cardCapable,
 			card:     cardSigner,
 		})
 		if err != nil {

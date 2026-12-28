@@ -11,6 +11,7 @@ import (
 	"errors"
 	"math/big"
 	"net/http"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -839,6 +840,577 @@ func TestGuardAutomaticCardStop(t *testing.T) {
 			registryOwnerCode, "enrolled", "")
 		if _, ok := storedRow(t, st); !ok {
 			t.Fatal("the guarded stop deleted the newer session")
+		}
+	})
+}
+
+// codedCardSigner delegates to the synthetic signer and can return one fixed
+// card result word or report the durable host lock for status tests.
+type codedCardSigner struct {
+	*testCardSigner
+	mu     sync.Mutex
+	fail   string
+	locked bool
+}
+
+func (s *codedCardSigner) Sign(ctx context.Context, origin, nonce string) ([]byte, []byte, error) {
+	s.mu.Lock()
+	fail := s.fail
+	s.mu.Unlock()
+	if fail != "" {
+		return nil, nil, codedCardError(fail)
+	}
+	return s.testCardSigner.Sign(ctx, origin, nonce)
+}
+
+func (s *codedCardSigner) setFail(fail string) {
+	s.mu.Lock()
+	s.fail = fail
+	s.mu.Unlock()
+}
+
+func (s *codedCardSigner) setLocked(locked bool) {
+	s.mu.Lock()
+	s.locked = locked
+	s.mu.Unlock()
+}
+
+func (s *codedCardSigner) CardLocked() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.locked
+}
+
+type codedCardError string
+
+func (e codedCardError) Error() string          { return "the card proof failed" }
+func (e codedCardError) CardResultCode() string { return string(e) }
+
+func waitCardLoginOver(t *testing.T, c *Core) LoginView {
+	t.Helper()
+	fakeportal.Eventually(t, func() bool { return loginIsOver(loginOf(c).State) })
+	return loginOf(c)
+}
+
+// TestCardSwitchFollowsStoredSwitch covers the per-portal dashboard switch:
+// it appears only with a card-capable binding and helper, takes effect without
+// restart, enrolls nobody when turned on, and clears enrollment and stop while
+// cancelling a running card attempt when turned off.
+func TestCardSwitchFollowsStoredSwitch(t *testing.T) {
+	p, base := cardPortal(t)
+	signer := &codedCardSigner{testCardSigner: base}
+	c, st := newCardCore(t, p, func(o *Options) {
+		o.Card = signer
+		o.CardServices = nil
+	})
+	enableCardService(t, c)
+
+	status, err := c.Status(runService)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if !status.CardAvailable || status.CardOn || status.CardForced {
+		t.Fatalf("switch before enabling = available %v on %v forced %v, want true, false, false",
+			status.CardAvailable, status.CardOn, status.CardForced)
+	}
+	if got := offerMethods(status.Offers); reflect.DeepEqual(got, []authn.Method{authn.MethodIDCard}) ||
+		hasMethod(got, authn.MethodIDCard) {
+		t.Fatal("the ID card offer was visible before the switch was on")
+	}
+
+	if err := c.SetCardEnabled(runService, "admin", true); err != nil {
+		t.Fatalf("SetCardEnabled on: %v", err)
+	}
+	status, err = c.Status(runService)
+	if err != nil {
+		t.Fatalf("Status after switch on: %v", err)
+	}
+	if !status.CardOn || status.CardForced {
+		t.Fatalf("switch after enabling = on %v forced %v, want true, false", status.CardOn, status.CardForced)
+	}
+	if !hasMethod(offerMethods(status.Offers), authn.MethodIDCard) {
+		t.Fatal("the ID card offer did not appear after the switch was on")
+	}
+	expectCardState(t, "after turning the switch on", cardStateOf(t, st, runService), "", "off", "")
+
+	id, err := c.BeginLogin(runService, LoginOptions{Method: LoginIDCard})
+	if err != nil || id == "" {
+		t.Fatal("the owner ID card login did not start after the switch was on")
+	}
+	if view := waitCardLoginOver(t, c); view.State != loginStateDone {
+		t.Fatalf("the owner ID card login ended in state %q with error %q", view.State, view.Error)
+	}
+	expectCardState(t, "after the owner login", cardStateOf(t, st, runService),
+		registryOwnerCode, "enrolled", "")
+
+	expireForTest(t, c, testSvc(t, c), expiryCauseConfirmed)
+	expectCardState(t, "after expiry", cardStateOf(t, st, runService),
+		registryOwnerCode, "eligible", "")
+
+	// A running card attempt is cancelled by turning the switch off, and the
+	// enrollment and stop are gone for good.
+	var releaseOnce sync.Once
+	blocker := &stopBlockingSigner{inner: base, started: make(chan struct{}), release: make(chan struct{})}
+	release := func() { releaseOnce.Do(func() { close(blocker.release) }) }
+	t.Cleanup(release)
+	c2, st2 := newCardCore(t, p, func(o *Options) {
+		o.Card = blocker
+		o.CardServices = nil
+	})
+	enableCardService(t, c2)
+	if err := c2.SetCardEnabled(runService, "admin", true); err != nil {
+		t.Fatalf("SetCardEnabled on new core: %v", err)
+	}
+	if err := st2.SetCardState(runService, store.CardState{Owner: registryOwnerCode, State: "suspended", Stop: "wrong_pin"}); err != nil {
+		t.Fatalf("SetCardState suspended: %v", err)
+	}
+	if _, err := c2.BeginLogin(runService, LoginOptions{Method: LoginIDCard}); err != nil {
+		t.Fatal("the owner ID card login did not start")
+	}
+	select {
+	case <-blocker.started:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("the card attempt did not reach the signer")
+	}
+	if err := c2.SetCardEnabled(runService, "admin", false); err != nil {
+		t.Fatalf("SetCardEnabled off: %v", err)
+	}
+	if view := c2.Login(runService); view.AttemptID != "" || view.State != "" {
+		t.Fatal("turning the switch off did not cancel the running card attempt")
+	}
+	status, err = c2.Status(runService)
+	if err != nil {
+		t.Fatalf("Status after switch off: %v", err)
+	}
+	if status.CardOn || hasMethod(offerMethods(status.Offers), authn.MethodIDCard) {
+		t.Fatal("the card offer remained after the switch was turned off")
+	}
+	expectCardState(t, "after turning the switch off", cardStateOf(t, st2, runService), "", "off", "")
+	release()
+	fakeportal.Never(t, func() bool {
+		st, err := c2.Status(runService)
+		return err == nil && st.State == StateConnected
+	})
+}
+
+// TestCardFlagStaysForced covers the legacy -card-services flag: it shows the
+// service as on and forced, and the dashboard action cannot turn it off.
+func TestCardFlagStaysForced(t *testing.T) {
+	p, signer := cardPortal(t)
+	c, _ := newCardCore(t, p, func(o *Options) {
+		o.Card = signer
+		o.CardServices = []string{runService}
+	})
+	enableCardService(t, c)
+	status, err := c.Status(runService)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if !status.CardAvailable || !status.CardOn || !status.CardForced {
+		t.Fatal("the -card-services portal is not shown as available, on and forced")
+	}
+	if err := c.SetCardEnabled(runService, "admin", false); err == nil {
+		t.Fatal("the dashboard turned off a -card-services portal")
+	}
+	if err := c.SetCardEnabled(runService, "admin", true); err != nil {
+		t.Fatalf("turning on a -card-services portal returned an error: %v", err)
+	}
+	if got := cardStateOf(t, c.opts.Store, runService); got.State != "off" || got.Owner != "" {
+		t.Error("the forced flag action changed the enrollment")
+	}
+}
+
+func hasMethod(methods []authn.Method, want authn.Method) bool {
+	for _, m := range methods {
+		if m == want {
+			return true
+		}
+	}
+	return false
+}
+
+// TestCardLastResultAndGlobalLock covers the last fixed result for owner logins
+// (success then a newer failure), its survival across restart, and the global
+// lock reason with no per-portal stop after restart.
+func TestCardLastResultAndGlobalLock(t *testing.T) {
+	p, base := cardPortal(t)
+	signer := &codedCardSigner{testCardSigner: base}
+	c, st := newCardCore(t, p, func(o *Options) {
+		o.Card = signer
+		o.CardServices = nil
+	})
+	enableCardService(t, c)
+	if err := c.SetCardEnabled(runService, "admin", true); err != nil {
+		t.Fatalf("SetCardEnabled on: %v", err)
+	}
+	if _, err := c.BeginLogin(runService, LoginOptions{Method: LoginIDCard}); err != nil {
+		t.Fatal("the first owner card login did not start")
+	}
+	if view := waitCardLoginOver(t, c); view.State != loginStateDone {
+		t.Fatalf("first owner card login state = %q, want done", view.State)
+	}
+	first, err := c.Status(runService)
+	if err != nil {
+		t.Fatalf("Status after success: %v", err)
+	}
+	if first.CardLastResult != "ok" || first.CardLastAt.IsZero() {
+		t.Fatal("the successful owner card login recorded no ok result and time")
+	}
+	expireForTest(t, c, testSvc(t, c), expiryCauseConfirmed)
+	p.Clock.Advance(time.Minute)
+	signer.setFail("wrong_pin")
+	if _, err := c.BeginLogin(runService, LoginOptions{Method: LoginIDCard}); err != nil {
+		t.Fatal("the failing owner card login did not start")
+	}
+	if view := waitCardLoginOver(t, c); view.State != loginStateFailed {
+		t.Fatalf("second owner card login state = %q, want failed", view.State)
+	}
+	failed, err := c.Status(runService)
+	if err != nil {
+		t.Fatalf("Status after failure: %v", err)
+	}
+	if failed.CardLastResult != "wrong_pin" || !failed.CardLastAt.After(first.CardLastAt) {
+		t.Fatal("the newer owner card login failure did not replace the older success")
+	}
+	if failed.CardStop != "wrong_pin" {
+		t.Fatalf("the terminal owner signer failure set stop %q, want wrong_pin", failed.CardStop)
+	}
+	expectCardState(t, "after the terminal owner failure", cardStateOf(t, st, runService),
+		registryOwnerCode, "suspended", "wrong_pin")
+
+	restarted := newCardCoreWith(t, st, p, signer, func(o *Options) {
+		o.Card = signer
+		o.CardServices = nil
+	})
+	after, err := restarted.Status(runService)
+	if err != nil {
+		t.Fatalf("Status after restart: %v", err)
+	}
+	if after.CardLastResult != "wrong_pin" || !after.CardLastAt.Equal(failed.CardLastAt) {
+		t.Fatal("the last card login result did not survive a restart")
+	}
+	if after.CardStop != "wrong_pin" {
+		t.Fatal("the owner failure suspension did not survive a restart")
+	}
+	if after.CardLocked {
+		t.Fatal("the global lock was set before the lock marker existed")
+	}
+
+	// Clear the portal suspension by turning the switch off: the result stays.
+	if err := restarted.SetCardEnabled(runService, "admin", false); err != nil {
+		t.Fatalf("SetCardEnabled off: %v", err)
+	}
+	cleared, err := restarted.Status(runService)
+	if err != nil {
+		t.Fatalf("Status after clearing the portal stop: %v", err)
+	}
+	if cleared.CardStop != "" || cleared.CardLastResult != "wrong_pin" ||
+		!cleared.CardLastAt.Equal(failed.CardLastAt) {
+		t.Fatal("clearing the portal stop changed the last card result")
+	}
+	restarted.Close()
+
+	signer.setLocked(true)
+	restartedLocked := newCardCoreWith(t, st, p, signer, func(o *Options) {
+		o.Card = signer
+		o.CardServices = nil
+	})
+	locked, err := restartedLocked.Status(runService)
+	if err != nil {
+		t.Fatalf("Status with global lock: %v", err)
+	}
+	if !locked.CardLocked || locked.CardStop != "" {
+		t.Fatalf("global lock status = locked %v stop %q, want true with no per-portal stop",
+			locked.CardLocked, locked.CardStop)
+	}
+	if locked.CardLastResult != "wrong_pin" {
+		t.Fatal("the global lock test lost the last card result")
+	}
+}
+
+// TestCardSwitchNeedsHelper covers that a stored switch alone never makes the
+// switch or card offer visible without a compatible helper.
+func TestCardSwitchNeedsHelper(t *testing.T) {
+	p, _ := cardPortal(t)
+	c, st := newCardCore(t, p, func(o *Options) {
+		o.Card = nil
+		o.CardServices = nil
+	})
+	enableCardService(t, c)
+	if err := st.SetCardEnabled(runService, true, nil); err != nil {
+		t.Fatalf("SetCardEnabled: %v", err)
+	}
+	status, err := c.Status(runService)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if status.CardAvailable || status.CardOn || hasMethod(offerMethods(status.Offers), authn.MethodIDCard) {
+		t.Fatal("a stored switch showed card login without a compatible helper")
+	}
+	if err := c.SetCardEnabled(runService, "admin", true); err == nil {
+		t.Fatal("SetCardEnabled worked without a compatible helper")
+	}
+}
+
+// TestFinishedCardAttemptNotCancelled covers that a finished card attempt is
+// not treated as a running attempt when another login starts or the switch is
+// turned off: the last fixed result and its time must stay unchanged.
+func TestFinishedCardAttemptNotCancelled(t *testing.T) {
+	t.Run("success then non-card login", func(t *testing.T) {
+		p, base := cardPortal(t)
+		signer := &codedCardSigner{testCardSigner: base}
+		c, _ := newCardCore(t, p, func(o *Options) {
+			o.Card = signer
+			o.CardServices = []string{runService}
+		})
+		enableCardService(t, c)
+		if _, err := c.BeginLogin(runService, LoginOptions{Method: LoginIDCard}); err != nil {
+			t.Fatal("the owner card login did not start")
+		}
+		if view := waitCardLoginOver(t, c); view.State != loginStateDone {
+			t.Fatalf("owner card login state = %q, want done", view.State)
+		}
+		first, err := c.Status(runService)
+		if err != nil {
+			t.Fatalf("Status after card success: %v", err)
+		}
+		expireForTest(t, c, testSvc(t, c), expiryCauseConfirmed)
+		p.Clock.Advance(time.Minute)
+		if _, err := c.BeginLogin(runService, LoginOptions{Method: LoginSmartIDQR}); err != nil {
+			t.Fatalf("the later non-card login did not start: %v", err)
+		}
+		after, err := c.Status(runService)
+		if err != nil {
+			t.Fatalf("Status after starting a non-card login: %v", err)
+		}
+		if after.CardLastResult != "ok" || !after.CardLastAt.Equal(first.CardLastAt) {
+			t.Fatal("starting a later non-card login overwrote the finished card success")
+		}
+		c.CancelLogin(runService)
+	})
+
+	t.Run("failure then switch off", func(t *testing.T) {
+		p, base := cardPortal(t)
+		signer := &codedCardSigner{testCardSigner: base}
+		c, st := newCardCore(t, p, func(o *Options) {
+			o.Card = signer
+			o.CardServices = nil
+		})
+		enableCardService(t, c)
+		if err := c.SetCardEnabled(runService, "admin", true); err != nil {
+			t.Fatalf("SetCardEnabled on: %v", err)
+		}
+		signer.setFail("wrong_pin")
+		if _, err := c.BeginLogin(runService, LoginOptions{Method: LoginIDCard}); err != nil {
+			t.Fatal("the failing owner card login did not start")
+		}
+		if view := waitCardLoginOver(t, c); view.State != loginStateFailed {
+			t.Fatalf("owner card login state = %q, want failed", view.State)
+		}
+		first, err := c.Status(runService)
+		if err != nil {
+			t.Fatalf("Status after card failure: %v", err)
+		}
+		if first.CardLastResult != "wrong_pin" || first.CardLastAt.IsZero() {
+			t.Fatal("the card failure recorded no wrong_pin result and time")
+		}
+		p.Clock.Advance(time.Minute)
+		if err := c.SetCardEnabled(runService, "admin", false); err != nil {
+			t.Fatalf("SetCardEnabled off: %v", err)
+		}
+		after, err := c.Status(runService)
+		if err != nil {
+			t.Fatalf("Status after turning the switch off: %v", err)
+		}
+		if after.CardLastResult != "wrong_pin" || !after.CardLastAt.Equal(first.CardLastAt) {
+			t.Fatal("turning the switch off overwrote the finished card failure")
+		}
+		if after.CardOn {
+			t.Fatal("the switch stayed on after being turned off")
+		}
+		expectCardState(t, "after turning the switch off", cardStateOf(t, st, runService), "", "off", "")
+	})
+}
+
+// TestCardGlobalLockOnlyForCardCapablePortal covers that the shared lock is
+// reported only for a portal whose binding can use the ID card.
+func TestCardGlobalLockOnlyForCardCapablePortal(t *testing.T) {
+	p, base := cardPortal(t)
+	signer := &codedCardSigner{testCardSigner: base}
+	signer.setLocked(true)
+	prov := snapshotProvider{id: "snap", offers: []authn.Offer{
+		{Binding: "govsso", Provider: "snap", Method: authn.MethodSmartIDQR, Input: authn.InputNone, Surface: authn.SurfaceQRLink},
+	}}
+	binding := authn.Binding{
+		Key:      "govsso",
+		Provider: prov,
+		Allowed:  []authn.Method{authn.MethodSmartIDQR},
+		Prepare: func(context.Context, authn.PortalIO, authn.Offer) (authn.Start, error) {
+			return authn.Start{}, nil
+		},
+		Finalize: func(context.Context, authn.PortalIO, authn.Proof) error { return nil },
+	}
+	st := testStore(t)
+	def := newTestService(p)
+	opts := testCoreOptions(st, p, def)
+	opts.Policies = map[string]Policy{def.Name(): testLoginPolicy(binding)}
+	opts.Card = signer
+	opts.CardServices = []string{runService}
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(c.Close)
+	enableCardService(t, c)
+	status, err := c.Status(runService)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if status.CardAvailable {
+		t.Fatal("a Smart-ID-only binding reported card availability")
+	}
+	if status.CardLocked {
+		t.Fatal("a non-card portal reported the shared card lock")
+	}
+}
+
+func TestCardCancellationResultPreservesFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		a    *loginAttempt
+		want string
+	}{
+		{name: "nil", a: nil, want: "cancelled"},
+		{name: "ok", a: &loginAttempt{cardResult: "ok"}, want: "cancelled"},
+		{name: "terminal failure", a: &loginAttempt{cardResult: "pin_file"}, want: "pin_file"},
+		{name: "unknown", a: &loginAttempt{cardResult: "not-a-code"}, want: "cancelled"},
+	} {
+		if got := cardCancellationResult(tc.a); got != tc.want {
+			t.Errorf("%s: cardCancellationResult = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+type cancelCardSigner struct {
+	inner   *testCardSigner
+	started chan struct{}
+	once    sync.Once
+}
+
+func (s *cancelCardSigner) Sign(ctx context.Context, origin, nonce string) ([]byte, []byte, error) {
+	s.once.Do(func() { close(s.started) })
+	<-ctx.Done()
+	return nil, nil, ctx.Err()
+}
+
+func waitCancelSignerStarted(t *testing.T, s *cancelCardSigner) {
+	t.Helper()
+	select {
+	case <-s.started:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("the card attempt did not reach the signer")
+	}
+}
+
+// TestCardDisableAndShutdownRecordCancelledResult covers that disabling a
+// portal and shutting down the core record an active card attempt through the
+// shared result path before dropping it, and that the result survives reopening
+// the store.
+func TestCardDisableAndShutdownRecordCancelledResult(t *testing.T) {
+	open := func(t *testing.T, p *fakeportal.Portal, dir string, signer CardSigner) (*Core, *store.Store) {
+		t.Helper()
+		st, err := store.Open(dir)
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		def := newTestService(p)
+		opts := testCoreOptions(st, p, def)
+		opts.Policies = testLoginPoliciesFor(def)
+		opts.Card = signer
+		opts.CardServices = []string{runService}
+		c, err := New(opts)
+		if err != nil {
+			st.Close()
+			t.Fatalf("New: %v", err)
+		}
+		if err := c.Start(); err != nil {
+			c.Close()
+			st.Close()
+			t.Fatalf("Start: %v", err)
+		}
+		return c, st
+	}
+	reopenResult := func(t *testing.T, dir string) store.CardState {
+		t.Helper()
+		st, err := store.Open(dir)
+		if err != nil {
+			t.Fatalf("reopening store: %v", err)
+		}
+		defer st.Close()
+		cs, err := st.CardState(runService)
+		if err != nil {
+			t.Fatalf("CardState after reopen: %v", err)
+		}
+		return cs
+	}
+
+	t.Run("disable", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "state")
+		p, base := cardPortal(t)
+		signer := &cancelCardSigner{inner: base, started: make(chan struct{})}
+		c, st := open(t, p, dir, signer)
+		enableCardService(t, c)
+		if _, err := c.BeginLogin(runService, LoginOptions{Method: LoginIDCard}); err != nil {
+			t.Fatal("the owner card login did not start")
+		}
+		waitCancelSignerStarted(t, signer)
+		if err := c.Disable(runService, "admin"); err != nil {
+			t.Fatalf("Disable: %v", err)
+		}
+		cs, err := st.CardState(runService)
+		if err != nil {
+			t.Fatalf("CardState after disable: %v", err)
+		}
+		if cs.LastResult != "cancelled" || cs.LastAt <= 0 {
+			t.Fatalf("disable left last result %q at %d, want cancelled", cs.LastResult, cs.LastAt)
+		}
+		c.Close()
+		if err := st.Close(); err != nil {
+			t.Fatalf("closing store: %v", err)
+		}
+		got := reopenResult(t, dir)
+		if got.LastResult != "cancelled" || got.LastAt != cs.LastAt {
+			t.Fatal("disable cancellation result did not survive reopening the store")
+		}
+	})
+
+	t.Run("shutdown", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "state")
+		p, base := cardPortal(t)
+		signer := &cancelCardSigner{inner: base, started: make(chan struct{})}
+		c, st := open(t, p, dir, signer)
+		enableCardService(t, c)
+		if _, err := c.BeginLogin(runService, LoginOptions{Method: LoginIDCard}); err != nil {
+			t.Fatal("the owner card login did not start")
+		}
+		waitCancelSignerStarted(t, signer)
+		c.Close()
+		cs, err := st.CardState(runService)
+		if err != nil {
+			t.Fatalf("CardState after shutdown: %v", err)
+		}
+		if cs.LastResult != "cancelled" || cs.LastAt <= 0 {
+			t.Fatalf("shutdown left last result %q at %d, want cancelled", cs.LastResult, cs.LastAt)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("closing store: %v", err)
+		}
+		got := reopenResult(t, dir)
+		if got.LastResult != "cancelled" || got.LastAt != cs.LastAt {
+			t.Fatal("shutdown cancellation result did not survive reopening the store")
 		}
 	})
 }

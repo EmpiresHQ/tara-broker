@@ -140,10 +140,21 @@ type serviceView struct {
 	// login. CardEligible is true when automatic card reconnect is eligible.
 	CardMethod   bool
 	CardEligible bool
+	// CardAvailable, CardOn and CardForced describe the per-portal switch.
+	CardAvailable bool
+	CardOn        bool
+	CardForced    bool
 	// CardStopText and CardStopHint describe a durable card suspension and the
 	// owner's unlock or set-pin instruction. Both are empty when not stopped.
 	CardStopText string
 	CardStopHint string
+	// CardGlobalText and CardGlobalHint give the shared host lock reason even
+	// when the portal has no stop of its own.
+	CardGlobalText string
+	CardGlobalHint string
+	// CardLastAt and CardLastText show the last fixed card login result.
+	CardLastAt   string
+	CardLastText string
 
 	PrincipalName string
 	ExpiresAt     string
@@ -222,6 +233,18 @@ func (d *Dashboard) postDisable(w http.ResponseWriter, r *http.Request) {
 
 func (d *Dashboard) postRediscover(w http.ResponseWriter, r *http.Request) {
 	d.changeService(w, r, func(name string) error { return d.rediscover(r.Context(), name) })
+}
+
+func (d *Dashboard) postCardSwitch(w http.ResponseWriter, r *http.Request) {
+	values := r.PostForm["switch"]
+	if len(values) != 1 || (values[0] != "on" && values[0] != "off") {
+		writeText(w, http.StatusBadRequest, "Choose whether ID card login is on or off.")
+		return
+	}
+	enabled := values[0] == "on"
+	d.changeService(w, r, func(name string) error {
+		return d.broker.SetCardEnabled(name, adminAgent, enabled)
+	})
 }
 
 // changeService runs one state change of the page and answers the request. Only
@@ -789,8 +812,18 @@ func newServiceView(st tara.Status, now time.Time) serviceView {
 	}
 	v.CardMethod = hasLocalCardOffer(st.Offers)
 	v.CardEligible = st.CardEligible
+	v.CardAvailable = st.CardAvailable
+	v.CardOn = st.CardOn || (st.CardAvailable && st.CardForced)
+	v.CardForced = st.CardAvailable && st.CardForced
 	if st.CardStop != "" {
 		v.CardStopText, v.CardStopHint = cardStopWarning(st.CardStop)
+	}
+	if st.CardLocked && st.CardAvailable {
+		v.CardGlobalText, v.CardGlobalHint = cardGlobalLockWarning()
+	}
+	if st.CardLastResult != "" && !st.CardLastAt.IsZero() {
+		v.CardLastAt = localTimeText(st.CardLastAt)
+		v.CardLastText = cardLastResultText(st.CardLastResult)
 	}
 	if st.State == tara.StateConnected {
 		switch {
@@ -848,32 +881,34 @@ func actorViews(service string, actors []tara.KnownActor, people map[string]stor
 // cardStopWarning maps a stored card suspension stop to the fixed reason and
 // the owner's unlock or set-pin instruction. Unknown values become a generic
 // sentence and are never echoed.
+const cardPortalRecoveryHint = "log in by ID card as the owner, or turn the portal switch off and on, to clear the portal stop."
+
 func cardStopWarning(stop string) (text, hint string) {
 	switch stop {
 	case "locked_by_us":
-		return "the card is locked by an earlier attempt", "Run tara-brokerd card unlock, then log in by ID card."
+		return "the card is locked by an earlier attempt", "Run tara-brokerd card unlock to remove the shared lock, then " + cardPortalRecoveryHint
 	case "ambiguous_proof":
-		return "the card helper did not give a clear answer", "Check the card reader, then run tara-brokerd card unlock."
+		return "the card helper did not give a clear answer", "Check the card reader and card, run tara-brokerd card unlock, then " + cardPortalRecoveryHint
 	case "pin_file":
-		return "the PIN1 file is missing or invalid", "Run tara-brokerd card set-pin, then log in by ID card."
+		return "the PIN1 file is missing or invalid", "Run tara-brokerd card set-pin, then " + cardPortalRecoveryHint
 	case "wrong_pin":
-		return "the PIN1 was wrong", "Run tara-brokerd card set-pin and tara-brokerd card unlock, then log in by ID card."
+		return "the PIN1 was wrong", "Run tara-brokerd card set-pin, run tara-brokerd card unlock if the shared card lock is present, then " + cardPortalRecoveryHint
 	case "pin_tries_low":
-		return "the PIN1 retry counter is not three", "Check the card's PIN1 retry counter, then run tara-brokerd card unlock."
+		return "the PIN1 retry counter is not three", "Check the card's PIN1 retry counter, then " + cardPortalRecoveryHint
 	case "unsupported_card":
-		return "the card is not supported", "Use a supported ID card, then run tara-brokerd card unlock."
+		return "the card is not supported", "Use a supported ID card, then " + cardPortalRecoveryHint
 	case "no_reader":
-		return "no card reader was found", "Connect the card reader, then run tara-brokerd card unlock."
+		return "no card reader was found", "Connect the card reader, then " + cardPortalRecoveryHint
 	case "no_card":
-		return "no card is in the reader", "Insert the supported ID card, then run tara-brokerd card unlock."
+		return "no card is in the reader", "Insert the supported ID card, then " + cardPortalRecoveryHint
 	case "card_busy":
-		return "the card is busy", "Wait for the other card operation, then run tara-brokerd card unlock."
+		return "the card is busy", "Wait for the other card operation, then " + cardPortalRecoveryHint
 	case "card_removed":
-		return "the card was removed", "Insert the ID card again, then run tara-brokerd card unlock."
+		return "the card was removed", "Insert the ID card again, run tara-brokerd card unlock if the shared card lock is present, then " + cardPortalRecoveryHint
 	case "bad_request":
-		return "the card helper refused the request", "Check the card helper, then run tara-brokerd card unlock."
+		return "the card helper refused the request", "Check the card helper, then " + cardPortalRecoveryHint
 	case "internal":
-		return "the card helper failed", "Check the card helper, then run tara-brokerd card unlock."
+		return "the card helper failed", "Check the card helper, then " + cardPortalRecoveryHint
 	case "cancelled":
 		return "the login was cancelled", "Log in by ID card from this page to reconnect."
 	case "owner_changed":
@@ -882,6 +917,57 @@ func cardStopWarning(stop string) (text, hint string) {
 		return "the stored session was unreadable", "Log in by ID card from this page to reconnect."
 	default:
 		return "the card login is unavailable", "Log in by ID card from this page to reconnect."
+	}
+}
+
+// cardGlobalLockWarning is the fixed text for the shared host card lock,
+// independent of any per-portal suspension.
+func cardGlobalLockWarning() (text, hint string) {
+	return "the shared card lock is in place", "Run tara-brokerd card unlock, then log in by ID card."
+}
+
+// cardLastResultText maps a stored fixed card login result to fixed words.
+// An unknown value becomes a generic sentence and is never echoed.
+func cardLastResultText(result string) string {
+	switch result {
+	case "ok":
+		return "succeeded"
+	case "failed":
+		return "failed"
+	case "timeout":
+		return "timed out"
+	case "cancelled":
+		return "cancelled"
+	case "locked_by_us":
+		return "the card was locked"
+	case "ambiguous_proof":
+		return "the card helper did not give a clear answer"
+	case "pin_file":
+		return "the PIN1 file is missing or invalid"
+	case "wrong_pin":
+		return "the PIN1 was wrong"
+	case "pin_tries_low":
+		return "the PIN1 retry counter is not three"
+	case "unsupported_card":
+		return "the card is not supported"
+	case "no_reader":
+		return "no card reader was found"
+	case "no_card":
+		return "no card is in the reader"
+	case "card_busy":
+		return "the card was busy"
+	case "card_removed":
+		return "the card was removed"
+	case "bad_request":
+		return "the card helper refused the request"
+	case "internal":
+		return "the card helper failed"
+	case "owner_changed":
+		return "the portal owner changed"
+	case "unreadable":
+		return "the stored session was unreadable"
+	default:
+		return "an unknown result"
 	}
 }
 

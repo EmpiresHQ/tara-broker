@@ -119,8 +119,8 @@ func fakeCardHelperMain(args []string) int {
 		return fail("bad_request")
 	}
 	switch cfg.Mode {
-	case "wrong_pin":
-		return fail("wrong_pin")
+	case "wrong_pin", "pin_tries_low":
+		return fail(cfg.Mode)
 	case "success":
 		cert, err := base64.StdEncoding.DecodeString(cfg.Certificate)
 		if err != nil {
@@ -1547,5 +1547,388 @@ func TestOwnerWinsRace(t *testing.T) {
 	cs, err := st.CardState("health")
 	if err != nil || cs.State != "enrolled" || cs.Stop != "" || cs.Owner != cardLoopPersonCode {
 		t.Fatal("the owner's card login did not leave the enrolled card state")
+	}
+}
+
+// TestCardLoopStartsAfterSwitchOn covers daemon startup with an empty
+// -card-services flag, a compatible helper and nothing switched on; turning
+// one portal's stored switch on makes the already-running loop reconnect
+// without a restart.
+func TestCardLoopStartsAfterSwitchOn(t *testing.T) {
+	_, certDER, keyDER := newCardLoopTestKey(t)
+	p := fakeportal.New(t)
+	p.TARAURL = "https://tara.ria.ee"
+	p.AddPerson(cardLoopPersonCode, cardLoopPersonName)
+	p.SetCard(cardLoopPersonCode, certDER)
+
+	dir := seedDir(t, func(st *store.Store) {
+		seedCardEligibleService(t, st, "health", cardLoopPersonCode, cardLoopPersonName, p.Clock.Now())
+		if on, err := st.CardEnabled("health"); err != nil || on {
+			t.Fatal("the seeded service started with its dashboard card switch on")
+		}
+	})
+	callsPath := writeFakeCardHelperConfig(t, dir, "success", certDER, keyDER)
+	helper := fakeCardHelperPath(t)
+
+	var liveStore *store.Store
+	var logs syncLogBuffer
+	cfg := Config{
+		StateDir:      dir,
+		MCPAddr:       "127.0.0.1:0",
+		DashboardAddr: "127.0.0.1:0",
+		CardHelper:    helper,
+	}
+	h := startRun(t, cfg, cardDaemonDeps(p, &logs, func(st *store.Store) { liveStore = st }))
+	h.waitReady(t)
+	waitParkedDeadline(t, p.Clock, 1)
+	if got := fakeCardHelperCallCount(callsPath); got != 0 {
+		t.Fatalf("with nothing switched on the helper ran %d time(s), want 0", got)
+	}
+
+	if err := liveStore.SetCardEnabled("health", true, nil); err != nil {
+		t.Fatalf("turning the portal switch on: %v", err)
+	}
+	p.Clock.Advance(time.Minute)
+	waitCardCondition(t, func() bool { return fakeCardHelperCallCount(callsPath) == 1 })
+	waitCardCondition(t, func() bool {
+		cs, err := liveStore.CardState("health")
+		if err != nil || cs.State != "enrolled" || cs.Owner != cardLoopPersonCode {
+			return false
+		}
+		_, err = liveStore.LoadSession("health")
+		return err == nil
+	})
+	p.Clock.AdvanceUntil(t, tara.LoginPoll, func() bool {
+		return len(cardLoopAuditRows(t, liveStore)) == 1
+	})
+	if rows := cardLoopAuditRows(t, liveStore); len(rows) != 1 || rows[0].Outcome != "ok" {
+		t.Fatal("the automatic reconnect after the runtime switch on was not audited as ok")
+	}
+	if err := h.stop(t); err != nil {
+		t.Fatalf("the daemon returned an error after stop: %v", err)
+	}
+}
+
+// TestCardGlobalLockNoStopSurvivesRestart covers the real durable card.lock
+// marker seen by a fresh signer and a fresh core after a restart, for a portal
+// with no per-portal stop of its own.
+func TestCardGlobalLockNoStopSurvivesRestart(t *testing.T) {
+	p := fakeportal.New(t)
+	p.TARAURL = "https://tara.ria.ee"
+	p.AddPerson(cardLoopPersonCode, cardLoopPersonName)
+	dir := seedDir(t, func(st *store.Store) {
+		seedCardEligibleService(t, st, "health", cardLoopPersonCode, cardLoopPersonName, p.Clock.Now())
+		if err := st.SetCardEnabled("health", true, nil); err != nil {
+			t.Fatal("turning the seeded switch on failed")
+		}
+	})
+	if err := os.WriteFile(filepath.Join(dir, "card.lock"), []byte("tara-brokerd\n"), 0o600); err != nil {
+		t.Fatalf("writing the durable card lock: %v", err)
+	}
+	helper := fakeCardHelperPath(t)
+	providers := []service.Provider{health.New(health.Options{Origin: p.URL})}
+	policies, err := service.Compile(providers)
+	if err != nil {
+		t.Fatalf("compiling policies: %v", err)
+	}
+
+	check := func() {
+		st, err := store.Open(dir)
+		if err != nil {
+			t.Fatalf("opening the store: %v", err)
+		}
+		defer st.Close()
+		signer, err := newCardSigner(helper, dir)
+		if err != nil {
+			t.Fatalf("newCardSigner: %v", err)
+		}
+		core, err := tara.New(tara.Options{
+			Store: st, Services: []tara.Service{providers[0]}, Policies: policies,
+			Clock: p.Clock, Transport: p.Transport(), TARABase: p.TARAURL,
+			GovSSOHost: "govsso.test", AllowInsecureHTTP: true,
+			Card: signer, CardServices: nil,
+		})
+		if err != nil {
+			t.Fatalf("tara.New: %v", err)
+		}
+		if err := core.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		defer core.Close()
+		status, err := core.Status("health")
+		if err != nil {
+			t.Fatalf("Status: %v", err)
+		}
+		if !status.CardLocked {
+			t.Fatal("the global lock was not reported after the restart")
+		}
+		if status.CardStop != "" {
+			t.Fatal("the global lock invented a per-portal stop")
+		}
+		if !status.CardAvailable || !status.CardOn {
+			t.Fatal("the switched-on card portal is not available")
+		}
+	}
+	check()
+	check()
+}
+
+// TestCardOwnerTerminalFailureSuspendsAndLoopNoRetry covers a terminal owner
+// card failure with no shared lock marker: the eligible portal is suspended
+// before the failed attempt is exposed, and the background loop makes no
+// second helper call before or after a restart.
+func TestCardOwnerTerminalFailureSuspendsAndLoopNoRetry(t *testing.T) {
+	_, certDER, keyDER := newCardLoopTestKey(t)
+	p := fakeportal.New(t)
+	p.TARAURL = "https://tara.ria.ee"
+	p.AddPerson(cardLoopPersonCode, cardLoopPersonName)
+	p.SetCard(cardLoopPersonCode, certDER)
+	dir := seedDir(t, func(st *store.Store) {
+		seedCardEligibleService(t, st, "health", cardLoopPersonCode, cardLoopPersonName, p.Clock.Now())
+		if err := st.SetCardEnabled("health", true, nil); err != nil {
+			t.Fatal("turning the stored switch on failed")
+		}
+	})
+	callsPath := writeFakeCardHelperConfig(t, dir, "pin_tries_low", certDER, keyDER)
+	helper := fakeCardHelperPath(t)
+	lockPath := filepath.Join(dir, "card.lock")
+	providers := []service.Provider{health.New(health.Options{Origin: p.URL})}
+	policies, err := service.Compile(providers)
+	if err != nil {
+		t.Fatalf("compiling policies: %v", err)
+	}
+	open := func(t *testing.T) (*tara.Core, *store.Store, *cardSigner, *cardLoop) {
+		t.Helper()
+		st, err := store.Open(dir)
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		signer, err := newCardSigner(helper, dir)
+		if err != nil {
+			st.Close()
+			t.Fatalf("newCardSigner: %v", err)
+		}
+		core, err := tara.New(tara.Options{
+			Store: st, Services: []tara.Service{providers[0]}, Policies: policies,
+			Clock: p.Clock, Transport: p.Transport(), TARABase: p.TARAURL,
+			GovSSOHost: "govsso.test", AllowInsecureHTTP: true,
+			Card: signer, CardServices: nil,
+		})
+		if err != nil {
+			st.Close()
+			t.Fatalf("tara.New: %v", err)
+		}
+		if err := core.Start(); err != nil {
+			core.Close()
+			st.Close()
+			t.Fatalf("Start: %v", err)
+		}
+		loop, err := newCardLoop(cardLoopOptions{
+			broker: core, store: st, clock: p.Clock,
+			logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+			services: []string{"health"}, card: signer,
+		})
+		if err != nil {
+			core.Close()
+			st.Close()
+			t.Fatalf("newCardLoop: %v", err)
+		}
+		return core, st, signer, loop
+	}
+
+	core, st, _, loop := open(t)
+	if _, err := core.BeginLogin("health", tara.LoginOptions{Method: tara.LoginIDCard}); err != nil {
+		t.Fatalf("owner card login did not start: %v", err)
+	}
+	waitCardCondition(t, func() bool {
+		v := core.Login("health")
+		return v.State == "failed"
+	})
+	cs, err := st.CardState("health")
+	if err != nil {
+		t.Fatalf("CardState after owner failure: %v", err)
+	}
+	if cs.State != "suspended" || cs.Stop != "pin_tries_low" || cs.Owner != cardLoopPersonCode {
+		t.Fatalf("owner terminal failure left state %q stop %q, want suspended pin_tries_low",
+			cs.State, cs.Stop)
+	}
+	if cs.LastResult != "pin_tries_low" {
+		t.Fatalf("owner terminal failure left last result %q, want pin_tries_low", cs.LastResult)
+	}
+	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+		t.Fatal("the pre-VERIFY terminal failure created a shared lock marker")
+	}
+	if got := fakeCardHelperCallCount(callsPath); got != 1 {
+		t.Fatalf("the owner attempt invoked the helper %d time(s), want 1", got)
+	}
+	loop.start()
+	waitParkedDeadline(t, p.Clock, 1)
+	p.Clock.Advance(time.Minute)
+	waitParkedDeadline(t, p.Clock, 1)
+	fakeportal.Never(t, func() bool { return fakeCardHelperCallCount(callsPath) != 1 })
+	loop.stop()
+	core.Close()
+	if err := st.Close(); err != nil {
+		t.Fatalf("closing store: %v", err)
+	}
+
+	p.Clock.ClearWaiters()
+	core2, st2, _, loop2 := open(t)
+	defer loop2.stop()
+	defer core2.Close()
+	defer st2.Close()
+	cs2, err := st2.CardState("health")
+	if err != nil {
+		t.Fatalf("CardState after restart: %v", err)
+	}
+	if cs2.State != "suspended" || cs2.Stop != "pin_tries_low" {
+		t.Fatal("the owner failure suspension did not survive a restart")
+	}
+	loop2.start()
+	waitParkedDeadline(t, p.Clock, 1)
+	p.Clock.Advance(time.Minute)
+	waitParkedDeadline(t, p.Clock, 1)
+	fakeportal.Never(t, func() bool { return fakeCardHelperCallCount(callsPath) != 1 })
+	loop2.stop()
+}
+
+// TestCardLoopAutomaticLastResult covers the stored last result and time of an
+// automatic success followed by a newer automatic failure, including a reopen,
+// independently of the audit and the per-portal suspension.
+func TestCardLoopAutomaticLastResult(t *testing.T) {
+	_, certDER, keyDER := newCardLoopTestKey(t)
+	p := fakeportal.New(t)
+	p.TARAURL = "https://tara.ria.ee"
+	p.AddPerson(cardLoopPersonCode, cardLoopPersonName)
+	p.SetCard(cardLoopPersonCode, certDER)
+	dir := seedDir(t, func(st *store.Store) {
+		seedCardEligibleService(t, st, "health", cardLoopPersonCode, cardLoopPersonName, p.Clock.Now())
+		if err := st.SetCardEnabled("health", true, nil); err != nil {
+			t.Fatal("turning the stored switch on failed")
+		}
+	})
+	callsPath := writeFakeCardHelperConfig(t, dir, "success", certDER, keyDER)
+	helper := fakeCardHelperPath(t)
+	providers := []service.Provider{health.New(health.Options{Origin: p.URL})}
+	policies, err := service.Compile(providers)
+	if err != nil {
+		t.Fatalf("compiling policies: %v", err)
+	}
+	open := func(t *testing.T) (*tara.Core, *store.Store, *cardSigner, *cardLoop) {
+		t.Helper()
+		st, err := store.Open(dir)
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
+		}
+		signer, err := newCardSigner(helper, dir)
+		if err != nil {
+			st.Close()
+			t.Fatalf("newCardSigner: %v", err)
+		}
+		core, err := tara.New(tara.Options{
+			Store: st, Services: []tara.Service{providers[0]}, Policies: policies,
+			Clock: p.Clock, Transport: p.Transport(), TARABase: p.TARAURL,
+			GovSSOHost: "govsso.test", AllowInsecureHTTP: true,
+			Card: signer, CardServices: nil,
+		})
+		if err != nil {
+			st.Close()
+			t.Fatalf("tara.New: %v", err)
+		}
+		if err := core.Start(); err != nil {
+			core.Close()
+			st.Close()
+			t.Fatalf("Start: %v", err)
+		}
+		loop, err := newCardLoop(cardLoopOptions{
+			broker: core, store: st, clock: p.Clock,
+			logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+			services: []string{"health"}, card: signer,
+		})
+		if err != nil {
+			core.Close()
+			st.Close()
+			t.Fatalf("newCardLoop: %v", err)
+		}
+		return core, st, signer, loop
+	}
+
+	core, st, _, loop := open(t)
+	loop.start()
+	waitCardCondition(t, func() bool { return fakeCardHelperCallCount(callsPath) == 1 })
+	waitCardCondition(t, func() bool {
+		cs, err := st.CardState("health")
+		return err == nil && cs.State == "enrolled" && cs.LastResult == "ok" && cs.LastAt > 0
+	})
+	first, err := st.CardState("health")
+	if err != nil {
+		t.Fatalf("CardState after automatic success: %v", err)
+	}
+	loop.stop()
+	core.Close()
+	if err := st.Close(); err != nil {
+		t.Fatalf("closing store after success: %v", err)
+	}
+
+	st2, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("reopening store after success: %v", err)
+	}
+	if err := st2.SetCardState("health", store.CardState{
+		Owner: cardLoopPersonCode, State: "eligible", Stop: "",
+	}); err != nil {
+		st2.Close()
+		t.Fatalf("resetting eligible state: %v", err)
+	}
+	st2.Close()
+	writeFakeCardHelperConfig(t, dir, "wrong_pin", certDER, keyDER)
+	p.Clock.Advance(time.Minute)
+	p.Clock.ClearWaiters()
+
+	core2, st3, _, loop2 := open(t)
+	loop2.start()
+	waitCardCondition(t, func() bool { return fakeCardHelperCallCount(callsPath) == 2 })
+	p.Clock.AdvanceUntil(t, tara.LoginPoll, func() bool {
+		cs, err := st3.CardState("health")
+		return err == nil && cs.State == "suspended" && cs.Stop == "wrong_pin" &&
+			cs.LastResult == "wrong_pin"
+	})
+	second, err := st3.CardState("health")
+	if err != nil {
+		t.Fatalf("CardState after automatic failure: %v", err)
+	}
+	if second.LastAt <= first.LastAt {
+		t.Fatalf("automatic failure time %d did not advance past success time %d", second.LastAt, first.LastAt)
+	}
+	loop2.stop()
+	core2.Close()
+	if err := st3.Close(); err != nil {
+		t.Fatalf("closing store after failure: %v", err)
+	}
+
+	st4, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("reopening store after failure: %v", err)
+	}
+	defer st4.Close()
+	after, err := st4.CardState("health")
+	if err != nil {
+		t.Fatalf("CardState after reopen: %v", err)
+	}
+	if after.LastResult != "wrong_pin" || after.LastAt != second.LastAt {
+		t.Fatal("the automatic failure result did not survive a reopen")
+	}
+	if after.State != "suspended" || after.Stop != "wrong_pin" {
+		t.Fatal("the automatic failure suspension did not survive a reopen")
+	}
+	if err := st4.SetCardEnabled("health", false, nil); err != nil {
+		t.Fatalf("clearing the switch: %v", err)
+	}
+	cleared, err := st4.CardState("health")
+	if err != nil {
+		t.Fatalf("CardState after clearing the switch: %v", err)
+	}
+	if cleared.LastResult != "wrong_pin" || cleared.LastAt != second.LastAt {
+		t.Fatal("clearing the suspension hid the automatic failure result")
 	}
 }

@@ -20,8 +20,10 @@ type Core struct {
 	svcs          map[string]*svc
 	order         []string                                // service names in Options.Services order
 	offers        map[string][]authn.Offer                // immutable offer snapshot per service
+	cardOffers    map[string][]authn.Offer                // snapshot with the local-card offer included
 	cardRoutes    map[string]map[string]cardRouteSnapshot // service -> binding -> card snapshot
-	cardServices  map[string]bool                         // opted-in services with a configured card signer
+	cardServices  map[string]bool                         // services named by -card-services
+	cardBindings  map[string]bool                         // services whose policy offers local card login
 	platforms     *PlatformIndex
 	workCtx       context.Context // cancelled when the shutdown grace is over
 	cancelWork    context.CancelFunc
@@ -56,12 +58,34 @@ const (
 // enrollment, helper capability or expiry evidence no longer permits it.
 var errCardNotEligible = errors.New("card login is not eligible")
 
-// cardCapable reports whether the configured helper is enabled for service.
+// cardAvailable reports whether a compatible helper and a card-capable binding
+// exist for the service, independent of the switch.
+func (c *Core) cardAvailable(service string) bool {
+	return c != nil && c.opts.Card != nil && service != "" && c.cardBindings[service]
+}
+
+// cardCapable reports whether local card login is switched on for service: by
+// the stored dashboard switch or by -card-services, with a compatible helper.
 func (c *Core) cardCapable(service string) bool {
-	if c == nil || c.opts.Card == nil || service == "" {
+	if !c.cardAvailable(service) {
 		return false
 	}
-	return c.cardServices[service]
+	if c.cardServices[service] {
+		return true
+	}
+	if c.opts.Store == nil {
+		return false
+	}
+	on, err := c.opts.Store.CardEnabled(service)
+	return err == nil && on
+}
+
+// cardOffersFor returns the offer snapshot that matches the current switch.
+func (c *Core) cardOffersFor(service string) []authn.Offer {
+	if c.cardCapable(service) {
+		return c.cardOffers[service]
+	}
+	return c.offers[service]
 }
 
 // storedCardState reads one service's durable card enrollment. A missing
@@ -272,22 +296,27 @@ func New(opts Options) (*Core, error) {
 	// worker exists, so selection and status never call provider methods
 	// while another goroutine may hold a service mutex.
 	c.cardServices = make(map[string]bool, len(c.opts.CardServices))
-	if c.opts.Card != nil {
-		for _, name := range c.opts.CardServices {
-			if name != "" {
-				c.cardServices[name] = true
-			}
+	for _, name := range c.opts.CardServices {
+		if name != "" {
+			c.cardServices[name] = true
 		}
 	}
 	c.offers = make(map[string][]authn.Offer, len(c.order))
+	c.cardOffers = make(map[string][]authn.Offer, len(c.order))
 	c.cardRoutes = make(map[string]map[string]cardRouteSnapshot, len(c.order))
+	c.cardBindings = make(map[string]bool, len(c.order))
 	for _, name := range c.order {
-		snap := c.svcs[name].offerSnapshot(c.opts.Card != nil && c.cardServices[name])
-		if snap.offers != nil {
-			c.offers[name] = snap.offers
+		base := c.svcs[name].offerSnapshot(false)
+		full := c.svcs[name].offerSnapshot(true)
+		if base.offers != nil {
+			c.offers[name] = base.offers
 		}
-		if len(snap.cardRoutes) > 0 {
-			c.cardRoutes[name] = snap.cardRoutes
+		if len(full.offers) > len(base.offers) {
+			c.cardBindings[name] = true
+			c.cardOffers[name] = full.offers
+		}
+		if len(full.cardRoutes) > 0 {
+			c.cardRoutes[name] = full.cardRoutes
 		}
 	}
 
@@ -534,7 +563,16 @@ func (c *Core) Status(service string) (Status, error) {
 // before the mutex is taken: a plugin method is never called under it.
 func (c *Core) status(s *svc) Status {
 	name, title := s.def.Name(), s.def.Title()
-	offers := copyOfferList(c.offers[name])
+	offers := copyOfferList(c.cardOffersFor(name))
+	cardAvailable := c.cardAvailable(name)
+	cardOn := c.cardCapable(name)
+	cardForced := cardAvailable && c.cardServices[name]
+	cardLocked := false
+	if cardAvailable {
+		if reporter, ok := c.opts.Card.(interface{ CardLocked() bool }); ok && reporter.CardLocked() {
+			cardLocked = true
+		}
+	}
 	card, cardKnown, cardErr := c.storedCardState(name)
 	if cardErr != nil {
 		cardKnown = false
@@ -562,11 +600,15 @@ func (c *Core) status(s *svc) Status {
 		}
 	}
 	status := Status{
-		Offers:    offers,
-		Service:   name,
-		Title:     title,
-		State:     s.state,
-		LastError: s.lastErr,
+		Offers:        offers,
+		Service:       name,
+		Title:         title,
+		State:         s.state,
+		LastError:     s.lastErr,
+		CardAvailable: cardAvailable,
+		CardOn:        cardOn,
+		CardForced:    cardForced,
+		CardLocked:    cardLocked,
 	}
 	if s.state == StateNotConnected {
 		// contracts section 8: a reason belongs to not_connected and to nothing
@@ -587,8 +629,12 @@ func (c *Core) status(s *svc) Status {
 		if card.State == cardStateSuspended {
 			status.CardStop = card.Stop
 		}
+		if card.LastAt > 0 {
+			status.CardLastAt = time.Unix(card.LastAt, 0)
+			status.CardLastResult = card.LastResult
+		}
 		if s.state == StateNotConnected && card.State == cardStateEligible &&
-			card.Owner != "" && c.cardCapable(name) {
+			card.Owner != "" && cardOn {
 			status.CardEligible = true
 		}
 	}
@@ -662,6 +708,9 @@ func (c *Core) Disable(service, by string) error {
 		return Errf(CodeStorage, "could not save")
 	}
 	if s.login != nil {
+		if loginAttemptActiveLocked(s, s.login) {
+			c.recordCardCancellationLocked(s, s.login)
+		}
 		s.login.cancel()
 		s.login = nil
 	}
@@ -680,6 +729,52 @@ func (c *Core) Disable(service, by string) error {
 
 	answerAll(waiters, disabled)
 	s.signal()
+	return nil
+}
+
+// SetCardEnabled stores the owner's per-portal ID card switch and audits it.
+// Turning it on enrolls nobody. Turning it off clears the enrollment and stop
+// and cancels a running card attempt; it never removes the shared card lock.
+func (c *Core) SetCardEnabled(service, by string, enabled bool) error {
+	s, err := c.adminArgs(service, by)
+	if err != nil {
+		return err
+	}
+	if !c.cardAvailable(service) {
+		return Errf(CodeBadRequest, "ID card login is not available for this service")
+	}
+	if c.cardServices[service] {
+		if enabled {
+			return nil
+		}
+		return Errf(CodeBadRequest, "ID card login is set by -card-services")
+	}
+	outcome := "off"
+	if enabled {
+		outcome = "on"
+	}
+	now := c.clock.Now().Unix()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cerr := s.admitLocked(); cerr != nil {
+		return cerr
+	}
+	if werr := c.opts.Store.SetCardEnabled(service, enabled, &store.AuditRow{
+		Kind: "admin", Agent: by, Service: service, Tool: "card-switch", Outcome: outcome, At: now,
+	}); werr != nil {
+		if errors.Is(werr, store.ErrNotFound) {
+			return Errf(CodeBadRequest, "unknown service")
+		}
+		return Errf(CodeStorage, "could not save")
+	}
+	if !enabled && loginAttemptActiveLocked(s, s.login) && s.login.offer.LocalCard {
+		c.recordCardCancellationLocked(s, s.login)
+		c.closeLoginAuditLocked(s.login, "cancelled", "")
+		s.login.cancel()
+		s.login = nil
+		s.state = StateNotConnected
+	}
 	return nil
 }
 

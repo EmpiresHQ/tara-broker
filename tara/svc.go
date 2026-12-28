@@ -158,6 +158,7 @@ type loginAttempt struct {
 	view          LoginView
 	offer         authn.Offer                              // the selected offer pinned at admission
 	pin           *loginPin                                // expected enrolled person of a guarded attempt
+	cardResult    string                                   // fixed result of the card proof, guarded by mu
 	push          *loginPushInputs                         // pinned owner push inputs, nil when none
 	pushRevision  int64                                    // pinned owner contact revision of a stored push, 0 otherwise
 	starterID     int64                                    // starter token id of an agent attempt

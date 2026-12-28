@@ -40,6 +40,7 @@ type Call struct {
 	By        string            // Enable and Disable only
 	ActorID   string            // Run only
 	Login     tara.LoginOptions // BeginLogin only
+	Enabled   bool              // SetCardEnabled only
 	AttemptID string            // CancelAttempt and the browser methods only
 	ViewerID  string            // ClaimBrowser and SubmitBrowser only
 }
@@ -207,7 +208,7 @@ func (b *FakeBroker) FailLogin(service, msg string) {
 // a typo cannot leave the injection silently unarmed.
 func (b *FakeBroker) FailNext(method string, err error) {
 	switch method {
-	case "Enable", "Disable", "BeginLogin", "Run", "Rediscover", "Actors", "Status", "ClaimBrowser", "SubmitBrowser":
+	case "Enable", "Disable", "SetCardEnabled", "BeginLogin", "Run", "Rediscover", "Actors", "Status", "ClaimBrowser", "SubmitBrowser":
 	default:
 		panic(fmt.Sprintf("taratest.FakeBroker.FailNext: no method named %q can fail", method))
 	}
@@ -276,6 +277,21 @@ func (b *FakeBroker) Status(service string) (tara.Status, error) {
 		return tara.Status{}, err
 	}
 	return copyStatus(svc.status), nil
+}
+
+func (b *FakeBroker) SetCardEnabled(service, by string, enabled bool) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	svc, err := b.beginLocked(Call{Method: "SetCardEnabled", Service: service, By: by, Enabled: enabled})
+	if err != nil {
+		return err
+	}
+	svc.status.CardOn = enabled
+	if !enabled {
+		svc.status.CardEligible = false
+		svc.status.CardStop = ""
+	}
+	return nil
 }
 
 func (b *FakeBroker) Enable(service, by string) error {

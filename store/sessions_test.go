@@ -1399,8 +1399,8 @@ func TestMigrateV9ToV10(t *testing.T) {
 		t.Fatalf("Open of a version-9 database: %v", err)
 	}
 	defer s.Close()
-	if v := metaValue(t, s, "schema_version"); v != "11" {
-		t.Errorf("schema_version is %q after the upgrade, want \"11\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "12" {
+		t.Errorf("schema_version is %q after the upgrade, want \"12\"", v)
 	}
 	after := beforeCounts(t, s)
 	for _, table := range tables {
@@ -1502,8 +1502,8 @@ func TestMigrateV10ToV11(t *testing.T) {
 		t.Fatalf("Open of a version-10 database: %v", err)
 	}
 	defer s.Close()
-	if v := metaValue(t, s, "schema_version"); v != "11" {
-		t.Errorf("schema_version is %q after the upgrade, want \"11\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "12" {
+		t.Errorf("schema_version is %q after the upgrade, want \"12\"", v)
 	}
 	for _, table := range tables {
 		if got := rowCount(t, s, `SELECT count(*) FROM `+table); got != before[table] {
@@ -1526,5 +1526,70 @@ func TestMigrateV10ToV11(t *testing.T) {
 	}
 	if email != "owner@example.invalid" {
 		t.Errorf("the migrated owner contact email = %q", email)
+	}
+}
+
+// TestCardSwitchAndResult covers the per-portal dashboard switch and the
+// monotonic last card result: turning on enrolls nobody, turning off clears the
+// enrollment and stop, and an older success cannot replace a newer failure.
+func TestCardSwitchAndResult(t *testing.T) {
+	s := openTest(t)
+	if err := s.SetServiceEnabled("health", true, nil); err != nil {
+		t.Fatalf("SetServiceEnabled: %v", err)
+	}
+	if err := s.SetCardState("health", CardState{Owner: identityOwnerCode, State: "suspended", Stop: "wrong_pin"}); err != nil {
+		t.Fatalf("SetCardState: %v", err)
+	}
+	if err := s.SetCardEnabled("health", true, &AuditRow{
+		At: 100, Kind: "admin", Agent: "admin", Service: "health", Tool: "card-switch", Outcome: "on",
+	}); err != nil {
+		t.Fatalf("SetCardEnabled on: %v", err)
+	}
+	card, err := s.CardState("health")
+	if err != nil {
+		t.Fatalf("CardState: %v", err)
+	}
+	if !card.Enabled || card.Owner != identityOwnerCode || card.State != "suspended" || card.Stop != "wrong_pin" {
+		t.Error("turning the switch on changed the existing enrollment")
+	}
+	if on, err := s.CardEnabled("health"); err != nil || !on {
+		t.Errorf("CardEnabled after switch on = %v, %v; want true", on, err)
+	}
+	if err := s.RecordCardResult("health", "ok", 100); err != nil {
+		t.Fatalf("RecordCardResult ok: %v", err)
+	}
+	if err := s.RecordCardResult("health", "wrong_pin", 200); err != nil {
+		t.Fatalf("RecordCardResult wrong_pin: %v", err)
+	}
+	if err := s.RecordCardResult("health", "ok", 150); err != nil {
+		t.Fatalf("RecordCardResult older success: %v", err)
+	}
+	card, err = s.CardState("health")
+	if err != nil {
+		t.Fatalf("CardState after results: %v", err)
+	}
+	if card.LastAt != 200 || card.LastResult != "wrong_pin" {
+		t.Errorf("last result = %q at %d, want wrong_pin at 200", card.LastResult, card.LastAt)
+	}
+	if err := s.SetCardEnabled("health", false, &AuditRow{
+		At: 300, Kind: "admin", Agent: "admin", Service: "health", Tool: "card-switch", Outcome: "off",
+	}); err != nil {
+		t.Fatalf("SetCardEnabled off: %v", err)
+	}
+	card, err = s.CardState("health")
+	if err != nil {
+		t.Fatalf("CardState after switch off: %v", err)
+	}
+	if card.Enabled || card.Owner != "" || card.State != "off" || card.Stop != "" {
+		t.Error("turning the switch off did not clear the enrollment and stop")
+	}
+	if card.LastAt != 200 || card.LastResult != "wrong_pin" {
+		t.Error("turning the switch off erased the last card login result")
+	}
+	if _, err := s.CardEnabled("missing"); err != nil {
+		t.Errorf("CardEnabled on missing service returned an error: %v", err)
+	}
+	if err := s.RecordCardResult("health", "not-a-code", 300); err == nil {
+		t.Error("RecordCardResult accepted arbitrary result text")
 	}
 }

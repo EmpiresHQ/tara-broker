@@ -290,6 +290,7 @@ func (s *Store) migrate() error {
 		{from: 8, to: 9, sql: schemaV9},
 		{from: 9, to: 10, sql: schemaV10},
 		{from: 10, to: 11, sql: schemaV11},
+		{from: 11, to: 12, sql: schemaV12},
 	}
 	latest := steps[len(steps)-1].to
 	if version > latest {

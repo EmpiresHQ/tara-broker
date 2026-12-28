@@ -121,6 +121,12 @@ type serviceLoginPage struct {
 	// unlock or set-pin instruction. Both are empty when not stopped.
 	CardStopText string
 	CardStopHint string
+	// CardGlobalText and CardGlobalHint give the shared host lock reason.
+	CardGlobalText string
+	CardGlobalHint string
+	// CardLastAt and CardLastText show the last fixed card login result.
+	CardLastAt   string
+	CardLastText string
 }
 
 // getServiceLogin shows the connect page of one service: the forms built from
@@ -612,6 +618,13 @@ func newServiceLoginPage(st tara.Status, view tara.LoginView, now time.Time, off
 	p := serviceLoginPage{
 		Name: st.Service, Title: st.Title, Offers: offers,
 		CardEligible: st.CardEligible,
+	}
+	if st.CardLocked && st.CardAvailable {
+		p.CardGlobalText, p.CardGlobalHint = cardGlobalLockWarning()
+	}
+	if st.CardLastResult != "" && !st.CardLastAt.IsZero() {
+		p.CardLastAt = localTimeText(st.CardLastAt)
+		p.CardLastText = cardLastResultText(st.CardLastResult)
 	}
 	for _, offer := range offers {
 		if offer.Method == string(tara.LoginIDCard) {

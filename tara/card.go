@@ -63,6 +63,86 @@ func validCardTerminalStop(stop string) bool {
 	return false
 }
 
+// validCardResult reports a fixed card login result accepted by the store and
+// the dashboard. No arbitrary text is ever recorded.
+func validCardResult(result string) bool {
+	switch result {
+	case "ok", "failed", "timeout", "cancelled", "owner_changed", "unreadable",
+		"wrong_pin", "locked_by_us", "pin_tries_low", "pin_file", "unsupported_card",
+		"no_reader", "no_card", "card_busy", "card_removed", "bad_request", "internal",
+		"ambiguous_proof":
+		return true
+	}
+	return false
+}
+
+// cardResultCodeOf reads the fixed result a signer attaches to its error. A
+// signer without that interface, or with an unknown code, maps to failed.
+func cardResultCodeOf(err error) string {
+	if err == nil {
+		return "ok"
+	}
+	var coder interface{ CardResultCode() string }
+	if errors.As(err, &coder) {
+		if code := coder.CardResultCode(); code != "" && code != "ok" && validCardResult(code) {
+			return code
+		}
+	}
+	return "failed"
+}
+
+// cardFailureResult chooses the fixed result of a failed card attempt: the
+// signer's own code when it has one that is not a success, otherwise the
+// fixed failure word.
+func cardFailureResult(a *loginAttempt, msg string) string {
+	if a != nil && a.cardResult != "" && a.cardResult != "ok" && validCardResult(a.cardResult) {
+		return a.cardResult
+	}
+	if msg == loginMsgTimedOut {
+		return "timeout"
+	}
+	return "failed"
+}
+
+// cardCancellationResult preserves a known failure code when a cancellation
+// races the attempt's own failure, otherwise records cancelled.
+func cardCancellationResult(a *loginAttempt) string {
+	if a != nil && a.cardResult != "" && a.cardResult != "ok" && validCardResult(a.cardResult) {
+		return a.cardResult
+	}
+	return "cancelled"
+}
+
+// recordCardCancellationLocked records a cancellation of one card attempt
+// through the shared result path, preserving any known terminal failure.
+func (c *Core) recordCardCancellationLocked(s *svc, a *loginAttempt) {
+	if a == nil {
+		return
+	}
+	c.recordCardResultLocked(s, a, cardCancellationResult(a))
+}
+
+// recordCardResultLocked stores the last fixed result and time of one card
+// login. It runs under the service mutex for owner and background attempts
+// alike, so a newer failure is never replaced by an older success.
+func (c *Core) recordCardResultLocked(s *svc, a *loginAttempt, result string) {
+	if c == nil || s == nil || s.def == nil || a == nil || c.opts.Store == nil {
+		return
+	}
+	if !a.offer.LocalCard || (a.view.Source != Owner && a.view.Source != AutomaticCard) {
+		return
+	}
+	if result == "" || !validCardResult(result) {
+		result = "failed"
+	}
+	name := s.def.Name()
+	if err := c.opts.Store.RecordCardResult(name, result, c.clock.Now().Unix()); err != nil {
+		if c.opts.Logger != nil {
+			c.opts.Logger.Error("card result not saved", "service", name)
+		}
+	}
+}
+
 // localCardAttempt reports whether the selected offer and source may ask the
 // local card helper for one proof.
 func localCardAttempt(offer authn.Offer, source LoginSource) bool {

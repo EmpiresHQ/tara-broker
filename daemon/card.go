@@ -89,6 +89,83 @@ func (e *cardHelperFailure) Error() string {
 	}
 }
 
+// CardResultCode reports the fixed result code to the core so the last card
+// login stored for the dashboard carries the helper's allowlisted word.
+func (e *cardHelperFailure) CardResultCode() string {
+	if e == nil {
+		return "failed"
+	}
+	return e.code
+}
+
+// cardResultError adds a fixed result code to an existing sentinel error
+// without changing its message or errors.Is behavior.
+type cardResultError struct {
+	err  error
+	code string
+}
+
+func (e *cardResultError) Error() string {
+	if e == nil || e.err == nil {
+		return "the card helper failed"
+	}
+	return e.err.Error()
+}
+
+func (e *cardResultError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+func (e *cardResultError) CardResultCode() string {
+	if e == nil || e.code == "" {
+		return "failed"
+	}
+	return e.code
+}
+
+// cardResultCodeFor maps a signer failure to one fixed result word.
+func cardResultCodeFor(err error) string {
+	if err == nil {
+		return "ok"
+	}
+	var helper *cardHelperFailure
+	if errors.As(err, &helper) {
+		return helper.code
+	}
+	switch {
+	case errors.Is(err, errCardCancelled):
+		return "cancelled"
+	case errors.Is(err, errCardSuspended):
+		return "locked_by_us"
+	case errors.Is(err, errCardTimeout):
+		return "timeout"
+	case errors.Is(err, errCardAmbiguous):
+		return "ambiguous_proof"
+	case errors.Is(err, errCardBusy):
+		return "card_busy"
+	case errors.Is(err, errCardInvalidInput):
+		return "bad_request"
+	default:
+		return "failed"
+	}
+}
+
+// annotateCardResult attaches the fixed result code to a signer error so the
+// core can record it through the one card result path.
+func annotateCardResult(err error) error {
+	if err == nil {
+		return nil
+	}
+	var coder interface{ CardResultCode() string }
+	if errors.As(err, &coder) {
+		return err
+	}
+	return &cardResultError{err: err, code: cardResultCodeFor(err)}
+}
+
 func allowedCardHelperCode(code string) bool {
 	switch code {
 	case "no_reader", "no_card", "card_busy", "unsupported_card", "locked_by_us",
@@ -167,7 +244,8 @@ func (s *cardSigner) recordCardOutcome(ctx context.Context, kind string) {
 		return
 	}
 	attempt, ok := tara.CardAttemptFromContext(ctx)
-	if !ok || attempt.Source != tara.AutomaticCard || attempt.Service == "" || attempt.AttemptID == "" {
+	if !ok || (attempt.Source != tara.AutomaticCard && attempt.Source != tara.Owner) ||
+		attempt.Service == "" || attempt.AttemptID == "" {
 		return
 	}
 	s.outMu.Lock()
@@ -194,6 +272,12 @@ func (s *cardSigner) outcomeFor(service, attemptID string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// CardLocked reports the durable host lock to the core status so the
+// dashboard can give the global reason for a portal with no stop of its own.
+func (s *cardSigner) CardLocked() bool {
+	return s.locked()
 }
 
 // locked reports a durable lock marker or a suspending signer failure.
@@ -306,9 +390,36 @@ func validateCardServices(names []string, providers []service.Provider, policies
 	return out, nil
 }
 
-// cardOptionsFor validates the card configuration and builds the shared
-// signer. Unknown service names are an error; a missing or incompatible helper
-// hides card login without breaking the rest of the daemon.
+// discoverCardSigner resolves the helper and verifies its protocol. A missing
+// or incompatible helper hides card login without breaking the daemon.
+func discoverCardSigner(helper, stateDir string, executable func() (string, error), logger *slog.Logger) *cardSigner {
+	if helper == "" {
+		if executable == nil {
+			return nil
+		}
+		exe, err := executable()
+		if err != nil || exe == "" {
+			return nil
+		}
+		helper = cardHelperBeside(exe)
+	}
+	if helper == "" {
+		return nil
+	}
+	signer, err := newCardSigner(helper, stateDir)
+	if err != nil {
+		if logger != nil {
+			logger.Warn("the card helper is unavailable; local card login is off")
+		}
+		return nil
+	}
+	return signer
+}
+
+// cardOptionsFor validates the -card-services flag path and builds the shared
+// signer. An empty flag list performs no executable lookup and returns nothing;
+// unknown service names are an error; a missing or incompatible helper hides
+// card login without breaking the rest of the daemon.
 func cardOptionsFor(services []string, helper, stateDir string, providers []service.Provider,
 	policies map[string]tara.Policy, executable func() (string, error), logger *slog.Logger) (*cardSigner, []string, error) {
 	if len(services) == 0 {
@@ -318,27 +429,46 @@ func cardOptionsFor(services []string, helper, stateDir string, providers []serv
 	if err != nil {
 		return nil, nil, err
 	}
-	if helper == "" {
-		if executable == nil {
-			return nil, nil, nil
-		}
-		exe, err := executable()
-		if err != nil || exe == "" {
-			return nil, nil, nil
-		}
-		helper = cardHelperBeside(exe)
-	}
-	if helper == "" {
-		return nil, nil, nil
-	}
-	signer, err := newCardSigner(helper, stateDir)
-	if err != nil {
-		if logger != nil {
-			logger.Warn("the card helper is unavailable; local card login is off")
-		}
+	signer := discoverCardSigner(helper, stateDir, executable, logger)
+	if signer == nil {
 		return nil, nil, nil
 	}
 	return signer, names, nil
+}
+
+// cardCapableServiceNames lists the services whose compiled login binding can
+// offer local-card login, in provider order.
+func cardCapableServiceNames(providers []service.Provider, policies map[string]tara.Policy) []string {
+	seen := make(map[string]bool, len(providers))
+	var out []string
+	for _, p := range providers {
+		if p == nil {
+			continue
+		}
+		name := p.Name()
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		if cardCapablePolicy(policies[name]) {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// cardSetupFor is the daemon's card wiring: validate the flag names, discover
+// a compatible helper even when the flag is empty, and list every card-capable
+// service so the background loop can follow the stored dashboard switches.
+func cardSetupFor(services []string, helper, stateDir string, providers []service.Provider,
+	policies map[string]tara.Policy, executable func() (string, error), logger *slog.Logger) (*cardSigner, []string, []string, error) {
+	names, err := validateCardServices(services, providers, policies)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	capable := cardCapableServiceNames(providers, policies)
+	signer := discoverCardSigner(helper, stateDir, executable, logger)
+	return signer, names, capable, nil
 }
 
 // newCardSigner resolves the helper path (no PATH lookup) and verifies that it
@@ -418,6 +548,7 @@ func (s *cardSigner) Sign(ctx context.Context, origin, nonce string) (cert []byt
 		return nil, nil, errCardHelperUnavailable
 	}
 	defer func() {
+		err = annotateCardResult(err)
 		s.recordCardOutcome(ctx, classifyCardSignOutcome(err))
 	}()
 	if ctx == nil {

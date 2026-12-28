@@ -263,3 +263,11 @@ ALTER TABLE sessions ADD COLUMN landing_value TEXT;
 const schemaV11 = `
 ALTER TABLE sessions ADD COLUMN landing_origin TEXT;
 `
+
+// schemaV12 adds the per-portal ID card switch and the last fixed card login
+// result. Existing rows start switched off with no recorded result.
+const schemaV12 = `
+ALTER TABLE services ADD COLUMN card_enabled INTEGER NOT NULL DEFAULT 0 CHECK(card_enabled IN (0,1));
+ALTER TABLE services ADD COLUMN card_last_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE services ADD COLUMN card_last_result TEXT NOT NULL DEFAULT '';
+`

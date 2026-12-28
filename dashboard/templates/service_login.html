@@ -2,7 +2,9 @@
 {{define "content"}}
 <section class="panel">
 <h1>Connect {{.Data.Title}} <code>{{.Data.Name}}</code></h1>
-{{if .Data.CardStopHint}}<p class="warning card-warning">ID card login is stopped: {{.Data.CardStopText}}. {{.Data.CardStopHint}}</p>
+{{if .Data.CardGlobalHint}}<p class="warning card-global-warning">ID card login is locked for all portals: {{.Data.CardGlobalText}}. {{.Data.CardGlobalHint}}</p>
+{{end}}{{if .Data.CardLastText}}<p class="meta card-last">Last card login: {{.Data.CardLastAt}} — {{.Data.CardLastText}}</p>
+{{end}}{{if .Data.CardStopHint}}<p class="warning card-warning">ID card login is stopped: {{.Data.CardStopText}}. {{.Data.CardStopHint}}</p>
 {{end}}{{if .Data.CardEligible}}<p class="card-eligible">ID card reconnect is eligible</p>
 {{end}}{{if .Data.CardMethod}}<p class="meta card-owner-only">Only the owner can start an ID card login from this page.</p>
 {{end}}{{if .Data.Progress}}<p class="state">Login in progress</p>

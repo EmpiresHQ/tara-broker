@@ -743,6 +743,7 @@ type Broker interface {
 	Login(service string) LoginView
 	CancelLogin(service string)
 	CancelAttempt(service, attemptID string) bool
+	SetCardEnabled(service, by string, enabled bool) error
 	ClaimBrowser(service, attemptID, viewerID string) (authn.BrowserLaunch, error)
 	SubmitBrowser(service, attemptID, viewerID string, result authn.BrowserResult) error
 
@@ -822,8 +823,14 @@ const (
 type Status struct {
 	Offers []authn.Offer
 	ExpiryBasis string // reported, estimated or capped
+	CardAvailable bool // card-capable binding and compatible helper present
+	CardOn bool        // stored switch or -card-services
+	CardForced bool    // named by -card-services; cannot be turned off
 	CardEligible bool
 	CardStop string
+	CardLastAt time.Time
+	CardLastResult string // fixed result word
+	CardLocked bool         // shared host lock marker, even with no CardStop
 	Service     string
 	Title       string
 	State       State
@@ -1114,6 +1121,10 @@ ALTER TABLE owner_contact ADD COLUMN email TEXT NOT NULL DEFAULT '';
 ALTER TABLE sessions ADD COLUMN landing_value TEXT;
 -- v11, landing secret origin with the session
 ALTER TABLE sessions ADD COLUMN landing_origin TEXT;
+-- v12, per-portal ID card switch and last fixed card login result
+ALTER TABLE services ADD COLUMN card_enabled INTEGER NOT NULL DEFAULT 0 CHECK(card_enabled IN (0,1));
+ALTER TABLE services ADD COLUMN card_last_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE services ADD COLUMN card_last_result TEXT NOT NULL DEFAULT '';
 ```
 
 ```go
@@ -1161,9 +1172,12 @@ func (s *Store) ReplaceAccess(id int64, a Access, at int64, audit *AuditRow) err
 func (s *Store) CanLogin(id int64, service, principal string) (bool, error)
 func (s *Store) SaveAgentLogin(p Principal, sess Session, tokenID, contactRevision int64) error
 func (s *Store) UpdateSessionState(row Session) error
-type CardState struct { Owner, State, Stop string }
+type CardState struct { Owner, State, Stop string; Enabled bool; LastAt int64; LastResult string }
 func (s *Store) CardState(service string) (CardState, error)
+func (s *Store) CardEnabled(service string) (bool, error)
+func (s *Store) SetCardEnabled(service string, enabled bool, audit *AuditRow) error
 func (s *Store) SetCardState(service string, state CardState) error
+func (s *Store) RecordCardResult(service, result string, at int64) error
 func (s *Store) SaveCardLogin(p Principal, sess Session, automatic bool) error
 ```
 
@@ -1183,9 +1197,11 @@ For new call and denied rows and identity-bearing admin events, translate actor 
 
 MayLogin defaults false. Preserve CreateToken default and ReplaceGrants flag in the same transaction. Access changes include all grants, tool limits and audit. Tools nil means every tool, non-nil empty is invalid. Limited Write is aggregate only. Saving MayLogin does not require connection. CanLogin requires an unrevoked token with flag and at least one effective grant bound to the current verified principal on an enabled service. An unresolved selector cannot start login. Guarded SaveAgentLogin repeats it inside the write transaction plus proposed owner and contact revision (zero only for a non-push). The new session and principal commit together. Never substitute the joiner for the starter. CanLogin requires the matching principal source in the registry. SaveAgentLogin and automatic SaveCardLogin require the same nonzero Session.ExpectedPersonID captured before starting. Compare the authenticated code to that identity and the service principal in the write transaction before recording any new observation.
 
-UpdateSessionState updates exactly one existing session including cookies, expiry, refreshed_at and unsettled_since, preserving original creation, binding, authentication time, landing_value and landing_origin. Legacy null binding requires a single known historic route. For capped legacy sessions use created_at less LoginTimeout. No clock reset during recovery. Keep dirty state until commit. The v9 to v10 migration adds landing_value and v10 to v11 adds landing_origin; both keep every existing session and row.
+UpdateSessionState updates exactly one existing session including cookies, expiry, refreshed_at and unsettled_since, preserving original creation, binding, authentication time, landing_value and landing_origin. Legacy null binding requires a single known historic route. For capped legacy sessions use created_at less LoginTimeout. No clock reset during recovery. Keep dirty state until commit. The v9 to v10 migration adds landing_value and v10 to v11 adds landing_origin; both keep every existing session and row. The v11 to v12 migration adds the per-portal card switch and last result columns with off/zero/empty defaults and keeps every row.
 
-An opted-in owner login enrolls the verified card_owner. A confirmed expiry or proven hard cap changes enrolled to eligible atomically with session removal. Manual cancellation or incompatible owner suspends, disable clears card state together with the session. Re-enabling never enrolls. SaveCardLogin checks enabled, owner and eligibility for automatic attempts in the save transaction. Persist stop reasons as fixed codes. No PIN in SQLite. E17 uses private card.pin and durable card.lock separately.
+An opted-in owner login enrolls the verified card_owner. A confirmed expiry or proven hard cap changes enrolled to eligible atomically with session removal. Manual cancellation or incompatible owner suspends, and a terminal owner card failure suspends an enrolled or eligible portal with its fixed stop code before exposing the failed attempt, preserving any existing stop; disable clears card state together with the session. Re-enabling never enrolls. SaveCardLogin checks enabled, owner and eligibility for automatic attempts in the save transaction. Persist stop reasons as fixed codes. No PIN in SQLite. E17 uses private card.pin and durable card.lock separately.
+
+The dashboard switch `card_enabled` is per portal and independent of the `-card-services` flag. Effective card availability is a card-capable binding plus compatible helper, and the switch is on when stored on or named by the flag. A flag-named portal reports `CardForced` and cannot turn off. Turning the switch on enrolls nobody; the next successful owner login enrolls. Turning it off clears card_owner, card_state, card_stop and cancels a running card attempt; it never touches the shared card.lock. Only authenticated owner dashboard POST `/services/{name}/card` changes it; there is no control-socket, MCP or agent path. A flag name remains validated at daemon start, while helper discovery runs even with an empty flag; without a compatible helper Core receives no signer. Every owner or background card login records one fixed result word and Unix time through Store.RecordCardResult, including cancellations by disable or shutdown while the attempt is active; an older timestamp never replaces a newer result. Suspensions and the shared lock survive restart; the dashboard shows the last result and the global lock reason even when CardStop is empty, and its stop instructions distinguish the shared unlock from clearing a portal suspension by owner login or the portal switch.
 
 ```go
 // package store
