@@ -110,7 +110,11 @@ type loginRuntimeConfig struct {
 	// origin, never to an issuer or a redirect to it.
 	Landing         LandingRule
 	ConstantHeaders []ConstantHeader
-	Deadline        time.Time // zero means now + LoginTimeout
+	// CSRF is the portal's declared CSRF cookie and header names. The value is
+	// protected throughout the attempt; the header is reserved but never added
+	// to login requests.
+	CSRF     CSRFPolicy
+	Deadline time.Time // zero means now + LoginTimeout
 }
 
 // issuerRoute is one keyed operation of a provider origin rule.
@@ -164,6 +168,8 @@ type loginRuntime struct {
 	landingQuery    string
 	landingHeader   string
 	constantHeaders []ConstantHeader
+	csrfCookie      string
+	csrfHeader      string
 	card            CardSigner                  // local signer adapter, nil when none
 	cardOrigin      string                      // origin pinned by the selected card adapter; TARA for GovSSO
 	cardAllowed     bool                        // selected offer/source may use the local card
@@ -181,7 +187,8 @@ type loginRuntime struct {
 	landingOK     bool                         // the bound landing value is valid
 	landingValue  string                       // the bound landing secret, never exposed
 	landingValues map[string]struct{}          // every landing value seen in this attempt
-	unfilterable  bool                         // a seen landing value could not be tracked
+	csrfValues    map[string]struct{}          // every CSRF cookie value seen in this attempt
+	unfilterable  bool                         // a seen landing or CSRF value could not be tracked
 
 	// firstRequestSent marks that the attempt's first request went out: only
 	// that request is ever repeated after an HTML 403. lastStep and lastStatus
@@ -240,6 +247,13 @@ func newLoginRuntime(parent context.Context, cfg loginRuntimeConfig) (*loginRunt
 	if err := validateConstantHeaders(cfg.ConstantHeaders, cfg.Landing); err != nil {
 		return nil, errLoginRuntimeArgs
 	}
+	if err := validateCSRFPolicy(Policy{
+		CSRF:            cfg.CSRF,
+		Landing:         cfg.Landing,
+		ConstantHeaders: cfg.ConstantHeaders,
+	}); err != nil {
+		return nil, errLoginRuntimeArgs
+	}
 	cfg.Jar.requireExactIssuer()
 	if cfg.Card != nil {
 		if cfg.CardOrigin == "" {
@@ -275,6 +289,9 @@ func newLoginRuntime(parent context.Context, cfg loginRuntimeConfig) (*loginRunt
 		landingQuery:     cfg.Landing.Query,
 		landingHeader:    cfg.Landing.Header,
 		landingValues:    make(map[string]struct{}),
+		csrfCookie:       cfg.CSRF.Cookie,
+		csrfHeader:       cfg.CSRF.Header,
+		csrfValues:       make(map[string]struct{}),
 		constantHeaders:  append([]ConstantHeader(nil), cfg.ConstantHeaders...),
 		card:             cfg.Card,
 		cardOrigin:       cfg.CardOrigin,
@@ -1043,14 +1060,59 @@ func landingQueryState(at *url.URL, name string) (value string, present, ok bool
 }
 
 // protectedValues returns the declared query name and a snapshot of every
-// value seen in this attempt for response filtering.
+// value seen in this attempt for response filtering, including the declared
+// CSRF cookie values held by the attempt jar or returned in a response.
 func (rt *loginRuntime) protectedValues() (query string, values []string) {
 	if rt == nil {
 		return "", nil
 	}
+	var jarValues []string
+	if rt.csrfCookie != "" && rt.jar != nil {
+		jarValues = rt.jar.cookieValues(rt.csrfCookie)
+	}
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
-	return rt.landingQuery, protectedValueList(rt.landingValues)
+	values = protectedValueList(rt.landingValues)
+	values = append(values, protectedValueList(rt.csrfValues)...)
+	values = append(values, jarValues...)
+	return rt.landingQuery, values
+}
+
+// csrfProtectedValues returns every CSRF cookie value seen in this attempt so
+// a redirect carrying one can fail closed even when no landing rule exists.
+func (rt *loginRuntime) csrfProtectedValues() []string {
+	if rt == nil || rt.csrfCookie == "" {
+		return nil
+	}
+	var out []string
+	if rt.jar != nil {
+		out = append(out, rt.jar.cookieValues(rt.csrfCookie)...)
+	}
+	rt.mu.Lock()
+	out = append(out, protectedValueList(rt.csrfValues)...)
+	rt.mu.Unlock()
+	return out
+}
+
+// learnCSRFResponse records every declared CSRF cookie value in a response's
+// Set-Cookie header, even if the jar would refuse to store the cookie.
+func (rt *loginRuntime) learnCSRFResponse(resp *http.Response) {
+	if rt == nil || resp == nil || rt.csrfCookie == "" {
+		return
+	}
+	for _, c := range resp.Cookies() {
+		if c == nil || c.Name != rt.csrfCookie || c.Value == "" {
+			continue
+		}
+		rt.mu.Lock()
+		if rt.csrfValues == nil {
+			rt.csrfValues = make(map[string]struct{})
+		}
+		if !addCookieProtectedValue(rt.csrfValues, c.Value) {
+			rt.unfilterable = true
+		}
+		rt.mu.Unlock()
+	}
 }
 
 // JSON performs one declared portal operation of the attempt (contracts
@@ -1616,6 +1678,11 @@ func (rt *loginRuntime) sendOnce(opCtx context.Context, method string, target *u
 		return nil, errLoginRuntimeExpired
 	}
 	rt.recordAnswer(resp.StatusCode)
+	rt.learnCSRFResponse(resp)
+	if rt.noProtectedTracking() {
+		resp.Body.Close()
+		return nil, errLoginRuntimeSecret
+	}
 	return resp, nil
 }
 
@@ -1738,12 +1805,16 @@ func runtimeHeaderAllowed(name string) bool {
 }
 
 // reservedPortalHeader reports whether a provider tries to set a header the
-// core owns: the landing secret or a declared constant header.
+// core owns: the landing secret, the declared CSRF header or a declared
+// constant header.
 func (rt *loginRuntime) reservedPortalHeader(name string) bool {
 	if rt == nil {
 		return false
 	}
 	if rt.landingHeader != "" && strings.EqualFold(name, rt.landingHeader) {
+		return true
+	}
+	if rt.csrfHeader != "" && strings.EqualFold(name, rt.csrfHeader) {
 		return true
 	}
 	for _, h := range rt.constantHeaders {
@@ -1989,6 +2060,16 @@ func (rt *loginRuntime) resolveRedirect(current *url.URL, location string) (*url
 	}
 	if err := rt.checkApprovedTarget(&next, true); err != nil {
 		return nil, nil, err
+	}
+	if rt.csrfCookie != "" {
+		if rt.noProtectedTracking() {
+			return nil, nil, errLoginRuntimeSecret
+		}
+		csrfValues := rt.csrfProtectedValues()
+		if containsProtectedValue(next.String(), csrfValues) ||
+			(raw != nil && containsProtectedValue(raw.String(), csrfValues)) {
+			return nil, nil, errLoginRuntimeSecret
+		}
 	}
 	if rt.landingQuery != "" {
 		if rt.noProtectedTracking() {

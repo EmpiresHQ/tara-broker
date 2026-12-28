@@ -53,10 +53,21 @@ const CancelUnknownMessage = "the appointment may or may not be cancelled; check
 // conversation: check the portal itself before sending again.
 const PortalUnknownMessage = "delivery unknown, check on the portal before sending again"
 
+// CSRFMissingMessage is the fixed refusal of a named write whose declared CSRF
+// cookie is missing or cannot be used. The session stays connected for reads
+// and renewal.
+const CSRFMissingMessage = "log in again through the dashboard"
+
 // deliveryUnknownError is the fixed answer of a named clinical write whose
 // result was lost after dispatch: the portal may already have carried it out.
 func deliveryUnknownError() error {
 	return Errf(CodeDeliveryUnknown, "%s", deliveryUnknownMessage)
+}
+
+// csrfMissingError is the fixed refusal of a named write that has no usable
+// declared CSRF cookie or cannot be bound to the exact portal origin.
+func csrfMissingError() error {
+	return Errf(CodeNotConnected, "%s", CSRFMissingMessage)
 }
 
 // Error is the one error type that crosses package boundaries. Msg is written
@@ -402,10 +413,19 @@ var safeMessages = map[errorKey]bool{
 // table so that adding one does not reflow it.
 var safePortalMessages = map[errorKey]bool{
 	{code: CodeBadRequest, msg: "the register asks you to check and save your data on https://www.rahvastikuregister.ee, then log in again here"}: true,
-	{code: CodeBadRequest, msg: "renew estimate requires zero margin"}:                                                                            true,
-	{code: CodeBadRequest, msg: "DELETE endpoint takes no body"}:                                                                                  true,
-	{code: CodeBadRequest, msg: "DELETE endpoint requires a write tool"}:                                                                          true,
-	{code: CodeDeliveryUnknown, msg: PortalUnknownMessage}:                                                                                        true,
+	{code: CodeNotConnected, msg: CSRFMissingMessage}:                              true,
+	{code: CodeBadRequest, msg: "renew estimate requires zero margin"}:             true,
+	{code: CodeBadRequest, msg: "DELETE endpoint takes no body"}:                   true,
+	{code: CodeBadRequest, msg: "DELETE endpoint requires a write tool"}:           true,
+	{code: CodeDeliveryUnknown, msg: PortalUnknownMessage}:                         true,
+	{code: CodeUpstream, msg: "response carried a protected value"}:                true,
+	{code: CodeBadRequest, msg: "csrf rule needs a cookie name and a header name"}: true,
+	{code: CodeBadRequest, msg: "csrf rule has no usable cookie name"}:             true,
+	{code: CodeBadRequest, msg: "csrf header is not usable"}:                       true,
+	{code: CodeBadRequest, msg: "csrf header collides with the landing header"}:    true,
+	{code: CodeBadRequest, msg: "csrf header collides with a constant header"}:     true,
+	{code: CodeBadRequest, msg: "csrf cookie must be optional"}:                    true,
+	{code: CodeBadRequest, msg: "csrf cookie is declared more than once"}:          true,
 }
 
 // safeStatusPrefixes are the fixed phrases whose message is the phrase and a

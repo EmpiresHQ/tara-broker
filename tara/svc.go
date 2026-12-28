@@ -94,17 +94,19 @@ type session struct {
 	// checks that gave no verdict; a zero time means there is no such check.
 	unsettledCheckPrev time.Time
 	unsettledCheckLast time.Time
-	// landingHeader, landingQuery, landingValue and constantHeaders are the
-	// portal's declared landing secret and constant headers. landingValue is a
-	// secret with the same protection as a cookie: never logged, shown to the
-	// plugin or put into an error. portalOrigin binds them to the origin they
-	// were captured from.
+	// landingHeader, landingQuery, landingValue, constantHeaders and the CSRF
+	// pair are the portal's declared headers and secrets. landingValue and the
+	// CSRF cookie value are secrets with the same protection as a cookie: never
+	// logged, shown to the plugin or put into an error. portalOrigin binds them
+	// to the origin they were captured from.
 	landingHeader   string
 	landingQuery    string
 	landingValue    string
 	filterValues    []string
 	portalOrigin    string
 	constantHeaders []ConstantHeader
+	csrfCookie      string
+	csrfHeader      string
 }
 
 // job is one agent operation on its way to the worker.
