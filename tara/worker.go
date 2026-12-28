@@ -58,8 +58,15 @@ func (c *Core) next(s *svc, now time.Time) (a action, j *job, wait time.Duration
 		return actExit, nil, 0
 	}
 	// Expiry keeps priority even while a snapshot is unsaved: a session past its
-	// lifetime is dropped rather than kept alive by a persistence retry.
+	// lifetime is dropped rather than kept alive by a persistence retry. A
+	// Renew-by-estimate portal renews at its estimated deadline, so a renewal
+	// that is due at that same instant goes first on a clean session; unsaved
+	// state still expires at the bound rather than renewing over it.
 	if s.state == StateConnected && s.sess != nil && !now.Before(s.sess.expiresAt) {
+		if renewByEstimate(s.policy) && s.refresh != nil && !s.dirtyLocked() &&
+			s.sess.nextRefreshSet && !now.Before(s.sess.nextRefreshAt) && !now.Before(s.refreshRetryAt) {
+			return actRefresh, nil, 0
+		}
 		return actExpire, nil, 0
 	}
 	// While a dirty snapshot awaits its bounded retry, no portal work may run on

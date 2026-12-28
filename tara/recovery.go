@@ -398,7 +398,7 @@ func (c *Core) recover(s *svc, sess *session, gen uint64) {
 	basis := ""
 	if err == nil {
 		var expErr error
-		effective, basis, expErr = effectiveExpiry(s.policy, sess.binding, exp, sess.authAt, now)
+		effective, basis, expErr = effectiveExpiryAt(s.policy, sess.binding, exp, sess.authAt, sess.refreshedAt, now)
 		if expErr != nil {
 			err = expErr
 		} else if !effective.After(now) {
@@ -457,6 +457,12 @@ func (c *Core) recover(s *svc, sess *session, gen uint64) {
 				}
 			}
 			sess.applyExpiry(s.policy, effective, now, basis)
+			if renewByEstimate(s.policy) && s.refresh != nil && sess.nextRefreshSet {
+				// After a restart renew at once, whatever time the last renewal
+				// still had left. A capped session has no maintenance schedule
+				// to arm, so it expires at its cap instead.
+				sess.nextRefreshAt = now
+			}
 			sess.unsettledCheckPrev = time.Time{}
 			sess.unsettledCheckLast = time.Time{}
 			s.expiryDirty = true

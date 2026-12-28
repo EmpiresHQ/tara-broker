@@ -112,9 +112,14 @@ func (c *Core) refresh(s *svc, sess *session, gen uint64) {
 		})
 	}
 
+	// A Renew-by-estimate portal that answers true on a frozen clock produces
+	// the same estimated deadline from the new renewal instant as the one it
+	// already had. That is still a successful renewal, not a failing one.
+	equalProgress := renewByEstimate(s.policy) && err == nil && !reportConflict &&
+		exp.After(now.Add(RefreshReserve)) && exp.Equal(prevExpiry)
 	noProgress := err == nil && !reportConflict &&
-		exp.After(now.Add(RefreshReserve)) && !exp.After(prevExpiry)
-	success := err == nil && exp.After(now.Add(RefreshReserve)) && exp.After(prevExpiry)
+		exp.After(now.Add(RefreshReserve)) && !exp.After(prevExpiry) && !equalProgress
+	success := err == nil && exp.After(now.Add(RefreshReserve)) && (exp.After(prevExpiry) || equalProgress)
 	// A confirmation may not move a failed or no-progress renewal later than
 	// the previous usable deadline or a shorter verified observation.
 	confirmCeiling := prevExpiry

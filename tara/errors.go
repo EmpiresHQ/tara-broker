@@ -394,6 +394,13 @@ var safeMessages = map[errorKey]bool{
 	{code: CodeUpstream, msg: "userinfo has no expiry"}:                                                                   true,
 }
 
+// safePortalMessages are fixed portal-written messages kept outside the large
+// table so that adding one does not reflow it.
+var safePortalMessages = map[errorKey]bool{
+	{code: CodeBadRequest, msg: "the register asks you to check and save your data on https://www.rahvastikuregister.ee, then log in again here"}: true,
+	{code: CodeBadRequest, msg: "renew estimate requires zero margin"}:                                                                            true,
+}
+
 // safeStatusPrefixes are the fixed phrases whose message is the phrase and a
 // three-digit HTTP status. Nothing else may follow them.
 var safeStatusPrefixes = map[string]Code{
@@ -409,7 +416,8 @@ var safeStatusPrefixes = map[string]Code{
 // safeMessage reports whether code and msg form one of the explicitly mapped
 // safe messages or a known status phrase with a three-digit code.
 func safeMessage(code Code, msg string) bool {
-	if safeMessages[errorKey{code: code, msg: msg}] {
+	if safeMessages[errorKey{code: code, msg: msg}] ||
+		safePortalMessages[errorKey{code: code, msg: msg}] {
 		return true
 	}
 	for prefix, want := range safeStatusPrefixes {
