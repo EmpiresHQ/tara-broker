@@ -1399,7 +1399,7 @@ func TestMigrateV9ToV10(t *testing.T) {
 		t.Fatalf("Open of a version-9 database: %v", err)
 	}
 	defer s.Close()
-	if v := metaValue(t, s, "schema_version"); v != "13" {
+	if v := metaValue(t, s, "schema_version"); v != "14" {
 		t.Errorf("schema_version is %q after the upgrade, want \"13\"", v)
 	}
 	after := beforeCounts(t, s)
@@ -1502,7 +1502,7 @@ func TestMigrateV10ToV11(t *testing.T) {
 		t.Fatalf("Open of a version-10 database: %v", err)
 	}
 	defer s.Close()
-	if v := metaValue(t, s, "schema_version"); v != "13" {
+	if v := metaValue(t, s, "schema_version"); v != "14" {
 		t.Errorf("schema_version is %q after the upgrade, want \"13\"", v)
 	}
 	for _, table := range tables {

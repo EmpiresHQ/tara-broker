@@ -45,6 +45,7 @@ var encryptedColumns = []struct {
 	table, column string
 }{
 	{"sessions", "cookies"},
+	{"card_pin", "ciphertext"},
 }
 
 // KeyStatus tells the owner why the broker is still locked.
@@ -860,6 +861,20 @@ func iterationsFromHash(hash string, floor int) int {
 		}
 	}
 	return floor
+}
+
+// cardPINAAD names the purpose and format version of the encrypted ID card
+// PIN1 row.
+const cardPINAAD = "tara-broker:card-pin:v1"
+
+// EncryptCardPIN seals PIN1 with the open data key under the card PIN purpose.
+func (k *Keyring) EncryptCardPIN(pin []byte) (string, error) {
+	return k.Encrypt(pin, cardPINAAD)
+}
+
+// DecryptCardPIN opens the encrypted ID card PIN1 row.
+func (k *Keyring) DecryptCardPIN(ciphertext string) ([]byte, error) {
+	return k.Decrypt(ciphertext, cardPINAAD)
 }
 
 func zeroBytes(b []byte) {

@@ -91,7 +91,8 @@ func validCardStateName(state string) bool {
 func validCardStop(stop string) bool {
 	switch stop {
 	case "", "cancelled", "owner_changed", "unreadable",
-		"wrong_pin", "locked_by_us", "pin_tries_low", "pin_file", "unsupported_card",
+		"wrong_pin", "locked_by_us", "pin_tries_low", "pin_file", "pin_missing",
+		"pin_unreadable", "unsupported_card",
 		"no_reader", "no_card", "card_busy", "card_removed", "bad_request", "internal",
 		"ambiguous_proof":
 		return true

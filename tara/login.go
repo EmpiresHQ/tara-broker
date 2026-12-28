@@ -53,6 +53,7 @@ const (
 	loginErrSourceConflict     = "login options conflict with the login source"
 	loginErrSourceInputs       = "login details are not accepted for this source"
 	loginErrAgentCard          = "an agent may not use local signing"
+	loginErrCardPIN            = "the card PIN is not accepted for this login"
 	loginErrAgentDenied        = "login is not allowed for this token"
 	loginErrAttemptConflict    = "another login attempt is in progress"
 	loginErrPushOwner          = "the stored login details do not match the enrolled person"
@@ -127,6 +128,9 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 			return "", Errf(CodeBadRequest, loginErrSourceConflict)
 		}
 	case Agent:
+		if opt.CardPIN != "" {
+			return "", Errf(CodeBadRequest, loginErrCardPIN)
+		}
 		if opt.TokenID <= 0 || opt.ExpectedPrincipal == "" {
 			return "", Errf(CodeBadRequest, loginErrAgentArgs)
 		}
@@ -137,6 +141,9 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 			return "", Errf(CodeBadRequest, loginErrAgentCard)
 		}
 	case AutomaticCard:
+		if opt.CardPIN != "" {
+			return "", Errf(CodeBadRequest, loginErrCardPIN)
+		}
 		if opt.TokenID != 0 || opt.ExpectedPrincipal != "" {
 			return "", Errf(CodeBadRequest, loginErrSourceConflict)
 		}
@@ -181,6 +188,11 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 		}
 	default:
 		return "", Errf(CodeBadRequest, loginErrMethodUnsupported)
+	}
+	if opt.CardPIN != "" {
+		if opt.Source != Owner || !offer.LocalCard || offer.Method != LoginIDCard || !validCardPINBytes([]byte(opt.CardPIN)) {
+			return "", Errf(CodeBadRequest, loginErrCardPIN)
+		}
 	}
 
 	var pin *loginPin
@@ -254,6 +266,10 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 	if push != nil && push.push.stored {
 		pushRevision = push.push.revision
 	}
+	var cardPIN []byte
+	if opt.CardPIN != "" {
+		cardPIN = []byte(opt.CardPIN)
+	}
 
 	id, err := newLoginID()
 	if err != nil {
@@ -291,6 +307,7 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 		view:         view,
 		offer:        copyLoginOffer(offer),
 		pin:          pin,
+		cardPIN:      cardPIN,
 		push:         push,
 		pushRevision: pushRevision,
 		starterID:    starterID,
@@ -329,6 +346,7 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 				Service:   serviceName,
 				AttemptID: id,
 				Source:    opt.Source,
+				PIN:       opt.CardPIN,
 			},
 			onResult: func(result string) {
 				s.mu.Lock()
@@ -400,6 +418,7 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 			c.recordCardCancellationLocked(s, s.login)
 		}
 		c.closeLoginAuditLocked(s.login, "cancelled", "")
+		clearCardPIN(s.login)
 		s.login.cancel()
 	}
 	s.login = a
@@ -751,6 +770,7 @@ func (c *Core) CancelLogin(service string) {
 	}
 	c.recordCardCancellationLocked(s, s.login)
 	c.closeLoginAuditLocked(s.login, "cancelled", "")
+	clearCardPIN(s.login)
 	s.login.cancel()
 	s.login = nil
 	s.state = StateNotConnected
@@ -779,6 +799,7 @@ func (c *Core) CancelAttempt(service, attemptID string) bool {
 	}
 	c.recordCardCancellationLocked(s, s.login)
 	c.closeLoginAuditLocked(s.login, "cancelled", "")
+	clearCardPIN(s.login)
 	s.login.cancel()
 	s.login = nil
 	s.state = StateNotConnected
@@ -825,6 +846,7 @@ func (c *Core) loginUpdate(s *svc, a *loginAttempt, fn func()) bool {
 		after.Revision = before.Revision + 1
 		switch after.State {
 		case loginStateDone:
+			c.saveOwnerCardPINLocked(s, a)
 			c.recordCardResultLocked(s, a, "ok")
 		case loginStateFailed:
 			result := cardFailureResult(a, after.Error)
@@ -839,6 +861,9 @@ func (c *Core) loginUpdate(s *svc, a *loginAttempt, fn func()) bool {
 			}
 			c.recordCardResultLocked(s, a, result)
 			c.closeLoginAuditLocked(a, outcome, "")
+		}
+		if after.State == loginStateDone || after.State == loginStateFailed {
+			clearCardPIN(a)
 		}
 	}
 	a.view = after

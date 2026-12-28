@@ -1179,7 +1179,7 @@ func TestHelperPackagedForLinux(t *testing.T) {
 			"TARA_BROKERD_CARD_SERVICES",
 			"tara-cardsign",
 			"physical custody",
-			"protocol version 1",
+			"protocol version 2",
 			"separately",
 			"replaces only the daemon",
 			"successful verified owner login by any supported method",

@@ -62,6 +62,13 @@ type servicesPage struct {
 	// Catalog holds the disabled portals under the searchable Add a portal
 	// area, grouped by category.
 	Catalog catalogView
+	// Card PIN management shows only whether a PIN is stored and the owner's
+	// replace and delete controls.
+	HasCardPINPanel   bool
+	CardPINStored     bool
+	CardPINUnreadable bool
+	CardPINLegacy     bool
+	CardPINServices   []string
 }
 
 // catalogView is the Add a portal area of the services page.
@@ -358,6 +365,13 @@ func (d *Dashboard) servicesPage() servicesPage {
 		d.logger.Error("dashboard: cannot read service preferences")
 	}
 	page := servicesPage{Update: d.updateBox(), Alphabetical: list.Alphabetical}
+	pinInfo := d.cardPINInfo()
+	cardServices := d.cardPINServices()
+	page.CardPINStored = pinInfo.Present
+	page.CardPINUnreadable = pinInfo.Unreadable
+	page.CardPINLegacy = pinInfo.Legacy
+	page.CardPINServices = cardServices
+	page.HasCardPINPanel = len(cardServices) > 0 || pinInfo.Present || pinInfo.Legacy
 	if d.lock != nil && d.lock.Locked() {
 		page.Locked = true
 		page.LockedText = store.LockedMessage
@@ -915,10 +929,12 @@ func cardStopWarning(stop string) (text, hint string) {
 		return "the card is locked by an earlier attempt", "Run tara-brokerd card unlock to remove the shared lock, then " + cardPortalRecoveryHint
 	case "ambiguous_proof":
 		return "the card helper did not give a clear answer", "Check the card reader and card, run tara-brokerd card unlock, then " + cardPortalRecoveryHint
-	case "pin_file":
-		return "the PIN1 file is missing or invalid", "Run tara-brokerd card set-pin, then " + cardPortalRecoveryHint
+	case "pin_file", "pin_missing":
+		return "the PIN1 is not stored", "Enter PIN1 with Log in by ID card on the dashboard, then " + cardPortalRecoveryHint
+	case "pin_unreadable":
+		return "the stored PIN1 cannot be read", "Run tara-brokerd card unlock if the shared card lock is present. Enter PIN1 again with Log in by ID card on the dashboard, then " + cardPortalRecoveryHint
 	case "wrong_pin":
-		return "the PIN1 was wrong", "Run tara-brokerd card set-pin, run tara-brokerd card unlock if the shared card lock is present, then " + cardPortalRecoveryHint
+		return "the PIN1 was wrong", "Run tara-brokerd card unlock if the shared card lock is present. Enter PIN1 with Log in by ID card on the dashboard, then " + cardPortalRecoveryHint
 	case "pin_tries_low":
 		return "the PIN1 retry counter is not three", "Check the card's PIN1 retry counter, then " + cardPortalRecoveryHint
 	case "unsupported_card":
@@ -968,8 +984,10 @@ func cardLastResultText(result string) string {
 		return "the card was locked"
 	case "ambiguous_proof":
 		return "the card helper did not give a clear answer"
-	case "pin_file":
-		return "the PIN1 file is missing or invalid"
+	case "pin_file", "pin_missing":
+		return "the PIN1 is not stored"
+	case "pin_unreadable":
+		return "the stored PIN1 cannot be read"
 	case "wrong_pin":
 		return "the PIN1 was wrong"
 	case "pin_tries_low":

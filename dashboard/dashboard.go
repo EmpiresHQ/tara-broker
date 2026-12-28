@@ -305,6 +305,8 @@ func (d *Dashboard) routes() {
 	d.mux.HandleFunc("POST /services/{name}/disable", d.postDisable)
 	d.mux.HandleFunc("POST /services/{name}/rediscover", d.postRediscover)
 	d.mux.HandleFunc("POST /services/{name}/card", d.postCardSwitch)
+	d.mux.HandleFunc("POST /card/pin/delete", d.postCardPINDelete)
+	d.mux.HandleFunc("POST /card/pin/replace", d.postCardPINReplace)
 	d.mux.HandleFunc("POST /care", d.postCare)
 
 	d.mux.HandleFunc("GET /services/{name}/login", d.getServiceLogin)

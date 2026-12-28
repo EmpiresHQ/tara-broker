@@ -85,6 +85,7 @@ type loginOfferView struct {
 	NeedsSetup      bool
 	SetupText       string
 	BrowserRequired bool
+	Card            bool
 }
 
 // serviceLoginPage is what service_login.html renders.
@@ -127,6 +128,12 @@ type serviceLoginPage struct {
 	// CardLastAt and CardLastText show the last fixed card login result.
 	CardLastAt   string
 	CardLastText string
+	// CardPINStored, CardPINUsable, CardPINUnreadable and CardPINLegacy
+	// describe the stored ID card PIN1 state without ever showing its value.
+	CardPINStored     bool
+	CardPINUsable     bool
+	CardPINUnreadable bool
+	CardPINLegacy     bool
 }
 
 // getServiceLogin shows the connect page of one service: the forms built from
@@ -138,8 +145,13 @@ func (d *Dashboard) getServiceLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	view := d.broker.Login(st.Service)
-	d.render(w, r, http.StatusOK, "service_login",
-		newServiceLoginPage(st, view, d.clock.Now(), d.loginOffers(st)))
+	page := newServiceLoginPage(st, view, d.clock.Now(), d.loginOffers(st))
+	pinInfo := d.cardPINInfo()
+	page.CardPINStored = pinInfo.Present
+	page.CardPINUsable = pinInfo.Usable
+	page.CardPINUnreadable = pinInfo.Unreadable
+	page.CardPINLegacy = pinInfo.Legacy
+	d.render(w, r, http.StatusOK, "service_login", page)
 }
 
 // postServiceLogin starts one login from a selector alone. The saved contact
@@ -175,6 +187,29 @@ func (d *Dashboard) postServiceLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	opt := tara.LoginOptions{Binding: offer.Binding, Method: method}
+	if offer.Card {
+		if d.lock != nil && d.lock.Locked() {
+			writeText(w, http.StatusConflict, store.LockedMessage)
+			return
+		}
+		pin, present, msg := cardPINFromForm(r)
+		if msg != "" {
+			writeText(w, http.StatusBadRequest, msg)
+			return
+		}
+		if pin != "" {
+			opt.CardPIN = pin
+		} else if present && !d.cardPINInfo().Usable {
+			writeText(w, http.StatusBadRequest, cardPINRequiredText)
+			return
+		} else if !present && !d.cardPINInfo().Usable {
+			writeText(w, http.StatusBadRequest, cardPINRequiredText)
+			return
+		}
+	} else if _, present := r.PostForm["card_pin"]; present {
+		writeText(w, http.StatusBadRequest, cardPINNotAccepted)
+		return
+	}
 	attemptID, err := d.broker.BeginLogin(st.Service, opt)
 	d.auditLoginBegin(st.Service, err)
 	browserURL := ""
@@ -490,6 +525,7 @@ func (d *Dashboard) loginOffers(st tara.Status) []loginOfferView {
 				Binding: offer.Binding,
 				Method:  string(offer.Method),
 				Label:   cardOfferLabel,
+				Card:    true,
 			})
 			continue
 		}

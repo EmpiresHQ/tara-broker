@@ -146,11 +146,13 @@ type CardSigner interface {
 
 // CardAttempt identifies the login attempt that asks its signer for one card
 // proof. The core attaches it to the signer context so an observer can
-// associate a proof outcome with exactly that attempt.
+// associate a proof outcome with exactly that attempt. PIN carries a newly
+// entered owner PIN for this attempt; it is nil for every other attempt.
 type CardAttempt struct {
 	Service   string
 	AttemptID string
 	Source    LoginSource
+	PIN       string
 }
 
 type cardAttemptContextKey struct{}
@@ -212,6 +214,9 @@ type LoginOptions struct {
 	Source            LoginSource
 	TokenID           int64  // agent only
 	ExpectedPrincipal string // from trusted state
+	// CardPIN is a newly entered owner ID card PIN1 for this one attempt. It
+	// is accepted only for an owner local-card login and never from an agent.
+	CardPIN string
 }
 
 // LoginView is what the dashboard draws for a login attempt and the socket

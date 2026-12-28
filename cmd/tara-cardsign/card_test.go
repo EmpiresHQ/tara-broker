@@ -23,7 +23,15 @@ const testPIN = "482913"
 func testNonce() string { return strings.Repeat("n", 44) }
 
 func validRequestLine() string {
-	return `{"origin":"https://tara.ria.ee","nonce":"` + testNonce() + `"}`
+	return `{"origin":"https://tara.ria.ee","nonce":"` + testNonce() + `","pin":"` + testPIN + `","version":2}`
+}
+
+func requestLineWithPIN(pin string) string {
+	return `{"origin":"https://tara.ria.ee","nonce":"` + testNonce() + `","pin":"` + pin + `","version":2}`
+}
+
+func requestLineWithOriginNonce(origin, nonce string) string {
+	return `{"origin":"` + origin + `","nonce":"` + nonce + `","pin":"` + testPIN + `","version":2}` + "\n"
 }
 
 type fakeTransport struct {
@@ -227,7 +235,7 @@ func TestWrongPinKeepsLock(t *testing.T) {
 		profiles: []cardProfile{profile},
 	}
 	var out, errOut bytes.Buffer
-	code := runHelper([]string{"-pin-file", pinPath, "-lock-file", lock},
+	code := runHelper([]string{"-lock-file", lock},
 		strings.NewReader(validRequestLine()), &out, &errOut, deps)
 	r := helperRun{code: code, stdout: out.String(), stderr: errOut.String(), tr: tr, profile: profile}
 	assertFailure(t, r, codeWrongPIN)
@@ -271,7 +279,7 @@ func TestRemovedAfterLockKeepsLock(t *testing.T) {
 		profiles: []cardProfile{profile},
 	}
 	var out, errOut bytes.Buffer
-	code := runHelper([]string{"-pin-file", pinPath, "-lock-file", lock},
+	code := runHelper([]string{"-lock-file", lock},
 		strings.NewReader(validRequestLine()), &out, &errOut, deps)
 	r := helperRun{code: code, stdout: out.String(), stderr: errOut.String(), tr: tr, profile: profile}
 	assertFailure(t, r, codeCardRemoved)
@@ -307,7 +315,7 @@ func TestOutputHasNoSecrets(t *testing.T) {
 			t.Fatal("write pin fixture")
 		}
 		var out, errOut bytes.Buffer
-		code := runHelper([]string{"-pin-file", pinPath, "-lock-file", lock},
+		code := runHelper([]string{"-lock-file", lock},
 			strings.NewReader(validRequestLine()), &out, &errOut, deps)
 		if code != 0 {
 			t.Fatalf("exit code = %d, want 0", code)
@@ -351,7 +359,7 @@ func TestOutputHasNoSecrets(t *testing.T) {
 			t.Fatal("write pin fixture")
 		}
 		var out, errOut bytes.Buffer
-		code := runHelper([]string{"-pin-file", pinPath, "-lock-file", lock},
+		code := runHelper([]string{"-lock-file", lock},
 			strings.NewReader(validRequestLine()), &out, &errOut, deps)
 		if code != 1 {
 			t.Fatalf("exit code = %d, want 1", code)
@@ -380,16 +388,20 @@ func TestBadInput(t *testing.T) {
 	}{
 		{"extra line", validRequestLine() + "\n" + validRequestLine() + "\n"},
 		{"trailing json", validRequestLine() + `{"x":1}` + "\n"},
-		{"illegal origin scheme", `{"origin":"http://tara.ria.ee","nonce":"` + testNonce() + `"}` + "\n"},
-		{"illegal origin path", `{"origin":"https://tara.ria.ee/auth","nonce":"` + testNonce() + `"}` + "\n"},
-		{"illegal origin query", `{"origin":"https://tara.ria.ee?x=1","nonce":"` + testNonce() + `"}` + "\n"},
-		{"illegal origin userinfo", `{"origin":"https://user@tara.ria.ee","nonce":"` + testNonce() + `"}` + "\n"},
-		{"short nonce", `{"origin":"https://tara.ria.ee","nonce":"` + short + `"}` + "\n"},
-		{"long nonce", `{"origin":"https://tara.ria.ee","nonce":"` + long + `"}` + "\n"},
-		{"short multibyte nonce", `{"origin":"https://tara.ria.ee","nonce":"` + strings.Repeat("\u00e9", 22) + `"}` + "\n"},
-		{"unsupported version", `{"version":2,"origin":"https://tara.ria.ee","nonce":"` + testNonce() + `"}` + "\n"},
-		{"invalid utf8 nonce", `{"origin":"https://tara.ria.ee","nonce":"` + strings.Repeat("\xff", 44) + `"}` + "\n"},
-		{"unknown field", `{"origin":"https://tara.ria.ee","nonce":"` + testNonce() + `","extra":"x"}` + "\n"},
+		{"illegal origin scheme", requestLineWithOriginNonce("http://tara.ria.ee", testNonce())},
+		{"illegal origin path", requestLineWithOriginNonce("https://tara.ria.ee/auth", testNonce())},
+		{"illegal origin query", requestLineWithOriginNonce("https://tara.ria.ee?x=1", testNonce())},
+		{"illegal origin userinfo", requestLineWithOriginNonce("https://user@tara.ria.ee", testNonce())},
+		{"short nonce", requestLineWithOriginNonce("https://tara.ria.ee", short)},
+		{"long nonce", requestLineWithOriginNonce("https://tara.ria.ee", long)},
+		{"short multibyte nonce", requestLineWithOriginNonce("https://tara.ria.ee", strings.Repeat("\u00e9", 22))},
+		{"unsupported version", `{"version":1,"origin":"https://tara.ria.ee","nonce":"` + testNonce() + `","pin":"` + testPIN + `"}` + "\n"},
+		{"invalid utf8 nonce", requestLineWithOriginNonce("https://tara.ria.ee", strings.Repeat("\xff", 44))},
+		{"unknown field", `{"origin":"https://tara.ria.ee","nonce":"` + testNonce() + `","pin":"` + testPIN + `","version":2,"extra":"x"}` + "\n"},
+		{"missing pin", `{"origin":"https://tara.ria.ee","nonce":"` + testNonce() + `","version":2}` + "\n"},
+		{"short pin", requestLineWithPIN("123") + "\n"},
+		{"long pin", requestLineWithPIN("1234567890123") + "\n"},
+		{"letter pin", requestLineWithPIN("12ab56") + "\n"},
 		{"empty input", ""},
 	}
 	for _, tc := range cases {
@@ -411,7 +423,7 @@ func TestBadInput(t *testing.T) {
 				t.Fatal("write pin fixture")
 			}
 			var out, errOut bytes.Buffer
-			code := runHelper([]string{"-pin-file", pinPath, "-lock-file", lock},
+			code := runHelper([]string{"-lock-file", lock},
 				strings.NewReader(tc.input), &out, &errOut, deps)
 			r := helperRun{code: code, stdout: out.String(), stderr: errOut.String(), openCnt: openCnt}
 			assertFailure(t, r, codeBadRequest)
@@ -453,7 +465,7 @@ func runCertReject(t *testing.T, profile *fakeProfile) {
 		t.Fatal("write pin fixture")
 	}
 	var out, errOut bytes.Buffer
-	code := runHelper([]string{"-pin-file", pinPath, "-lock-file", lock},
+	code := runHelper([]string{"-lock-file", lock},
 		strings.NewReader(validRequestLine()), &out, &errOut, deps)
 	r := helperRun{code: code, stdout: out.String(), stderr: errOut.String(), profile: profile}
 	assertFailure(t, r, codeUnsupportedCard)
@@ -480,7 +492,7 @@ func TestInvalidSignatureKeepsLock(t *testing.T) {
 		t.Fatal("write pin fixture")
 	}
 	var out, errOut bytes.Buffer
-	code := runHelper([]string{"-pin-file", pinPath, "-lock-file", lock},
+	code := runHelper([]string{"-lock-file", lock},
 		strings.NewReader(validRequestLine()), &out, &errOut, deps)
 	r := helperRun{code: code, stdout: out.String(), stderr: errOut.String(), profile: profile}
 	assertFailure(t, r, codeInternal)
@@ -509,7 +521,7 @@ func TestSelectionFailureStopsFlow(t *testing.T) {
 		t.Fatal("write pin fixture")
 	}
 	var out, errOut bytes.Buffer
-	code := runHelper([]string{"-pin-file", pinPath, "-lock-file", lock},
+	code := runHelper([]string{"-lock-file", lock},
 		strings.NewReader(validRequestLine()), &out, &errOut, deps)
 	r := helperRun{code: code, stdout: out.String(), stderr: errOut.String(), profile: first}
 	assertFailure(t, r, codeUnsupportedCard)
@@ -565,7 +577,7 @@ func TestSecondInputLineInSeparateReadRejected(t *testing.T) {
 		[]byte(`{"x":1}` + "\n"),
 	}}
 	var out, errOut bytes.Buffer
-	code := runHelper([]string{"-pin-file", pinPath, "-lock-file", lock}, reader, &out, &errOut, deps)
+	code := runHelper([]string{"-lock-file", lock}, reader, &out, &errOut, deps)
 	r := helperRun{code: code, stdout: out.String(), stderr: errOut.String(), openCnt: openCnt}
 	assertFailure(t, r, codeBadRequest)
 	if openCnt != 0 {
@@ -587,7 +599,7 @@ func TestOutputIsOneLineJSON(t *testing.T) {
 		t.Fatal("write pin fixture")
 	}
 	var out, errOut bytes.Buffer
-	code := runHelper([]string{"-pin-file", pinPath, "-lock-file", lock},
+	code := runHelper([]string{"-lock-file", lock},
 		strings.NewReader(validRequestLine()), &out, &errOut, deps)
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0", code)

@@ -87,7 +87,7 @@ esac
 ## Rules that never relax
 
 - Never print or log tokens, cookies, personal codes or portal response bodies. Fixtures are synthetic or sanitized shapes.
-- **PIN1:** never in logs, audit or the dashboard, and only one attempt.
+- **PIN1:** stored encrypted inside the broker only after a successful dashboard card login; never on the command line, in plain form in logs or audit, and the dashboard shows only "PIN stored: yes/no" and the entry form. Only one attempt.
 - **PIN2:** never stored.
 - No live portal calls from CODER tasks. Live writes (bookings, messages) happen only with the owner's explicit consent for that specific action.
 - Never call a booking `create` twice. If it fails, check `appointments` before anything else.

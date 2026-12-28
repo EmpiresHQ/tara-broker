@@ -30,7 +30,7 @@ func TestNoVerifyWhenLocked(t *testing.T) {
 		profiles: []cardProfile{profile},
 	}
 	var out, errOut bytes.Buffer
-	code := runHelper([]string{"-pin-file", pinPath, "-lock-file", lock},
+	code := runHelper([]string{"-lock-file", lock},
 		strings.NewReader(validRequestLine()), &out, &errOut, deps)
 	r := helperRun{code: code, stdout: out.String(), stderr: errOut.String(), openCnt: openCnt}
 	assertFailure(t, r, codeLockedByUs)
@@ -42,70 +42,44 @@ func TestNoVerifyWhenLocked(t *testing.T) {
 	}
 }
 
-func TestNoVerifyBadPinFile(t *testing.T) {
+func TestNoVerifyBadPinValue(t *testing.T) {
 	cases := []struct {
-		name  string
-		setup func(t *testing.T, pinPath string)
+		name string
+		line string
 	}{
-		{
-			name: "missing",
-			setup: func(*testing.T, string) {
-			},
-		},
-		{
-			name: "mode 0644",
-			setup: func(t *testing.T, pinPath string) {
-				if err := os.WriteFile(pinPath, []byte(testPIN), 0600); err != nil {
-					t.Fatal("write pin fixture")
-				}
-				if err := os.Chmod(pinPath, 0644); err != nil {
-					t.Fatal("chmod pin fixture")
-				}
-			},
-		},
-		{
-			name: "symlink",
-			setup: func(t *testing.T, pinPath string) {
-				target := filepath.Join(filepath.Dir(pinPath), "real.pin")
-				if err := os.WriteFile(target, []byte(testPIN), 0600); err != nil {
-					t.Fatal("write pin target")
-				}
-				if err := os.Symlink(target, pinPath); err != nil {
-					t.Fatal("make pin symlink")
-				}
-			},
-		},
-		{
-			name: "letters",
-			setup: func(t *testing.T, pinPath string) {
-				if err := os.WriteFile(pinPath, []byte("12ab56"), 0600); err != nil {
-					t.Fatal("write pin fixture")
-				}
-			},
-		},
+		{"missing", `{"origin":"https://tara.ria.ee","nonce":"` + testNonce() + `","version":2}` + "\n"},
+		{"short", requestLineWithPIN("123") + "\n"},
+		{"long", requestLineWithPIN("1234567890123") + "\n"},
+		{"letters", requestLineWithPIN("12ab56") + "\n"},
+		{"empty", requestLineWithPIN("") + "\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			lock := filepath.Join(dir, "card.lock")
-			pinPath := filepath.Join(dir, "card.pin")
-			tc.setup(t, pinPath)
 			profile := newFakeProfile(t)
 			tr := &fakeTransport{atr: profile.atr}
+			openCnt := 0
 			deps := helperDeps{
-				open:     func() (cardTransport, error) { return tr, nil },
+				open: func() (cardTransport, error) {
+					openCnt++
+					return tr, nil
+				},
 				profiles: []cardProfile{profile},
 			}
 			var out, errOut bytes.Buffer
-			code := runHelper([]string{"-pin-file", pinPath, "-lock-file", lock},
-				strings.NewReader(validRequestLine()), &out, &errOut, deps)
-			r := helperRun{code: code, stdout: out.String(), stderr: errOut.String(), profile: profile}
-			assertFailure(t, r, codePINFile)
+			code := runHelper([]string{"-lock-file", lock},
+				strings.NewReader(tc.line), &out, &errOut, deps)
+			r := helperRun{code: code, stdout: out.String(), stderr: errOut.String(), openCnt: openCnt}
+			assertFailure(t, r, codeBadRequest)
+			if openCnt != 0 {
+				t.Fatalf("transport opened %d times for a bad PIN value, want 0", openCnt)
+			}
 			if profile.verifyCalls != 0 {
 				t.Fatalf("verify calls = %d, want 0", profile.verifyCalls)
 			}
 			if _, err := os.Lstat(lock); !os.IsNotExist(err) {
-				t.Fatal("lock marker was written for an invalid pin file")
+				t.Fatal("lock marker was written for a bad PIN value")
 			}
 		})
 	}
@@ -140,7 +114,7 @@ func TestLockWrittenBeforeVerify(t *testing.T) {
 			ops:      ops,
 		}
 		var out, errOut bytes.Buffer
-		code := runHelper([]string{"-pin-file", pinPath, "-lock-file", lock},
+		code := runHelper([]string{"-lock-file", lock},
 			strings.NewReader(validRequestLine()), &out, &errOut, deps)
 		r := helperRun{code: code, stdout: out.String(), stderr: errOut.String(), profile: profile}
 		if wantCode != "" {

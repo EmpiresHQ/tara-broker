@@ -36,6 +36,7 @@ import (
 const (
 	cardLoopPersonCode = "60001019906"
 	cardLoopPersonName = "Mari Maasikas"
+	cardLoopPIN        = "482913"
 )
 
 var cardLoopStart = time.Date(2026, 2, 1, 12, 0, 0, 0, time.UTC)
@@ -62,34 +63,31 @@ type fakeCardHelperConfig struct {
 func fakeCardHelperMain(args []string) int {
 	for _, a := range args {
 		if a == "-protocol" {
-			_, _ = os.Stdout.WriteString("1\n")
+			_, _ = os.Stdout.WriteString("2\n")
 			return 0
 		}
 	}
-	var pinFile, lockFile string
+	var lockFile string
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
-		case "-pin-file":
-			if i+1 < len(args) {
-				pinFile = args[i+1]
-				i++
-			}
 		case "-lock-file":
 			if i+1 < len(args) {
 				lockFile = args[i+1]
 				i++
 			}
+		default:
+			fmt.Printf("{\"error\":%q}\n", "bad_request")
+			return 1
 		}
 	}
 	fail := func(code string) int {
 		fmt.Printf("{\"error\":%q}\n", code)
 		return 1
 	}
-	_ = lockFile
-	if pinFile == "" {
+	if lockFile == "" {
 		return fail("bad_request")
 	}
-	cfgPath := filepath.Join(filepath.Dir(pinFile), "card-helper-test.json")
+	cfgPath := filepath.Join(filepath.Dir(lockFile), "card-helper-test.json")
 	raw, err := os.ReadFile(cfgPath)
 	if err != nil {
 		return fail("internal")
@@ -112,15 +110,25 @@ func fakeCardHelperMain(args []string) int {
 		return fail("bad_request")
 	}
 	var in struct {
-		Origin string `json:"origin"`
-		Nonce  string `json:"nonce"`
+		Origin  string `json:"origin"`
+		Nonce   string `json:"nonce"`
+		Pin     string `json:"pin"`
+		Version int    `json:"version"`
 	}
 	if err := json.Unmarshal(bytes.TrimSpace(line), &in); err != nil {
 		return fail("bad_request")
 	}
+	if in.Version != 2 || len(in.Pin) < 4 || len(in.Pin) > 12 {
+		return fail("bad_request")
+	}
 	switch cfg.Mode {
-	case "wrong_pin", "pin_tries_low":
-		return fail(cfg.Mode)
+	case "wrong_pin":
+		if err := os.WriteFile(lockFile, []byte("tara-cardsign\n"), 0o600); err != nil {
+			return fail("internal")
+		}
+		return fail("wrong_pin")
+	case "pin_tries_low":
+		return fail("pin_tries_low")
 	case "success":
 		cert, err := base64.StdEncoding.DecodeString(cfg.Certificate)
 		if err != nil {
@@ -302,6 +310,41 @@ func seedCardEligibleService(t *testing.T, st *store.Store, serviceName, code, n
 	}); err != nil {
 		t.Fatal("seeding the eligible card state failed")
 	}
+	seedStoredCardPIN(t, st, cardLoopPIN)
+}
+
+func seedStoredCardPIN(t *testing.T, st *store.Store, pin string) {
+	t.Helper()
+	now := time.Now().Unix()
+	if _, err := st.AdminHash(); errors.Is(err, store.ErrNotFound) {
+		if _, err := st.InitAdminHashWithKey(e2eAdminHash, e2eAdminPassword, 1000, now, nil); err != nil {
+			t.Fatalf("InitAdminHashWithKey: %v", err)
+		}
+	}
+	keys := store.NewKeyring(st, time.Now, 1000, func(_, password string) bool {
+		return password == e2eAdminPassword
+	})
+	if res := keys.Unlock(e2eAdminPassword); res.Status != store.UnlockUnlocked {
+		t.Fatalf("seeding keyring unlock = %q", res.Status)
+	}
+	cipher, err := keys.EncryptCardPIN([]byte(pin))
+	if err != nil {
+		t.Fatalf("EncryptCardPIN: %v", err)
+	}
+	if err := st.SetCardPIN(cipher, now); err != nil {
+		t.Fatalf("SetCardPIN: %v", err)
+	}
+}
+
+func unlockCardTestKeys(t *testing.T, st *store.Store, now func() time.Time) *store.Keyring {
+	t.Helper()
+	keys := store.NewKeyring(st, now, 1000, func(_, password string) bool {
+		return password == e2eAdminPassword
+	})
+	if res := keys.Unlock(e2eAdminPassword); res.Status != store.UnlockUnlocked {
+		t.Fatalf("unlocking the card test keyring = %q", res.Status)
+	}
+	return keys
 }
 
 func cardDaemonDeps(p *fakeportal.Portal, logs io.Writer, onStore func(*store.Store)) deps {
@@ -320,8 +363,10 @@ func cardDaemonDeps(p *fakeportal.Portal, logs io.Writer, onStore func(*store.St
 				onStore(o.Store)
 			}
 		},
-		clock:  p.Clock,
-		logger: slog.New(slog.NewTextHandler(logs, nil)),
+		clock:          p.Clock,
+		unlockPassword: e2eAdminPassword,
+		keyIterations:  1000,
+		logger:         slog.New(slog.NewTextHandler(logs, nil)),
 	}
 }
 
@@ -988,8 +1033,11 @@ func TestCardLoopStopsOnWrongPin(t *testing.T) {
 		r := rows[0]
 		return r.Service == "health" && r.Tool == "card-login" && r.Outcome == "wrong_pin"
 	})
-	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
-		t.Fatal("the fake wrong-PIN helper left a lock file; the stop must come from the durable state")
+	if _, err := os.Stat(lockPath); err != nil {
+		t.Fatal("the wrong-PIN helper did not leave the durable card lock file")
+	}
+	if _, present, err := firstStore.CardPIN(); err != nil || present {
+		t.Fatalf("the wrong stored PIN was not deleted: present=%v err=%v", present, err)
 	}
 	if err := h.stop(t); err != nil {
 		t.Fatalf("the daemon returned an error after stop: %v", err)
@@ -1002,6 +1050,35 @@ func TestCardLoopStopsOnWrongPin(t *testing.T) {
 	}
 	if strings.Contains(logText, cardLoopPersonCode) {
 		t.Error("the card loop log carries the personal code")
+	}
+
+	// Isolate the durable per-portal stop: clear the synthetic shared marker
+	// and seed a usable encrypted PIN before the restart.
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatalf("removing the synthetic shared card lock: %v", err)
+	}
+	restartStore, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("opening the store to seed a usable PIN: %v", err)
+	}
+	restartKeys := store.NewKeyring(restartStore, p.Clock.Now, 1000, func(_, password string) bool {
+		return password == e2eAdminPassword
+	})
+	if res := restartKeys.Unlock(e2eAdminPassword); res.Status != store.UnlockUnlocked {
+		restartStore.Close()
+		t.Fatalf("unlocking the restart keyring = %q", res.Status)
+	}
+	cipher, err := restartKeys.EncryptCardPIN([]byte(cardLoopPIN))
+	if err != nil {
+		restartStore.Close()
+		t.Fatalf("seeding a usable PIN after the stop: %v", err)
+	}
+	if err := restartStore.SetCardPIN(cipher, p.Clock.Now().Unix()); err != nil {
+		restartStore.Close()
+		t.Fatalf("storing the usable PIN after the stop: %v", err)
+	}
+	if err := restartStore.Close(); err != nil {
+		t.Fatalf("closing the restart store: %v", err)
 	}
 
 	// A restart keeps the durable stop and starts no new automatic attempt.
@@ -1638,7 +1715,8 @@ func TestCardGlobalLockNoStopSurvivesRestart(t *testing.T) {
 			t.Fatalf("opening the store: %v", err)
 		}
 		defer st.Close()
-		signer, err := newCardSigner(helper, dir)
+		keys := unlockCardTestKeys(t, st, p.Clock.Now)
+		signer, err := newCardSigner(helper, dir, st, keys, p.Clock.Now)
 		if err != nil {
 			t.Fatalf("newCardSigner: %v", err)
 		}
@@ -1703,7 +1781,8 @@ func TestCardOwnerTerminalFailureSuspendsAndLoopNoRetry(t *testing.T) {
 		if err != nil {
 			t.Fatalf("store.Open: %v", err)
 		}
-		signer, err := newCardSigner(helper, dir)
+		keys := unlockCardTestKeys(t, st, p.Clock.Now)
+		signer, err := newCardSigner(helper, dir, st, keys, p.Clock.Now)
 		if err != nil {
 			st.Close()
 			t.Fatalf("newCardSigner: %v", err)
@@ -1820,7 +1899,8 @@ func TestCardLoopAutomaticLastResult(t *testing.T) {
 		if err != nil {
 			t.Fatalf("store.Open: %v", err)
 		}
-		signer, err := newCardSigner(helper, dir)
+		keys := unlockCardTestKeys(t, st, p.Clock.Now)
+		signer, err := newCardSigner(helper, dir, st, keys, p.Clock.Now)
 		if err != nil {
 			st.Close()
 			t.Fatalf("newCardSigner: %v", err)

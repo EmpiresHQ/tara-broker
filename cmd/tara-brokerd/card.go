@@ -22,10 +22,9 @@ import (
 // The private card files in the state directory and the helper contract.
 const (
 	cardHelperName    = "tara-cardsign"
-	cardPINName       = "card.pin"
 	cardLockName      = "card.lock"
 	cardGuardName     = "card.guard"
-	cardHelperVersion = 1
+	cardHelperVersion = 2
 
 	cardHelperTimeout = 60 * time.Second
 	cardProtocolLimit = 16
@@ -209,108 +208,10 @@ func clearCardBytes(b []byte) {
 	}
 }
 
-// writeCardPINAtomic writes card.pin with mode 0600 in the state directory.
-func writeCardPINAtomic(stateDir string, pin []byte) error {
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		return errors.New("cannot create the state directory")
-	}
-	tmp, err := os.CreateTemp(stateDir, cardPINName+".tmp-*")
-	if err != nil {
-		return errors.New("cannot write the card PIN file")
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return errors.New("cannot write the card PIN file")
-	}
-	if _, err := tmp.Write(pin); err != nil {
-		_ = tmp.Close()
-		return errors.New("cannot write the card PIN file")
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return errors.New("cannot write the card PIN file")
-	}
-	if err := tmp.Close(); err != nil {
-		return errors.New("cannot write the card PIN file")
-	}
-	if err := os.Rename(tmpName, filepath.Join(stateDir, cardPINName)); err != nil {
-		return errors.New("cannot write the card PIN file")
-	}
-	cleanup = false
-	if dir, err := os.Open(stateDir); err == nil {
-		_ = dir.Sync()
-		_ = dir.Close()
-	}
-	return nil
-}
-
-// cardSetPIN reads PIN1 twice without echo on a terminal or once from a pipe
-// and writes it atomically with mode 0600. It never removes a lock marker.
+// cardSetPIN no longer stores PIN1: the owner enters it on the dashboard and
+// it is kept encrypted only after a successful card login.
 func cardSetPIN(stateDir string, stdin io.Reader, stdout, stderr io.Writer, d cardDeps) int {
-	if strings.TrimSpace(stateDir) == "" {
-		return fail(stderr, errors.New("no state directory"))
-	}
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		return fail(stderr, errors.New("cannot create the state directory"))
-	}
-	release, err := acquireCardGuard(filepath.Join(stateDir, cardGuardName))
-	if err != nil {
-		if errors.Is(err, errCardBusy) {
-			return fail(stderr, errCardBusy)
-		}
-		return fail(stderr, errCardGuardFailed)
-	}
-	defer func() { _ = release() }()
-
-	var pin []byte
-	if d.IsTerminal(stdin) {
-		first, err := d.ReadPassword(stdin, stderr, "New PIN1: ")
-		if err != nil || len(first) == 0 {
-			clearCardBytes(first)
-			return fail(stderr, errors.New("cannot read PIN1"))
-		}
-		second, err := d.ReadPassword(stdin, stderr, "Repeat PIN1: ")
-		if err != nil || len(second) == 0 {
-			clearCardBytes(first)
-			clearCardBytes(second)
-			return fail(stderr, errors.New("cannot read PIN1"))
-		}
-		match := bytes.Equal(first, second)
-		clearCardBytes(second)
-		if !match {
-			clearCardBytes(first)
-			return fail(stderr, errors.New("the PINs do not match"))
-		}
-		if !validCardPIN(first) {
-			clearCardBytes(first)
-			return fail(stderr, errors.New("PIN1 must be 4 to 12 digits"))
-		}
-		pin = first
-	} else {
-		line, err := readBoundedLine(stdin, 32)
-		if err != nil {
-			return fail(stderr, errors.New("cannot read PIN1"))
-		}
-		if !validCardPIN(line) {
-			clearCardBytes(line)
-			return fail(stderr, errors.New("PIN1 must be 4 to 12 digits"))
-		}
-		pin = line
-	}
-	defer clearCardBytes(pin)
-
-	if err := writeCardPINAtomic(stateDir, pin); err != nil {
-		return fail(stderr, err)
-	}
-	fmt.Fprintln(stdout, "PIN1 saved")
-	return 0
+	return fail(stderr, errors.New("PIN1 is entered on the dashboard"))
 }
 
 // cardStatus reports the helper, its protocol, the PIN file mode, the lock
@@ -327,18 +228,6 @@ func cardStatus(stateDir, helper string, services []string, stdout, stderr io.Wr
 		}
 	}
 
-	pinPath := filepath.Join(stateDir, cardPINName)
-	pinState := "missing"
-	if info, err := os.Lstat(pinPath); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			pinState = "not a regular file"
-		} else {
-			pinState = fmt.Sprintf("mode %04o", info.Mode().Perm())
-		}
-	} else if !os.IsNotExist(err) {
-		pinState = "unreadable"
-	}
-
 	lockState := "absent"
 	if _, err := os.Lstat(filepath.Join(stateDir, cardLockName)); err == nil {
 		lockState = "present"
@@ -353,7 +242,6 @@ func cardStatus(stateDir, helper string, services []string, stdout, stderr io.Wr
 
 	fmt.Fprintf(stdout, "helper: %s\n", helperDisplay)
 	fmt.Fprintf(stdout, "protocol: %s\n", protocol)
-	fmt.Fprintf(stdout, "pin file: %s (%s)\n", pinPath, pinState)
 	fmt.Fprintf(stdout, "lock: %s\n", lockState)
 	fmt.Fprintf(stdout, "services: %s\n", servicesDisplay)
 	return 0
@@ -447,7 +335,7 @@ func probeCardHelper(ctx context.Context, helper string) (int, error) {
 	if probeCtx.Err() != nil || readErr != nil || waitErr != nil {
 		return 0, errors.New("no card helper")
 	}
-	if string(data) != "1\n" && string(data) != "1" {
+	if string(data) != "2\n" && string(data) != "2" {
 		return 0, errors.New("unsupported card helper protocol")
 	}
 	return cardHelperVersion, nil

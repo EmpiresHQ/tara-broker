@@ -297,6 +297,11 @@ type idemiaHelperResult struct {
 
 func idemiaTestRunHelper(t *testing.T, card *idemiaScriptCard, pinPath, lockPath string, ops *lockOps) idemiaHelperResult {
 	t.Helper()
+	return idemiaTestRunHelperLine(t, card, lockPath, validRequestLine(), ops)
+}
+
+func idemiaTestRunHelperLine(t *testing.T, card *idemiaScriptCard, lockPath, line string, ops *lockOps) idemiaHelperResult {
+	t.Helper()
 	openCount := 0
 	deps := helperDeps{
 		open: func() (cardTransport, error) {
@@ -307,8 +312,8 @@ func idemiaTestRunHelper(t *testing.T, card *idemiaScriptCard, pinPath, lockPath
 		ops:      ops,
 	}
 	var out, errOut bytes.Buffer
-	code := runHelper([]string{"-pin-file", pinPath, "-lock-file", lockPath},
-		strings.NewReader(validRequestLine()), &out, &errOut, deps)
+	code := runHelper([]string{"-lock-file", lockPath},
+		strings.NewReader(line), &out, &errOut, deps)
 	return idemiaHelperResult{code: code, stdout: out.String(), stderr: errOut.String(), openCount: openCount}
 }
 
@@ -483,7 +488,7 @@ func TestSignHappyIDEMIA(t *testing.T) {
 		profiles: builtinProfiles(),
 	}
 	var out, errOut bytes.Buffer
-	code := runHelper([]string{"-pin-file", pinPath, "-lock-file", lockPath},
+	code := runHelper([]string{"-lock-file", lockPath},
 		strings.NewReader(validRequestLine()), &out, &errOut, deps)
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0 (script step %d)", code, card.next)
@@ -553,7 +558,7 @@ func TestNoVerifyWhenTriesTwo(t *testing.T) {
 		profiles: builtinProfiles(),
 	}
 	var out, errOut bytes.Buffer
-	code := runHelper([]string{"-pin-file", pinPath, "-lock-file", lockPath},
+	code := runHelper([]string{"-lock-file", lockPath},
 		strings.NewReader(validRequestLine()), &out, &errOut, deps)
 	if code != 1 {
 		t.Fatalf("exit code = %d, want 1", code)
@@ -611,7 +616,7 @@ func TestNoVerifyWhenCounterUnreadable(t *testing.T) {
 				profiles: builtinProfiles(),
 			}
 			var out, errOut bytes.Buffer
-			code := runHelper([]string{"-pin-file", pinPath, "-lock-file", lockPath},
+			code := runHelper([]string{"-lock-file", lockPath},
 				strings.NewReader(validRequestLine()), &out, &errOut, deps)
 			if code != 1 {
 				t.Fatalf("exit code = %d, want 1", code)
@@ -671,7 +676,7 @@ func TestNoVerifyWhenFCIMissing(t *testing.T) {
 		profiles: builtinProfiles(),
 	}
 	var out, errOut bytes.Buffer
-	code := runHelper([]string{"-pin-file", pinPath, "-lock-file", lockPath},
+	code := runHelper([]string{"-lock-file", lockPath},
 		strings.NewReader(validRequestLine()), &out, &errOut, deps)
 	if code != 1 {
 		t.Fatalf("exit code = %d, want 1", code)
@@ -721,7 +726,7 @@ func TestVerifyRejectsUnexpectedData(t *testing.T) {
 		profiles: builtinProfiles(),
 	}
 	var out, errOut bytes.Buffer
-	code := runHelper([]string{"-pin-file", pinPath, "-lock-file", lockPath},
+	code := runHelper([]string{"-lock-file", lockPath},
 		strings.NewReader(validRequestLine()), &out, &errOut, deps)
 	if code != 1 {
 		t.Fatalf("exit code = %d, want 1", code)
@@ -878,7 +883,7 @@ func TestDER96SignatureAccepted(t *testing.T) {
 		profiles: builtinProfiles(),
 	}
 	var out, errOut bytes.Buffer
-	code := runHelper([]string{"-pin-file", pinPath, "-lock-file", lockPath},
+	code := runHelper([]string{"-lock-file", lockPath},
 		strings.NewReader(validRequestLine()), &out, &errOut, deps)
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0 (script step %d)", code, card.next)
@@ -1039,7 +1044,7 @@ func TestBadSignatureKeepsLock(t *testing.T) {
 				profiles: builtinProfiles(),
 			}
 			var out, errOut bytes.Buffer
-			code := runHelper([]string{"-pin-file", pinPath, "-lock-file", lockPath},
+			code := runHelper([]string{"-lock-file", lockPath},
 				strings.NewReader(validRequestLine()), &out, &errOut, deps)
 			if code != 1 {
 				t.Fatalf("%s: exit code = %d, want 1", tc.name, code)
@@ -1104,62 +1109,39 @@ func TestIDEMIAFailureSuite(t *testing.T) {
 		idemiaTestAssertNoSecrets(t, res.stdout, res.stderr, testPIN, certSubject)
 	})
 
-	t.Run("invalid pin file", func(t *testing.T) {
+	t.Run("invalid pin value", func(t *testing.T) {
 		cases := []struct {
-			name  string
-			setup func(*testing.T, string)
+			name string
+			line string
 		}{
-			{"missing", func(*testing.T, string) {}},
-			{"mode 0644", func(t *testing.T, path string) {
-				if err := os.WriteFile(path, []byte(testPIN), 0600); err != nil {
-					t.Fatal("write pin fixture")
-				}
-				if err := os.Chmod(path, 0644); err != nil {
-					t.Fatal("chmod pin fixture")
-				}
-			}},
-			{"symlink", func(t *testing.T, path string) {
-				target := filepath.Join(filepath.Dir(path), "real.pin")
-				if err := os.WriteFile(target, []byte(testPIN), 0600); err != nil {
-					t.Fatal("write pin target")
-				}
-				if err := os.Symlink(target, path); err != nil {
-					t.Fatal("make pin symlink")
-				}
-			}},
-			{"letters", func(t *testing.T, path string) {
-				if err := os.WriteFile(path, []byte("12ab56"), 0600); err != nil {
-					t.Fatal("write pin fixture")
-				}
-			}},
+			{"missing", `{"origin":"https://tara.ria.ee","nonce":"` + testNonce() + `","version":2}` + "\n"},
+			{"short", requestLineWithPIN("123") + "\n"},
+			{"long", requestLineWithPIN("1234567890123") + "\n"},
+			{"letters", requestLineWithPIN("12ab56") + "\n"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				dir := t.TempDir()
-				pinPath := filepath.Join(dir, "card.pin")
 				lockPath := filepath.Join(dir, "card.lock")
-				tc.setup(t, pinPath)
-				cert, _ := makeTestCert(t, elliptic.P384(), certSubject)
-				steps := idemiaTestBaseSteps(cert, idemiaTestCounterResponse(3, 3))
-				card := newIDEMIAScriptCard(idemiaTestATR(), steps)
-				res := idemiaTestRunHelper(t, card, pinPath, lockPath, nil)
+				card := newIDEMIAScriptCard(idemiaTestATR(), nil)
+				res := idemiaTestRunHelperLine(t, card, lockPath, tc.line, nil)
 				if res.code != 1 {
 					t.Fatalf("exit code = %d, want 1", res.code)
 				}
-				if res.stdout != `{"error":"pin_file"}`+"\n" {
-					t.Fatal("stdout is not the pin_file error")
+				if res.stdout != `{"error":"bad_request"}`+"\n" {
+					t.Fatal("stdout is not the bad_request error")
 				}
 				if res.stderr != "" {
 					t.Fatal("stderr was not empty")
 				}
+				if res.openCount != 0 {
+					t.Fatalf("transport opened %d times, want 0", res.openCount)
+				}
 				if card.verifyAttempts != 0 {
 					t.Fatalf("VERIFY attempts = %d, want 0", card.verifyAttempts)
 				}
-				if card.mismatch >= 0 || card.next != len(card.steps) {
-					t.Fatal("scripted card did not receive the expected commands")
-				}
 				if _, err := os.Lstat(lockPath); !os.IsNotExist(err) {
-					t.Fatal("lock marker was written for an invalid pin file")
+					t.Fatal("lock marker was written for an invalid pin value")
 				}
 				idemiaTestAssertNoSecrets(t, res.stdout, res.stderr, testPIN, "12ab56", certSubject)
 			})

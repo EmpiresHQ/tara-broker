@@ -285,3 +285,14 @@ CREATE TABLE data_key (
 	id         INTEGER PRIMARY KEY CHECK (id = 1)
 );
 `
+
+// schemaV14 stores the encrypted ID card PIN1 in one row, as the whole step
+// from version 13 to version 14. The ciphertext uses the encrypted format and
+// is registered in encryptedColumns; no existing row changes.
+const schemaV14 = `
+CREATE TABLE card_pin (
+	id         INTEGER PRIMARY KEY CHECK (id = 1),
+	ciphertext TEXT NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+`

@@ -20,6 +20,26 @@
 <p><button type="submit">Create a new key</button></p>
 </form>
 </section>
+{{end}}{{if .Data.HasCardPINPanel}}<section class="panel card-pin-panel">
+<h2>ID card PIN1</h2>
+<p class="card-pin-state">PIN stored: {{if .Data.CardPINStored}}yes{{else}}no{{end}}</p>
+{{if and (not .Data.CardPINStored) (not .Data.CardPINUnreadable)}}<p class="meta card-pin-needed">Enter PIN1 on a portal's Connect page to store it.</p>
+{{end}}
+{{if .Data.CardPINLegacy}}<p class="warning card-pin-legacy">The old card.pin file is not read. Enter PIN1 on the dashboard; the old file can be deleted.</p>
+{{end}}{{if .Data.CardPINUnreadable}}<p class="warning card-pin-unreadable">The stored PIN1 cannot be read. Enter PIN1 again to replace it.</p>
+{{end}}{{if not .Data.Locked}}{{if .Data.CardPINServices}}<p class="meta card-pin-replace-hint">Replacing the PIN starts a new ID card login on the selected portal.</p>
+<form method="post" action="/card/pin/replace">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<p><label>Portal <select name="service">{{range .Data.CardPINServices}}<option value="{{.}}">{{.}}</option>{{end}}</select></label></p>
+<p><label>New PIN1 <input type="password" name="card_pin" autocomplete="off" required></label></p>
+<p><button type="submit">Replace PIN and log in</button></p>
+</form>
+{{else}}<p class="meta card-pin-replace-hint">Replacing the PIN starts a new ID card login. No portal is waiting for a login now; open a portal's Connect page when it needs a login and enter the new PIN there.</p>
+{{end}}<form method="post" action="/card/pin/delete">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<p><button type="submit">Delete stored PIN</button></p>
+</form>
+{{end}}</section>
 {{end}}<script src="/static/copy.js" defer></script>
 {{if .Data.Update.Show}}<section class="update">
 {{if .Data.Update.Summary}}<p>{{.Data.Update.Summary}}</p>

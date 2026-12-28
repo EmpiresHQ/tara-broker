@@ -480,8 +480,8 @@ func TestMigrateV12ToV13KeepsData(t *testing.T) {
 		t.Fatalf("Open of a version-12 database: %v", err)
 	}
 	defer s.Close()
-	if v := metaValue(t, s, "schema_version"); v != "13" {
-		t.Fatalf("schema_version = %q, want 13", v)
+	if v := metaValue(t, s, "schema_version"); v != "14" {
+		t.Fatalf("schema_version = %q, want 14", v)
 	}
 	hash, err := s.AdminHash()
 	if err != nil || hash != "synthetic-hash" {
