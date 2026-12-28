@@ -58,11 +58,11 @@ func TestBindingValidates(t *testing.T) {
 			{
 				Origin: "https://tara.ria.ee",
 				Routes: []authn.Route{
-					{Key: "qr-init", Method: "POST", Path: "/auth/sid/qr-code/init"},
+					{Key: "qr-init", Method: "POST", Path: "/auth/sid/qr-code/init", HTML: true},
 					{Key: "qr-poll", Method: "GET", Path: "/auth/sid/qr-code/poll"},
-					{Key: "mid-init", Method: "POST", Path: "/auth/mid/init"},
+					{Key: "mid-init", Method: "POST", Path: "/auth/mid/init", HTML: true},
 					{Key: "mid-poll", Method: "GET", Path: "/auth/mid/poll"},
-					{Key: "accept", Method: "POST", Path: "/auth/accept"},
+					{Key: "accept", Method: "POST", Path: "/auth/accept", HTML: true},
 				},
 				AllowRedirectGET: true,
 			},

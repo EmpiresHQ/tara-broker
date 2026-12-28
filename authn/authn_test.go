@@ -235,6 +235,22 @@ func TestValidateBinding(t *testing.T) {
 			b.ProviderRoutes[0].Routes[0].HTML = true
 			b.ProviderRoutes[0].Routes[0].Method = "POST"
 		}},
+		{"provider POST HTML on another origin", func(b *Binding) {
+			b.ProviderRoutes[0].Origin = "https://tara.example"
+			b.ProviderRoutes[0].Routes[0] = Route{Key: "accept", Method: "POST", Path: "/auth/accept", HTML: true}
+		}},
+		{"provider POST HTML with a wrong TARA path", func(b *Binding) {
+			b.ProviderRoutes[0].Origin = "https://tara.ria.ee"
+			b.ProviderRoutes[0].Routes[0] = Route{Key: "accept", Method: "POST", Path: "/auth/other", HTML: true}
+		}},
+		{"provider POST HTML with a mismatched TARA key and path", func(b *Binding) {
+			b.ProviderRoutes[0].Origin = "https://tara.ria.ee"
+			b.ProviderRoutes[0].Routes[0] = Route{Key: "qr-init", Method: "POST", Path: "/auth/accept", HTML: true}
+		}},
+		{"provider PUT route marked HTML", func(b *Binding) {
+			b.ProviderRoutes[0].Routes[0].HTML = true
+			b.ProviderRoutes[0].Routes[0].Method = "PUT"
+		}},
 		{"route path has a partial template", func(b *Binding) { b.Routes[0].Path = "/toolaud/x{id}" }},
 		{"route path has a template beside a literal", func(b *Binding) { b.Routes[0].Path = "/toolaud/{id}x" }},
 		{"route path has an empty template name", func(b *Binding) { b.Routes[0].Path = "/toolaud/{}" }},
@@ -275,6 +291,18 @@ func TestValidateBinding(t *testing.T) {
 	b.Routes[0].Path = "/sso/re%252Fsume"
 	if err := ValidateBinding(b, portal); err != nil {
 		t.Errorf("ValidateBinding(route path /sso/re%%252Fsume) = %v, want nil", err)
+	}
+	for _, r := range []Route{
+		{Key: "qr-init", Method: "POST", Path: "/auth/sid/qr-code/init", HTML: true},
+		{Key: "mid-init", Method: "POST", Path: "/auth/mid/init", HTML: true},
+		{Key: "accept", Method: "POST", Path: "/auth/accept", HTML: true},
+	} {
+		b = goodBinding()
+		b.ProviderRoutes[0].Origin = "https://tara.ria.ee"
+		b.ProviderRoutes[0].Routes[0] = r
+		if err := ValidateBinding(b, portal); err != nil {
+			t.Errorf("ValidateBinding(approved TARA HTML POST route %q) = %v, want nil", r.Key, err)
+		}
 	}
 }
 

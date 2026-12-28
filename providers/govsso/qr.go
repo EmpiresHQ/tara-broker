@@ -73,12 +73,13 @@ var (
 	anyCSRFRe  = regexp.MustCompile(`name="_csrf"\s+value="([^"]+)"`)
 )
 
-// qrRoutes declares the two TARA operations of the QR exchange. The poll is
-// a GET: TARA treats a POST as a duplicate request and ends the whole login
-// session (docs/tara-login.md).
+// qrRoutes declares the two TARA operations of the QR exchange. The init
+// answers with TARA's login page, and the poll is a GET: TARA treats a POST
+// poll as a duplicate request and ends the whole login session
+// (docs/tara-login.md).
 func qrRoutes() []authn.Route {
 	return []authn.Route{
-		{Key: "qr-init", Method: "POST", Path: qrInitPath},
+		{Key: "qr-init", Method: "POST", Path: qrInitPath, HTML: true},
 		{Key: "qr-poll", Method: "GET", Path: qrPollPath},
 	}
 }

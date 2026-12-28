@@ -307,7 +307,7 @@ func newLoginRuntime(parent context.Context, cfg loginRuntimeConfig) (*loginRunt
 		rt.browserOrigins[origin] = true
 	}
 	for _, r := range cfg.Routes {
-		if !validRuntimeRoute(r, false) {
+		if !validRuntimeRoute(r, false, "") {
 			return nil, errLoginRuntimeArgs
 		}
 		if _, dup := rt.portal[r.Key]; dup {
@@ -332,7 +332,7 @@ func newLoginRuntime(parent context.Context, cfg loginRuntimeConfig) (*loginRunt
 		}
 		rt.rules[origin] = issuerRule{origin: origin, allowRedirectGET: rule.AllowRedirectGET}
 		for _, r := range rule.Routes {
-			if !validRuntimeRoute(r, true) {
+			if !validRuntimeRoute(r, true, origin) {
 				return nil, errLoginRuntimeArgs
 			}
 			// The portal and issuer key namespaces are disjoint: one key names
@@ -1455,7 +1455,8 @@ const (
 // everywhere. A PNG earns the 128 KiB PNG allowance only on an operation that
 // expects frames; elsewhere it stays under the operation's own limit. An
 // ordinary authentication operation keeps 64 KiB whatever the server labels
-// its reply; only a declared HTML provider route gets the 1 MiB HTML limit.
+// its reply; only a declared HTML provider GET route, or one of the approved
+// TARA POST page routes, gets the 1 MiB HTML limit.
 func requestBodyLimit(op runtimeOperation, contentType string) (int64, error) {
 	media, _, err := mime.ParseMediaType(contentType)
 	if err != nil {
@@ -1765,9 +1766,9 @@ func (rt *loginRuntime) checkBareURL(u *url.URL) error {
 // validRuntimeRoute checks a declared route: a key, a closed method and an
 // exact or templated absolute path with no query, fragment or traversal. A
 // `{name}` template may stand as one whole segment and an HTML reply may be
-// declared, both on provider routes only; a partial brace, an empty name or a
-// repeated name is refused.
-func validRuntimeRoute(r authn.Route, provider bool) bool {
+// declared on a provider GET route or an approved TARA POST page route; a
+// partial brace, an empty name or a repeated name is refused.
+func validRuntimeRoute(r authn.Route, provider bool, origin string) bool {
 	if r.Key == "" {
 		return false
 	}
@@ -1785,8 +1786,19 @@ func validRuntimeRoute(r authn.Route, provider bool) bool {
 	if !provider && strings.ContainsAny(r.Path, "{}") {
 		return false
 	}
-	if r.HTML && (!provider || r.Method != http.MethodGet) {
-		return false
+	if r.HTML {
+		if !provider {
+			return false
+		}
+		switch r.Method {
+		case http.MethodGet:
+		case http.MethodPost:
+			if !approvedRuntimeHTMLPostRoute(origin, r) {
+				return false
+			}
+		default:
+			return false
+		}
 	}
 	if pathArgProblem(r.Path) != "" {
 		return false
@@ -1797,6 +1809,23 @@ func validRuntimeRoute(r authn.Route, provider bool) bool {
 		}
 	}
 	return true
+}
+
+// approvedRuntimeHTMLPostRoute reports whether r is one of the three TARA
+// POST operations whose reply is an HTML page.
+func approvedRuntimeHTMLPostRoute(origin string, r authn.Route) bool {
+	if origin != defaultTARABase {
+		return false
+	}
+	switch r.Key {
+	case "qr-init":
+		return r.Path == "/auth/sid/qr-code/init"
+	case "mid-init":
+		return r.Path == "/auth/mid/init"
+	case "accept":
+		return r.Path == "/auth/accept"
+	}
+	return false
 }
 
 // declaredRuntimeOrigin parses a declared origin: an exact origin with no
