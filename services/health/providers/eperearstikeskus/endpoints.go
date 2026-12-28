@@ -3,16 +3,18 @@ package eperearstikeskus
 import "github.com/EmpiresHQ/tara-broker/tara"
 
 // The portal's REST paths live below /egp_core. The three Smart-ID QR posts
-// are login routes declared by the binding; the session context is the one
-// service endpoint used in this task.
+// are login routes declared by the binding; the service endpoints are the
+// session context, the code tables and the canonical FETCH operation.
 const (
 	restPrefix = "/egp_core/rest"
 
 	contextEndpoint = "session-context"
 	contextPath     = restPrefix + "/get-session-context/"
 
-	classificatorsPath = restPrefix + "/fetch-all-classificators/"
-	generalRequestPath = restPrefix + "/general-request/"
+	classificatorsEndpoint = "classificators"
+	classificatorsPath     = restPrefix + "/fetch-all-classificators/"
+	fetchEndpoint          = "fetch"
+	generalRequestPath     = restPrefix + "/general-request/"
 
 	qrInitPath    = restPrefix + "/authenticate/smart-id/qr/init"
 	qrRefreshPath = restPrefix + "/authenticate/smart-id/qr/refresh"
@@ -28,5 +30,21 @@ var endpoints = []tara.Endpoint{
 		Path:          contextPath,
 		AgentReadable: true,
 		SendOrigin:    true,
+	},
+	{
+		Name:          classificatorsEndpoint,
+		Method:        "POST",
+		Path:          classificatorsPath,
+		AgentReadable: true,
+		SendOrigin:    true,
+		ValidateBody:  validateClassificatorsBody,
+	},
+	{
+		Name:          fetchEndpoint,
+		Method:        "POST",
+		Path:          generalRequestPath,
+		AgentReadable: true,
+		SendOrigin:    true,
+		ValidateBody:  validateFetchBody,
 	},
 }
