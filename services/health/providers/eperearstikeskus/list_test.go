@@ -736,6 +736,84 @@ func TestWholeItemPage(t *testing.T) {
 	})
 }
 
+func TestListStreamTotals(t *testing.T) {
+	makeRows := func(t *testing.T, n int) []map[string]any {
+		t.Helper()
+		rows := make([]map[string]any, 0, n)
+		for i := 0; i < n; i++ {
+			rows = append(rows, makeRow(t, codesA, rowSpec{
+				id: int64(990000 + i), at: "2026-03-05T09:00:00.000+0000",
+				status: codesA.statusIn, threadTop: true,
+			}))
+		}
+		return rows
+	}
+	serveStream := func(t *testing.T, rows []map[string]any, totals []any) *listTestClient {
+		t.Helper()
+		return newListClient(t, codesA, func(kind fetchKind, limit, offset int, body []byte) (int, []byte) {
+			switch kind {
+			case fetchInbound:
+				page := offset / limit
+				items := []map[string]any{}
+				if offset < len(rows) {
+					end := offset + limit
+					if end > len(rows) {
+						end = len(rows)
+					}
+					items = rows[offset:end]
+				}
+				var total any
+				if page < len(totals) {
+					total = totals[page]
+				}
+				return http.StatusOK, acceptedItemsBodyTotals(t, limit, offset, nil, total, items)
+			case fetchOutbound:
+				return http.StatusOK, acceptedItemsBodyTotals(t, limit, offset, nil, nil, []map[string]any{})
+			default:
+				t.Fatalf("unexpected fetch kind %d", kind)
+				return 0, nil
+			}
+		})
+	}
+	assertFailed := func(t *testing.T, client *listTestClient, got any, err error) {
+		t.Helper()
+		if got != nil || !errors.Is(err, errUnreadableAnswer) || tara.CodeOf(err) != tara.CodeUpstream {
+			t.Fatalf("conflicting total result = %v, err = %v, want fixed safe error and no result", got, err)
+		}
+		if reqs := fetchRequestsOf(client); len(reqs) != 2 {
+			t.Fatalf("conflicting total made %d fetch request(s), want 2", len(reqs))
+		}
+	}
+
+	t.Run("changed total fails safely", func(t *testing.T) {
+		client := serveStream(t, makeRows(t, 10), []any{12, 10})
+		got, err := callConversations(t, client, `{}`)
+		assertFailed(t, client, got, err)
+	})
+
+	t.Run("later null total keeps the remembered total", func(t *testing.T) {
+		client := serveStream(t, makeRows(t, 12), []any{12, nil})
+		got, err := callConversations(t, client, `{"limit":25}`)
+		if err != nil {
+			t.Fatalf("later null total returned an error: %v", err)
+		}
+		out, _ := decodeListResult(t, got)
+		if out.Total != 12 || len(out.Items) != 12 || !out.Complete || out.NextOffset != nil {
+			t.Fatalf("later null total envelope = %+v", out)
+		}
+
+		client = serveStream(t, makeRows(t, 12), []any{10, nil})
+		got, err = callConversations(t, client, `{}`)
+		assertFailed(t, client, got, err)
+	})
+
+	t.Run("stream ending short of the total fails safely", func(t *testing.T) {
+		client := serveStream(t, makeRows(t, 11), []any{12, nil})
+		got, err := callConversations(t, client, `{}`)
+		assertFailed(t, client, got, err)
+	})
+}
+
 func TestStrictInput(t *testing.T) {
 	badArgs := []string{
 		`{"personId":"500001"}`,

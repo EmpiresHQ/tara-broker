@@ -621,6 +621,54 @@ func TestThreadIncomplete(t *testing.T) {
 	})
 }
 
+func TestConversationStreamTotals(t *testing.T) {
+	rows := make([]map[string]any, 0, listFetchPageSize)
+	for i := 0; i < listFetchPageSize; i++ {
+		rows = append(rows, makeRow(t, codesA, rowSpec{
+			id: int64(991000 + i), at: "2026-03-05T09:00:00.000+0000",
+			status: codesA.statusIn, threadTop: true,
+		}))
+	}
+	client := newListClient(t, codesA, func(kind fetchKind, limit, offset int, body []byte) (int, []byte) {
+		switch kind {
+		case fetchInbound:
+			if offset == 0 {
+				return http.StatusOK, acceptedItemsBodyTotals(t, limit, offset, nil, 12, rows)
+			}
+			return http.StatusOK, acceptedItemsBodyTotals(t, limit, offset, nil, 10, []map[string]any{})
+		case fetchOutbound:
+			return http.StatusOK, acceptedItemsBody(t, limit, offset, []map[string]any{})
+		case fetchDetail:
+			if id := fetchDetailRequestID(t, body); id != "991000" {
+				t.Fatalf("unexpected detail request for %s", id)
+			}
+			return http.StatusOK, acceptedItemsBody(t, limit, offset, []map[string]any{rows[0]})
+		default:
+			t.Fatalf("unexpected fetch kind %d", kind)
+			return 0, nil
+		}
+	})
+	got, err := callConversation(t, client, `{"thread_id":"991000"}`)
+	if got != nil || !errors.Is(err, errUnreadableAnswer) || tara.CodeOf(err) != tara.CodeUpstream {
+		t.Fatalf("conversation changed total result = %v, err = %v, want fixed safe error and no result", got, err)
+	}
+	var inbound, outbound int
+	for _, req := range fetchRequestsOf(client) {
+		kind, _, _ := parseFetchForTest(t, req.Body)
+		switch kind {
+		case fetchInbound:
+			inbound++
+		case fetchOutbound:
+			outbound++
+		case fetchDetail:
+			t.Fatal("conversation changed total sent a detail request")
+		}
+	}
+	if inbound != 2 || outbound != 0 {
+		t.Fatalf("conversation changed total made inbound %d outbound %d fetch request(s), want 2 and 0", inbound, outbound)
+	}
+}
+
 func TestThreadOrderingAndBudget(t *testing.T) {
 	t.Run("tied insert times break by ascending id", func(t *testing.T) {
 		rootID := int64(952001)
