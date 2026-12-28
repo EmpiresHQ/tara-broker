@@ -126,7 +126,9 @@ func (p *writePlugin) Tools() []service.Tool {
 				}
 				if p.partial {
 					if _, err := op.Client.Do(ctx, tara.Request{Endpoint: "send_two", Header: header, Body: args}); err != nil {
-						return nil, err
+						if tara.CodeOf(err) != tara.CodeDeliveryUnknown {
+							return nil, err
+						}
 					}
 					if p.invalid.Load() != 0 {
 						return nil, tara.Errf(tara.CodeUpstream, "synthetic rejected mutation")
@@ -402,6 +404,16 @@ func TestCheckAuthorizedAnswerRejectsArbitraryText(t *testing.T) {
 		isError: true,
 	}); msg != "" {
 		t.Error("checkAuthorizedAnswer rejected the fixed message for upstream_failure")
+	}
+}
+
+// TestCheckAuthorizedAnswerAcceptsPortalUnknownMessage checks that the portal
+// write advice registered in package tara is a permitted fixed error.
+func TestCheckAuthorizedAnswerAcceptsPortalUnknownMessage(t *testing.T) {
+	c := Case{Outcome: string(tara.CodeDeliveryUnknown)}
+	text := string(tara.CodeDeliveryUnknown) + ": " + tara.PortalUnknownMessage
+	if msg := checkAuthorizedAnswer(c, callResult{text: text, isError: true}); msg != "" {
+		t.Errorf("checkAuthorizedAnswer rejected the portal write advice: %s", msg)
 	}
 }
 

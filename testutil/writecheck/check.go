@@ -597,6 +597,8 @@ var fixedErrorMessages = map[tara.Code]map[string]bool{
 		"could not build the switch body":                  true,
 		"could not start a login":                          true,
 		"counties must be up to 20 codes of 1 to 4 digits": true,
+		"DELETE endpoint requires a write tool":            true,
+		"DELETE endpoint takes no body":                    true,
 		"duplicate binding key":                            true,
 		"duplicate header":                                 true,
 		"duplicate platform code":                          true,
@@ -726,6 +728,7 @@ var fixedErrorMessages = map[tara.Code]map[string]bool{
 	},
 	tara.CodeDeliveryUnknown: {
 		"delivery unknown, check the conversation before sending again": true,
+		tara.PortalUnknownMessage: true,
 	},
 	tara.CodeDenied: {
 		"no access to this service":           true,

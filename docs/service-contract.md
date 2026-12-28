@@ -72,7 +72,7 @@ A portal implements service.Plugin. An identity provider implements authn.Provid
 
 1. **Stateless between calls.** No fields that change after construction: no cached personal code, no cached expiry, no "current actor". Everything a method needs comes from its arguments or from the portal.
 2. **Only declared endpoints, only through the client.** No `net/http` client of its own, no other network access, no file access, no goroutines, no timers.
-3. **Effects follow tool authority.** Read endpoints require AgentReadable and any OnlyTool match. A write requires the exact AgentWriteTool, Write and an execution-time grant. No generic SAVE or DELETE. Validate shared paths by exact payload. Only the reviewed E11 acknowledgment is a read-grant effect. Release the client on return.
+3. **Effects follow tool authority.** Read endpoints require AgentReadable and any OnlyTool match. A write requires the exact AgentWriteTool, Write and an execution-time grant. A `DELETE` endpoint is a named write only: it has StateChanging, no body, and is never retried. No generic SAVE mode or undeclared DELETE operation. Validate shared paths by exact payload. Only the reviewed E11 acknowledgment is a read-grant effect. Release the client on return.
 4. **Patient scope comes from verified identity.** Derive patient IDs from verified portal context. An explicit clinic, thread or action ID is a target that must be checked for membership. Reject uncertain scope or roles.
 5. **Strict arguments.** Every handler starts with `service.DecodeArgs`; an unknown argument is `bad_request` and no request is sent.
 6. **The status mapping below, without exceptions.**
@@ -83,7 +83,7 @@ A portal implements service.Plugin. An identity provider implements authn.Provid
 
 ## Status mapping
 
-Apply the table to ordinary reads and service operations. Require authenticated evidence even on 200. Explicit anonymous flags or null user may establish expiry. Missing fields are malformed. For a dispatched mutation preserve confirmed delivery, partial follow-up or unknown outcome under contracts §7. Never replay a mutation after a lost response or failed identity check.
+Apply the table to ordinary reads and service operations. Require authenticated evidence even on 200. Explicit anonymous flags or null user may establish expiry. Missing fields are malformed. For a dispatched mutation preserve confirmed delivery, partial follow-up or unknown outcome under contracts §7. Once a named write has left the process, a 5xx status, a firewall block page or header, a lost required cookie and a broken connection are `delivery_unknown` from `Do` with exactly one dispatch, instead of `blocked` or an expiry sentinel; session cleanup still runs. A handler that already holds an accepted first receipt may turn a later `delivery_unknown` into a partial receipt. Never replay a mutation after a lost response or failed identity check. New portal write tools use `tara.PortalUnknownMessage` (“delivery unknown, check on the portal before sending again”); clinical conversation tools keep the conversation advice.
 
 | Situation | In `Liveness` | In `Switch` | Everywhere else |
 | --- | --- | --- | --- |
@@ -94,7 +94,7 @@ Apply the table to ordinary reads and service operations. Require authenticated 
 | 404 (not the identity refusal) | upstream | — | `resource_denied` |
 | request rejected as malformed (400, 406, 415) | upstream | `SwitchProtocol` | upstream |
 | 429 | upstream | `SwitchAmbiguous` + upstream | upstream |
-| 5xx, or an error from `Client.Do` | upstream (the error from `Do` unchanged) | `SwitchAmbiguous` + that error | upstream (the error from `Do` unchanged) |
+| 5xx, or an error from `Client.Do` | upstream (the error from `Do` unchanged) | `SwitchAmbiguous` + that error | upstream (the error from `Do` unchanged); `delivery_unknown` for a named write after dispatch |
 
 "upstream" means `tara.Errf(tara.CodeUpstream, ...)`. The core turns `ErrMaybeExpired` into either "not connected" (if `Liveness` confirms) or `resource_denied`.
 
