@@ -71,8 +71,6 @@ The body of an inquiry, a document (`documents/incoming/{id}`, files) and an off
 
 The response shapes, the error answers and what the board does after each request are not known.
 
-The exact path of the inbox writes is `resourceUrl + "/new"` and `"/{id}/reply"` in the code; that `resourceUrl` is `…/inbox` is an inference to confirm.
-
 ## Everything the pages can request
 
 ### `/benefit`
