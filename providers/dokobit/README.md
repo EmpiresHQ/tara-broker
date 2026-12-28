@@ -1,6 +1,6 @@
 # Dokobit identity provider (as observed)
 
-State: the headless classic Smart-ID binding (`dokobit.Headless`, E22-T4c) is implemented and is the primary path for classic Smart-ID; the embedded widget binding (`dokobit.Embedded`, E22-T4a) is implemented for owner-interactive use; the hosted return is unavailable and adds no offer (E22-T5). Plan: [E22](../../docs/plan/E22-dokobit-perearst24.md). First consumer: [perearst24](../../services/health/providers/perearst24/README.md).
+State: the headless binding (`dokobit.Headless`, E22-T4c) is the primary path for classic Smart-ID and now also carries the local ID card exchange through Dokobit's Web eID routes (measured live once on 2026-12-28, task 054); the embedded widget binding (`dokobit.Embedded`, E22-T4a) is implemented for owner-interactive use; the hosted return is unavailable and adds no offer (E22-T5). Plan: [E22](../../docs/plan/E22-dokobit-perearst24.md). First consumer: [perearst24](../../services/health/providers/perearst24/README.md).
 
 Sources: `HANDOFF-perearst24.md` (a manual widget login through a throwaway page, 2026-12-16) and the E22 owner Additions (headless classic Smart-ID, measured live with the owner on 2026-12-16: three pushes, the third end to end). Anything else is **unknown**.
 
@@ -11,9 +11,9 @@ Sources: `HANDOFF-perearst24.md` (a manual widget login through a throwaway page
 - The broker's binding is the attempt: one mint, one jar, one token, used once. Measured: sending the `sessionToken` in place of the returned `secretToken` gives 500 from the portal. Unknown: how the portal treats a token from another mint, a replayed token, or a finish on a fresh jar. Refuse each of these locally.
 - `sessionToken` sits in id.dokobit.com URL paths (`/auth/{token}`, `/api/authentication/{token}/...`). That cannot be avoided. Never put it, `secretToken`, the personal code or the phone in broker URLs, logs, audit, status, socket or MCP.
 
-## Headless path (primary for classic Smart-ID)
+## Headless path (primary for classic Smart-ID and local ID card)
 
-Plain HTTP on the attempt's client, with no browser and no Dokobit JS. Implemented by `dokobit.Headless` (binding key `dokobit-headless`, E22-T4c): classic Smart-ID only, `InputPersonalCode`, `SurfaceCompare`, `StoredPush`, over the three templated provider routes on the exact `https://id.dokobit.com` origin (`GET /auth/{token}`, `POST /api/authentication/{token}/smartid`, `GET /api/authentication/{token}/smartid/status`), with no redirects, one start per attempt and no start retry. The config's action and status path must equal the declared templated paths for the minted token before the start is sent. The four-digit control code is published on the compare surface with a leading zero preserved. `status:"error"` maps to a fixed local refusal, a missing or malformed control code or token is refused before any further request, and session token, secret token and personal code never enter errors or any place except the token path and the two declared request bodies. The exact JSON shape inside each form field descriptor is not recorded, so only the measured route, method, action and status path are enforced:
+Plain HTTP on the attempt's client, with no browser and no Dokobit JS. Implemented by `dokobit.Headless` (binding key `dokobit-headless`, E22-T4c): classic Smart-ID (`InputPersonalCode`, `SurfaceCompare`, `StoredPush`) and, when configured with a portal `Origin` and checked `CardFinish` route, the input-free, surface-free `LocalCard` offer. The binding declares five templated provider routes on the exact `https://id.dokobit.com` origin: the three classic Smart-ID routes (`GET /auth/{token}`, `POST /api/authentication/{token}/smartid`, `GET /api/authentication/{token}/smartid/status`) beside the two Web eID card routes (`GET /api/authentication/{token}/web-eid/challenge`, `POST /api/authentication/{token}/web-eid/login`). No redirects are followed, one start per attempt and no start retry. The config's action and status path must equal the declared templated paths for the minted token before the start is sent. The four-digit control code is published on the compare surface with a leading zero preserved. `status:"error"` maps to a fixed local refusal, a missing or malformed control code or token is refused before any further request, and session token, secret token, nonce, certificate, signature and personal code never enter errors or any place except the token path and the declared request bodies. The exact JSON shape inside each form field descriptor is not recorded, so only the measured route, method, action and status path are enforced:
 
 1. Form config: `GET /auth/{sessionToken}?locale=et&version=2` with `X-Requested-With: XMLHttpRequest`. The answer is HTML with `<div id="dokobit-identity-config">`. Its `data-*` attributes hold HTML-escaped JSON:
    - `data-supported-methods`: `mobile`, `smartid`, `smartcard` for this tenant.
@@ -30,6 +30,18 @@ Plain HTTP on the attempt's client, with no browser and no Dokobit JS. Implement
 4. The portal finishes with `secretToken`.
 
 Mobile-ID follows the same pattern with the mobile form and status URL. It was **not exercised**. Which headers id.dokobit.com requires beyond `X-Requested-With`, and whether it checks `Origin` or `Referer`, is **unknown**. The broker's minimal header set worked for Smart-ID.
+
+### Local ID card through Dokobit Web eID (task 054)
+
+Measured live once on 2026-12-28 with one full login. The card proof is signed over the **portal's** origin (for perearst24 `https://www.perearst24.ee`), never over `id.dokobit.com`: the widget runs in the portal's page and the origin comes from the portal's declaration in `Portal.Origin`, never from an answer.
+
+1. The same mint and form config as classic Smart-ID (`GET /auth/{token}?locale=et&version=2`), now with `Origin: <portal origin>` as well as `X-Requested-With: XMLHttpRequest`. `data-supported-methods` must include `smartcard`, and the same config element must carry the case-insensitive `data-web-e-id-config` attribute whose JSON has `challengeUrl` and `loginUrl` exactly `/api/authentication/{token}/web-eid/challenge` and `/api/authentication/{token}/web-eid/login` for the minted token. `mobileLoginUrl` is not used. A config without `smartcard` or without the Web eID attribute does not break classic Smart-ID.
+2. `GET https://id.dokobit.com{challengeUrl}?locale=et` with `X-Requested-With` and the portal `Origin` must answer exactly HTTP 200 `{status:"ok", nonce}` with a nonce valid under `authn.ValidCardNonce` (44 to 128 printable ASCII characters). A bad or missing nonce, a `status:"error"` or a non-200 answer ends the attempt before any signer call.
+3. One `Runtime.CardProof` call signs the challenge nonce over the portal origin. The returned Web eID token is validated with `authn.ValidateWebEIDToken`.
+4. `POST https://id.dokobit.com{loginUrl}?locale=et` with `X-Requested-With`, the portal `Origin` and `Content-Type: application/json` sends `{"authToken":"<standard base64 of the token's JSON>"}` — a third wire form (standard base64 of the token object, neither an object nor a plain JSON string). It must answer exactly HTTP 200 `{status:"ok", secretToken}` with a 64-character opaque secret token.
+5. On the minting jar, the card's own declared finish route submits `{dokobitReturnToken: secretToken, locale: "et"}`. For the card only, the finish must be exactly HTTP 200 and a JSON object carrying all of `expiration`, `subject` and `userClaim`; classic Smart-ID keeps its status-only finish through the normal finish route. The portal's own config person check then follows unchanged.
+
+A `status:"error"`, any non-200 answer, a malformed answer or any wrong or foreign path is a fixed local refusal whose text is never shown, logged or audited. The local card uses the same per-portal switch, helper, guards, lock and PIN1 enrolment as every other card portal (tasks 051 and 059). The embedded widget binding is unchanged.
 
 ## Input ownership and control code
 
@@ -66,6 +78,6 @@ The binding offers only the embedded classic widget (`SurfaceWidget`); a hosted 
 | Smart-ID classic | pass | unknown | pass |
 | Smart-ID QR | blocked (off) | blocked | blocked |
 | Mobile-ID | unknown | unknown | unknown |
-| ID card | unknown | unknown | blocked |
+| ID card | pass through Dokobit Web eID (measured once 2026-12-28); local card helper only | blocked: no widget card | blocked: no stored push for the card |
 
 Open items, and the E22 rows they gate, are listed in the [perearst24 README](../../services/health/providers/perearst24/README.md#open-items). Contracts §6 now declares both `Embedded` and `Headless`, and the measured addition permits templated provider routes for the headless paths on the exact Dokobit origin; E22-T7a binds perearst24 to `dokobit.Headless`.

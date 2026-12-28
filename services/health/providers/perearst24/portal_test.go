@@ -21,8 +21,8 @@ func (c *offerGatePortalIO) JSON(context.Context, string, any, any) error {
 }
 
 // TestNoUnapprovedOffer checks that the registered portal exposes only the
-// one verified headless classic Smart-ID stored push, with no widget, QR,
-// Mobile-ID, card or redirect capability, that its catalog manifest declares
+// verified headless classic Smart-ID stored push and the local ID card, with
+// no widget, QR, Mobile-ID or redirect capability, that its catalog manifest declares
 // the passive nine-hour session budget and the two exact session cookies, and
 // that the configured origin gate refuses a foreign tenant before any portal
 // request.
@@ -81,8 +81,8 @@ func TestNoUnapprovedOffer(t *testing.T) {
 	if b.Provider == nil || b.Provider.ID() != "dokobit" {
 		t.Fatal("binding does not carry the dokobit provider")
 	}
-	if want := []authn.Method{authn.MethodSmartIDCode}; !reflect.DeepEqual(b.Allowed, want) {
-		t.Error("binding Allowed is not exactly classic Smart-ID")
+	if want := []authn.Method{authn.MethodSmartIDCode, authn.MethodIDCard}; !reflect.DeepEqual(b.Allowed, want) {
+		t.Error("binding Allowed is not exactly classic Smart-ID and the local ID card")
 	}
 	if len(b.ProviderRoutes) != 1 || b.ProviderRoutes[0].Origin != "https://id.dokobit.com" {
 		t.Error("the binding does not declare exactly the Dokobit issuer origin")
@@ -92,24 +92,44 @@ func TestNoUnapprovedOffer(t *testing.T) {
 	}
 
 	offers := b.Provider.Offers()
-	if len(offers) != 1 {
-		t.Fatalf("the provider offers %d method(s), want exactly 1", len(offers))
+	if len(offers) != 2 {
+		t.Fatalf("the provider offers %d method(s), want classic Smart-ID and the local ID card", len(offers))
 	}
-	offer := offers[0]
-	if offer.Binding != "dokobit-headless" || offer.Provider != "dokobit" ||
-		offer.Method != authn.MethodSmartIDCode || offer.Input != authn.InputPersonalCode ||
-		offer.Surface != authn.SurfaceCompare || !offer.StoredPush ||
-		offer.LocalCard || len(offer.Choices) != 0 {
-		t.Error("the only offer is not the verified headless classic Smart-ID stored push")
-	}
-	for _, forbidden := range []authn.Method{authn.MethodSmartIDQR, authn.MethodMobileID, authn.MethodIDCard} {
-		if offer.Method == forbidden {
-			t.Errorf("an unapproved method %q is offered", forbidden)
+	var classic, card *authn.Offer
+	for i := range offers {
+		switch offers[i].Method {
+		case authn.MethodSmartIDCode:
+			classic = &offers[i]
+		case authn.MethodIDCard:
+			card = &offers[i]
 		}
 	}
-	for _, forbidden := range []authn.Surface{authn.SurfaceWidget, authn.SurfaceRedirect, authn.SurfaceQRLink, authn.SurfaceQRPNG} {
-		if offer.Surface == forbidden {
-			t.Errorf("an unapproved surface %q is offered", forbidden)
+	if classic == nil {
+		t.Fatal("the provider does not offer classic Smart-ID")
+	}
+	if classic.Binding != "dokobit-headless" || classic.Provider != "dokobit" ||
+		classic.Input != authn.InputPersonalCode || classic.Surface != authn.SurfaceCompare ||
+		!classic.StoredPush || classic.LocalCard || len(classic.Choices) != 0 {
+		t.Error("the classic offer is not the verified headless classic Smart-ID stored push")
+	}
+	if card == nil {
+		t.Fatal("the provider does not offer the local ID card")
+	}
+	if card.Binding != "dokobit-headless" || card.Provider != "dokobit" ||
+		card.Input != authn.InputNone || card.Surface != authn.SurfaceNone ||
+		card.StoredPush || !card.LocalCard || len(card.Choices) != 0 {
+		t.Error("the card offer is not the input-free local ID card")
+	}
+	for _, offer := range offers {
+		for _, forbidden := range []authn.Method{authn.MethodSmartIDQR, authn.MethodMobileID} {
+			if offer.Method == forbidden {
+				t.Errorf("an unapproved method %q is offered", forbidden)
+			}
+		}
+		for _, forbidden := range []authn.Surface{authn.SurfaceWidget, authn.SurfaceRedirect, authn.SurfaceQRLink, authn.SurfaceQRPNG} {
+			if offer.Surface == forbidden {
+				t.Errorf("an unapproved surface %q is offered", forbidden)
+			}
 		}
 	}
 
@@ -151,8 +171,8 @@ func TestNoUnapprovedOffer(t *testing.T) {
 				t.Fatalf("the binding of the foreign fixture does not validate: %v", err)
 			}
 			rawOffers := raw.Provider.Offers()
-			if len(rawOffers) != 1 {
-				t.Fatalf("the raw foreign binding offers %d method(s), want 1", len(rawOffers))
+			if len(rawOffers) != 2 {
+				t.Fatalf("the raw foreign binding offers %d method(s), want 2", len(rawOffers))
 			}
 			pio := &offerGatePortalIO{}
 			_, prepErr := raw.Prepare(context.Background(), pio, rawOffers[0])

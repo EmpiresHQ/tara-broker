@@ -451,10 +451,11 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 
 // cardAttemptSetup resolves the card origin and provider rules of one
 // selected local-card attempt from the adapter snapshot. A native adapter
-// whose origin is the portal origin must declare its card routes as portal
-// routes already; its issuer routes are not merged again. Any other adapter
-// keeps the external issuer merge of TARA and the other issuers. The test
-// origin aliases stay in effect for the signer origin too.
+// whose routes sit on the portal origin must declare them as portal routes
+// already and bind its proof to that same origin. A provider-route adapter
+// either names the declared routes of its rule already or adds them to that
+// issuer rule, as TARA does. The test origin aliases stay in effect for the
+// signer origin too.
 func (c *Core) cardAttemptSetup(s *svc, binding authn.Binding, snap cardRouteSnapshot,
 	base []authn.OriginRule, aliases map[string]string) ([]authn.OriginRule, string, error) {
 	portalOrigin, err := declaredRuntimeOrigin(s.def.Origin(), c.opts.AllowInsecureHTTP)
@@ -465,35 +466,74 @@ func (c *Core) cardAttemptSetup(s *svc, binding authn.Binding, snap cardRouteSna
 	if err != nil {
 		return nil, "", err
 	}
+	routeOrigin := cardOrigin
+	if snap.routeOrigin != "" {
+		routeOrigin, err = declaredRuntimeOrigin(snap.routeOrigin, c.opts.AllowInsecureHTTP)
+		if err != nil {
+			return nil, "", err
+		}
+	}
 	if len(snap.routes) == 0 {
 		return nil, "", errors.New("card routes are missing")
 	}
-	allDeclared := true
-	anyDeclared := false
-	for _, cr := range snap.routes {
-		matched := false
-		for _, dr := range binding.Routes {
-			if cr.Key == dr.Key {
-				anyDeclared = true
+	if routeOrigin == portalOrigin {
+		if cardOrigin != portalOrigin {
+			return nil, "", errors.New("native card adapter does not match the portal")
+		}
+		allDeclared := true
+		for _, cr := range snap.routes {
+			matched := false
+			for _, dr := range binding.Routes {
+				if cr == dr {
+					matched = true
+					break
+				}
 			}
-			if cr == dr {
-				matched = true
+			if !matched {
+				allDeclared = false
 				break
 			}
 		}
-		if !matched {
-			allDeclared = false
-		}
-	}
-	native := cardOrigin == portalOrigin || anyDeclared
-	if native {
-		if cardOrigin != portalOrigin || !allDeclared {
+		if !allDeclared {
 			return nil, "", errors.New("native card adapter does not match the portal")
 		}
 		return base, effectiveCardOrigin(cardOrigin, aliases, c.opts.AllowInsecureHTTP), nil
 	}
-	return cardProviderRoutes(base, cardOrigin, snap.routes),
-		effectiveCardOrigin(cardOrigin, aliases, c.opts.AllowInsecureHTTP), nil
+	present := 0
+	for _, cr := range snap.routes {
+		declared := false
+		keySeen := false
+		for _, rule := range base {
+			origin, oerr := declaredRuntimeOrigin(rule.Origin, c.opts.AllowInsecureHTTP)
+			if oerr != nil {
+				return nil, "", oerr
+			}
+			for _, dr := range rule.Routes {
+				if dr.Key == cr.Key {
+					keySeen = true
+				}
+				if origin == routeOrigin && dr == cr {
+					declared = true
+				}
+			}
+		}
+		if !declared {
+			if keySeen {
+				return nil, "", errors.New("card adapter route does not match its provider rule")
+			}
+			continue
+		}
+		present++
+	}
+	switch present {
+	case 0:
+		return cardProviderRoutes(base, routeOrigin, snap.routes),
+			effectiveCardOrigin(cardOrigin, aliases, c.opts.AllowInsecureHTTP), nil
+	case len(snap.routes):
+		return base, effectiveCardOrigin(cardOrigin, aliases, c.opts.AllowInsecureHTTP), nil
+	default:
+		return nil, "", errors.New("card adapter routes are only partially declared")
+	}
 }
 
 // effectiveCardOrigin maps a declared issuer origin through the test-only
