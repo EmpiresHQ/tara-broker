@@ -21,6 +21,21 @@ import (
 // nothing. On success discovery is armed and the worker signalled, and on
 // failure the attempt's view carries the fixed error.
 func (c *Core) completePortalAttempt(ctx context.Context, s *svc, a *loginAttempt, jar *Jar, deadline time.Time) (bool, loginLogDetail) {
+	origin := ""
+	if s != nil && s.def != nil {
+		if canonical, _, ok := normalizeOrigin(s.def.Origin()); ok {
+			origin = canonical
+		}
+	}
+	return c.completePortalAttemptWithLanding(ctx, s, a, jar, deadline, origin, "", nil)
+}
+
+// completePortalAttemptWithLanding is completePortalAttempt with the trusted
+// portal origin and landing secret captured once by the attempt runtime. The
+// value never leaves the core: a declared but missing or unusable value fails
+// the login with a fixed message, and a valid value is put into the session
+// before CompleteLogin sends it.
+func (c *Core) completePortalAttemptWithLanding(ctx context.Context, s *svc, a *loginAttempt, jar *Jar, deadline time.Time, capturedOrigin, landing string, seenValues []string) (bool, loginLogDetail) {
 	if c == nil || s == nil || a == nil || jar == nil || ctx == nil {
 		return false, loginLogDetail{}
 	}
@@ -29,16 +44,26 @@ func (c *Core) completePortalAttempt(ctx context.Context, s *svc, a *loginAttemp
 		return false, loginLogDetail{}
 	}
 
+	origin, _, originOK := normalizeOrigin(capturedOrigin)
+	if !originOK {
+		c.loginFail(s, a, loginMsgNotCompleted)
+		return false, loginLogDetail{}
+	}
+	currentOrigin, _, currentOK := normalizeOrigin(s.def.Origin())
+	if !currentOK || currentOrigin != origin {
+		c.loginFail(s, a, loginMsgNotCompleted)
+		return false, loginLogDetail{class: "landing"}
+	}
 	// Only the service's own declared cookies, issued by the portal's exact
 	// origin, belong to the session it will carry: cookies TARA, GovSSO or a
 	// sibling handed out during the chain stay with the attempt.
 	legacyCookies := legacyCookiePolicy(s.policy, s.def)
-	promoted, ok := promoteCookies(s.def.Origin(), s.policy, jar.Snapshot(), c.clock.Now(), legacyCookies)
+	promoted, ok := promoteCookies(origin, s.policy, jar.Snapshot(), c.clock.Now(), legacyCookies)
 	if !ok {
 		c.loginFail(s, a, loginMsgNotCompleted)
 		return false, loginLogDetail{}
 	}
-	sess := newScopedSessionWithLegacy(0, DefaultUserAgent, promoted, s.def.Origin(), s.policy, legacyCookies,
+	sess := newScopedSessionWithLegacy(0, DefaultUserAgent, promoted, origin, s.policy, legacyCookies,
 		c.opts.Transport, c.clock.Now, c.opts.AllowInsecureHTTP)
 	sess.logger = c.opts.Logger
 
@@ -47,6 +72,27 @@ func (c *Core) completePortalAttempt(ctx context.Context, s *svc, a *loginAttemp
 	if ctx.Err() != nil || !c.clock.Now().Before(deadline) {
 		c.loginFail(s, a, loginMsgNotCompleted)
 		return false, loginTimeoutDetail()
+	}
+	rule := landingRuleOf(s.policy)
+	if rule.Query != "" {
+		if !validLandingValue(landing) {
+			c.loginFail(s, a, loginMsgLandingMissing)
+			return false, loginLogDetail{class: "landing"}
+		}
+		sess.landingValue = landing
+		seen := make([]string, 0, len(seenValues)+1)
+		seenSet := make(map[string]bool, len(seenValues)+1)
+		addSeen := func(v string) {
+			if v != "" && !seenSet[v] {
+				seenSet[v] = true
+				seen = append(seen, v)
+			}
+		}
+		for _, v := range seenValues {
+			addSeen(v)
+		}
+		addSeen(landing)
+		sess.filterValues = seen
 	}
 
 	// The plugin proves the session is authenticated here, so the proof cannot
@@ -138,6 +184,10 @@ func (c *Core) completePortalAttempt(ctx context.Context, s *svc, a *loginAttemp
 	sess.authAt = anchor
 	sess.applyExpiry(s.policy, effective, now, expiryBasis)
 	sess.refreshedAt = now
+	if currentOrigin, _, ok := normalizeOrigin(s.def.Origin()); !ok || currentOrigin != origin {
+		c.loginFail(s, a, loginMsgNotCompleted)
+		return false, loginLogDetail{class: "landing"}
+	}
 
 	published := c.publishLogin(ctx, s, a, sess, principal, effective, now, deadline, report, hasReport)
 	if published {
@@ -265,6 +315,10 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 		if authAt.IsZero() {
 			authAt = authenticationAnchor(a.view.Deadline, fresh)
 		}
+		landingOrigin := ""
+		if landingRuleOf(s.policy).Query != "" {
+			landingOrigin = sess.portalOrigin
+		}
 		row := store.Session{
 			Service:        name,
 			UserAgent:      sess.userAgent,
@@ -275,6 +329,8 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 			Binding:        a.view.Binding,
 			AuthAt:         authAt.Unix(),
 			UnsettledSince: 0,
+			LandingValue:   sess.landingValue,
+			LandingOrigin:  landingOrigin,
 			// CompleteLogin proved this principal: carry the typed person
 			// observation and the optional self phone suggestion into the
 			// same publication transaction. Only a person is a registry

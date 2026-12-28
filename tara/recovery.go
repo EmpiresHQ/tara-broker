@@ -23,7 +23,7 @@ type storedSession struct {
 // row that cannot be used is marked for deletion; a store that cannot answer the
 // query is the error Start has to refuse, because nothing of such a database can
 // be believed.
-func readStoredSession(st *store.Store, name string, havePrincipal bool, policy *Policy, now time.Time) (storedSession, error) {
+func readStoredSession(st *store.Store, name string, havePrincipal bool, policy *Policy, portalOrigin string, now time.Time) (storedSession, error) {
 	row, err := st.LoadSession(name)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
@@ -73,6 +73,15 @@ func readStoredSession(st *store.Store, name string, havePrincipal bool, policy 
 		}
 		row.Cookies = accepted
 	}
+	if row.LandingValue != "" && !validLandingValue(row.LandingValue) {
+		return storedSession{reason: "unreadable", drop: true}, nil
+	}
+	if policy != nil && policy.Landing.Query != "" {
+		storedOrigin, _, ok := normalizeOrigin(row.LandingOrigin)
+		if row.LandingValue == "" || row.LandingOrigin == "" || !ok || portalOrigin == "" || storedOrigin != portalOrigin {
+			return storedSession{reason: "unreadable", drop: true}, nil
+		}
+	}
 	return storedSession{row: &row}, nil
 }
 
@@ -90,6 +99,11 @@ func (c *Core) sessionFromStored(gen uint64, row store.Session, now time.Time, p
 	if s != nil && s.def != nil {
 		def = s.def
 		origin = def.Origin()
+	}
+	if row.LandingOrigin != "" && policy != nil && policy.Landing.Query != "" {
+		if canonical, _, ok := normalizeOrigin(row.LandingOrigin); ok {
+			origin = canonical
+		}
 	}
 	legacy := legacyCookiePolicy(policy, def)
 	accepted, ok := admitStoredCookiesAt(origin, policy, row.Cookies, now, legacy)
@@ -109,6 +123,7 @@ func (c *Core) sessionFromStored(gen uint64, row store.Session, now time.Time, p
 	row.Cookies = accepted
 	sess := newScopedSessionWithLegacy(gen, userAgent, accepted, origin, policy, legacy,
 		c.opts.Transport, c.clock.Now, c.opts.AllowInsecureHTTP)
+	sess.landingValue = row.LandingValue
 	if sess.jar != nil && s != nil {
 		sess.jar.setRequiredLoss(func() {
 			c.expire(s, gen, expiryCauseConfirmed)

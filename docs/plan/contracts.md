@@ -229,13 +229,14 @@ func CheckRequest(endpoints []Endpoint, agentMode bool, req Request) (ep Endpoin
 // tara
 type Authority struct { Agent bool; ToolName string; Write bool }
 func CheckAuthorized(endpoints []Endpoint, a Authority, req Request) (Endpoint, string, error)
+func CheckAuthorizedForPolicy(endpoints []Endpoint, a Authority, req Request, p Policy) (Endpoint, string, error)
 // tara/taratest
 func NewToolClient(def tara.Service, name string, write bool) *FakeClient
 ```
 
 Preserve CheckRequest and NewFakeClient as unnamed compatibility calls. Derive Authority only from the actual selected tool after Authorize. AgentWriteTool requires StateChanging, forbids AgentReadable and names one declared write tool. OnlyTool narrows AgentReadable to one declared tool. The labelled E11 fine effect is the sole read-grant acknowledgement. Service-mode clients cannot call named mutations. No implicit access to refresh, switch or authentication endpoints. Shared POST paths require separate operation names and exact typed validators on every variant. Validate a frozen body before sending. A validator error maps to bad_request with a fixed message.
 
-Permit Accept, Content-Type and the verified health subject header only, plus the E12 exception X-Correlation-Id on the two Andmejalgija endpoints `data_systems` (`GET /andmejalgija/api/v1/data-systems`) and `usages` (`GET /andmejalgija/api/v1/usages`) only. Reject credentials, hop-by-hop fields, case aliases, duplicates, unsafe encodings, traversal and user-selected Origin. SendOrigin derives Origin from the exact declared portal. Cap request and response headers at 32 KiB each, 64 requests per operation and 8 MiB per decoded data response including errors. Strip Set-Cookie and token headers from responses after jar processing. No redirect, implicit mutation retry or reuse beyond the operation.
+Permit Accept, Content-Type and the verified health subject header only, plus the E12 exception X-Correlation-Id on the two Andmejalgija endpoints `data_systems` (`GET /andmejalgija/api/v1/data-systems`) and `usages` (`GET /andmejalgija/api/v1/usages`) only. A portal may also declare the constant header `currentLanguage: et` in its Policy; only that exact declared name and value are allowed, and only on that portal. The landing secret header (`tabId` for the population register) is never accepted from a plugin: the core adds it itself. Reject credentials, hop-by-hop fields, case aliases, duplicates, unsafe encodings, traversal and user-selected Origin. SendOrigin derives Origin from the exact declared portal. Cap request and response headers at 32 KiB each, 64 requests per operation and 8 MiB per decoded data response including errors. Strip Set-Cookie, token headers and the declared landing header (matched without case) from responses after jar processing. Before a plugin sees a response, decode JSON first and compare decoded strings and keys, scrub echoed landing URLs by dropping the whole query, and fail closed with a fixed error on an unremovable raw, percent-encoded or escaped echo. Block warning logs never include a raw response header value: Cf-Ray is logged only when it matches its strict known form and holds no protected value, otherwise as the fixed word `present`. Test fakes reuse the same body and header scrubbing (`ScrubLandingResponseBytes`, `ScrubLandingResponseHeader`) so they match the real client. No redirect, implicit mutation retry or reuse beyond the operation.
 
 **Request rules** (`CheckRequest`), checked in this order; each violation is `Errf(CodeBadRequest, <message>)` and nothing is sent:
 
@@ -342,11 +343,19 @@ type Policy struct {
     Login   LoginPlan
     Session SessionPolicy
     Cookies []CookieRule
+    Landing LandingRule
+    ConstantHeaders []ConstantHeader
 }
 type CookieRule struct {
     Name, Path string                // exact name, permitted cookie path
     Domain string                    // empty means the portal host only
     Required bool
+}
+type LandingRule struct {
+    Path, Query, Header string       // "/auth", "TabId", "tabId"
+}
+type ConstantHeader struct {
+    Name, Value string               // only "currentLanguage" + "et"
 }
 type LoginPlan struct {
     Bindings []authn.Binding         // ordered, one or more, selected per attempt
@@ -368,6 +377,8 @@ func Providers() []service.Provider
 Compile validates each Plugin, unique service and tool names, closed schemas, category path, local icon key, nonnegative order, real origin, policy, offers and referenced endpoints. Preserve concrete values. Freeze slices and maps. Generated constructors sort by import path. Display positive order then name, zero last. The production factory always supplies manifests. Preserve injected test providers without manifests only as explicit test fixtures. A non-nil Options.Policies exactly covers Services. Only bare test fixtures may omit policies, with login disabled and legacy maintenance defaults. Keep existing concrete LoginStart and LoginHosts for GovSSO bindings. Remove them from required Service in E19-T4. Move Refresh into Refresher in E20-T2a. A self-only portal with SelfVerifier must prove a nonempty matching principal before publication, on recovery and before every operation. Never combine with IdentityService.
 
 Renew requires Refresher and positive Margin. Schedule at max(now+RetryMin, expiry−Margin), bounded by the effective limit. Probe uses positive Every with Liveness only. Passive has no maintenance. Never advance success time on no progress. Clamp to earliest reported time (or positive Estimate for zero), binding and portal caps measured from the original auth anchor. Preserve deadlines and back off on failure. Expiry has priority. No estimate exhaustion or transient error authorizes automatic card use. Health and eesti use Renew with 5 min margin and GovSSO 12 h cap. SMIT fines probes every 9 min with a 14 min estimate. Native portals need separate evidence. Require exact issuer and cookie scope throughout receipt, promotion, rotation and restart. Limit jars to 64 cookies of 4096 bytes each. Preserve mandatory paths, Secure and prefix rules.
+
+A portal may declare the one supported landing rule (`Landing`): path `/auth`, query `TabId` and header `tabId`. The landing is the first successful (2xx) final response on the exact portal origin with exactly that path; it binds the value once from that request URL. Missing, repeated, empty, malformed or invalid values there fail the login with the fixed message `the portal did not return the required login landing value` before Finalize and CompleteLogin. Earlier pages and redirect targets never bind: their values only join the per-attempt filtering set, and later answers never change or clear the bound value. Values are 1–256 URL-safe unreserved ASCII bytes (`A-Z a-z 0-9 . _ ~ -`). The core reads the portal origin once per attempt and uses that value for capture, cookie promotion, the secret and the session; it stores the value and canonical origin together in the session row, survives restart, cookie rotation and database upgrade, goes away with the session, and is never shown to a plugin, a log, an audit row or an error. A changed origin or port at completion or recovery means a new login, and the secret is not sent. The core sends it itself only to that bound portal origin, never to an issuer or another origin, including across redirects; foreign redirect targets drop the declared query and are refused if any protected value remains. A callback URL or log query is dropped as a whole, not one parameter. Response headers matched to the declared landing header in any casing, callback reply URLs and Locations, and echoed URLs or secrets in headers, bodies and JSON are filtered with every value seen in the attempt, including the one sent on that request; JSON is decoded before comparison so escaped strings and keys cannot pass, and an unremovable raw, percent-encoded or escaped echo fails closed with a fixed error. A plugin cannot set or override the secret header, and caller-supplied declared headers are removed before any header is set. A portal may also declare the one supported constant header `ConstantHeaders: [{Name: "currentLanguage", Value: "et"}]`; the core sends it on the declaring portal's origin only, and the request allowlist accepts it with that exact declared name and value from a plugin as well. A different origin or port receives neither declared header even when a plugin supplied the constant header itself. Portals declaring neither see no change.
 
 ### Patient platforms and care evidence (E19-T10)
 
@@ -1097,10 +1108,18 @@ ALTER TABLE services ADD COLUMN card_owner TEXT NOT NULL DEFAULT '';
 ALTER TABLE services ADD COLUMN card_state TEXT NOT NULL DEFAULT 'off'
     CHECK(card_state IN ('off','enrolled','eligible','suspended'));
 ALTER TABLE services ADD COLUMN card_stop TEXT NOT NULL DEFAULT '';
+-- v9, E24 booking contact
+ALTER TABLE owner_contact ADD COLUMN email TEXT NOT NULL DEFAULT '';
+-- v10, landing secret with the session
+ALTER TABLE sessions ADD COLUMN landing_value TEXT;
+-- v11, landing secret origin with the session
+ALTER TABLE sessions ADD COLUMN landing_origin TEXT;
 ```
 
 ```go
-// store, add MayLogin bool to Token, Binding string and AuthAt int64 to Session.
+// store, add MayLogin bool to Token, Binding string, AuthAt int64, LandingValue string and LandingOrigin string to Session.
+// LandingValue is the captured landing secret and LandingOrigin its canonical portal origin;
+// both are nullable and never echoed in an error.
 // Existing E10/E13 Grant.Write and Grant.Tools []ToolAccess stay in force.
 // store, E19-T2a onward. These structs are private to the application, never wire DTOs.
 type IdentitySource struct {
@@ -1164,7 +1183,7 @@ For new call and denied rows and identity-bearing admin events, translate actor 
 
 MayLogin defaults false. Preserve CreateToken default and ReplaceGrants flag in the same transaction. Access changes include all grants, tool limits and audit. Tools nil means every tool, non-nil empty is invalid. Limited Write is aggregate only. Saving MayLogin does not require connection. CanLogin requires an unrevoked token with flag and at least one effective grant bound to the current verified principal on an enabled service. An unresolved selector cannot start login. Guarded SaveAgentLogin repeats it inside the write transaction plus proposed owner and contact revision (zero only for a non-push). The new session and principal commit together. Never substitute the joiner for the starter. CanLogin requires the matching principal source in the registry. SaveAgentLogin and automatic SaveCardLogin require the same nonzero Session.ExpectedPersonID captured before starting. Compare the authenticated code to that identity and the service principal in the write transaction before recording any new observation.
 
-UpdateSessionState updates exactly one existing session including cookies, expiry, refreshed_at and unsettled_since, preserving original creation, binding and authentication time. Legacy null binding requires a single known historic route. For capped legacy sessions use created_at less LoginTimeout. No clock reset during recovery. Keep dirty state until commit.
+UpdateSessionState updates exactly one existing session including cookies, expiry, refreshed_at and unsettled_since, preserving original creation, binding, authentication time, landing_value and landing_origin. Legacy null binding requires a single known historic route. For capped legacy sessions use created_at less LoginTimeout. No clock reset during recovery. Keep dirty state until commit. The v9 to v10 migration adds landing_value and v10 to v11 adds landing_origin; both keep every existing session and row.
 
 An opted-in owner login enrolls the verified card_owner. A confirmed expiry or proven hard cap changes enrolled to eligible atomically with session removal. Manual cancellation or incompatible owner suspends, disable clears card state together with the session. Re-enabling never enrolls. SaveCardLogin checks enabled, owner and eligibility for automatic attempts in the save transaction. Persist stop reasons as fixed codes. No PIN in SQLite. E17 uses private card.pin and durable card.lock separately.
 

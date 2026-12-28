@@ -1903,7 +1903,7 @@ func TestFirstHopGzipBlockLoggedOnce(t *testing.T) {
 	if len(recs) != 1 {
 		t.Fatalf("the gzip challenge was logged %d time(s), want exactly 1", len(recs))
 	}
-	assertBlockLogRecord(t, recs[0], "test", "portal.test", "/redacted", http.StatusForbidden, "ray-gzip-first")
+	assertBlockLogRecord(t, recs[0], "test", "portal.test", "/redacted", http.StatusForbidden, "present")
 }
 
 // TestProviderRouteTemplateSubstitution checks that a keyed provider route

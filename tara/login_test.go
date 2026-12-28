@@ -2153,7 +2153,7 @@ func TestBlockLogLine(t *testing.T) {
 		if len(recs) != 1 {
 			t.Fatalf("the blocked operation logged %d block WARN line(s), want 1", len(recs))
 		}
-		assertBlockLogRecord(t, recs[0], runService, "portal.test", "/api/data", http.StatusTooManyRequests, "ray-core-test")
+		assertBlockLogRecord(t, recs[0], runService, "portal.test", "/api/data", http.StatusTooManyRequests, "present")
 
 		text := sink.allText()
 		for name, marker := range map[string]string{
@@ -2196,7 +2196,7 @@ func TestBlockLogLine(t *testing.T) {
 		if len(recs) != 1 {
 			t.Fatalf("the blocked login logged %d block WARN line(s), want 1", len(recs))
 		}
-		assertBlockLogRecord(t, recs[0], runService, "portal.test", "/sso/login/redacted", http.StatusTooManyRequests, "ray-login-test")
+		assertBlockLogRecord(t, recs[0], runService, "portal.test", "/sso/login/redacted", http.StatusTooManyRequests, "present")
 
 		text := sink.allText()
 		for name, marker := range map[string]string{

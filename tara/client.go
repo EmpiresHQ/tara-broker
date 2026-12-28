@@ -168,7 +168,8 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	// Freeze the body before validation and sending: a later mutation of the
 	// caller's slice cannot change the exact bytes that go on the wire.
 	req.Body = bytes.Clone(req.Body)
-	ep, path, err := CheckAuthorized(c.def.Endpoints(), c.authority(), req)
+	hp := requestHeaderPolicy{secretHeader: c.sess.landingHeader, constants: c.sess.constantHeaders}
+	ep, path, err := checkAuthorized(c.def.Endpoints(), c.authority(), req, hp)
 	if err != nil {
 		return nil, err
 	}
@@ -192,6 +193,9 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The core sends its declared headers itself, only to the bound portal
+	// origin, never to a changed origin or port.
+	c.sess.applyDeclaredHeaders(httpReq.URL, httpReq.Header)
 	// Attach the jar's cookies ourselves once and validate the exact headers
 	// that will leave; the send uses a client without a jar so it cannot read a
 	// concurrently rotated jar a second time.
@@ -268,8 +272,17 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 		}
 		return nil, Errf(CodeUpstream, "response too large")
 	}
+	values := c.sess.protectedValues()
+	cleanBody, ok := scrubProtectedBytes(body, c.sess.landingQuery, values)
+	if !ok {
+		if ep.AgentWriteTool != "" {
+			return nil, deliveryUnknownError()
+		}
+		return nil, Errf(CodeUpstream, "response carried a protected value")
+	}
+	header := sanitizeResponseHeader(resp.Header, c.sess.landingHeader, c.sess.landingQuery, values)
 	c.recordOutcome(ep.Name, resp.StatusCode)
-	return &Response{Status: resp.StatusCode, Header: cleanResponseHeader(resp.Header), Body: body}, nil
+	return &Response{Status: resp.StatusCode, Header: header, Body: cleanBody}, nil
 }
 
 // send performs the HTTP round trip and closes the client on a transport
@@ -357,7 +370,7 @@ func (c *client) logBlocked(path string, resp *http.Response) {
 		host = u.Host
 	}
 	logPortalBlock(c.sess.logger, c.def.Name(), host, path,
-		resp.StatusCode, strings.TrimSpace(resp.Header.Get("cf-ray")))
+		resp.StatusCode, safeCFRay(resp.Header.Get("cf-ray"), c.sess.protectedValues()))
 }
 
 // recordOutcome remembers the endpoint and status of a request the portal

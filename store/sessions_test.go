@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -80,6 +81,8 @@ func TestSaveAndLoadSession(t *testing.T) {
 		CreatedAt:      1767139200,
 		Binding:        "govsso",
 		AuthAt:         1767138000,
+		LandingValue:   "synthetic-landing-value",
+		LandingOrigin:  "https://portal.example",
 	}
 	if err := s.SaveLogin(p, sess); err != nil {
 		t.Fatalf("SaveLogin: %v", err)
@@ -246,6 +249,7 @@ func TestLoadSessionCorruptFields(t *testing.T) {
 		{"refreshed_at is not a number", `UPDATE sessions SET refreshed_at = 'invalid' WHERE service = 'health'`},
 		{"created_at is not a number", `UPDATE sessions SET created_at = 'invalid' WHERE service = 'health'`},
 		{"unsettled_since is not a number", `UPDATE sessions SET unsettled_since = 'invalid' WHERE service = 'health'`},
+		{"landing_value is not text", `UPDATE sessions SET landing_value = x'01' WHERE service = 'health'`},
 		{"cookies is null", `UPDATE sessions SET cookies = 'null' WHERE service = 'health'`},
 	}
 	for _, c := range cases {
@@ -291,14 +295,16 @@ func TestRotatedCookieAtomic(t *testing.T) {
 		t.Fatalf("Open returned an error: %v", err)
 	}
 	before := Session{
-		Service:     "health",
-		UserAgent:   "agent",
-		Cookies:     []Cookie{{Name: "SESSION", Value: "old", Domain: "portal.example", HostOnly: true, Path: "/", Expires: 1000}},
-		ExpiresAt:   1000,
-		RefreshedAt: 900,
-		CreatedAt:   800,
-		Binding:     "govsso",
-		AuthAt:      700,
+		Service:       "health",
+		UserAgent:     "agent",
+		Cookies:       []Cookie{{Name: "SESSION", Value: "old", Domain: "portal.example", HostOnly: true, Path: "/", Expires: 1000}},
+		ExpiresAt:     1000,
+		RefreshedAt:   900,
+		CreatedAt:     800,
+		Binding:       "govsso",
+		AuthAt:        700,
+		LandingValue:  "synthetic-landing-secret",
+		LandingOrigin: "https://portal.example",
 	}
 	if err := s.SaveLogin(Principal{ID: "1", Name: "One"}, before); err != nil {
 		t.Fatalf("SaveLogin returned an error: %v", err)
@@ -345,6 +351,12 @@ func TestRotatedCookieAtomic(t *testing.T) {
 	}
 	if got.CreatedAt != 800 || got.UserAgent != "agent" || got.Binding != "govsso" || got.AuthAt != 700 {
 		t.Fatal("UpdateSessionState changed creation, user agent, binding or authentication time")
+	}
+	if got.LandingValue != "synthetic-landing-secret" {
+		t.Fatal("UpdateSessionState lost the session landing secret")
+	}
+	if got.LandingOrigin != "https://portal.example" {
+		t.Fatal("UpdateSessionState lost the session landing origin")
 	}
 }
 
@@ -467,6 +479,8 @@ func sessionDiff(got, want Session) []string {
 	add("CreatedAt", got.CreatedAt != want.CreatedAt)
 	add("Binding", got.Binding != want.Binding)
 	add("AuthAt", got.AuthAt != want.AuthAt)
+	add("LandingValue", got.LandingValue != want.LandingValue)
+	add("LandingOrigin", got.LandingOrigin != want.LandingOrigin)
 	return append(diff, cookieDiff(got.Cookies, want.Cookies)...)
 }
 
@@ -1275,4 +1289,242 @@ func TestGuardCardStop(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestMigrateV9ToV10 upgrades a filled version-9 database: every existing
+// session and row stays, and the new landing column starts empty.
+func TestMigrateV9ToV10(t *testing.T) {
+	const (
+		userAgent  = "Mozilla/5.0 (version-9 fixture)"
+		cookieJSON = `[{"name":"SESSION","value":"synthetic-cookie","domain":"portal.example","host_only":true,"path":"/","secure":true,"http_only":true,"expires":0}]`
+		auditAt    = int64(1700000123)
+	)
+	dir := legacyDir(t, 9, func(db *sql.DB) {
+		exec := func(query string, args ...any) int64 {
+			t.Helper()
+			res, err := db.Exec(query, args...)
+			if err != nil {
+				t.Fatalf("seeding the version-9 database: %v", err)
+			}
+			id, _ := res.LastInsertId()
+			return id
+		}
+		exec(`INSERT INTO services(name, enabled, favorite, card_owner, card_state, card_stop)
+			VALUES('health', 1, 1, '', 'off', '')`)
+		exec(`INSERT INTO principals(service, id, name, updated_at) VALUES('health', ?, 'MARI MAASIKAS', 1700000000)`,
+			identityOwnerCode)
+		exec(`INSERT INTO sessions(service, user_agent, cookies, expires_at, refreshed_at, unsettled_since, created_at, binding, auth_at)
+			VALUES('health', ?, ?, 1700003600, 1700000100, 1700000050, 1700000000, 'govsso', 1699999700)`,
+			userAgent, cookieJSON)
+		exec(`INSERT INTO actors(service, principal_id, id, name, kind, relation, switchable, checked_at)
+			VALUES('health', ?, ?, 'MARI MAASIKAS', 'person', 'SELF', 'no', 1700000000)`,
+			identityOwnerCode, identityOwnerCode)
+		tokenID := exec(`INSERT INTO tokens(label, hash, created_at, revoked_at, may_login)
+			VALUES('migration-agent', ?, 1700000001, NULL, 1)`, testTokenHash(202))
+		exec(`INSERT INTO grants(token_id, service, principal_id, actor_id, write, limited)
+			VALUES(?, 'health', ?, ?, 1, 1)`, tokenID, identityOwnerCode, identityChildCode)
+		exec(`INSERT INTO grant_tools(token_id, service, principal_id, actor_id, tool, write)
+			VALUES(?, 'health', ?, ?, 'appointments', 1)`, tokenID, identityOwnerCode, identityChildCode)
+		exec(`INSERT INTO admin(id, password_hash, updated_at) VALUES(1, 'synthetic-hash', 1700000002)`)
+		exec(`INSERT INTO audit(at, kind, agent, service, tool, requested_actor, verified_actor, outcome, finished_at)
+			VALUES(?, 'call', 'migration-agent', 'health', 'appointments', 'person:1', 'person:2', 'ok', ?)`, auditAt, auditAt+1)
+		ownerID := exec(`INSERT INTO known_identities(personal_code, name, first_seen, last_seen)
+			VALUES(?, 'MARI MAASIKAS', 1700000000, 1700000005)`, identityOwnerCode)
+		childID := exec(`INSERT INTO known_identities(personal_code, name, first_seen, last_seen)
+			VALUES(?, 'JAAN MAASIKAS', 1700000001, 1700000006)`, identityChildCode)
+		exec(`INSERT INTO identity_sources(person_id, service, role, name, name_at, first_seen, last_seen)
+			VALUES(?, 'health', 'principal', 'MARI MAASIKAS', 1700000000, 1700000000, 1700000005)`, ownerID)
+		exec(`UPDATE owner_contact SET email = 'owner@example.invalid' WHERE id = 1`)
+		assignmentID := exec(`INSERT INTO care_assignments(person_id, source, gp_code, gp_name, gp_list, valid_from, valid_to, last_checked_at, changed_at, check_seq)
+			VALUES(?, 'health', 'GP-1', 'Synthetic GP', 'Synthetic list', 1700000000, NULL, 1700000000, NULL, 1)`, ownerID)
+		routeID := exec(`INSERT INTO care_routes(assignment_id, practice_reg, practice_name, platform_code, platform_name, platform_host, first_seen, last_seen)
+			VALUES(?, '00000001', 'Synthetic Practice', '', '', '', 1700000000, 1700000000)`, assignmentID)
+		exec(`INSERT INTO care_targets(route_id, service, local_practice, local_gp)
+			VALUES(?, 'health', 'local', 'local-gp')`, routeID)
+		exec(`INSERT INTO grant_rules(rule_id, token_id, service, selector, person_id, owner_id, write, limited)
+			VALUES(1, ?, 'health', 'self', NULL, NULL, 0, 0)`, tokenID)
+		exec(`INSERT INTO grant_rule_tools(rule_id, tool, write) VALUES(1, 'appointments', 0)`)
+		exec(`INSERT INTO grant_scope(service, owner_id, roster_ready) VALUES('health', ?, 1)`, ownerID)
+		exec(`INSERT INTO owner_care(person_id, owner_id, recorded_at, gp_name, practice_name, platform_host, cleared)
+			VALUES(?, ?, 1700000000, 'Synthetic GP', 'Synthetic Practice', '', 0)`, childID, ownerID)
+		exec(`INSERT INTO practitioner_refusals(owner_id, person_id, refused_at) VALUES(?, ?, 1700000000)`, ownerID, childID)
+	})
+	beforeCounts := func(t *testing.T, s *Store) map[string]int64 {
+		t.Helper()
+		tables := []string{
+			"services", "principals", "sessions", "actors", "tokens", "grants",
+			"grant_tools", "admin", "audit", "known_identities", "identity_sources",
+			"owner_contact", "care_assignments", "care_routes", "care_targets",
+			"grant_rules", "grant_rule_tools", "grant_scope", "owner_care",
+			"practitioner_refusals",
+		}
+		out := make(map[string]int64, len(tables))
+		for _, table := range tables {
+			out[table] = rowCount(t, s, `SELECT count(*) FROM `+table)
+		}
+		return out
+	}
+	rawDir := dir
+	// Read the seeded counts through a direct connection before Open migrates
+	// it, so the test compares the same filled database.
+	raw, err := sql.Open("sqlite", filepath.Join(rawDir, "broker.db"))
+	if err != nil {
+		t.Fatalf("opening the seeded database: %v", err)
+	}
+	countRows := func(t *testing.T, db *sql.DB, table string) int64 {
+		t.Helper()
+		var n int64
+		if err := db.QueryRow(`SELECT count(*) FROM ` + table).Scan(&n); err != nil {
+			t.Fatalf("counting %s before migration: %v", table, err)
+		}
+		return n
+	}
+	tables := []string{
+		"services", "principals", "sessions", "actors", "tokens", "grants",
+		"grant_tools", "admin", "audit", "known_identities", "identity_sources",
+		"owner_contact", "care_assignments", "care_routes", "care_targets",
+		"grant_rules", "grant_rule_tools", "grant_scope", "owner_care",
+		"practitioner_refusals",
+	}
+	before := make(map[string]int64, len(tables))
+	for _, table := range tables {
+		before[table] = countRows(t, raw, table)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("closing the seeded database: %v", err)
+	}
+
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open of a version-9 database: %v", err)
+	}
+	defer s.Close()
+	if v := metaValue(t, s, "schema_version"); v != "11" {
+		t.Errorf("schema_version is %q after the upgrade, want \"11\"", v)
+	}
+	after := beforeCounts(t, s)
+	for _, table := range tables {
+		if after[table] != before[table] {
+			t.Errorf("table %s holds %d row(s) after the upgrade, want %d", table, after[table], before[table])
+		}
+	}
+	sess, err := s.LoadSession("health")
+	if err != nil {
+		t.Fatalf("LoadSession after the upgrade: %v", err)
+	}
+	if sess.UserAgent != userAgent || sess.ExpiresAt != 1700003600 || sess.RefreshedAt != 1700000100 ||
+		sess.UnsettledSince != 1700000050 || sess.CreatedAt != 1700000000 ||
+		sess.Binding != "govsso" || sess.AuthAt != 1699999700 || len(sess.Cookies) != 1 ||
+		sess.Cookies[0].Value != "synthetic-cookie" {
+		t.Error("the version-9 session was not preserved exactly")
+	}
+	if sess.LandingValue != "" {
+		t.Error("the migrated session has a landing value, want empty")
+	}
+	var tool string
+	if err := queryOne(s, []any{&tool}, `SELECT tool FROM grant_tools WHERE service = 'health' AND tool = 'appointments'`); err != nil {
+		t.Fatalf("reading the migrated grant tool: %v", err)
+	}
+	if tool != "appointments" {
+		t.Errorf("the migrated grant tool = %q, want %q", tool, "appointments")
+	}
+	var auditOutcome string
+	if err := queryOne(s, []any{&auditOutcome}, `SELECT outcome FROM audit WHERE at = ?`, auditAt); err != nil {
+		t.Fatalf("reading the migrated audit row: %v", err)
+	}
+	if auditOutcome != "ok" {
+		t.Errorf("the migrated audit outcome = %q, want %q", auditOutcome, "ok")
+	}
+}
+
+// TestMigrateV10ToV11 upgrades a filled version-10 database: every existing
+// session and row stays, and the new landing origin column starts empty.
+func TestMigrateV10ToV11(t *testing.T) {
+	const (
+		userAgent  = "Mozilla/5.0 (version-10 fixture)"
+		cookieJSON = `[{"name":"SESSION","value":"synthetic-cookie","domain":"portal.example","host_only":true,"path":"/","secure":true,"http_only":true,"expires":0}]`
+		landing    = "SYNTHETIC-LANDING-VALUE"
+		auditAt    = int64(1700000223)
+	)
+	dir := legacyDir(t, 10, func(db *sql.DB) {
+		exec := func(query string, args ...any) {
+			t.Helper()
+			if _, err := db.Exec(query, args...); err != nil {
+				t.Fatalf("seeding the version-10 database: %v", err)
+			}
+		}
+		exec(`INSERT INTO services(name, enabled, favorite, card_owner, card_state, card_stop)
+			VALUES('health', 1, 1, '', 'off', '')`)
+		exec(`INSERT INTO principals(service, id, name, updated_at) VALUES('health', ?, 'MARI MAASIKAS', 1700000000)`,
+			identityOwnerCode)
+		exec(`INSERT INTO sessions(service, user_agent, cookies, expires_at, refreshed_at, unsettled_since, created_at, binding, auth_at, landing_value)
+			VALUES('health', ?, ?, 1700003600, 1700000100, 1700000050, 1700000000, 'govsso', 1699999700, ?)`,
+			userAgent, cookieJSON, landing)
+		exec(`INSERT INTO actors(service, principal_id, id, name, kind, relation, switchable, checked_at)
+			VALUES('health', ?, ?, 'MARI MAASIKAS', 'person', 'SELF', 'no', 1700000000)`,
+			identityOwnerCode, identityOwnerCode)
+		tokenID := int64(0)
+		res, err := db.Exec(`INSERT INTO tokens(label, hash, created_at, revoked_at, may_login)
+			VALUES('migration-agent', ?, 1700000001, NULL, 1)`, testTokenHash(203))
+		if err != nil {
+			t.Fatalf("seeding token: %v", err)
+		}
+		tokenID, _ = res.LastInsertId()
+		exec(`INSERT INTO grants(token_id, service, principal_id, actor_id, write, limited)
+			VALUES(?, 'health', ?, ?, 1, 0)`, tokenID, identityOwnerCode, identityChildCode)
+		exec(`INSERT INTO admin(id, password_hash, updated_at) VALUES(1, 'synthetic-hash', 1700000002)`)
+		exec(`INSERT INTO audit(at, kind, agent, service, tool, requested_actor, verified_actor, outcome, finished_at)
+			VALUES(?, 'call', 'migration-agent', 'health', 'appointments', 'person:1', 'person:2', 'ok', ?)`, auditAt, auditAt+1)
+		exec(`INSERT INTO known_identities(personal_code, name, first_seen, last_seen)
+			VALUES(?, 'MARI MAASIKAS', 1700000000, 1700000005)`, identityOwnerCode)
+		exec(`UPDATE owner_contact SET email = 'owner@example.invalid' WHERE id = 1`)
+	})
+
+	raw, err := sql.Open("sqlite", filepath.Join(dir, "broker.db"))
+	if err != nil {
+		t.Fatalf("opening the seeded database: %v", err)
+	}
+	tables := []string{"services", "principals", "sessions", "actors", "tokens", "grants", "admin", "audit", "known_identities", "owner_contact"}
+	before := make(map[string]int64, len(tables))
+	for _, table := range tables {
+		var n int64
+		if err := raw.QueryRow(`SELECT count(*) FROM ` + table).Scan(&n); err != nil {
+			t.Fatalf("counting %s before migration: %v", table, err)
+		}
+		before[table] = n
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("closing the seeded database: %v", err)
+	}
+
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open of a version-10 database: %v", err)
+	}
+	defer s.Close()
+	if v := metaValue(t, s, "schema_version"); v != "11" {
+		t.Errorf("schema_version is %q after the upgrade, want \"11\"", v)
+	}
+	for _, table := range tables {
+		if got := rowCount(t, s, `SELECT count(*) FROM `+table); got != before[table] {
+			t.Errorf("table %s holds %d row(s) after the upgrade, want %d", table, got, before[table])
+		}
+	}
+	sess, err := s.LoadSession("health")
+	if err != nil {
+		t.Fatalf("LoadSession after the upgrade: %v", err)
+	}
+	if sess.UserAgent != userAgent || sess.LandingValue != landing || sess.LandingOrigin != "" {
+		t.Error("the version-10 session was not preserved with an empty landing origin")
+	}
+	if len(sess.Cookies) != 1 || sess.Cookies[0].Value != "synthetic-cookie" {
+		t.Error("the version-10 session cookies were not preserved")
+	}
+	var email string
+	if err := queryOne(s, []any{&email}, `SELECT email FROM owner_contact WHERE id = 1`); err != nil {
+		t.Fatalf("reading the migrated owner contact: %v", err)
+	}
+	if email != "owner@example.invalid" {
+		t.Errorf("the migrated owner contact email = %q", email)
+	}
 }

@@ -27,6 +27,7 @@ const (
 	loginMsgDetailsChanged  = "the owner login details changed"
 	loginMsgDifferentPerson = "the login was confirmed by a different person"
 	loginMsgFirewallBlocked = "the portal's firewall refused the login; try again in a minute"
+	loginMsgLandingMissing  = "the portal did not return the required login landing value"
 )
 
 // The states a login view reports: "done" is reached by the completion that
@@ -331,6 +332,7 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 			},
 		}
 	}
+	attemptOrigin := s.def.Origin()
 	rt, err := newLoginRuntime(ctx, loginRuntimeConfig{
 		Clock:            c.clock,
 		Logger:           c.opts.Logger,
@@ -338,7 +340,7 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 		Jar:              jar,
 		Transport:        c.opts.Transport,
 		AllowInsecure:    c.opts.AllowInsecureHTTP,
-		PortalOrigin:     s.def.Origin(),
+		PortalOrigin:     attemptOrigin,
 		Routes:           binding.Routes,
 		ProviderRoutes:   providerRoutes,
 		AllowHTTPLanding: true,
@@ -348,9 +350,11 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 		Show: func(p authn.Prompt) error {
 			return c.applyLoginPrompt(s, a, p)
 		},
-		Card:        attemptCard,
-		CardOrigin:  strings.TrimSuffix(c.opts.TARABase, "/"),
-		CardAllowed: localCardAttempt(offer, opt.Source),
+		Card:            attemptCard,
+		CardOrigin:      strings.TrimSuffix(c.opts.TARABase, "/"),
+		CardAllowed:     localCardAttempt(offer, opt.Source),
+		Landing:         landingRuleOf(s.policy),
+		ConstantHeaders: constantHeadersOf(s.policy),
 		BeforeCard: func(ctx context.Context) error {
 			if err := c.checkCardBeforeSign(s, a); err != nil {
 				return errLoginRuntimeNoCard
@@ -885,6 +889,14 @@ func (l *loginRun) run(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	if rule := landingRuleOf(l.s.policy); rule.Query != "" {
+		if _, ok := l.rt.capturedLanding(); !ok {
+			if l.c.loginFail(l.s, l.a, loginMsgLandingMissing) {
+				l.logFailure(loginMsgLandingMissing, loginLogDetail{class: "landing"})
+			}
+			return
+		}
+	}
 	if err := l.binding.Finalize(ctx, pio, proof); err != nil {
 		l.handleError(ctx, err)
 		return
@@ -895,8 +907,11 @@ func (l *loginRun) run(ctx context.Context) {
 	if !l.c.loginUpdate(l.s, l.a, func() { l.a.view.State = loginStateVerifying }) {
 		return
 	}
+	landing, _ := l.rt.capturedLanding()
+	landingOrigin := l.rt.landingOrigin()
+	seenValues := l.rt.seenValues()
 	l.rt.Close()
-	if published, detail := l.c.completePortalAttempt(ctx, l.s, l.a, l.jar, l.deadline); !published {
+	if published, detail := l.c.completePortalAttemptWithLanding(ctx, l.s, l.a, l.jar, l.deadline, landingOrigin, landing, seenValues); !published {
 		if reason, failed := l.attemptFailure(); failed {
 			// A proof timeout has no step of its own: name the step the
 			// attempt's runtime last reached, without claiming an answer.
@@ -1080,7 +1095,7 @@ func loginErrorClass(err error) string {
 		return "body"
 	case errors.Is(err, errLoginRuntimeStatus):
 		return "status"
-	case errors.Is(err, errLoginRuntimeDecode):
+	case errors.Is(err, errLoginRuntimeDecode), errors.Is(err, errLoginRuntimeSecret):
 		return "decode"
 	case errors.Is(err, errLoginRuntimeRequest), errors.Is(err, errLoginRuntimeArgs):
 		return "request"
@@ -1224,8 +1239,8 @@ func loginBaseFailureMessage(err error) string {
 		return loginMsgNotCompleted
 	case errors.Is(err, errLoginRuntimeBody), errors.Is(err, errLoginRuntimeEncoding),
 		errors.Is(err, errLoginRuntimeImage), errors.Is(err, errLoginRuntimeStatus),
-		errors.Is(err, errLoginRuntimeDecode), errors.Is(err, errLoginRuntimeRequest),
-		errors.Is(err, errLoginRuntimeKey):
+		errors.Is(err, errLoginRuntimeDecode), errors.Is(err, errLoginRuntimeSecret),
+		errors.Is(err, errLoginRuntimeRequest), errors.Is(err, errLoginRuntimeKey):
 		return loginMsgNotUnderstood
 	case errors.Is(err, errLoginRuntimePrompt):
 		return loginMsgNotUnderstood
