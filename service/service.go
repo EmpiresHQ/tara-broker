@@ -21,9 +21,10 @@ type Tool struct {
 	InputSchema  json.RawMessage // JSON Schema, type "object", "additionalProperties": false
 	OutputSchema json.RawMessage // JSON Schema of the result; may be nil
 	Handler      Handler
-	StoredRead   string // empty, or "care_team" only for the registered CareSource
-	Write        bool   // the tool changes something on the portal; needs a grant with write access
-	Effect       string // empty except "acknowledges receipt" on fines.fine
+	StoredRead   string   // empty, or "care_team" only for the registered CareSource
+	Write        bool     // the tool changes something on the portal; needs a grant with write access
+	Effect       string   // empty except "acknowledges receipt" on fines.fine
+	Actions      []string // optional fixed audit action words the tool may record
 	// Confirmed marks a write tool that previews first and dispatches only
 	// after a one-time confirmation id. Its Handler reads the current state
 	// and returns Preview or Choices; Dispatch performs the one mutation.

@@ -21,6 +21,7 @@ type auditFull struct {
 	VerifiedActor  string
 	Outcome        string
 	FinishedAt     int64
+	Action         string
 }
 
 // auditByID reads the whole audit row with this id and fails when there is
@@ -31,8 +32,8 @@ func auditByID(t *testing.T, s *Store, id int64) auditFull {
 	var finished sql.NullInt64
 	err := queryOne(s,
 		[]any{&r.ID, &r.At, &r.Kind, &r.Agent, &r.Service, &r.Tool,
-			&r.RequestedActor, &r.VerifiedActor, &r.Outcome, &finished},
-		`SELECT id, at, kind, agent, service, tool, requested_actor, verified_actor, outcome, finished_at
+			&r.RequestedActor, &r.VerifiedActor, &r.Outcome, &finished, &r.Action},
+		`SELECT id, at, kind, agent, service, tool, requested_actor, verified_actor, outcome, finished_at, action
 		 FROM audit WHERE id = ?`, id)
 	if err != nil {
 		t.Fatalf("reading audit row: %v", err)
@@ -62,6 +63,7 @@ func auditDiff(got, want auditFull) []string {
 	add("VerifiedActor", got.VerifiedActor != want.VerifiedActor)
 	add("Outcome", got.Outcome != want.Outcome)
 	add("FinishedAt", got.FinishedAt != want.FinishedAt)
+	add("Action", got.Action != want.Action)
 	return diff
 }
 
@@ -129,8 +131,8 @@ func auditPersistedMarker(t *testing.T, s *Store, marker string, excludeID int64
 		`SELECT count(*) FROM audit WHERE id <> ? AND (
 			instr(kind, ?) > 0 OR instr(agent, ?) > 0 OR instr(service, ?) > 0 OR
 			instr(tool, ?) > 0 OR instr(requested_actor, ?) > 0 OR
-			instr(verified_actor, ?) > 0 OR instr(outcome, ?) > 0)`,
-		excludeID, marker, marker, marker, marker, marker, marker, marker)
+			instr(verified_actor, ?) > 0 OR instr(outcome, ?) > 0 OR instr(action, ?) > 0)`,
+		excludeID, marker, marker, marker, marker, marker, marker, marker, marker)
 	if err != nil {
 		t.Fatalf("scanning the audit columns: %v", err)
 	}
@@ -703,9 +705,9 @@ func TestAuditPersonRefs(t *testing.T) {
 	var empty auditFull
 	if err := queryOne(s, []any{&empty.ID, &empty.At, &empty.Kind, &empty.Agent,
 		&empty.Service, &empty.Tool, &empty.RequestedActor, &empty.VerifiedActor,
-		&empty.Outcome, &empty.FinishedAt},
+		&empty.Outcome, &empty.FinishedAt, &empty.Action},
 		`SELECT id, at, kind, agent, service, tool, requested_actor, verified_actor,
-		        outcome, finished_at FROM audit WHERE tool = 'profile'`); err != nil {
+		        outcome, finished_at, action FROM audit WHERE tool = 'profile'`); err != nil {
 		t.Fatalf("reading the implicit-self row: %v", err)
 	}
 	if empty.RequestedActor != "" || empty.VerifiedActor != "" {
@@ -1110,5 +1112,146 @@ func TestAuditReferenceCutoff(t *testing.T) {
 	t.Cleanup(func() { s2.Close() })
 	if cutoff, recorded, err = s2.AuditReferenceCutoff(); err != nil || !recorded || cutoff != 2 {
 		t.Fatalf("cutoff after restart = %d, recorded %v, err %v; want 2, true, nil", cutoff, recorded, err)
+	}
+}
+
+func TestAuditAction(t *testing.T) {
+	s := openTest(t)
+
+	// A row written and finished without the optional step has no action and
+	// reads as before. A finished event row has no action either.
+	plain, err := s.AuditBegin(AuditRow{At: 1000, Agent: "cli", Service: "health", Tool: "prescriptions"})
+	if err != nil {
+		t.Fatalf("AuditBegin: %v", err)
+	}
+	if err := s.AuditFinish(plain, "ok", "", 1100); err != nil {
+		t.Fatalf("AuditFinish: %v", err)
+	}
+	if got := auditByID(t, s, plain); got.Action != "" || got.Outcome != "ok" || got.Tool != "prescriptions" {
+		t.Error("a row written without the action step did not read as before")
+	}
+	if err := s.AuditEvent(AuditRow{
+		At: 1200, Kind: "admin", Agent: "admin", Tool: "enable", Outcome: "ok",
+	}); err != nil {
+		t.Fatalf("AuditEvent: %v", err)
+	}
+	if rows, err := s.AuditList(0, 1); err != nil || len(rows) != 1 || rows[0].Action != "" {
+		t.Fatalf("an event row without an action did not read empty: %v", err)
+	}
+
+	// One pending row takes one fixed word; finishing keeps it and a finished
+	// or unknown row refuses another word.
+	id, err := s.AuditBegin(AuditRow{At: 2000, Agent: "cli", Service: "health", Tool: "restrictions"})
+	if err != nil {
+		t.Fatalf("AuditBegin: %v", err)
+	}
+	if err := s.AuditAction(id, "ban"); err != nil {
+		t.Fatalf("AuditAction: %v", err)
+	}
+	got := auditByID(t, s, id)
+	if got.Action != "ban" || got.Outcome != "pending" {
+		t.Error("AuditAction did not store the word on the pending row")
+	}
+	if err := s.AuditFinish(id, "ok", "", 2100); err != nil {
+		t.Fatalf("AuditFinish: %v", err)
+	}
+	if got := auditByID(t, s, id); got.Action != "ban" || got.Outcome != "ok" || got.FinishedAt != 2100 {
+		t.Error("AuditFinish changed the stored action word or did not finish the row")
+	}
+	if err := s.AuditAction(id, "lift"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("AuditAction on a finished row returned %v, want ErrNotFound", err)
+	}
+	if got := auditByID(t, s, id); got.Action != "ban" {
+		t.Error("a refused second action changed the finished row")
+	}
+	if err := s.AuditAction(id+999, "ban"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("AuditAction on an unknown row returned %v, want ErrNotFound", err)
+	}
+
+	// The fixed words are accepted, while text, digits and malformed words are
+	// refused without touching the row or the healthy flag.
+	pending, err := s.AuditBegin(AuditRow{At: 3000, Agent: "cli", Service: "health", Tool: "person"})
+	if err != nil {
+		t.Fatalf("AuditBegin: %v", err)
+	}
+	for _, bad := range []string{
+		"", "Ban", "two words", "ban2", "ban!", "_ban", "ban_", "ban__lift",
+		"11111111111", "person:1", strings.Repeat("a", 33),
+	} {
+		if err := s.AuditAction(pending, bad); err == nil {
+			t.Errorf("AuditAction accepted a malformed word")
+		}
+		if !s.Healthy() {
+			t.Fatal("a refused action word cleared the healthy flag")
+		}
+		if got := auditByID(t, s, pending); got.Action != "" {
+			t.Error("a refused action word was stored")
+		}
+	}
+	for _, word := range []string{"preview", "ban", "lift", "agree", "refuse", "inquiry", "reply", "plan", "withdraw", "child"} {
+		if !validAuditAction(word) {
+			t.Errorf("validAuditAction refused the fixed word %q", word)
+		}
+	}
+	if err := s.AuditAction(pending, "child"); err != nil {
+		t.Fatalf("AuditAction child: %v", err)
+	}
+	if got := auditByID(t, s, pending); got.Action != "child" {
+		t.Error("AuditAction did not store child")
+	}
+}
+
+// TestMigrateV14ToV15KeepsAudit opens a filled version-14 database: every row
+// and opaque actor reference stays, the new action column starts empty, and a
+// new word can be stored after the upgrade.
+func TestMigrateV14ToV15KeepsAudit(t *testing.T) {
+	dir := legacyDir(t, 14, func(db *sql.DB) {
+		exec := func(query string, args ...any) {
+			t.Helper()
+			if _, err := db.Exec(query, args...); err != nil {
+				t.Fatalf("seeding the version-14 database: %v", err)
+			}
+		}
+		exec(`INSERT INTO services(name, enabled) VALUES('health', 1)`)
+		exec(`INSERT INTO principals(service, id, name, updated_at) VALUES('health', ?, 'MARI MAASIKAS', 100)`, identityOwnerCode)
+		exec(`INSERT INTO known_identities(person_id, personal_code, name, first_seen, last_seen) VALUES(7, ?, 'MARI MAASIKAS', 100, 100)`, identityOwnerCode)
+		exec(`INSERT INTO tokens(label, hash, created_at) VALUES('migration-agent', ?, 1700000001)`, testTokenHash(230))
+		exec(`INSERT INTO audit(at, kind, agent, service, tool, requested_actor, verified_actor, outcome, finished_at)
+			VALUES(1700000323, 'call', 'migration-agent', 'health', 'person', 'person:7', 'person:8', 'ok', 1700000324)`)
+	})
+
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open of a version-14 database: %v", err)
+	}
+	defer s.Close()
+	if v := metaValue(t, s, "schema_version"); v != "15" {
+		t.Fatalf("schema_version is %q after the upgrade, want \"15\"", v)
+	}
+	rows, err := s.AuditList(0, 10)
+	if err != nil {
+		t.Fatalf("AuditList after the upgrade: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("the audit holds %d rows after the upgrade, want 1", len(rows))
+	}
+	if rows[0].Tool != "person" || rows[0].RequestedActor != "person:7" || rows[0].VerifiedActor != "person:8" || rows[0].Action != "" {
+		t.Error("the version-14 audit row or its actor references were not preserved")
+	}
+	if rows[0].Outcome != "ok" || rows[0].FinishedAt != 1700000324 {
+		t.Error("the version-14 audit outcome or finish time was not preserved")
+	}
+	if n := rowCount(t, s, `SELECT count(*) FROM known_identities WHERE person_id = 7`); n != 1 {
+		t.Error("the version-14 identity row was lost")
+	}
+	pending, err := s.AuditBegin(AuditRow{At: 1700000400, Agent: "cli", Service: "health", Tool: "restrictions"})
+	if err != nil {
+		t.Fatalf("AuditBegin after the upgrade: %v", err)
+	}
+	if err := s.AuditAction(pending, "ban"); err != nil {
+		t.Fatalf("AuditAction after the upgrade: %v", err)
+	}
+	if got := auditByID(t, s, pending); got.Action != "ban" {
+		t.Error("the upgraded schema did not accept a fixed action word")
 	}
 }

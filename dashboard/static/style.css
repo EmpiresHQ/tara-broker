@@ -303,10 +303,11 @@ th { background: #ffffff06; }
 td { border-top: 1px solid var(--line); }
 tbody tr:hover { background: #ffffff06; }
 .audit { table-layout: fixed; }
-.audit th:first-child { width: 12%; }
-.audit th:nth-child(2) { width: 8%; }
-.audit th:nth-child(5) { width: 15%; }
-.audit th:nth-child(6), .audit th:nth-child(7) { width: 17%; }
+.audit th:first-child { width: 10%; }
+.audit th:nth-child(2) { width: 6%; }
+.audit th:nth-child(5) { width: 13%; }
+.audit th:nth-child(6) { width: 10%; }
+.audit th:nth-child(7), .audit th:nth-child(8) { width: 15%; }
 .audit td:first-child, .tokens td:nth-child(2) { color: var(--muted); }
 .audit td:last-child { font-weight: 650; }
 body:has(.token-layout) { max-width: 1280px; }
@@ -560,9 +561,10 @@ input:not([type=checkbox]):not([type=radio]) {
 	.audit td:nth-child(3)::before { content: "Agent"; }
 	.audit td:nth-child(4)::before { content: "Service"; }
 	.audit td:nth-child(5)::before { content: "Tool"; }
-	.audit td:nth-child(6)::before { content: "Requested actor"; }
-	.audit td:nth-child(7)::before { content: "Verified actor"; }
-	.audit td:nth-child(8)::before { content: "Outcome"; }
+	.audit td:nth-child(6)::before { content: "Action"; }
+	.audit td:nth-child(7)::before { content: "Requested actor"; }
+	.audit td:nth-child(8)::before { content: "Verified actor"; }
+	.audit td:nth-child(9)::before { content: "Outcome"; }
 }
 @media (max-width: 720px) {
 	body { padding-inline: 14px; }

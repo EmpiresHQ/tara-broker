@@ -196,6 +196,7 @@ type Op struct {
 	Now        time.Time
 	Contact    OwnerContact
 	SessionGen uint64        // generation of the active session this operation runs on
+	Action     string        // optional fixed audit action word chosen by the tool
 	refusal    *refusalState // core, service and generation of this operation
 }
 
