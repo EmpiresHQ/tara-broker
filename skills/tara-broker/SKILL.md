@@ -187,6 +187,22 @@ active role and personal code with the person of the operation.
 - A missing expected label is an `upstream_failure` ("unreadable answer"), not
   empty data.
 
+## Changes that need a confirmation
+
+Some write tools take `confirm` and `confirmation_id` among their own arguments
+(`set_restriction`, `answer_residence_consent`, `send_inquiry`, `plan_child_leave`).
+
+- Call the tool without them first. It sends nothing and returns a `preview` and a
+  `confirmation_id`, or `choices` when something still has to be chosen.
+- Show the owner in plain words what will be sent, for whom and from when. Say so if
+  the request also carries rows of other people.
+- Only after the owner clearly agrees to this preview, call again with the same
+  arguments plus `confirm: true` and the `confirmation_id`. Never confirm on your own:
+  the id is not the owner's agreement. An id works once and for 10 minutes; if it ran
+  out, make a new preview, and ask again when anything but the time differs.
+- Send once. On `delivery_unknown` do not repeat it: read the state (for example
+  `restrictions`) and tell the owner.
+
 ## Booking an appointment
 
 Only when `describe_service` lists `book` and your token may write.
@@ -214,8 +230,9 @@ Only when `describe_service` lists `book` and your token may write.
 ## Asking the family doctor a question
 
 Only when `describe_service` lists `send_question` and your token may write. This is the
-e-Perearstikeskus portal; its login, reading and sending are not yet confirmed live.
+e-Perearstikeskus portal. Login and reading work live; sending was not tried live yet.
 
+- Show the owner the exact subject and text and send only after they agree.
 - Read `doctor` first and pass its current `gpId` and `registerId` unchanged as `gp_id`
   and `register_id`. They are local guards, not routing: the broker re-reads the current
   doctor and refuses a stale pair. Never guess or pick a doctor yourself.

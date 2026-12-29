@@ -4,7 +4,9 @@ This page is for the next lead agent. It covers where the work stands, what to d
 
 ## Where things stand
 
-- The last release is **v0.3.13**: Tara, the macOS menu bar app (`macos/`, `docs/mac-app.md`). The Homebrew formula installs it with the broker.
+- The last release is **v0.4.0**: e-Perearstikeskus, Sotsiaalkindlustusamet, Rahvastikuregister and Maanteeamet; previewed and confirmed writes; ID card login on every portal (Linux); PIN1 and portal sessions encrypted, the broker locked after each start until the owner enters the password. Request maps: `docs/portals/`.
+- First live writes happen only together with the owner, and an unclear result is never repeated. Done live: the advertising ban in Rahvastikuregister. Not sent live yet: lifting a ban, the research ban, a residence consent, the SKA inquiry and child leave, a question to the family doctor.
+- Tara (`macos/`, `docs/mac-app.md`) came with v0.3.13. ID card login on a Mac is not built yet.
 - Not yet checked by the owner in Tara: a Smart-ID login to the end, and start at login after a real log out and log in. The steps are in `docs/mac-app.md`.
 - The macOS jobs need a GitHub `macos-26` runner. When none is free for about 15 minutes, GitHub cancels the job; rerun the failed jobs.
 - No branch, worktree or stash holds unmerged work.
@@ -16,9 +18,9 @@ This page is for the next lead agent. It covers where the work stands, what to d
 | **E24-T4**: first live booking (SENIOR + owner) | Done on 2026-12-23, see "Measured by T4" in `docs/plan/E24-registry-booking.md`. **Never cancel the booked appointment**: the owner needs it. | — |
 | **E24-T5**: `book` tool (CODER) | Done. A paid time was booked and cancelled live on 2026-12-27; the portal's error answers are not measured. | — |
 | E24 "Later": change an appointment | Cancel is done (`cancel_appointment`). Change is not planned in detail. | — |
-| **E21** e-Perearstikeskus | In work on `feature/eperearstikeskus`. Open item O1 was closed by the site's public code; no HAR file is needed. | The owner's first QR login, then a real conversation for O3 and O4 before replies. |
+| **E21** e-Perearstikeskus | Released in v0.4.0: login, family doctor, conversations, sending a question. | The first real question is sent together with the owner. |
 | **E22-T9**: first live doctor message | Done in code. | The owner sends the first message in person. Never send a test message alone. |
-| E17-T4, E21-T8a/T8b (ID card) | Deferred. | The owner gets an ID card. |
+| E17 (ID card) | Released in v0.4.0 for Linux, every portal. | ID card login on a Mac: later. |
 | E8 e-MTA; E23 settings and eID Easy | Later. | — |
 | Small chores | `golang.org/x/net` is marked `// indirect` in `go.mod`; possibly auto-refresh skills after `brew upgrade` (an offer to the owner, not a decision). | — |
 

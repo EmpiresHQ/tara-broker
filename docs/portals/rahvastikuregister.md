@@ -38,9 +38,11 @@ With the role `ROLE_DATAUPDATEREQUIRED` the register answers 403 to nearly every
 
 In the table `loe` means read and `lae` means save.
 
-## Writes, from the page's code only (none was sent)
+## Writes, from the page's code
 
-No digital signature was found in the page's code: the login is what confirms.
+Only the advertising ban was sent live, once, on 2026-12-29; the rest was never sent. No digital signature was found in the page's code: the login is what confirms.
+
+Measured with that ban (no end, for the owner): the portal accepted it without a signature, and the list read again showed `unlimited: true` and `startDate` as the same day at midnight, without a zone. The other people's rows were sent with `startDate` filled and `endDate: ""`, as the page does; read again, they were unchanged and their `startDate` was still null. Lifting a ban is not measured.
 
 | What | Request | Body |
 |---|---|---|

@@ -23,13 +23,13 @@ An assistant talks to it over MCP and sees three commands, however many portals 
 | Portal | State | What can be read |
 | --- | --- | --- |
 | Terviseportaal, `minu.terviseportaal.ee` | works | appointments, referrals, prescriptions, visit history and documents, test results, vaccinations, certificates, free appointment times — [full list](services/health/README.md) |
-| Sotsiaalkindlustusamet, `iseteenindus.sotsiaalkindlustusamet.ee` | works | benefits and family benefit payments, leave days and paternity leave, pension seniority and funded pension, disability qualifications and application counts, client inquiry subjects and document counts — [full list](services/ska/README.md) |
-| Rahvastikuregister, `www.rahvastikuregister.ee` | in development | logs in through GovSSO, a login capability of the plugin and not a tool; read tools `whoami`, `person`, `properties`, `applications`, `notices`, `data_use`, `restrictions`; a grant to the owner includes the owner's children — [full list](services/rahvastikuregister/README.md) |
-| Maanteeamet (Transpordiamet), `eteenindus.mnt.ee` | in development | login, session, `whoami`, driving licence documents and categories (`documents`), vehicles (`vehicles`), and state fee balance and payments (`state_fees`) — [full list](services/maanteeamet/README.md) |
-| e-Perearstikeskus, `eperearstikeskus.ee` | in development | the current family doctor, conversations, and sending a question to the family doctor with write access; login, reading and sending are not yet confirmed live |
+| Sotsiaalkindlustusamet, `iseteenindus.sotsiaalkindlustusamet.ee` | works | benefits and family benefit payments, leave days and paternity leave, pension seniority and funded pension, disability qualifications and application counts, client inquiry subjects and document counts; with write access, sending an inquiry and planning child leave (sending not tried live yet) — [full list](services/ska/README.md) |
+| Rahvastikuregister, `www.rahvastikuregister.ee` | works | your and your children's records, properties, applications, notices, who used the data, and bans on its use; with write access, banning or allowing the use of data for advertising or research, and answering a residence consent (only the advertising ban was tried live) — [full list](services/rahvastikuregister/README.md) |
+| Maanteeamet (Transpordiamet), `eteenindus.mnt.ee` | works | driving licence documents and categories, vehicles, state fee balance and payments — [full list](services/maanteeamet/README.md) |
+| e-Perearstikeskus, `eperearstikeskus.ee` | works | the current family doctor and conversations; with write access, sending a question to the family doctor (sending not tried live yet) |
 | e-MTA, the tax office | planned | — |
 
-Almost every command only reads. Booking or cancelling an appointment and writing to your family doctor work only for an assistant you gave write access. Nothing signs or pays.
+Almost every command only reads. The commands that change something work only for an assistant you gave write access: booking or cancelling an appointment, writing to your family doctor, and the changes named in the table. In Sotsiaalkindlustusamet and Rahvastikuregister the first call only shows what would be sent; nothing is sent without a second call that confirms it. Nothing signs or pays.
 
 ## What it looks like
 
