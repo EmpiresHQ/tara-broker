@@ -65,6 +65,43 @@ func (s *Store) AuditBegin(r AuditRow) (int64, error) {
 	return id, nil
 }
 
+// AuditAction records one fixed action word on a still-pending row. An empty,
+// overlong or malformed word is rejected before the update; a row that is
+// already finished, or an id with no row, is ErrNotFound and changes nothing.
+func (s *Store) AuditAction(id int64, action string) error {
+	if !validAuditAction(action) {
+		return userError(errors.New("audit action is not a fixed word"))
+	}
+	return s.write(func(tx *sql.Tx) error {
+		res, err := tx.Exec(
+			`UPDATE audit SET action = ? WHERE id = ? AND outcome = 'pending'`, action, id)
+		if err != nil {
+			return err
+		}
+		return requireOneRow(res)
+	})
+}
+
+// validAuditAction reports whether action is one fixed word: lower-case ASCII
+// letters with single underscores between parts, at most 32 bytes. No digits,
+// spaces or other characters can carry an argument, code or confirmation id.
+func validAuditAction(action string) bool {
+	if len(action) < 1 || len(action) > 32 || action[len(action)-1] == '_' {
+		return false
+	}
+	for i := 0; i < len(action); i++ {
+		c := action[i]
+		if c >= 'a' && c <= 'z' {
+			continue
+		}
+		if c == '_' && i > 0 && action[i-1] != '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // AuditFinish closes a row that is still pending. An outcome that is empty or
 // still "pending" finishes nothing and is rejected before the update; a row
 // that is already finished, or an id with no row, is ErrNotFound and changes
@@ -201,7 +238,7 @@ func (s *Store) AuditList(beforeID int64, limit int) ([]AuditRow, error) {
 
 // auditColumns is the audit table's column list in the order scanAuditList
 // reads it.
-const auditColumns = `id, at, kind, agent, service, tool, requested_actor, verified_actor, outcome, finished_at`
+const auditColumns = `id, at, kind, agent, service, tool, requested_actor, verified_actor, outcome, finished_at, action`
 
 // scanAuditList runs query and reads its audit rows. A NULL finished_at is
 // reported as 0.
@@ -217,7 +254,7 @@ func scanAuditList(tx *sql.Tx, query string, args ...any) ([]AuditRow, error) {
 		var r AuditRow
 		var finished sql.NullInt64
 		if err := res.Scan(&r.ID, &r.At, &r.Kind, &r.Agent, &r.Service, &r.Tool,
-			&r.RequestedActor, &r.VerifiedActor, &r.Outcome, &finished); err != nil {
+			&r.RequestedActor, &r.VerifiedActor, &r.Outcome, &finished, &r.Action); err != nil {
 			return nil, err
 		}
 		if finished.Valid {

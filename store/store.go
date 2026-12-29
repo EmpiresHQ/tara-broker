@@ -54,6 +54,7 @@ type AuditRow struct {
 	VerifiedActor  string
 	Outcome        string
 	FinishedAt     int64
+	Action         string
 }
 
 // userErr marks an error that is the caller's fault, not the database's.
@@ -294,6 +295,7 @@ func (s *Store) migrate() error {
 		{from: 11, to: 12, sql: schemaV12},
 		{from: 12, to: 13, sql: schemaV13},
 		{from: 13, to: 14, sql: schemaV14},
+		{from: 14, to: 15, sql: schemaV15},
 	}
 	latest := steps[len(steps)-1].to
 	if version > latest {

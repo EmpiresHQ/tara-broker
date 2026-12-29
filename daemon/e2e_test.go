@@ -334,16 +334,16 @@ func e2eRequireCode(t *testing.T, res *mcp.CallToolResult, want tara.Code) {
 }
 
 // e2eAuditRows reads the table of the audit page: every `<tr>` of the body has
-// eight `<td>` cells, in the order of dashboard/templates/audit.html.
-func e2eAuditRows(t *testing.T, page string) [][8]string {
+// nine `<td>` cells, in the order of dashboard/templates/audit.html.
+func e2eAuditRows(t *testing.T, page string) [][9]string {
 	t.Helper()
-	var rows [][8]string
+	var rows [][9]string
 	for _, chunk := range strings.Split(page, "<tr>") {
 		cells := e2eTableCell.FindAllStringSubmatch(chunk, -1)
-		if len(cells) != 8 {
+		if len(cells) != 9 {
 			continue
 		}
-		var row [8]string
+		var row [9]string
 		for i := range row {
 			row[i] = strings.TrimSpace(cells[i][1])
 		}
@@ -354,7 +354,7 @@ func e2eAuditRows(t *testing.T, page string) [][8]string {
 
 // e2eHasRow reports whether the audit shows one row with these columns. An
 // empty field matches anything.
-func e2eHasRow(rows [][8]string, kind, agent, tool, outcome string) bool {
+func e2eHasRow(rows [][9]string, kind, agent, tool, outcome string) bool {
 	for _, row := range rows {
 		switch {
 		case row[1] != kind:
@@ -363,7 +363,7 @@ func e2eHasRow(rows [][8]string, kind, agent, tool, outcome string) bool {
 			continue
 		case tool != "" && row[4] != tool:
 			continue
-		case outcome != "" && row[7] != outcome:
+		case outcome != "" && row[8] != outcome:
 			continue
 		}
 		return true

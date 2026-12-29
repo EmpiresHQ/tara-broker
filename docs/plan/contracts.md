@@ -619,6 +619,7 @@ type Tool struct {
 	StoredRead string // empty, or "care_team" only for the registered CareSource
 	Write bool
 	Effect string // empty except "acknowledges receipt" on fines.fine
+	Actions []string // optional fixed audit action words this tool may record
 	Confirmed bool   // previewed write: Handler returns Preview or Choices; Dispatch changes the portal
 	Dispatch  Handler // required when Confirmed, nil otherwise
 }
@@ -675,6 +676,7 @@ type Op struct {
 	Now        time.Time
 	Contact    OwnerContact // the stored booking phone and e-mail when the operation started; each empty when unset or unreadable
 	SessionGen uint64       // active session generation of this operation
+	Action     string       // optional fixed audit action word chosen by the tool
 }
 type OwnerContact struct{ Phone, Email string }
 func (op *Op) Refusal(ctx context.Context, err error) error // classify a mid-handler refusal; the session check runs at most once per operation
@@ -1180,6 +1182,8 @@ CREATE TABLE card_pin (
 	ciphertext TEXT NOT NULL,
 	updated_at INTEGER NOT NULL
 );
+-- v15, task 046: the fixed audit action word
+ALTER TABLE audit ADD COLUMN action TEXT NOT NULL DEFAULT '';
 ```
 
 Version 13 also writes the durable marker `meta.data_key_initialized = '1'` in the same transaction as the first `data_key` row. A missing marker with existing encrypted rows still counts as initialized. Encrypted values carry the prefix `tbenc:v1:` and every table and column that holds one is registered in `store.encryptedColumns` (`sessions.cookies` and `card_pin.ciphertext`); a test scans the schema and fails on an unregistered encrypted value. The card PIN ciphertext uses associated data naming the purpose and format version (`tara-broker:card-pin:v1`). The open 32-byte data key lives only in daemon memory through `store.Keyring` (`Encrypt(plaintext, aad)`, `Decrypt(payload, aad)`, `Locked()`); associated data names the purpose and row. No OS secret store is used. The daemon's one unlock function returns only these fixed results: unlocked, wrong password, wait N seconds, no password set, recovery needed; "unlocked" is reported only after every registered unlock step succeeded, and a failing step leaves the broker locked without counting as a wrong password try.
@@ -1490,3 +1494,11 @@ A listen address must be a loopback IP address or a Tailscale address (`100.64.0
 Flags of `tara-brokerd run`: `--state-dir`, `--mcp-addr`, `--dashboard-addr`, `--extra-host` (repeatable), `--log-level`. Environment variables with the same meaning: `TARA_BROKERD_STATE_DIR`, `TARA_BROKERD_MCP_ADDR`, `TARA_BROKERD_DASHBOARD_ADDR`, `TARA_BROKERD_EXTRA_HOSTS` (comma-separated). A flag overrides the variable.
 
 E17 adds -card-helper (default sibling tara-cardsign) and -card-services (comma separated, TARA_BROKERD_CARD_SERVICES). Missing helper or unapproved method hides card. The helper protocol is version 1. See E17 for command, timeout, lock, release and recovery requirements.
+
+## 13. Audit action words (task 046)
+
+The audit row has an `action` column, added by schema v15 as `action TEXT NOT NULL DEFAULT ''`. `store.AuditRow` carries `Action string` when read. `AuditBegin` always opens a row with an empty action, `AuditFinish` never changes it, and `AuditEvent` leaves it empty; existing rows and actor references keep their values and read with an empty action. The separate optional step is `func (s *Store) AuditAction(id int64, action string) error`: it stores one fixed word on a row that is still pending, rejects a missing, overlong or malformed word and returns `ErrNotFound` for a finished or unknown row. A word is 1 to 32 lower-case ASCII letters, with single underscores between parts. The store checks only that syntax; it cannot tell a fixed word from lower-case free text such as `hello`. The router must pass only a word from the tool's fixed declaration or its own `preview` constant, never arguments, texts, codes, ids or confirmation ids.
+
+A tool declares the small fixed set of action words it may record in `service.Tool.Actions`. The words for the new writes are `preview`, `ban`, `lift`, `agree`, `refuse`, `inquiry`, `reply`, `plan` and `withdraw`; the Rahvastikuregister `person` tool declares the fixed marker `child` for a successful child read. Declarations are lower-case fixed words without duplicates. A non-confirmed write tool cannot declare actions, because its word could not be made durable before the mutation. A handler chooses one declared word by setting `tara.Op.Action`; the router checks the exact word against the declaration and records only that word.
+
+A refused request, invalid arguments, a denied grant, a failed handler check or a rejected confirmation records no action. For a confirmed tool, the audit row is opened without an action. A successful preview or choices call records `preview`. When dispatch is allowed, after the confirmation and every router and handler check have passed and before the first `Dispatch`, the router validates the chosen write word and calls `AuditAction` on the pending row. A missing or undeclared word, or a failure to store it, prevents the dispatch and nothing is sent. Thus an interrupted or unknown delivery already shows the chosen word, while a refused confirmation claims no action. For a non-confirmed read such as `person`, a declared marker is stored only when the handler returns success and the answer passes encoding; a refused child lookup claims no read, and reading the owner's own record carries no marker. The audit shows the action beside the tool; the word is the only thing recorded from the action mechanism.

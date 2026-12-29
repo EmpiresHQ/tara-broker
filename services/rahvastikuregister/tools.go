@@ -289,6 +289,7 @@ func (s *Service) Tools() []service.Tool {
 			Description:  personDescription,
 			InputSchema:  json.RawMessage(personSchema),
 			OutputSchema: json.RawMessage(personOutputSchema),
+			Actions:      []string{personChildAction},
 			Handler:      s.handlePerson,
 		},
 		{
@@ -356,6 +357,9 @@ func (s *Service) handleWhoami(ctx context.Context, op *tara.Op, args json.RawMe
 	return res, nil
 }
 
+// personChildAction is the fixed audit marker of a successful child read.
+const personChildAction = "child"
+
 // personArgs is the input of the person tool.
 type personArgs struct {
 	PersonalCode *string `json:"personal_code"`
@@ -396,7 +400,14 @@ func (s *Service) handlePerson(ctx context.Context, op *tara.Op, args json.RawMe
 	if err := checkRecordCode(out, code); err != nil {
 		return nil, err
 	}
-	return fitPerson(out)
+	res, err := fitPerson(out)
+	if err != nil {
+		return nil, err
+	}
+	if in.PersonalCode != nil {
+		op.Action = personChildAction
+	}
+	return res, nil
 }
 
 // checkRecordCode refuses a record whose mainData.code names a different

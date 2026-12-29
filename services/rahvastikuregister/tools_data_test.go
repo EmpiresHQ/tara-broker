@@ -962,3 +962,55 @@ func TestLargeResultsAreNotSilentlyCut(t *testing.T) {
 		}
 	})
 }
+
+func TestPersonAuditActionMarker(t *testing.T) {
+	svc, _ := newDataTool(t, "person")
+	chosen := taratest.ToolNamed(t, svc, "person")
+	if len(chosen.Actions) != 1 || chosen.Actions[0] != personChildAction {
+		t.Fatal("the person tool does not declare the fixed child marker")
+	}
+
+	owner := applicantRowJSON(testSubjectCode, "MARI", "MAASIKAS", "MARI MAASIKAS", "R0", true)
+	child := applicantRowJSON(childOneCode, "JUKU", "MAASIKAS", "JUKU MAASIKAS", "R4", true)
+	run := func(t *testing.T, account, applicants, data, args string) (*tara.Op, error) {
+		t.Helper()
+		_, fc := newDataTool(t, "person")
+		fc.On("account", 200, account)
+		if applicants != "" {
+			fc.On("applicant_people", 200, applicants)
+		}
+		fc.On("person_data", 200, data)
+		op := dataToolOp(fc)
+		_, err := chosen.Handler(context.Background(), op, json.RawMessage(args))
+		return op, err
+	}
+
+	op, err := run(t, taratest.Testdata(t, "account.json"),
+		applicantsBody(owner, child), syntheticChildBody(childOneCode, "JUKU", "MAASIKAS"),
+		`{"personal_code":"`+childOneCode+`"}`)
+	if err != nil {
+		t.Fatalf("eligible child returned %v", err)
+	}
+	if op.Action != personChildAction {
+		t.Fatal("an eligible child read did not set the fixed child marker")
+	}
+
+	op, err = run(t, taratest.Testdata(t, "account.json"),
+		applicantsBody(owner, child), syntheticChildBody(testSubjectCode, "MARI", "MAASIKAS"), `{}`)
+	if err != nil {
+		t.Fatalf("owner read returned %v", err)
+	}
+	if op.Action != "" {
+		t.Fatal("the owner's own record set a child marker")
+	}
+
+	op, err = run(t, taratest.Testdata(t, "account.json"),
+		applicantsBody(owner, child), syntheticChildBody(childTwoCode, "KADI", "MAASIKAS"),
+		`{"personal_code":"`+childTwoCode+`"}`)
+	if err == nil || tara.CodeOf(err) != tara.CodeResourceDenied {
+		t.Fatalf("a refused child lookup returned %v, want resource_denied", err)
+	}
+	if op.Action != "" {
+		t.Fatal("a refused child lookup set a read marker")
+	}
+}

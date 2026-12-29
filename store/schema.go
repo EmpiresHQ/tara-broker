@@ -296,3 +296,9 @@ CREATE TABLE card_pin (
 	updated_at INTEGER NOT NULL
 );
 `
+
+// schemaV15 adds the fixed action word to the audit row, as the whole step
+// from version 14 to version 15. Existing rows start with no action word.
+const schemaV15 = `
+ALTER TABLE audit ADD COLUMN action TEXT NOT NULL DEFAULT '';
+`

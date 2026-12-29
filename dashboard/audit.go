@@ -48,6 +48,7 @@ type auditRowView struct {
 	Agent          string
 	Service        string
 	Tool           string
+	Action         string
 	RequestedActor string
 	VerifiedActor  string
 	Outcome        string
@@ -130,6 +131,7 @@ func (d *Dashboard) auditRows(rows []store.AuditRow, cutoff int64, cutoffRecorde
 			Agent:          row.Agent,
 			Service:        row.Service,
 			Tool:           row.Tool,
+			Action:         row.Action,
 			RequestedActor: row.RequestedActor,
 			VerifiedActor:  row.VerifiedActor,
 			Outcome:        row.Outcome,
