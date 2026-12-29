@@ -783,7 +783,7 @@ func TestGuardAutomaticCardStop(t *testing.T) {
 		}
 		select {
 		case <-signer.started:
-		case <-time.After(1500 * time.Millisecond):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("the automatic card login did not reach the signer")
 		}
 
@@ -970,7 +970,7 @@ func TestCardSwitchFollowsStoredSwitch(t *testing.T) {
 	}
 	select {
 	case <-blocker.started:
-	case <-time.After(1500 * time.Millisecond):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("the card attempt did not reach the signer")
 	}
 	if err := c2.SetCardEnabled(runService, "admin", false); err != nil {
@@ -1311,7 +1311,7 @@ func waitCancelSignerStarted(t *testing.T, s *cancelCardSigner) {
 	t.Helper()
 	select {
 	case <-s.started:
-	case <-time.After(1500 * time.Millisecond):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("the card attempt did not reach the signer")
 	}
 }

@@ -320,6 +320,10 @@ func TestResponseTooLarge(t *testing.T) {
 func TestOpContextCutsRequest(t *testing.T) {
 	p := fakeportal.New(t)
 	sess := testSession(t, p, testPrincipalID)
+	// Disable the independent HTTP timeout so only the operation context can
+	// release the held request; otherwise that timeout could produce the same
+	// timeout answer after cancellation stopped working.
+	sess.httpc.Timeout = 0
 	release := p.Hold("GET", "/api/data")
 	defer release()
 
@@ -346,8 +350,8 @@ func TestOpContextCutsRequest(t *testing.T) {
 		if code := CodeOf(got.err); code != CodeTimeout {
 			t.Fatalf("code = %q, want %q", code, CodeTimeout)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("Do did not return within 2s of the operation context ending")
+	case <-time.After(fakeportal.WaitLimit):
+		t.Fatalf("Do did not return within the real-time wait limit of the operation context ending")
 	}
 }
 

@@ -20,7 +20,7 @@ func receive(t *testing.T, ch <-chan time.Time) time.Time {
 	select {
 	case v := <-ch:
 		return v
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(WaitLimit):
 		t.Fatal("the timer fired nothing")
 		return time.Time{}
 	}
@@ -75,7 +75,7 @@ func TestAfterFiresOnAdvance(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(WaitLimit):
 		t.Fatal("Advance blocked on a timer that nobody was reading")
 	}
 	if got, want := receive(t, unread), start.Add(6*time.Minute); !got.Equal(want) {
@@ -254,7 +254,7 @@ func TestConcurrentUse(t *testing.T) {
 	}()
 	select {
 	case <-all:
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(WaitLimit):
 		t.Fatal("not every timer fired while the clock was used concurrently")
 	}
 	workers.Wait()

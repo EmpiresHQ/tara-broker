@@ -118,7 +118,7 @@ func refreshDue(s *svc) time.Time {
 
 // refreshPatience is how much real time advanceToRefresh gives a busy machine. It
 // only bounds a hang: the clock stands still meanwhile.
-const refreshPatience = 30 * time.Second
+const refreshPatience = fakeportal.WaitLimit
 
 // advanceToRefresh moves the clock to the moment the next refresh is due and
 // waits until its request has reached the portal. The clock moves only once the

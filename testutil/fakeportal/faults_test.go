@@ -192,7 +192,7 @@ func TestHoldAndRelease(t *testing.T) {
 	}
 
 	release()
-	a := waitAnswer(t, ch, 2*time.Second)
+	a := waitAnswer(t, ch, WaitLimit)
 	if a.err != nil {
 		t.Fatalf("the released request failed: %v", a.err)
 	}
@@ -233,7 +233,7 @@ func TestHoldEndsWithContext(t *testing.T) {
 	}
 
 	cancel()
-	a := waitAnswer(t, ch, 2*time.Second)
+	a := waitAnswer(t, ch, WaitLimit)
 	if !errors.Is(a.err, context.Canceled) {
 		t.Fatalf("the cancelled request ended with %v, want context.Canceled", a.err)
 	}
@@ -253,7 +253,7 @@ func TestHoldEndsWithContext(t *testing.T) {
 	case <-time.After(20 * time.Millisecond):
 	}
 	release()
-	if a := waitAnswer(t, ch2, 2*time.Second); a.err != nil {
+	if a := waitAnswer(t, ch2, WaitLimit); a.err != nil {
 		t.Fatalf("the released request failed: %v", a.err)
 	}
 }
@@ -309,7 +309,7 @@ func TestSwitchModeApplyThenHang(t *testing.T) {
 	}
 
 	cancel()
-	a := waitAnswer(t, ch, 2*time.Second)
+	a := waitAnswer(t, ch, WaitLimit)
 	if !errors.Is(a.err, context.Canceled) {
 		t.Fatalf("the hanging switch ended with %v, want context.Canceled", a.err)
 	}
@@ -526,7 +526,7 @@ func TestWaitRequestSeesHeldRequest(t *testing.T) {
 				t.Fatalf("the released request failed: %v", a.err)
 			}
 			requireStatus(t, a.resp, http.StatusOK)
-		case <-time.After(2 * time.Second):
+		case <-time.After(WaitLimit):
 			t.Fatal("the released request was never answered")
 		}
 		if recordedAtArrival != 1 {
@@ -570,7 +570,7 @@ func TestHeldRequestKeepsTheFaultsItArrivedWith(t *testing.T) {
 	p.FailNext("GET", "/api/data", http.StatusServiceUnavailable, "late")
 	release()
 
-	a := waitAnswer(t, ch, 2*time.Second)
+	a := waitAnswer(t, ch, WaitLimit)
 	if a.err != nil {
 		t.Fatalf("the held request failed: %v", a.err)
 	}
@@ -596,7 +596,7 @@ func TestHangKeepsThePendingCookie(t *testing.T) {
 	Eventually(t, func() bool { return p.Subject(session) == "A" })
 	cancel()
 
-	a := waitAnswer(t, ch, 2*time.Second)
+	a := waitAnswer(t, ch, WaitLimit)
 	if !errors.Is(a.err, context.Canceled) {
 		t.Fatalf("the hanging switch ended with %v, want context.Canceled", a.err)
 	}

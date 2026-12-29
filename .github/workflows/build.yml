@@ -58,7 +58,7 @@ jobs:
       - name: test
         run: |
           set -o pipefail
-          go test -race -count=1 -json ./... | tee "$RUNNER_TEMP/test-results.json"
+          go test -race -count=1 -timeout 20m -json ./... | tee "$RUNNER_TEMP/test-results.json"
       - name: lifecycle kit results
         run: go run ./internal/portalgen check -tests "$RUNNER_TEMP/test-results.json"
       - name: import rules

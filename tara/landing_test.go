@@ -804,7 +804,7 @@ func TestBlockedCFRayLogNeverEchoesSecret(t *testing.T) {
 	t.Run("data client", func(t *testing.T) {
 		p := fakeportal.New(t)
 		sess := clientSecretSession(t, p)
-		var logs bytes.Buffer
+		var logs fakeportal.LogBuffer
 		sess.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 		sess.httpc.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
 			h := http.Header{}
@@ -821,16 +821,16 @@ func TestBlockedCFRayLogNeverEchoesSecret(t *testing.T) {
 		if err == nil || CodeOf(err) != CodeBlocked {
 			t.Fatalf("error = %v, want blocked", err)
 		}
+		fakeportal.Eventually(t, func() bool {
+			return strings.Contains(logs.String(), "cf_ray=present")
+		})
 		if strings.Contains(logs.String(), landingTestSecret) {
 			t.Fatal("the block log echoed the secret from Cf-Ray")
-		}
-		if !strings.Contains(logs.String(), "cf_ray=present") {
-			t.Fatalf("the block log did not record cf_ray presence: %s", logs.String())
 		}
 	})
 
 	t.Run("login runtime", func(t *testing.T) {
-		var logs bytes.Buffer
+		var logs fakeportal.LogBuffer
 		tr := &scriptedTransport{handle: func(r *http.Request) (*http.Response, error) {
 			h := http.Header{}
 			h.Set("Cf-Mitigated", "challenge")
@@ -861,17 +861,17 @@ func TestBlockedCFRayLogNeverEchoesSecret(t *testing.T) {
 		if !errors.Is(err, errLoginRuntimeBlocked) {
 			t.Fatalf("Request error = %v, want blocked", err)
 		}
+		fakeportal.Eventually(t, func() bool {
+			return strings.Contains(logs.String(), "cf_ray=present")
+		})
 		if strings.Contains(logs.String(), landingTestSecret) {
 			t.Fatal("the login block log echoed the secret from Cf-Ray")
-		}
-		if !strings.Contains(logs.String(), "cf_ray=present") {
-			t.Fatalf("the login block log did not record cf_ray presence: %s", logs.String())
 		}
 	})
 
 	t.Run("login location supplies strict cf-ray value", func(t *testing.T) {
 		const strictValue = "8a1b2c3d4e5f6789-FRA"
-		var logs bytes.Buffer
+		var logs fakeportal.LogBuffer
 		tr := &scriptedTransport{handle: func(r *http.Request) (*http.Response, error) {
 			h := http.Header{}
 			h.Set("Cf-Mitigated", "challenge")
@@ -901,11 +901,11 @@ func TestBlockedCFRayLogNeverEchoesSecret(t *testing.T) {
 		if _, err := rt.Request(context.Background(), authn.Request{URL: start}); !errors.Is(err, errLoginRuntimeBlocked) {
 			t.Fatalf("Request error = %v, want blocked", err)
 		}
+		fakeportal.Eventually(t, func() bool {
+			return strings.Contains(logs.String(), "cf_ray=present")
+		})
 		if strings.Contains(logs.String(), strictValue) {
 			t.Fatalf("the block log echoed the strict value: %s", logs.String())
-		}
-		if !strings.Contains(logs.String(), "cf_ray=present") {
-			t.Fatalf("the block log did not record cf_ray presence: %s", logs.String())
 		}
 	})
 }
@@ -1082,7 +1082,7 @@ func TestLandingRecoveryChecksStoredOrigin(t *testing.T) {
 		p.AddPerson(testPrincipalID, runPrincipalName)
 		dir := filepath.Join(t.TempDir(), "state")
 		st := storetest.Open(t, dir)
-		var logs bytes.Buffer
+		var logs fakeportal.LogBuffer
 		c := landingLoginCore(t, st, p, landingTestQuery, &logs)
 		view := finishLandingLogin(t, c, p)
 		if view.State != loginStateDone {
@@ -1804,7 +1804,7 @@ func (t *landingRedirectTransport) RoundTrip(r *http.Request) (*http.Response, e
 
 // landingLoginCore builds a core whose test service declares the landing
 // secret and the constant language header. The caller closes it.
-func landingLoginCore(t *testing.T, st *store.Store, p *fakeportal.Portal, query string, logs *bytes.Buffer) *Core {
+func landingLoginCore(t *testing.T, st *store.Store, p *fakeportal.Portal, query string, logs *fakeportal.LogBuffer) *Core {
 	t.Helper()
 	p.SetLoginRoutes("", "", LandingPathAuth)
 	def := newTestService(p)
@@ -1889,7 +1889,7 @@ func TestLandingLoginEndToEnd(t *testing.T) {
 	p := fakeportal.New(t)
 	p.AddPerson(testPrincipalID, runPrincipalName)
 	st := testStore(t)
-	var logs bytes.Buffer
+	var logs fakeportal.LogBuffer
 	c := landingLoginCore(t, st, p, landingTestQuery, &logs)
 	t.Cleanup(c.Close)
 
@@ -1992,7 +1992,7 @@ func TestLandingLoginMissingOrInvalidFails(t *testing.T) {
 			p := fakeportal.New(t)
 			p.AddPerson(testPrincipalID, runPrincipalName)
 			st := testStore(t)
-			var logs bytes.Buffer
+			var logs fakeportal.LogBuffer
 			c := landingLoginCore(t, st, p, tc.query, &logs)
 			t.Cleanup(c.Close)
 
@@ -2000,6 +2000,9 @@ func TestLandingLoginMissingOrInvalidFails(t *testing.T) {
 			if view.State != loginStateFailed || view.Error != loginMsgLandingMissing {
 				t.Fatalf("the login ended in state %q with error %q, want %q", view.State, view.Error, loginMsgLandingMissing)
 			}
+			fakeportal.Eventually(t, func() bool {
+				return strings.Contains(logs.String(), "login failed")
+			})
 			if _, err := st.LoadSession(runService); !errors.Is(err, store.ErrNotFound) {
 				t.Fatalf("a failed landing login stored a session (LoadSession error %v)", err)
 			}
@@ -2031,7 +2034,7 @@ func TestLandingSurvivesRotationRestartAndEndsWithSession(t *testing.T) {
 	p.AddPerson(testPrincipalID, runPrincipalName)
 	dir := filepath.Join(t.TempDir(), "state")
 	st := storetest.Open(t, dir)
-	var logs bytes.Buffer
+	var logs fakeportal.LogBuffer
 	c := landingLoginCore(t, st, p, landingTestQuery, &logs)
 	view := finishLandingLogin(t, c, p)
 	if view.State != loginStateDone {

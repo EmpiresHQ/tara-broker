@@ -8,6 +8,10 @@ import (
 	"time"
 )
 
+// WaitLimit bounds real-time waits in tests. It only catches a hang; a
+// passing test must never depend on it, even on a busy machine under -race.
+const WaitLimit = 30 * time.Second
+
 // FakeClock is a clock that only moves when Advance is called. Every method is
 // safe for concurrent use.
 type FakeClock struct {
@@ -81,12 +85,12 @@ func (c *FakeClock) Advance(d time.Duration) {
 }
 
 // AdvanceUntil advances the clock by step, sleeps 1 ms of real time, and checks
-// cond; it repeats until cond is true. After 2 s of real time it calls t.Fatalf.
-// The total advance is therefore not exact: use it for "this eventually
-// happens", never to count timer firings.
+// cond; it repeats until cond is true. After WaitLimit of real time it calls
+// t.Fatalf. The total advance is therefore not exact: use it for "this
+// eventually happens", never to count timer firings.
 func (c *FakeClock) AdvanceUntil(t testing.TB, step time.Duration, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(WaitLimit)
 	for {
 		c.Advance(step)
 		time.Sleep(time.Millisecond)
@@ -94,22 +98,22 @@ func (c *FakeClock) AdvanceUntil(t testing.TB, step time.Duration, cond func() b
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("the condition did not become true within 2s of real time")
+			t.Fatalf("the condition did not become true within the real-time wait limit")
 		}
 	}
 }
 
 // Eventually polls cond every 1 ms of real time without moving the clock.
-// After 2 s it calls t.Fatalf.
+// After WaitLimit it calls t.Fatalf.
 func Eventually(t testing.TB, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(WaitLimit)
 	for {
 		if cond() {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("the condition did not become true within 2s of real time")
+			t.Fatalf("the condition did not become true within the real-time wait limit")
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -141,7 +145,7 @@ func (c *FakeClock) HasWaiter(at time.Time) bool {
 }
 
 // WaitWaiters blocks until at least n timers are waiting on the clock. It never
-// moves the clock. After 2 s of real time it calls t.Fatalf.
+// moves the clock. After WaitLimit of real time it calls t.Fatalf.
 func (c *FakeClock) WaitWaiters(t testing.TB, n int) {
 	t.Helper()
 	var deadline <-chan time.Time // created on the first wait, not before
@@ -158,7 +162,7 @@ func (c *FakeClock) WaitWaiters(t testing.TB, n int) {
 		c.mu.Unlock()
 
 		if deadline == nil {
-			deadline = time.After(2 * time.Second)
+			deadline = time.After(WaitLimit)
 		}
 		select {
 		case <-changed:
@@ -166,7 +170,7 @@ func (c *FakeClock) WaitWaiters(t testing.TB, n int) {
 			c.mu.Lock()
 			got := len(c.waiters)
 			c.mu.Unlock()
-			t.Fatalf("the clock has %d pending waiter(s), want at least %d within 2s of real time", got, n)
+			t.Fatalf("the clock has %d pending waiter(s), want at least %d within the real-time wait limit", got, n)
 		}
 	}
 }

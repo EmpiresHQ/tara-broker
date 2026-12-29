@@ -893,7 +893,7 @@ func TestLoginDuringPasswordChange(t *testing.T) {
 			}()
 			select {
 			case <-loginPaused:
-			case <-time.After(2 * time.Second):
+			case <-time.After(fakeportal.WaitLimit):
 				t.Fatal("the login did not finish reading the stored hash")
 			}
 

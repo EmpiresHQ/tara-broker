@@ -381,7 +381,7 @@ func ctlOpenEvents(t *testing.T, client *http.Client, path string) (<-chan strin
 // is not nil so that the handler's poll fires.
 func ctlNextLine(t *testing.T, clock *fakeportal.FakeClock, lines <-chan string, errc <-chan error) string {
 	t.Helper()
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(fakeportal.WaitLimit)
 	for {
 		select {
 		case line := <-lines:
@@ -393,7 +393,7 @@ func ctlNextLine(t *testing.T, clock *fakeportal.FakeClock, lines <-chan string,
 				clock.Advance(250 * time.Millisecond)
 			}
 			if time.Now().After(deadline) {
-				t.Fatal("no events line arrived within one second")
+				t.Fatal("no events line arrived within the real-time wait limit")
 			}
 		}
 	}
@@ -970,7 +970,7 @@ func TestControlEventsStream(t *testing.T) {
 		if !errors.Is(err, io.EOF) {
 			t.Errorf("the events stream ended with %v, want EOF", err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("the events stream did not end after the done line")
 	}
 	select {
@@ -1115,7 +1115,7 @@ func TestOldQRClient(t *testing.T) {
 			if !errors.Is(err, io.EOF) {
 				t.Errorf("the legacy events stream ended with %v, want EOF", err)
 			}
-		case <-time.After(time.Second):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Error("the legacy events stream did not end after done")
 		}
 	})
@@ -1154,7 +1154,7 @@ func TestOldQRClient(t *testing.T) {
 			if !errors.Is(err, io.EOF) {
 				t.Errorf("the bound legacy stream ended with %v, want EOF", err)
 			}
-		case <-time.After(time.Second):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Error("the legacy stream did not end when its attempt was replaced")
 		}
 	})
@@ -1241,7 +1241,7 @@ func TestSocketClassic(t *testing.T) {
 		if in.Phone != "" {
 			t.Fatal("the classic push received a phone number")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("the classic attempt never asked for its stored inputs")
 	}
 
@@ -1442,7 +1442,7 @@ func TestSocketMobileID(t *testing.T) {
 		if in.Phone != ctlContactPhone {
 			t.Fatal("the Mobile-ID push did not receive the confirmed phone")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("the stored Mobile-ID attempt never asked for its inputs")
 	}
 

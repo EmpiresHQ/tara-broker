@@ -1,7 +1,6 @@
 package tara
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -794,7 +793,7 @@ func TestCSRFValueNeverExposed(t *testing.T) {
 				resp.Header["X-Keep"] = []string{"kept"}
 			}
 		}
-		var logs bytes.Buffer
+		var logs fakeportal.LogBuffer
 		c := startCSRFCore(t, st, p, def, csrfPolicyFor(t, def), func(opts *Options) {
 			opts.Transport = editResponseTransport{base: opts.Transport, edit: edit}
 			opts.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -883,7 +882,7 @@ func TestCSRFValueNeverExposed(t *testing.T) {
 				resp.Header.Set("Cf-Ray", csrfLogValue)
 			}
 		}
-		var logs bytes.Buffer
+		var logs fakeportal.LogBuffer
 		c := startCSRFCore(t, st, p, def, csrfPolicyFor(t, def), func(opts *Options) {
 			opts.Transport = editResponseTransport{base: opts.Transport, edit: edit}
 			opts.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -892,11 +891,11 @@ func TestCSRFValueNeverExposed(t *testing.T) {
 		if err := runCSRFWrite(t, c, nil); err == nil || CodeOf(err) != CodeDeliveryUnknown {
 			t.Fatalf("the blocked write gave code %q, want delivery_unknown", CodeOf(err))
 		}
+		fakeportal.Eventually(t, func() bool {
+			return strings.Contains(logs.String(), "cf_ray=present")
+		})
 		if strings.Contains(logs.String(), csrfLogValue) {
 			t.Fatal("the block log echoed the CSRF cookie value")
-		}
-		if !strings.Contains(logs.String(), "cf_ray=present") {
-			t.Fatal("the block log did not mark the echoed Cf-Ray as present")
 		}
 		rows, err := st.AuditList(0, 200)
 		if err != nil {
@@ -1008,7 +1007,7 @@ func TestCSRFResponseCookieValuesProtected(t *testing.T) {
 				resp.Header.Add("Set-Cookie", csrfCookieName+"="+csrfRestartValue+"; Path=/; Secure")
 			}
 		}
-		var logs bytes.Buffer
+		var logs fakeportal.LogBuffer
 		c := startCSRFCore(t, st, p, def, csrfPolicyFor(t, def), func(opts *Options) {
 			opts.Transport = editResponseTransport{base: opts.Transport, edit: edit}
 			opts.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -1017,11 +1016,11 @@ func TestCSRFResponseCookieValuesProtected(t *testing.T) {
 		if err := runCSRFWrite(t, c, nil); err == nil || CodeOf(err) != CodeDeliveryUnknown {
 			t.Fatalf("the blocked write gave code %q, want delivery_unknown", CodeOf(err))
 		}
+		fakeportal.Eventually(t, func() bool {
+			return strings.Contains(logs.String(), "cf_ray=present")
+		})
 		if strings.Contains(logs.String(), csrfLogValue) {
 			t.Fatal("the block log echoed an overwritten CSRF value")
-		}
-		if !strings.Contains(logs.String(), "cf_ray=present") {
-			t.Fatal("the block log did not mark the echoed Cf-Ray as present")
 		}
 	})
 }
@@ -1038,7 +1037,7 @@ func TestCSRFRefusalIsNotExpiry(t *testing.T) {
 	}
 }
 
-func newCSRFLoginRuntime(t *testing.T, tr http.RoundTripper, logs *bytes.Buffer) *loginRuntime {
+func newCSRFLoginRuntime(t *testing.T, tr http.RoundTripper, logs *fakeportal.LogBuffer) *loginRuntime {
 	t.Helper()
 	clock := fakeportal.NewFakeClock(runtimeBaseTime)
 	cfg := loginRuntimeConfig{
@@ -1161,7 +1160,7 @@ func TestLoginRuntimeCSRFProtection(t *testing.T) {
 	})
 
 	t.Run("block log Cf-Ray", func(t *testing.T) {
-		var logs bytes.Buffer
+		var logs fakeportal.LogBuffer
 		tr := &scriptedTransport{handle: func(r *http.Request) (*http.Response, error) {
 			h := http.Header{}
 			h.Set("Cf-Mitigated", "challenge")
@@ -1176,11 +1175,11 @@ func TestLoginRuntimeCSRFProtection(t *testing.T) {
 		if _, err := rt.Request(context.Background(), authn.Request{URL: "https://portal.test/start"}); !errors.Is(err, errLoginRuntimeBlocked) {
 			t.Fatalf("Request error = %v, want blocked", err)
 		}
+		fakeportal.Eventually(t, func() bool {
+			return strings.Contains(logs.String(), "cf_ray=present")
+		})
 		if strings.Contains(logs.String(), csrfLogValue) {
 			t.Fatal("the login block log echoed the CSRF cookie value")
-		}
-		if !strings.Contains(logs.String(), "cf_ray=present") {
-			t.Fatal("the login block log did not mark the echoed Cf-Ray as present")
 		}
 	})
 
@@ -1335,7 +1334,7 @@ func TestCSRFLoginRuntimeConfigFromPolicy(t *testing.T) {
 	st := testStore(t)
 	def := newTestService(p)
 	policy := csrfPolicyFor(t, def)
-	var logs bytes.Buffer
+	var logs fakeportal.LogBuffer
 	opts := testCoreOptions(st, p, def)
 	opts.Policies = map[string]Policy{def.Name(): policy}
 	opts.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -1373,11 +1372,11 @@ func TestCSRFLoginRuntimeConfigFromPolicy(t *testing.T) {
 	if strings.Contains(view.Error, csrfLogValue) {
 		t.Fatal("the login view error contained the CSRF value")
 	}
+	fakeportal.Eventually(t, func() bool {
+		return strings.Contains(logs.String(), "cf_ray=present")
+	})
 	if strings.Contains(logs.String(), csrfLogValue) {
 		t.Fatal("the core login block log echoed the CSRF value")
-	}
-	if !strings.Contains(logs.String(), "cf_ray=present") {
-		t.Fatal("the core login block log did not mark the Cf-Ray as present")
 	}
 	rows, err := st.AuditList(0, 200)
 	if err != nil {

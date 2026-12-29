@@ -877,11 +877,13 @@ func TestRuntimeHTTPUpgrade(t *testing.T) {
 func TestBlockedLoginDeadline(t *testing.T) {
 	clock := fakeportal.NewFakeClock(runtimeBaseTime)
 	entered := make(chan struct{}, 1)
-	canceled := make(chan struct{}, 1)
+	canceled := make(chan struct{})
+	cancelErr := make(chan error, 1)
 	tr := &scriptedTransport{handle: func(r *http.Request) (*http.Response, error) {
 		entered <- struct{}{}
 		<-r.Context().Done()
-		canceled <- struct{}{}
+		cancelErr <- r.Context().Err()
+		close(canceled)
 		return nil, r.Context().Err()
 	}}
 	rt := newRuntimeForTest(t, clock, tr,
@@ -896,7 +898,7 @@ func TestBlockedLoginDeadline(t *testing.T) {
 
 	select {
 	case <-entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("the runtime never handed the request to its transport")
 	}
 	blocked := func() bool {
@@ -913,7 +915,10 @@ func TestBlockedLoginDeadline(t *testing.T) {
 	clock.Advance(time.Second)
 	select {
 	case <-canceled:
-	case <-time.After(2 * time.Second):
+		if err := <-cancelErr; !errors.Is(err, context.Canceled) {
+			t.Fatalf("the attempt deadline ended the blocked RoundTrip with %v, want context.Canceled", err)
+		}
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("the attempt deadline did not cancel the blocked RoundTrip")
 	}
 	select {
@@ -921,7 +926,7 @@ func TestBlockedLoginDeadline(t *testing.T) {
 		if !errors.Is(got.err, errLoginRuntimeExpired) {
 			t.Fatalf("a blocked request cancelled by the deadline returned %v, want %v", got.err, errLoginRuntimeExpired)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("the blocked call did not return after the deadline cancelled it")
 	}
 
@@ -942,7 +947,7 @@ func TestBlockedLoginDeadline(t *testing.T) {
 	}()
 	select {
 	case <-closed:
-	case <-time.After(2 * time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("Close did not return")
 	}
 	select {
@@ -962,18 +967,20 @@ func TestWatcherRegistration(t *testing.T) {
 		const step = 30 * time.Second
 		clock := newRacingClock(step)
 		entered := make(chan struct{}, 1)
-		canceled := make(chan struct{}, 1)
+		canceled := make(chan struct{})
+		cancelErr := make(chan error, 1)
 		tr := &scriptedTransport{handle: func(r *http.Request) (*http.Response, error) {
 			entered <- struct{}{}
 			<-r.Context().Done()
-			canceled <- struct{}{}
+			cancelErr <- r.Context().Err()
+			close(canceled)
 			return nil, r.Context().Err()
 		}}
 		rt := newRuntimeForTest(t, clock, tr,
 			[]authn.Route{{Key: "slow", Method: "GET", Path: "/slow"}}, nil)
 		select {
 		case <-clock.registered:
-		case <-time.After(2 * time.Second):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("the runtime never registered its deadline timer")
 		}
 		go func() {
@@ -982,7 +989,7 @@ func TestWatcherRegistration(t *testing.T) {
 		}()
 		select {
 		case <-entered:
-		case <-time.After(2 * time.Second):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("the runtime never handed the request to its transport")
 		}
 		// The clock is now 30 s past its start; the rest of the five minutes
@@ -990,7 +997,10 @@ func TestWatcherRegistration(t *testing.T) {
 		clock.Advance(LoginTimeout - step)
 		select {
 		case <-canceled:
-		case <-time.After(2 * time.Second):
+			if err := <-cancelErr; !errors.Is(err, context.Canceled) {
+				t.Fatalf("the deadline watcher ended the blocked RoundTrip with %v, want context.Canceled", err)
+			}
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("the deadline watcher was postponed past the attempt deadline")
 		}
 	})
@@ -1004,7 +1014,7 @@ func TestWatcherRegistration(t *testing.T) {
 			[]authn.Route{{Key: "op", Method: "GET", Path: "/op"}}, nil)
 		select {
 		case <-clock.registered:
-		case <-time.After(2 * time.Second):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("the runtime never registered its deadline timer")
 		}
 		// The clock reached the deadline during registration: the attempt
@@ -1344,7 +1354,7 @@ func TestStaleFrame(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Show refused a valid PNG frame: %v", err)
 			}
-		case <-time.After(2 * time.Second):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("the provider never showed its first frame")
 		}
 		view := storedLoginView(t, c)
@@ -1355,7 +1365,7 @@ func TestStaleFrame(t *testing.T) {
 		assertFramePixels(t, view.QRPNG, false)
 		select {
 		case <-blocked:
-		case <-time.After(2 * time.Second):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("the refresh request never reached the blocked transport")
 		}
 		p.Clock.WaitWaiters(t, 2) // the deadline watcher and the frame watcher
@@ -1446,7 +1456,7 @@ func TestStaleFrame(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Show refused a missing first image: %v", err)
 			}
-		case <-time.After(2 * time.Second):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("the provider never reported its missing first image")
 		}
 		view := storedLoginView(t, c)
@@ -1520,7 +1530,7 @@ func TestStaleFrame(t *testing.T) {
 				}
 				select {
 				case <-clock.applied:
-				case <-time.After(time.Second):
+				case <-time.After(fakeportal.WaitLimit):
 					t.Fatal("the frame watcher never registered its timer")
 				}
 				if tc.later > 0 {
@@ -1597,7 +1607,7 @@ func TestFirstHop403RetriedOnce(t *testing.T) {
 		var res answer
 		select {
 		case res = <-done:
-		case <-time.After(time.Second):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("the retried request did not finish after the clock advanced")
 		}
 		if res.err != nil {
@@ -1650,7 +1660,7 @@ func TestFirstHop403RetriedOnce(t *testing.T) {
 		var err error
 		select {
 		case err = <-done:
-		case <-time.After(time.Second):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("the retried request did not finish after the clock advanced")
 		}
 		if !errors.Is(err, errLoginRuntimeStatus) {
@@ -1704,7 +1714,7 @@ func TestLaterHop403NotRetried(t *testing.T) {
 		if err != nil {
 			t.Fatalf("the first-hop control failed: %v", err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("the first-hop control did not finish after the clock advanced")
 	}
 	if got := controlCount.Load(); got != 2 {
@@ -1887,7 +1897,7 @@ func TestFirstHopGzipBlockLoggedOnce(t *testing.T) {
 	var res answer
 	select {
 	case res = <-done:
-	case <-time.After(time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("the retried request did not finish after the clock advanced")
 	}
 	if res.err != nil {

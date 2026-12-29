@@ -373,7 +373,7 @@ func TestSwitchNotCutByCaller(t *testing.T) {
 		if code := CodeOf(err); code != CodeTimeout {
 			t.Fatalf("the caller that gave up got code %q, want %q", code, CodeTimeout)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatalf("Run did not return after its caller gave up")
 	}
 
@@ -388,8 +388,8 @@ func TestSwitchNotCutByCaller(t *testing.T) {
 	release()
 	select {
 	case <-finished:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("the operation did not finish within 2 s after the switch was released")
+	case <-time.After(fakeportal.WaitLimit):
+		t.Fatalf("the operation did not finish within the real-time wait limit after the switch was released")
 	}
 	if got := f.p.Subject(portalSession(t, f)); got != identityChildA {
 		t.Fatalf("the released switch did not move the portal's subject to the child")
@@ -443,8 +443,8 @@ func TestSwitchToNotCutByParent(t *testing.T) {
 		if got.res != SwitchApplied {
 			t.Fatalf("the released switch returned %v, want SwitchApplied", got.res)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("the switch did not return within 2 s after it was released")
+	case <-time.After(fakeportal.WaitLimit):
+		t.Fatalf("the switch did not return within the real-time wait limit after it was released")
 	}
 	if got := f.p.Subject(portalSession(t, f)); got != identityChildA {
 		t.Fatalf("the released switch did not move the portal's subject to the child")
@@ -515,8 +515,8 @@ func TestDisableDuringIdentityCheck(t *testing.T) {
 			var got outcome
 			select {
 			case got = <-done:
-			case <-time.After(2 * time.Second):
-				t.Fatalf("the operation did not return within 2 s after the service was disabled")
+			case <-time.After(fakeportal.WaitLimit):
+				t.Fatalf("the operation did not return within the real-time wait limit after the service was disabled")
 			}
 			if code := CodeOf(got.err); code != CodeNotConnected {
 				t.Fatalf("an operation whose service was disabled during the identity check gave code %q, want %q", code, CodeNotConnected)
@@ -735,7 +735,7 @@ func TestStaleGenerationCannotLearn(t *testing.T) {
 			if code := CodeOf(err); code != CodeNotConnected {
 				t.Fatalf("the late operation gave code %q, want %q", code, CodeNotConnected)
 			}
-		case <-time.After(2 * time.Second):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("the late operation did not return after the service was disabled")
 		}
 		owner, ok = registryIdentity(t, f.st, registryOwnerCode)
@@ -783,7 +783,7 @@ func TestStaleGenerationCannotLearn(t *testing.T) {
 			if code := CodeOf(err); code != CodeNotConnected {
 				t.Fatalf("the stale switch operation gave code %q, want %q", code, CodeNotConnected)
 			}
-		case <-time.After(2 * time.Second):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("the stale switch operation did not return after the service was disabled")
 		}
 		owner, ok = registryIdentity(t, f.st, registryOwnerCode)
@@ -920,7 +920,7 @@ func TestRegistryStorageFailureStopsHandler(t *testing.T) {
 	release()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("the operation did not return after the store was closed")
 	}
 	if fnRan {

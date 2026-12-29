@@ -376,13 +376,13 @@ func cardDaemonDeps(p *fakeportal.Portal, logs io.Writer, onStore func(*store.St
 
 func waitCardCondition(t *testing.T, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(1500 * time.Millisecond)
+	deadline := time.Now().Add(fakeportal.WaitLimit)
 	for {
 		if cond() {
 			return
 		}
 		if !time.Now().Before(deadline) {
-			t.Fatal("the card condition did not become true within 1.5s")
+			t.Fatal("the card condition did not become true within the real-time wait limit")
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -658,13 +658,13 @@ func (b *fakeCardBroker) callsSnapshot() []fakeCardBeginCall {
 
 func waitParkedDeadline(t *testing.T, clock *fakeportal.FakeClock, want int) time.Time {
 	t.Helper()
-	deadline := time.Now().Add(1500 * time.Millisecond)
+	deadline := time.Now().Add(fakeportal.WaitLimit)
 	for {
 		if ds := clock.PendingDeadlines(); len(ds) >= want {
 			return ds[len(ds)-1]
 		}
 		if !time.Now().Before(deadline) {
-			t.Fatal("the card loop did not park its next timer within 1.5s")
+			t.Fatal("the card loop did not park its next timer within the real-time wait limit")
 		}
 		sig := clock.NextWaiterSignal()
 		if ds := clock.PendingDeadlines(); len(ds) >= want {
@@ -1572,7 +1572,7 @@ func TestOwnerWinsRace(t *testing.T) {
 
 	select {
 	case <-signer.started:
-	case <-time.After(1500 * time.Millisecond):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("the automatic card login did not reach the signer")
 	}
 	autoView := core.Login("health")
@@ -1601,7 +1601,7 @@ func TestOwnerWinsRace(t *testing.T) {
 	close(signer.release)
 	select {
 	case <-signer.firstDone:
-	case <-time.After(1500 * time.Millisecond):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("the late automatic card proof did not return")
 	}
 	fakeportal.Never(t, func() bool {

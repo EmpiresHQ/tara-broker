@@ -9,17 +9,90 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
 
 // helperEnv names the state directory for the child process of
 // TestOpenTwiceFailsFromAnotherProcess.
 const helperEnv = "TARA_BROKERD_TEST_OPEN_DIR"
 
-// openTest opens a fresh store in a directory that Open has to create, so that
-// the directory gets the owner-only mode Open insists on.
+var storeTemplate struct {
+	once sync.Once
+	data []byte
+	err  error
+}
+
+// templateStoreBytes builds the migrated empty database once per test process
+// and returns its bytes. It holds no admin password or data key, so every copy
+// starts fresh and creates its own.
+func templateStoreBytes(t *testing.T) []byte {
+	t.Helper()
+	storeTemplate.once.Do(func() {
+		root, err := os.MkdirTemp("", "tara-store-template-")
+		if err != nil {
+			storeTemplate.err = err
+			return
+		}
+		defer os.RemoveAll(root)
+		dir := filepath.Join(root, "state")
+		s, err := Open(dir)
+		if err != nil {
+			storeTemplate.err = err
+			return
+		}
+		if err := s.Close(); err != nil {
+			storeTemplate.err = err
+			return
+		}
+		data, err := os.ReadFile(filepath.Join(dir, "broker.db"))
+		if err != nil {
+			storeTemplate.err = err
+			return
+		}
+		storeTemplate.data = data
+	})
+	if storeTemplate.err != nil {
+		t.Fatalf("store template: %v", storeTemplate.err)
+	}
+	return storeTemplate.data
+}
+
+// openTest opens a fresh copy of the migrated empty database in a directory
+// that Open has to create, so that the directory gets the owner-only mode Open
+// insists on. Tests of schema creation, migrations, old databases and key
+// creation use Open directly or openTestReal instead.
 func openTest(t *testing.T) *Store {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("creating the state directory: %v", err)
+	}
+	data := templateStoreBytes(t)
+	dst, err := os.OpenFile(filepath.Join(dir, "broker.db"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatalf("creating the test database: %v", err)
+	}
+	if _, err := dst.Write(data); err != nil {
+		dst.Close()
+		t.Fatalf("writing the test database: %v", err)
+	}
+	if err := dst.Close(); err != nil {
+		t.Fatalf("closing the test database: %v", err)
+	}
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+// openTestReal opens a fresh store through the real Open path from zero.
+func openTestReal(t *testing.T) *Store {
 	t.Helper()
 	s, err := Open(filepath.Join(t.TempDir(), "state"))
 	if err != nil {
@@ -117,7 +190,7 @@ func metaValue(t *testing.T, s *Store, key string) string {
 }
 
 func TestOpenCreatesSchema(t *testing.T) {
-	s := openTest(t)
+	s := openTestReal(t)
 	for _, name := range []string{
 		"meta", "services", "principals", "sessions", "actors",
 		"tokens", "grants", "grant_tools", "admin", "audit",
@@ -382,7 +455,7 @@ func TestMigrateNegativeVersionAsZero(t *testing.T) {
 }
 
 func TestOpenNewDatabaseIsV7(t *testing.T) {
-	s := openTest(t)
+	s := openTestReal(t)
 	if v := metaValue(t, s, "schema_version"); v != "16" {
 		t.Errorf("schema_version of a new database is %q, want \"16\"", v)
 	}
@@ -664,7 +737,7 @@ func TestCallbackPanicLeavesNoTransaction(t *testing.T) {
 			t.Fatalf("Ping after a write callback panicked: %v", err)
 		}
 		s.Close()
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("a callback that panicked left the transaction open: the next Ping never returned")
 	}
 }

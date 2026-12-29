@@ -787,7 +787,7 @@ func TestCardLoopSkipsAutomaticLoginWithoutUsablePIN(t *testing.T) {
 				cs, err := liveStore.CardState("health")
 				return err == nil && cs.State == "enrolled" && cs.Owner == cardLoopPersonCode
 			})
-			deadline := time.Now().Add(1500 * time.Millisecond)
+			deadline := time.Now().Add(fakeportal.WaitLimit)
 			for {
 				rows := cardLoopAuditRows(t, liveStore)
 				if len(rows) == 1 {

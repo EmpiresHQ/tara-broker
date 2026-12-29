@@ -788,7 +788,7 @@ func TestRefreshDoesNotReviveAnExpiredSession(t *testing.T) {
 	var resp *http.Response
 	select {
 	case resp = <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(WaitLimit):
 		t.Fatal("the refresh did not finish")
 	}
 	requireStatus(t, resp, http.StatusUnauthorized)

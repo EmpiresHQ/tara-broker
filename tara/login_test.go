@@ -2780,7 +2780,7 @@ func TestAgentRecheckBeforePush(t *testing.T) {
 		}
 		select {
 		case <-prov.ready:
-		case <-time.After(2 * time.Second):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("the scripted push provider did not reach the input step")
 		}
 		change(&setup)

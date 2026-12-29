@@ -18,11 +18,11 @@ const runService = "test"
 // testPrincipalID, a stand-in and never a real personal code.
 const runPrincipalName = "Mari Maasikas"
 
-// eventually fails the test unless cond becomes true within 2 s of real time.
+// eventually fails the test unless cond becomes true within the real-time wait limit.
 // It waits for goroutines only and never moves a clock.
 func eventually(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(fakeportal.WaitLimit)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
@@ -148,8 +148,8 @@ func blockWorker(t *testing.T, c *Core) func() {
 	}()
 	select {
 	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("the blocking operation did not start within 2 s")
+	case <-time.After(fakeportal.WaitLimit):
+		t.Fatalf("the blocking operation did not start within the real-time wait limit")
 	}
 	eventually(t, "the blocking operation was not the running one", func() bool {
 		_, busy := queueState(s)
@@ -631,7 +631,7 @@ func TestWorkerExitsOnWorkCtx(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatalf("the worker did not return after its context ended")
 	}
 }

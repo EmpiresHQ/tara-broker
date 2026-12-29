@@ -187,8 +187,8 @@ func (s *gatedService) waitCall(t *testing.T) {
 	t.Helper()
 	select {
 	case <-s.arrived:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("the core did not reach the plugin within 2 s")
+	case <-time.After(fakeportal.WaitLimit):
+		t.Fatalf("the core did not reach the plugin within the real-time wait limit")
 	}
 }
 
@@ -371,8 +371,8 @@ func TestFinishCalledWhenCallerGaveUp(t *testing.T) {
 	}()
 	select {
 	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("the operation did not start within 2 s")
+	case <-time.After(fakeportal.WaitLimit):
+		t.Fatalf("the operation did not start within the real-time wait limit")
 	}
 
 	cancel()
@@ -1385,8 +1385,8 @@ func TestDeliveryUnknownIsFixed(t *testing.T) {
 		}()
 		select {
 		case <-started:
-		case <-time.After(2 * time.Second):
-			t.Fatalf("the write operation did not start within 2 s")
+		case <-time.After(fakeportal.WaitLimit):
+			t.Fatalf("the write operation did not start within the real-time wait limit")
 		}
 
 		cancel()

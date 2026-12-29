@@ -266,8 +266,8 @@ func TestLateCareRejected(t *testing.T) {
 	}()
 	select {
 	case <-ready:
-	case <-time.After(2 * time.Second):
-		t.Fatal("the care callback did not start within 2 s")
+	case <-time.After(fakeportal.WaitLimit):
+		t.Fatal("the care callback did not start within the real-time wait limit")
 	}
 	if err := env.c.Disable(runService, "admin"); err != nil {
 		close(proceed)
@@ -276,8 +276,8 @@ func TestLateCareRejected(t *testing.T) {
 	close(proceed)
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("the care callback did not finish within 2 s")
+	case <-time.After(fakeportal.WaitLimit):
+		t.Fatal("the care callback did not finish within the real-time wait limit")
 	}
 	if reportErr == nil {
 		t.Fatal("a care report after disable was accepted")
@@ -579,14 +579,14 @@ func TestCareSurvivesLaterReadFailure(t *testing.T) {
 		}()
 		select {
 		case <-reported:
-		case <-time.After(2 * time.Second):
-			t.Fatal("the care callback did not report within 2 s")
+		case <-time.After(fakeportal.WaitLimit):
+			t.Fatal("the care callback did not report within the real-time wait limit")
 		}
 		env.c.Close()
 		select {
 		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("the care operation did not finish within 2 s")
+		case <-time.After(fakeportal.WaitLimit):
+			t.Fatal("the care operation did not finish within the real-time wait limit")
 		}
 		page := careHistoryPage(t, env.st, env.ownerPerson)
 		record := careCurrent(t, "owner after an expired operation context", page)
@@ -911,8 +911,8 @@ func TestUnknownProviderNoHint(t *testing.T) {
 		}()
 		select {
 		case <-ready:
-		case <-time.After(2 * time.Second):
-			t.Fatal("the practice callback did not start within 2 s")
+		case <-time.After(fakeportal.WaitLimit):
+			t.Fatal("the practice callback did not start within the real-time wait limit")
 		}
 		if err := env.c.Disable(practiceTargetService, "admin"); err != nil {
 			close(proceed)
@@ -921,8 +921,8 @@ func TestUnknownProviderNoHint(t *testing.T) {
 		close(proceed)
 		select {
 		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("the practice callback did not finish within 2 s")
+		case <-time.After(fakeportal.WaitLimit):
+			t.Fatal("the practice callback did not finish within the real-time wait limit")
 		}
 		if reportErr == nil || reportErr.Error() != "not_connected: session changed" {
 			t.Fatalf("practice report on a stale generation gave %v, want the session-changed error", reportErr)

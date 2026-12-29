@@ -820,8 +820,8 @@ func TestReportedSelfStale(t *testing.T) {
 		}()
 		select {
 		case <-reported:
-		case <-time.After(2 * time.Second):
-			t.Fatal("the refresh callback did not report within 2 s")
+		case <-time.After(fakeportal.WaitLimit):
+			t.Fatal("the refresh callback did not report within the real-time wait limit")
 		}
 		if err := f.c.Disable(runService, "admin"); err != nil {
 			t.Fatalf("Disable returned an error")
@@ -829,8 +829,8 @@ func TestReportedSelfStale(t *testing.T) {
 		release()
 		select {
 		case <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("the stale refresh did not return within 2 s")
+		case <-time.After(fakeportal.WaitLimit):
+			t.Fatal("the stale refresh did not return within the real-time wait limit")
 		}
 		id, ok := selfIdentity(t, f.st)
 		if !ok {
