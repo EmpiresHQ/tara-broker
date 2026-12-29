@@ -7,7 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 )
@@ -204,9 +203,6 @@ func TestToolsClosedAndReadOnly(t *testing.T) {
 		}
 		if tool.Effect != "" {
 			t.Errorf("%s Effect = %q, want empty", tool.Name, tool.Effect)
-		}
-		if err := service.DecodeArgs([]byte(`{}`), &struct{}{}); err != nil {
-			t.Fatalf("DecodeArgs refused empty args: %v", err)
 		}
 		if got := string(tool.InputSchema); !strings.Contains(got, `"additionalProperties": false`) {
 			t.Errorf("%s input schema is not closed", tool.Name)

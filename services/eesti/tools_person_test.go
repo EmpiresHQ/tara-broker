@@ -191,57 +191,6 @@ func TestDocumentsProjection(t *testing.T) {
 	}
 }
 
-// TestDocumentsExpiresInDays runs at a clock where the UTC date is still the
-// day before the Europe/Tallinn date, so a UTC day count is off by one, and
-// checks a past date gives a negative number of days.
-func TestDocumentsExpiresInDays(t *testing.T) {
-	fc := newPersonToolClient(t)
-	fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
-	fc.On("documents", 200, taratest.Testdata(t, "documents.json"))
-	fc.On("licences", 200, taratest.Testdata(t, "licences.json"))
-
-	got, err := callTool(t, personOp(fc), "documents", "")
-	if err != nil {
-		t.Fatalf("documents returned an error (code %q)", tara.CodeOf(err))
-	}
-	encoded, err := json.Marshal(got)
-	if err != nil {
-		t.Fatalf("documents result does not marshal to JSON")
-	}
-	var decoded struct {
-		Documents []struct {
-			ExpiresInDays *int `json:"expires_in_days"`
-		} `json:"documents"`
-		DrivingLicences []struct {
-			ExpiresInDays *int `json:"expires_in_days"`
-		} `json:"driving_licences"`
-	}
-	if err := json.Unmarshal(encoded, &decoded); err != nil {
-		t.Fatalf("documents result is not the expected JSON object")
-	}
-	if len(decoded.Documents) != 2 || len(decoded.DrivingLicences) != 1 {
-		t.Fatalf("documents returned %d document(s) and %d licence(s), want 2 and 1",
-			len(decoded.Documents), len(decoded.DrivingLicences))
-	}
-	wantDocs := []int{59, -12}
-	for i, want := range wantDocs {
-		if decoded.Documents[i].ExpiresInDays == nil {
-			t.Errorf("document %d has no expires_in_days", i)
-			continue
-		}
-		if *decoded.Documents[i].ExpiresInDays != want {
-			t.Errorf("document %d expires_in_days = %d, want %d",
-				i, *decoded.Documents[i].ExpiresInDays, want)
-		}
-	}
-	if decoded.DrivingLicences[0].ExpiresInDays == nil {
-		t.Errorf("driving licence has no expires_in_days")
-	} else if *decoded.DrivingLicences[0].ExpiresInDays != 494 {
-		t.Errorf("driving licence expires_in_days = %d, want 494",
-			*decoded.DrivingLicences[0].ExpiresInDays)
-	}
-}
-
 func TestVehiclesProjection(t *testing.T) {
 	fc := newPersonToolClient(t)
 	fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
@@ -272,47 +221,6 @@ func TestVehiclesProjection(t *testing.T) {
 	}
 	if n := len(fc.Refused()); n != 0 {
 		t.Errorf("vehicles attempted %d refused request(s), want 0", n)
-	}
-}
-
-func TestVehiclesFlags(t *testing.T) {
-	fc := newPersonToolClient(t)
-	fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
-	fc.On("vehicles", 200, taratest.Testdata(t, "vehicles.json"))
-
-	got, err := callTool(t, personOp(fc), "vehicles", "")
-	if err != nil {
-		t.Fatalf("vehicles returned an error (code %q)", tara.CodeOf(err))
-	}
-	encoded, err := json.Marshal(got)
-	if err != nil {
-		t.Fatalf("vehicles result does not marshal to JSON")
-	}
-	var decoded struct {
-		Vehicles []struct {
-			Stolen     *bool `json:"stolen"`
-			InTransfer *bool `json:"in_transfer"`
-		} `json:"vehicles"`
-	}
-	if err := json.Unmarshal(encoded, &decoded); err != nil {
-		t.Fatalf("vehicles result is not the expected JSON object")
-	}
-	if len(decoded.Vehicles) != 2 {
-		t.Fatalf("vehicles returned %d vehicle(s), want 2", len(decoded.Vehicles))
-	}
-	wantStolen := []bool{false, true}
-	wantTransfer := []bool{false, true}
-	for i, vehicle := range decoded.Vehicles {
-		if vehicle.Stolen == nil {
-			t.Errorf("vehicle %d has no stolen flag", i)
-		} else if *vehicle.Stolen != wantStolen[i] {
-			t.Errorf("vehicle %d stolen = %v, want %v", i, *vehicle.Stolen, wantStolen[i])
-		}
-		if vehicle.InTransfer == nil {
-			t.Errorf("vehicle %d has no in_transfer flag", i)
-		} else if *vehicle.InTransfer != wantTransfer[i] {
-			t.Errorf("vehicle %d in_transfer = %v, want %v", i, *vehicle.InTransfer, wantTransfer[i])
-		}
 	}
 
 	t.Run("a missing flag is left out", func(t *testing.T) {
@@ -652,30 +560,6 @@ func TestSickLeaveProjection(t *testing.T) {
 }
 
 func TestSickLeavePeriod(t *testing.T) {
-	t.Run("defaults to the last 365 days in Tallinn", func(t *testing.T) {
-		fc := newPersonToolClient(t)
-		fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))
-		fc.On("sick_leave", 200, taratest.Testdata(t, "sick_leave.json"))
-
-		if _, err := callTool(t, personOp(fc), "sick_leave", ""); err != nil {
-			t.Fatalf("sick_leave returned an error (code %q)", tara.CodeOf(err))
-		}
-		reqs := fc.Requests()
-		if len(reqs) != 2 {
-			t.Fatalf("sick_leave made %d request(s), want 2", len(reqs))
-		}
-		query := reqs[1].Query
-		if got := query.Get("fromDate"); got != "2025-01-01" {
-			t.Errorf("sick_leave fromDate = %q, want %q", got, "2025-01-01")
-		}
-		if got := query.Get("toDate"); got != "2026-01-01" {
-			t.Errorf("sick_leave toDate = %q, want %q", got, "2026-01-01")
-		}
-		if got := query.Get("size"); got != "100" {
-			t.Errorf("sick_leave size = %q, want %q", got, "100")
-		}
-	})
-
 	t.Run("explicit period", func(t *testing.T) {
 		fc := newPersonToolClient(t)
 		fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))

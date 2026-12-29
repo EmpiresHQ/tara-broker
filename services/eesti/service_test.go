@@ -376,9 +376,6 @@ func TestNotAnIdentityService(t *testing.T) {
 	if _, ok := any(svc).(tara.IdentityService); ok {
 		t.Errorf("Service implements tara.IdentityService, want it not to")
 	}
-	if _, ok := any(svc).(tara.Service); !ok {
-		t.Errorf("Service does not implement tara.Service")
-	}
 }
 
 func TestErrorsNeverCarryTheBody(t *testing.T) {

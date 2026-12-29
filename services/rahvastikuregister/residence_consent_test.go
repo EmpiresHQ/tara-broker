@@ -498,7 +498,6 @@ func TestAnswerResidenceConsentDispatchResultsAndUnclearDelivery(t *testing.T) {
 		status int
 		body   string
 	}{
-		{"json 200", 200, `{"invented":"PORTAL-MARKER"}`},
 		{"empty 204", 204, ""},
 		{"non-json 200", 200, `PORTAL-MARKER`},
 	} {

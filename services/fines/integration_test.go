@@ -172,9 +172,6 @@ func TestFinesNullExpires(t *testing.T) {
 			if st := finesStatusNow(t, c, "after the second unreadable probe"); st.State != tara.StateConnected {
 				t.Fatalf("state after the second unreadable check = %q, want connected", st.State)
 			}
-			if st := finesStatusNow(t, c, "after the second unreadable probe"); st.State != tara.StateConnected {
-				t.Fatalf("state after the second unreadable check = %q, want connected", st.State)
-			}
 
 			thirdProbeAt := secondProbeAt.Add(2 * tara.RetryMin)
 			requireFinesPending(t, f.clock, thirdProbeAt)
