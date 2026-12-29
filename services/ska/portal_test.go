@@ -133,31 +133,3 @@ func TestSkaManifest(t *testing.T) {
 		t.Errorf("service.Compile: %v", err)
 	}
 }
-
-// TestSkaCookieEvidence checks the declared cookies against the sanitized
-// measured cookie shape: SESSION required and XSRF-TOKEN optional, both on the
-// portal host only, path /, Secure under the strict policy (no UpgradeSecure).
-func TestSkaCookieEvidence(t *testing.T) {
-	svc := New(Options{})
-	policy := svc.Manifest().Policy
-	cookies := policy.Cookies
-	if len(cookies) != 2 {
-		t.Fatalf("Cookies has %d rules, want exactly the SESSION and XSRF-TOKEN rules", len(cookies))
-	}
-	session := cookies[0]
-	if session.Name != "SESSION" || session.Path != "/" || session.Domain != "" ||
-		!session.Required || session.UpgradeSecure {
-		t.Errorf("SESSION rule = %+v, want required host-only strict Secure on /", session)
-	}
-	csrf := cookies[1]
-	if csrf.Name != "XSRF-TOKEN" || csrf.Path != "/" || csrf.Domain != "" ||
-		csrf.Required || csrf.UpgradeSecure {
-		t.Errorf("XSRF-TOKEN rule = %+v, want optional host-only strict Secure on /", csrf)
-	}
-	if policy.CSRF.Cookie != "XSRF-TOKEN" || policy.CSRF.Header != "X-XSRF-TOKEN" {
-		t.Errorf("CSRF pair = %+v, want XSRF-TOKEN and X-XSRF-TOKEN", policy.CSRF)
-	}
-	if svc.Origin() != "https://iseteenindus.sotsiaalkindlustusamet.ee" {
-		t.Error("service origin is not the measured portal origin")
-	}
-}

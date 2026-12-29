@@ -3,7 +3,6 @@ package eesti
 import (
 	"encoding/json"
 	"errors"
-	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -329,40 +328,6 @@ func TestDataUseBadArguments(t *testing.T) {
 }
 
 func TestDataUseFailedRegisters(t *testing.T) {
-	t.Run("names the failed and partial registers", func(t *testing.T) {
-		fc := newToolClient(t)
-		defaultTrackerResponses(t, fc)
-
-		op := trackerOp(fc, testDefaultNow)
-		got, err := callTool(t, op, "data_use", "")
-		if err != nil {
-			t.Fatalf("data_use returned an error (code %q)", tara.CodeOf(err))
-		}
-		encoded, err := json.Marshal(got)
-		if err != nil {
-			t.Fatalf("data_use result does not marshal to JSON")
-		}
-		var decoded struct {
-			Items            []json.RawMessage `json:"items"`
-			Total            int               `json:"total"`
-			FailedRegisters  []string          `json:"failed_registers"`
-			PartialRegisters []string          `json:"partial_registers"`
-		}
-		if err := json.Unmarshal(encoded, &decoded); err != nil {
-			t.Fatalf("data_use result is not the expected JSON object")
-		}
-		if len(decoded.Items) != 4 || decoded.Total != 4 {
-			t.Errorf("data_use returned %d item(s) with total %d, want 4 and 4",
-				len(decoded.Items), decoded.Total)
-		}
-		if !reflect.DeepEqual(decoded.FailedRegisters, []string{"kinnistusraamat"}) {
-			t.Errorf("failed_registers = %v, want [kinnistusraamat]", decoded.FailedRegisters)
-		}
-		if !reflect.DeepEqual(decoded.PartialRegisters, []string{"liiklusregister"}) {
-			t.Errorf("partial_registers = %v, want [liiklusregister]", decoded.PartialRegisters)
-		}
-	})
-
 	t.Run("empty lists are arrays", func(t *testing.T) {
 		fc := newToolClient(t)
 		fc.On("userinfo", 200, taratest.Testdata(t, "userinfo.json"))

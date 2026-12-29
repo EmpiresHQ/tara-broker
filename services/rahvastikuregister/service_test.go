@@ -465,9 +465,6 @@ func TestParseAccount(t *testing.T) {
 		acc.Login != "mari.maasikas" || acc.name() != testSubjectName || acc.restricted() {
 		t.Fatalf("parseAccount read unexpected fields")
 	}
-	if acc.restricted() {
-		t.Fatal("normal account unexpectedly restricted")
-	}
 	// Verify the restricted fixture is recognised and normal one is not.
 	restricted, err := parseAccount([]byte(taratest.Testdata(t, "account.restricted.json")))
 	if err != nil {
