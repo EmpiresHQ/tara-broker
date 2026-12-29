@@ -24,7 +24,8 @@ func newTestService() *Service { return New(Options{}) }
 
 var declaredEndpoints = []string{
 	"account", "applicant_people", "person_data", "properties",
-	"applications", "notices", "data_use", "restrictions", "renew",
+	"applications", "notices", "data_use", "restrictions",
+	"restriction_applicants", "restriction_list", "restriction_set", "renew",
 }
 
 func requireDeclared(t *testing.T, svc *Service) {
@@ -122,6 +123,9 @@ func TestEndpointsValid(t *testing.T) {
 		{Name: "notices", Method: "GET", Path: "/api/notifications/get", Query: []string{"page", "pageSize", "filter"}, AgentReadable: true, OnlyTool: "notices"},
 		{Name: "data_use", Method: "GET", Path: "/api/data-tracker", AgentReadable: true, OnlyTool: "data_use"},
 		{Name: "restrictions", Method: "GET", Path: "/api/access-restriction/all", AgentReadable: true, OnlyTool: "restrictions"},
+		{Name: "restriction_applicants", Method: "GET", Path: "/api/personaldata/applicant-people", AgentReadable: true, OnlyTool: "set_restriction"},
+		{Name: "restriction_list", Method: "GET", Path: "/api/access-restriction/all", AgentReadable: true, OnlyTool: "set_restriction"},
+		{Name: "restriction_set", Method: "POST", Path: "/api/access-restriction/lae", StateChanging: true, AgentWriteTool: "set_restriction", AcceptAny2xx: true},
 		{Name: "renew", Method: "POST", Path: "/jwt/applyrefreshtoken", StateChanging: true},
 	}
 	got := svc.Endpoints()
@@ -133,10 +137,17 @@ func TestEndpointsValid(t *testing.T) {
 			t.Errorf("Endpoints()[%d] = %+v, want %+v", i, got[i], want[i])
 		}
 	}
+	writes := 0
 	for _, ep := range got {
 		if ep.AgentWriteTool != "" {
-			t.Errorf("endpoint %q declares a write tool, want none", ep.Name)
+			writes++
+			if ep.AgentWriteTool != "set_restriction" {
+				t.Errorf("endpoint %q declares write tool %q, want set_restriction", ep.Name, ep.AgentWriteTool)
+			}
 		}
+	}
+	if writes != 1 {
+		t.Errorf("endpoints declare %d write tool(s), want set_restriction only", writes)
 	}
 }
 

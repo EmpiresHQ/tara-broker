@@ -80,7 +80,13 @@ func parseApplicants(body []byte) ([]applicantRow, error) {
 // requireChild verifies that code is exactly one valid R4 child row of the
 // logged-in person before any person data request is made.
 func (s *Service) requireChild(ctx context.Context, c tara.Client, code string) error {
-	resp, err := doJSON(ctx, c, "applicant_people", nil, nil)
+	return s.requireChildAt(ctx, c, "applicant_people", code)
+}
+
+// requireChildAt is requireChild using the declared applicant-people endpoint
+// of the tool that asks.
+func (s *Service) requireChildAt(ctx context.Context, c tara.Client, endpoint, code string) error {
+	resp, err := doJSON(ctx, c, endpoint, nil, nil)
 	if err != nil {
 		return err
 	}

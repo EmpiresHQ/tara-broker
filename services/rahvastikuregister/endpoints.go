@@ -3,8 +3,8 @@ package rahvastikuregister
 import "github.com/EmpiresHQ/tara-broker/tara"
 
 // endpoints is every request this plugin will ever make: the account check
-// used for login, liveness and whoami, the read-only data tools and the
-// session renewal. Writes belong to their own later tasks.
+// used for login, liveness and whoami, the data tools, the restriction write
+// and the session renewal.
 var endpoints = []tara.Endpoint{
 	{Name: "account", Method: "GET", Path: "/api/account", AgentReadable: true},
 	{Name: "applicant_people", Method: "GET", Path: "/api/personaldata/applicant-people", AgentReadable: true, OnlyTool: "person"},
@@ -14,6 +14,9 @@ var endpoints = []tara.Endpoint{
 	{Name: "notices", Method: "GET", Path: "/api/notifications/get", Query: []string{"page", "pageSize", "filter"}, AgentReadable: true, OnlyTool: "notices"},
 	{Name: "data_use", Method: "GET", Path: "/api/data-tracker", AgentReadable: true, OnlyTool: "data_use"},
 	{Name: "restrictions", Method: "GET", Path: "/api/access-restriction/all", AgentReadable: true, OnlyTool: "restrictions"},
+	{Name: "restriction_applicants", Method: "GET", Path: "/api/personaldata/applicant-people", AgentReadable: true, OnlyTool: "set_restriction"},
+	{Name: "restriction_list", Method: "GET", Path: "/api/access-restriction/all", AgentReadable: true, OnlyTool: "set_restriction"},
+	{Name: "restriction_set", Method: "POST", Path: "/api/access-restriction/lae", StateChanging: true, AgentWriteTool: "set_restriction", AcceptAny2xx: true},
 	{Name: "renew", Method: "POST", Path: "/jwt/applyrefreshtoken", StateChanging: true},
 }
 

@@ -1,6 +1,7 @@
 package rahvastikuregister
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -31,17 +32,18 @@ const (
 	fakeRRRoleUser    = "ROLE_USER"
 	fakeRRRoleCheck   = "ROLE_DATAUPDATEREQUIRED"
 
-	fakeRRLoginStartPath   = "/oauth2/authorization/oidc"
-	fakeRRLandingPath      = "/auth"
-	fakeRRAccountPath      = "/api/account"
-	fakeRRApplicantsPath   = "/api/personaldata/applicant-people"
-	fakeRRPersonDataPrefix = "/api/personaldata/data/"
-	fakeRRPropertiesPath   = "/api/property/all"
-	fakeRRApplicationsPath = "/api/application/all"
-	fakeRRNoticesPath      = "/api/notifications/get"
-	fakeRRRestrictionsPath = "/api/access-restriction/all"
-	fakeRRDataTrackerPath  = "/api/data-tracker"
-	fakeRRRenewPath        = "/jwt/applyrefreshtoken"
+	fakeRRLoginStartPath     = "/oauth2/authorization/oidc"
+	fakeRRLandingPath        = "/auth"
+	fakeRRAccountPath        = "/api/account"
+	fakeRRApplicantsPath     = "/api/personaldata/applicant-people"
+	fakeRRPersonDataPrefix   = "/api/personaldata/data/"
+	fakeRRPropertiesPath     = "/api/property/all"
+	fakeRRApplicationsPath   = "/api/application/all"
+	fakeRRNoticesPath        = "/api/notifications/get"
+	fakeRRRestrictionsPath   = "/api/access-restriction/all"
+	fakeRRRestrictionSetPath = "/api/access-restriction/lae"
+	fakeRRDataTrackerPath    = "/api/data-tracker"
+	fakeRRRenewPath          = "/jwt/applyrefreshtoken"
 
 	fakeRRSessionCookie = "__Host-sessionHandle"
 )
@@ -55,6 +57,7 @@ type rrRecordedRequest struct {
 	Path   string
 	Query  string
 	Header http.Header
+	Body   []byte
 }
 
 type rrTARAAttempt struct {
@@ -101,6 +104,11 @@ type rrFake struct {
 	notices      string
 	restrictions string
 	dataTracker  string
+
+	restrictionWriteStatus int
+	restrictionWriteBody   string
+	restrictionPosted      bool
+	restrictionAfterReads  []string
 }
 
 func newRRFake(t *testing.T) *rrFake {
@@ -141,6 +149,16 @@ func (tr rrFakeTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		header = r.Header.Clone()
 	}
 	origin := strings.ToLower(r.URL.Scheme) + "://" + strings.ToLower(r.URL.Host)
+	var body []byte
+	if r.Body != nil {
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, fmt.Errorf("rahvastikuregister fake: could not read request body")
+		}
+		_ = r.Body.Close()
+		body = append([]byte(nil), data...)
+		r.Body = io.NopCloser(bytes.NewReader(data))
+	}
 	f.mu.Lock()
 	f.requests = append(f.requests, rrRecordedRequest{
 		At:     f.clock.Now(),
@@ -149,15 +167,13 @@ func (tr rrFakeTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		Path:   r.URL.Path,
 		Query:  r.URL.RawQuery,
 		Header: header,
+		Body:   append([]byte(nil), body...),
 	})
 	arrived := f.arrived
 	f.arrived = make(chan struct{})
 	f.mu.Unlock()
 	if arrived != nil {
 		close(arrived)
-	}
-	if r.Body != nil {
-		defer r.Body.Close()
 	}
 	return f.base.RoundTrip(r)
 }
@@ -178,6 +194,7 @@ func (f *rrFake) Requests() []rrRecordedRequest {
 		if rec.Header != nil {
 			rec.Header = rec.Header.Clone()
 		}
+		rec.Body = append([]byte(nil), rec.Body...)
 		out[i] = rec
 	}
 	return out
@@ -195,6 +212,7 @@ func (f *rrFake) requestsTo(origin, method, path string) []rrRecordedRequest {
 			if rec.Header != nil {
 				rec.Header = rec.Header.Clone()
 			}
+			rec.Body = append([]byte(nil), rec.Body...)
 			out = append(out, rec)
 		}
 	}
@@ -383,6 +401,27 @@ func (f *rrFake) SetDataTracker(t *testing.T, body string) {
 	f.mu.Unlock()
 }
 
+func (f *rrFake) SetRestrictionWrite(t *testing.T, status int, body string) {
+	t.Helper()
+	if f == nil {
+		t.Fatal("SetRestrictionWrite needs a fixture")
+	}
+	f.mu.Lock()
+	f.restrictionWriteStatus = status
+	f.restrictionWriteBody = body
+	f.mu.Unlock()
+}
+
+func (f *rrFake) QueueRestrictionPostReads(t *testing.T, bodies ...string) {
+	t.Helper()
+	if f == nil {
+		t.Fatal("QueueRestrictionPostReads needs a fixture")
+	}
+	f.mu.Lock()
+	f.restrictionAfterReads = append(f.restrictionAfterReads, bodies...)
+	f.mu.Unlock()
+}
+
 func (f *rrFake) QueueRenewModes(t *testing.T, modes ...string) {
 	t.Helper()
 	if f == nil {
@@ -461,6 +500,8 @@ func (f *rrFake) servePortal(w http.ResponseWriter, r *http.Request) {
 		f.serveRestrictions(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == fakeRRDataTrackerPath:
 		f.serveDataTracker(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == fakeRRRestrictionSetPath:
+		f.serveRestrictionSet(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == fakeRRRenewPath:
 		f.serveRenew(w, r)
 	default:
@@ -664,8 +705,108 @@ func (f *rrFake) serveNotices(w http.ResponseWriter, r *http.Request) {
 func (f *rrFake) serveRestrictions(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	body := f.restrictions
+	if f.restrictionPosted {
+		f.restrictionPosted = false
+		if len(f.restrictionAfterReads) > 0 {
+			body = f.restrictionAfterReads[0]
+			f.restrictionAfterReads = f.restrictionAfterReads[1:]
+		}
+	}
 	f.mu.Unlock()
 	f.serveReadAnswer(w, r, body)
+}
+
+func (f *rrFake) serveRestrictionSet(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Accept") != acceptJSON || r.Header.Get("Content-Type") != acceptJSON {
+		w.WriteHeader(http.StatusNotAcceptable)
+		return
+	}
+	if r.URL.RawQuery != "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	_, ok := f.liveSessionLocked(r)
+	headersOK := false
+	if ok {
+		sess, _ := f.liveSessionLocked(r)
+		headersOK = hasPortalHeaders(r, sess)
+	}
+	if !ok || !headersOK {
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	status := f.restrictionWriteStatus
+	respBody := f.restrictionWriteBody
+	if status == 0 {
+		status = http.StatusOK
+		if respBody == "" {
+			respBody = `{}`
+		}
+	}
+	if status >= 200 && status < 300 {
+		updated, updateErr := updateRestrictionBody(f.restrictions, body)
+		if updateErr != nil {
+			f.mu.Unlock()
+			rrWriteJSON(w, http.StatusBadRequest, `{"customCode":1}`)
+			return
+		}
+		f.restrictions = updated
+		f.restrictionPosted = true
+	}
+	f.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = io.WriteString(w, respBody)
+}
+
+func updateRestrictionBody(current string, posted []byte) (string, error) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(current), &top); err != nil || top == nil {
+		return "", fmt.Errorf("current restrictions are not an object")
+	}
+	var branch map[string]json.RawMessage
+	if err := json.Unmarshal(posted, &branch); err != nil || branch == nil {
+		return "", fmt.Errorf("posted branch is not an object")
+	}
+	var typ string
+	if err := json.Unmarshal(branch["type"], &typ); err != nil {
+		return "", fmt.Errorf("posted branch has no type")
+	}
+	key := "advertPersonRestrictions"
+	if typ == restrictionKindResearch {
+		key = "researchPersonRestrictions"
+	} else if typ != restrictionKindAdvert {
+		return "", fmt.Errorf("posted branch has an unknown type")
+	}
+	var rows []map[string]any
+	if err := json.Unmarshal(branch["restrictions"], &rows); err != nil {
+		return "", fmt.Errorf("posted branch has no restriction rows")
+	}
+	for _, row := range rows {
+		row["valid"] = true
+	}
+	rowsRaw, err := json.Marshal(rows)
+	if err != nil {
+		return "", err
+	}
+	branch["restrictions"] = rowsRaw
+	branchRaw, err := json.Marshal(branch)
+	if err != nil {
+		return "", err
+	}
+	top[key] = branchRaw
+	updated, err := json.Marshal(top)
+	if err != nil {
+		return "", err
+	}
+	return string(updated), nil
 }
 
 func (f *rrFake) serveDataTracker(w http.ResponseWriter, r *http.Request) {
