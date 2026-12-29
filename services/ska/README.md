@@ -1,8 +1,8 @@
 # Sotsiaalkindlustusamet portal plugin
 
-**Lets an AI assistant read Sotsiaalkindlustusamet (SKA) self-service data and
-preview and send one client inquiry for the logged-in person
-(`iseteenindus.sotsiaalkindlustusamet.ee`).**
+**Lets an AI assistant read Sotsiaalkindlustusamet (SKA) self-service data,
+preview and send one client inquiry, and preview and plan one child leave period
+for the logged-in person (`iseteenindus.sotsiaalkindlustusamet.ee`).**
 
 This is a plugin of [tara-broker](../../README.md). The core logs the person in
 and keeps the session; this plugin knows where the data is and returns it under
@@ -20,6 +20,7 @@ English snake_case names.
 | `applications` | disability qualifications, maintenance eligibility, and counts of disability, pension and maintenance allowance applications in separate sections; a failed section is named in `failed_sections` |
 | `inbox` | client inquiry subjects, dates and read flags, plus only the total counts of incoming and other documents |
 | `send_inquiry` | choices for a new inquiry; a preview and, with confirmation, one new inquiry or reply to an inbox entry |
+| `plan_child_leave` | choices for the payout account and employers; a preview and, with confirmation, one `CHILD_LEAVE` (child leave) period for the logged-in person |
 
 ### Sending an inquiry
 
@@ -45,12 +46,62 @@ broker's 64 KiB encoded request body limit applies (JSON escaping included),
 and the preview answer with the full text must fit the broker's result limit.
 Text is never shortened.
 
+### Planning child leave
+
+`plan_child_leave` is a confirmed write tool under the existing write grant.
+It plans one period of allowance type `CHILD_LEAVE` (lapsepuhkus) per call and
+only for the logged-in person. Withdrawal is not offered because the portal's
+revoke route for `CHILD_LEAVE` has not been proven.
+
+The child id comes from `child.id` of a current `CHILD_LEAVE` entry in
+`leave_days`; it is checked in the dashboard planning answer before any
+child-specific request. `customerPlanningAllowed` must be `true` in that answer
+on both the preview read and the confirming read. The requested period must lie
+in `allowedPlanningRange` and contain no date from `disabledDates`.
+
+The account lists only suffixes (their last four characters) in choices and in
+the preview. With one account and no `account_suffix`, that account is used; a
+given suffix must match exactly one current account, and no account or no match
+is refused. The full chosen account is bound only in the private preview state
+and in the request body; it never appears in a result, audit, log or error.
+
+Employers are optional. `employers` must be stated: an omitted list returns a
+selection response with employer names and registry codes and issues no
+confirmation id. An explicitly empty list means `employers: []` and no message.
+For named employers the caller supplies `{registry_code, email}`; the email
+address must come from the owner. The tool never adds an employer, never
+guesses or replaces an address and never silently drops a named employer. Every
+named registry code must be in the portal's own employer list read in the same
+call; an unknown or duplicate code, or an unreadable list with a named
+employer, refuses the whole request. If the portal's employer list cannot be
+read, only a plan without a message is possible, and the preview says so. The
+preview shows every actual recipient with its full address, the dates, the
+inclusive number of days and the last four characters of the account. Addresses
+are personal data and never enter audit, logs or errors.
+
+A call without a confirmation id changes nothing. Sending needs `confirm: true`,
+the valid one-time `confirmation_id` and the same arguments; any change to the
+planning limits, the child entry, the chosen account or the employers in the
+confirmation state refuses without sending. The request is sent once as JSON
+`POST /auth/gateway/parental-benefit/portal/api/allowances` with `period`,
+`allowanceType`, `receiverIban`, `subjectId` and `employers`. For the logged-in
+person the `receiverId` key is left out of the body and the `receiverId` query
+argument out of every GET; the POST omission is an assumption taken from the
+page code and confirmed at the first live plan. The `userId` and customer id
+are never sent. Any 2xx is reported as accepted with no invented fields; a 5xx
+or lost answer is `delivery_unknown` and is never repeated. Audit records only
+the fixed action words `preview` and `plan`, never a code, an id, an account or
+an address.
+
 ## What it never touches
 
-- Only one write tool is declared: `send_inquiry` with its two named write
+- Only two write tools are declared: `send_inquiry` with its two named write
   endpoints (`POST /client-inquiry/portal/api/inbox/new` and
-  `POST /client-inquiry/portal/api/inbox/{id}/reply`). No files, attachments or
-  other writes are declared or prepared.
+  `POST /client-inquiry/portal/api/inbox/{id}/reply`) and `plan_child_leave`
+  with its single named write endpoint
+  (`POST /auth/gateway/parental-benefit/portal/api/allowances`). No files,
+  attachments, employer creation, withdrawal or other writes are declared or
+  prepared.
 - Decision files, documents and combined offerings are never opened; their ids
   and names are only listed where the benefit detail carries them.
 - Inquiry text and document contents or entries are never opened; opening them
@@ -76,7 +127,9 @@ Text is never shortened.
 - Acting for another person is not supported: the plugin never sends the
   `Represented-Id` header.
 - Full bank account numbers are also masked in `payout_info` and
-  `payout_channel`.
+  `payout_channel`. `plan_child_leave` returns only the last four characters in
+  choices and previews; the full chosen account stays in the private state and
+  the request body only.
 - `SESSION` is required and `XSRF-TOKEN` is optional; both are persisted on the
   portal host at path `/` under the strict Secure rule. Only a named write
   sends `X-XSRF-TOKEN` from `XSRF-TOKEN`; login, reads and renewal work without
@@ -149,6 +202,26 @@ Works, as a plugin behind the [plugin contract](../../docs/service-contract.md).
   `reply` with JSON `{content}`. No file parts exist. Any 2xx is accepted as
   accepted by the portal and no response fields are read; the answers to these
   writes were never seen live.
+- Allowance planning paths under
+  `/auth/gateway/parental-benefit/portal/api/allowances`:
+  `GET /child-leave-allowance-plan-meta-info?subjectId=<child id>` (measured)
+  returns `{allowedPlanningRange:{startOn,endOn}, disabledDates, eligibilityEndDate,
+  plannedDays, unplannedDays, subjectFullName}`); `GET /allowance-creation-bank-accounts`
+  (measured) returns an array of account number strings; `GET
+  /allowance-creation-employers` takes only the optional query `receiverId` and
+  returns an array whose page uses `registryCode` and `name`. The employer list
+  answered 400 with HTML both without the argument and with the person's own
+  `userId`, so no employer element was seen live. For the logged-in person
+  `receiverId` is left out of every GET and of the POST body (`userId` and a
+  customer id are never sent); the POST omission is an assumption to confirm at
+  the first live plan.
+- From the pages' code only, not sent live: `POST
+  /auth/gateway/parental-benefit/portal/api/allowances` takes JSON
+  `{period:{startOn,endOn}, allowanceType:"CHILD_LEAVE", receiverId, receiverIban,
+  subjectId, employers:[{registryCode, name, email}]}`, with `receiverId` left
+  out for the logged-in person. The page reads `status`; the answer to this
+  write was never seen live, so any 2xx is accepted as accepted and no response
+  fields are read. The board writes to the named employers.
 - `GET /auth/gateway/document-management/portal/api/documents/incoming` and
   `…/documents/other` (`?page&size`) return pages `{content, totalElements, …}`;
   no element was seen, so the plugin reads only `totalElements` and never
@@ -158,5 +231,6 @@ Works, as a plugin behind the [plugin contract](../../docs/service-contract.md).
   plugin refuses as an unreadable answer.
 - Errors never repeat a portal response body.
 
-The tests are synthetic: `MARI MAASIKAS`, `48001010001`, and a local fake on
-exact origins. No live traffic was recorded in the repository.
+The tests are synthetic: `MARI MAASIKAS`, `48001010001`, invented employer
+addresses and account numbers, and a local fake on exact origins. No live
+traffic was recorded in the repository.

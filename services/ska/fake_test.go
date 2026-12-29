@@ -65,6 +65,11 @@ type skaInquiryWrite struct {
 	Body     string
 }
 
+// skaPlanWrite is one validated child leave plan write the fake accepted.
+type skaPlanWrite struct {
+	Body string
+}
+
 type skaTARAAttempt struct {
 	csrf      string
 	confirmed bool
@@ -104,6 +109,9 @@ type skaFake struct {
 	messageSubjectsSeq []string
 	messageSubjectsIdx int
 	writes             []skaInquiryWrite
+	planStatus         int
+	planBody           string
+	planWrites         []skaPlanWrite
 	responses          map[string]skaPathResponse
 }
 
@@ -407,6 +415,26 @@ func (f *skaFake) InquiryWrites() []skaInquiryWrite {
 	return append([]skaInquiryWrite(nil), f.writes...)
 }
 
+func (f *skaFake) SetPlanWriteResponse(t *testing.T, status int, body string) {
+	t.Helper()
+	if f == nil {
+		t.Fatal("SetPlanWriteResponse needs a fixture")
+	}
+	f.mu.Lock()
+	f.planStatus = status
+	f.planBody = body
+	f.mu.Unlock()
+}
+
+func (f *skaFake) PlanWrites() []skaPlanWrite {
+	if f == nil {
+		return nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]skaPlanWrite(nil), f.planWrites...)
+}
+
 func (f *skaFake) liveSessionLocked(r *http.Request, now time.Time) (*skaPortalSession, bool) {
 	c, err := r.Cookie(sessionCookie)
 	if err != nil || c.Value == "" {
@@ -466,6 +494,14 @@ func (f *skaFake) servePortal(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, fakeSKAInboxPath+"/") &&
 		strings.HasSuffix(r.URL.Path, "/reply"):
 		f.serveInquiryReply(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKAChildLeaveMetaPath:
+		f.serveChildLeaveMeta(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKAChildLeaveAccountsPath:
+		f.serveChildLeaveAccounts(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKAChildLeaveEmployersPath:
+		f.serveChildLeaveEmployers(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == fakeSKAChildLeavePlanPath:
+		f.serveChildLeavePlan(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == fakeSKADocumentsIncomingPath:
 		f.serveDocuments(w, r, fakeSKADocumentsIncomingPath, "incoming")
 	case r.Method == http.MethodGet && r.URL.Path == fakeSKADocumentsOtherPath:
@@ -840,6 +876,83 @@ func (f *skaFake) serveInquiryReply(w http.ResponseWriter, r *http.Request) {
 	})
 	f.mu.Unlock()
 	f.writeInquiryResponse(w)
+}
+
+func (f *skaFake) serveChildLeaveMeta(w http.ResponseWriter, r *http.Request) {
+	if !f.requireDataSession(w, r) {
+		return
+	}
+	q := r.URL.Query()
+	if len(q) != 1 || q.Get("subjectId") == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.writeDataJSON(w, fakeSKAChildLeaveMetaPath, fakeSKAChildLeaveMetaJSON)
+}
+
+func (f *skaFake) serveChildLeaveAccounts(w http.ResponseWriter, r *http.Request) {
+	if !f.requireDataSession(w, r) {
+		return
+	}
+	if r.URL.RawQuery != "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.writeDataJSON(w, fakeSKAChildLeaveAccountsPath, fakeSKAChildLeaveAccountsJSON)
+}
+
+func (f *skaFake) serveChildLeaveEmployers(w http.ResponseWriter, r *http.Request) {
+	if !f.requireDataSession(w, r) {
+		return
+	}
+	q := r.URL.Query()
+	if q.Get("userId") != "" {
+		skaWriteHTML(w, `<html><body>bad employer query</body></html>`)
+		return
+	}
+	for key := range q {
+		if key != "receiverId" {
+			skaWriteHTML(w, `<html><body>bad employer query</body></html>`)
+			return
+		}
+	}
+	f.writeDataJSON(w, fakeSKAChildLeaveEmployersPath, fakeSKAChildLeaveEmployersJSON)
+}
+
+func (f *skaFake) serveChildLeavePlan(w http.ResponseWriter, r *http.Request) {
+	if !f.requireInquiryWriteSession(w, r) {
+		return
+	}
+	if r.Header.Get("Content-Type") != acceptJSON {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	body, err := io.ReadAll(r.Body)
+	if err != nil || validatePlanChildLeaveBody(body) != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	f.planWrites = append(f.planWrites, skaPlanWrite{Body: string(body)})
+	f.mu.Unlock()
+	f.writePlanResponse(w)
+}
+
+func (f *skaFake) writePlanResponse(w http.ResponseWriter) {
+	f.mu.Lock()
+	status := f.planStatus
+	body := f.planBody
+	f.mu.Unlock()
+	if status == 0 {
+		status = http.StatusAccepted
+	}
+	if body != "" {
+		w.Header().Set("Content-Type", "application/json")
+	}
+	w.WriteHeader(status)
+	if body != "" {
+		_, _ = io.WriteString(w, body)
+	}
 }
 
 func (f *skaFake) serveDocuments(w http.ResponseWriter, r *http.Request, path, kind string) {

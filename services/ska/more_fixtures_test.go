@@ -8,22 +8,26 @@ import (
 // Synthetic values for the leave, pension, applications and inbox tools. None
 // of them is a real record or document.
 const (
-	fakeSKAAllowancePlanningPath = "/auth/gateway/dashboard/portal/api/allowance-planning"
-	fakeSKAPaternityLeavePath    = "/auth/gateway/familyallowance/portal/api/paternity-leave"
-	fakeSKASeniorityPath         = "/auth/gateway/pension-seniority/portal/api/qualifying-periods/seniority-total"
-	fakeSKAPensionDataPath       = "/auth/gateway/pension-application/portal/api/applicant/pension-data"
-	fakeSKAFundedVisibilityPath  = "/auth/gateway/funded-pension-payments/portal/api/benefit/visibility"
-	fakeSKAFundedPensionPath     = "/auth/gateway/funded-pension-payments/portal/api/benefit/list"
-	fakeSKADisabilityAppsPath    = "/auth/gateway/disability-application/portal/api/applications"
-	fakeSKADisabilityQualsPath   = "/auth/gateway/disability-application/portal/api/qualifications"
-	fakeSKAPensionAppsPath       = "/auth/gateway/pension-application/portal/api/applications"
-	fakeSKAAlimonyReportsPath    = "/auth/gateway/maintenance-allowance/portal/api/alimony-reports"
-	fakeSKAEligibilityPath       = "/auth/gateway/maintenance-allowance/portal/api/alimony-reports/eligibility"
-	fakeSKAInboxPath             = "/auth/gateway/client-inquiry/portal/api/inbox"
-	fakeSKAMessageSubjectsPath   = "/auth/gateway/client-inquiry/portal/api/message-subjects"
-	fakeSKAInboxNewPath          = "/auth/gateway/client-inquiry/portal/api/inbox/new"
-	fakeSKADocumentsIncomingPath = "/auth/gateway/document-management/portal/api/documents/incoming"
-	fakeSKADocumentsOtherPath    = "/auth/gateway/document-management/portal/api/documents/other"
+	fakeSKAAllowancePlanningPath   = "/auth/gateway/dashboard/portal/api/allowance-planning"
+	fakeSKAPaternityLeavePath      = "/auth/gateway/familyallowance/portal/api/paternity-leave"
+	fakeSKASeniorityPath           = "/auth/gateway/pension-seniority/portal/api/qualifying-periods/seniority-total"
+	fakeSKAPensionDataPath         = "/auth/gateway/pension-application/portal/api/applicant/pension-data"
+	fakeSKAFundedVisibilityPath    = "/auth/gateway/funded-pension-payments/portal/api/benefit/visibility"
+	fakeSKAFundedPensionPath       = "/auth/gateway/funded-pension-payments/portal/api/benefit/list"
+	fakeSKADisabilityAppsPath      = "/auth/gateway/disability-application/portal/api/applications"
+	fakeSKADisabilityQualsPath     = "/auth/gateway/disability-application/portal/api/qualifications"
+	fakeSKAPensionAppsPath         = "/auth/gateway/pension-application/portal/api/applications"
+	fakeSKAAlimonyReportsPath      = "/auth/gateway/maintenance-allowance/portal/api/alimony-reports"
+	fakeSKAEligibilityPath         = "/auth/gateway/maintenance-allowance/portal/api/alimony-reports/eligibility"
+	fakeSKAInboxPath               = "/auth/gateway/client-inquiry/portal/api/inbox"
+	fakeSKAMessageSubjectsPath     = "/auth/gateway/client-inquiry/portal/api/message-subjects"
+	fakeSKAInboxNewPath            = "/auth/gateway/client-inquiry/portal/api/inbox/new"
+	fakeSKAChildLeaveMetaPath      = "/auth/gateway/parental-benefit/portal/api/allowances/child-leave-allowance-plan-meta-info"
+	fakeSKAChildLeaveAccountsPath  = "/auth/gateway/parental-benefit/portal/api/allowances/allowance-creation-bank-accounts"
+	fakeSKAChildLeaveEmployersPath = "/auth/gateway/parental-benefit/portal/api/allowances/allowance-creation-employers"
+	fakeSKAChildLeavePlanPath      = "/auth/gateway/parental-benefit/portal/api/allowances"
+	fakeSKADocumentsIncomingPath   = "/auth/gateway/document-management/portal/api/documents/incoming"
+	fakeSKADocumentsOtherPath      = "/auth/gateway/document-management/portal/api/documents/other"
 
 	fakeSKADocLink  = "https://example.invalid/document-link"
 	fakeSKADocBody  = "SYNTHETICDOCBODY"
@@ -187,6 +191,24 @@ const fakeSKAMessageSubjectsJSON = `[
     "name": {"et": "Lapsehoolduspuhkus", "en": "Parental leave", "ru": "Отпуск по уходу за ребенком"},
     "description": {"et": "Küsimus lapsehoolduspuhkuse kohta", "en": "Question about parental leave", "ru": "Вопрос об отпуске по уходу за ребенком"}
   }
+]`
+
+const fakeSKAChildLeaveMetaJSON = `{
+  "allowedPlanningRange": {"startOn": "2026-01-01", "endOn": "2026-12-31"},
+  "disabledDates": ["2026-06-15", "2026-07-01"],
+  "eligibilityEndDate": "2026-12-31",
+  "plannedDays": 10,
+  "unplannedDays": 120,
+  "subjectFullName": "JURI MAASIKAS",
+  "Dropped": "TOPSECRET"
+}`
+
+const fakeSKAChildLeaveAccountsJSON = `["EE001234567890123456", "EE009876543210987654"]`
+
+const fakeSKAChildLeaveEmployersJSON = `[
+  {"registryCode": "12345678", "name": "SYNTHETIC EMPLOYER ONE", "Dropped": "TOPSECRET"},
+  {"registryCode": "87654321", "name": "SYNTHETIC EMPLOYER TWO"},
+  {"registryCode": "11112222", "name": "SYNTHETIC EMPLOYER THREE", "address": "TOPSECRET"}
 ]`
 
 var fakeSKAInquiries = []string{

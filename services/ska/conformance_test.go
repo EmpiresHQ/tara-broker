@@ -98,7 +98,8 @@ func conformanceCases(t *testing.T) []taratest.ToolCase {
 				"message_subjects": fakeSKAMessageSubjectsJSON,
 				"inquiry_new":      `{"accepted":true}`,
 			},
-			Unknown: tara.PortalUnknownMessage,
+			Unknown:     tara.PortalUnknownMessage,
+			SharedWrite: true,
 		},
 		{
 			Name: "send_inquiry_reply",
@@ -108,7 +109,22 @@ func conformanceCases(t *testing.T) []taratest.ToolCase {
 				"inquiry_inbox": fakeSKAInboxPageJSON(0, inboxPageSize),
 				"inquiry_reply": `{"accepted":true}`,
 			},
-			Unknown: tara.PortalUnknownMessage,
+			Unknown:     tara.PortalUnknownMessage,
+			SharedWrite: true,
+		},
+		{
+			Name: "plan_child_leave",
+			Tool: "plan_child_leave",
+			Args: `{"child_id":"50001010002","start_on":"2026-06-01","end_on":"2026-06-10","employers":[]}`,
+			Responses: map[string]string{
+				"child_leave_planning":  fakeSKAAllowancePlanningJSON,
+				"child_leave_meta":      fakeSKAChildLeaveMetaJSON,
+				"child_leave_accounts":  `["EE001234567890123456"]`,
+				"child_leave_employers": fakeSKAChildLeaveEmployersJSON,
+				"child_leave_plan":      `{"status":"SYNTHETIC"}`,
+			},
+			Unknown:     tara.PortalUnknownMessage,
+			SharedWrite: true,
 		},
 	}
 }

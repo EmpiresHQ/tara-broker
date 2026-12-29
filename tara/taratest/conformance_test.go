@@ -1569,6 +1569,12 @@ func namedWriteCases() []ToolCase {
 	})
 }
 
+func sharedWriteCases() []ToolCase {
+	cases := namedWriteCases()
+	cases[len(cases)-1].SharedWrite = true
+	return cases
+}
+
 // badNamedWriteProvider marks the writer tool as read-only, so its named write
 // endpoint is denied when the suite uses the declared tool authority.
 type badNamedWriteProvider struct{ namedWriteProvider }
@@ -2294,7 +2300,7 @@ func (p any2xxWriteProvider) Tools() []service.Tool {
 func TestWriteAny2xxConformance(t *testing.T) {
 	t.Run("declared endpoint accepts empty 204 and non-JSON 200", func(t *testing.T) {
 		failures, ran := runChecks(any2xxWriteProvider{namedWriteProvider: namedWriteProvider{}, accept: true},
-			namedWriteCases(), goodIdentity())
+			sharedWriteCases(), goodIdentity())
 		for _, f := range failures {
 			t.Errorf("check() failed %q: %s", f.Subtest, f.Msg)
 		}
@@ -2321,7 +2327,7 @@ func TestWriteAny2xxConformance(t *testing.T) {
 	t.Run("accepted write result passes", func(t *testing.T) {
 		failures := check(any2xxWriteProvider{
 			namedWriteProvider: namedWriteProvider{}, accept: true, status: "accepted",
-		}, namedWriteCases(), goodIdentity())
+		}, sharedWriteCases(), goodIdentity())
 		for _, f := range failures {
 			t.Errorf("check() failed %q: %s", f.Subtest, f.Msg)
 		}
@@ -2333,7 +2339,7 @@ func TestWriteAny2xxConformance(t *testing.T) {
 	t.Run("undeclared endpoint rejects non-JSON 200", func(t *testing.T) {
 		failures, _ := runChecks(any2xxWriteProvider{
 			namedWriteProvider: namedWriteProvider{}, accept: false,
-		}, namedWriteCases(), goodIdentity())
+		}, sharedWriteCases(), goodIdentity())
 		// The handler accepts non-JSON despite the endpoint not declaring it.
 		found := false
 		for _, f := range failures {
@@ -2384,13 +2390,41 @@ func TestWriteAny2xxConformance(t *testing.T) {
 			}
 			return service.WriteResult{Status: "sent"}, nil
 		}
-		failures, _ := runChecks(provider, namedWriteCases(), goodIdentity())
+		failures, _ := runChecks(provider, sharedWriteCases(), goodIdentity())
 		found := false
 		for _, f := range failures {
 			found = found || f.Subtest == "cases/writer/write-204"
 		}
 		if !found {
 			t.Fatal("a declared endpoint rejecting empty 204 did not fail write-204")
+		}
+	})
+
+	t.Run("older receipt tool returning shared write result fails", func(t *testing.T) {
+		provider := any2xxWriteProvider{
+			namedWriteProvider: namedWriteProvider{}, accept: true, status: "sent",
+		}
+		failures, _ := runChecks(provider, namedWriteCases(), goodIdentity())
+		found := false
+		for _, f := range failures {
+			found = found || f.Subtest == "cases/writer/ok"
+		}
+		if !found {
+			t.Fatal("an older Delivery tool returning WriteResult did not fail the ok row")
+		}
+	})
+
+	t.Run("older receipt tool returning accepted write result fails", func(t *testing.T) {
+		provider := any2xxWriteProvider{
+			namedWriteProvider: namedWriteProvider{}, accept: true, status: "accepted",
+		}
+		failures, _ := runChecks(provider, namedWriteCases(), goodIdentity())
+		found := false
+		for _, f := range failures {
+			found = found || f.Subtest == "cases/writer/ok"
+		}
+		if !found {
+			t.Fatal("an older Delivery tool returning accepted WriteResult did not fail the ok row")
 		}
 	})
 
@@ -2414,7 +2448,7 @@ func TestWriteAny2xxConformance(t *testing.T) {
 				return service.WriteResult{Status: "done"}, nil
 			},
 		}
-		failures, _ := runChecks(provider, namedWriteCases(), goodIdentity())
+		failures, _ := runChecks(provider, sharedWriteCases(), goodIdentity())
 		found := false
 		for _, f := range failures {
 			found = found || f.Subtest == "cases/writer/ok"
@@ -2552,7 +2586,8 @@ func confirmedCases() []ToolCase {
 			"data": tinyData,
 			"save": `{"saved":true}`,
 		},
-		Unknown: tara.PortalUnknownMessage,
+		Unknown:     tara.PortalUnknownMessage,
+		SharedWrite: true,
 	})
 }
 
@@ -2727,7 +2762,7 @@ func (p undeclaredEmptyProvider) Tools() []service.Tool {
 func TestWrite204Policy(t *testing.T) {
 	t.Run("undeclared empty 204 acceptance fails write-204", func(t *testing.T) {
 		provider := undeclaredEmptyProvider{any2xxWriteProvider{namedWriteProvider: namedWriteProvider{}, accept: false}}
-		failures, ran := runChecks(provider, namedWriteCases(), goodIdentity())
+		failures, ran := runChecks(provider, sharedWriteCases(), goodIdentity())
 		found := false
 		for _, f := range failures {
 			found = found || f.Subtest == "cases/writer/write-204"
@@ -2764,7 +2799,7 @@ func TestWrite204Policy(t *testing.T) {
 				return service.WriteResult{Status: "accepted", State: map[string]string{"note": "kept"}}, nil
 			},
 		}
-		failures, _ := runChecks(provider, namedWriteCases(), goodIdentity())
+		failures, _ := runChecks(provider, sharedWriteCases(), goodIdentity())
 		found := false
 		for _, f := range failures {
 			found = found || f.Subtest == "cases/writer/ok"
@@ -2795,7 +2830,7 @@ func TestWrite204Policy(t *testing.T) {
 				return service.WriteResult{Status: marker}, nil
 			},
 		}
-		failures, _ := runChecks(provider, namedWriteCases(), goodIdentity())
+		failures, _ := runChecks(provider, sharedWriteCases(), goodIdentity())
 		found := false
 		for _, f := range failures {
 			found = found || f.Subtest == "cases/writer/ok"
@@ -2914,7 +2949,7 @@ func TestWriteResultFollowupRead(t *testing.T) {
 		t.Fatalf("failed follow-up read dispatched %d write(s), want 1", writes)
 	}
 
-	cases := namedWriteCases()
+	cases := sharedWriteCases()
 	providerCases := cases
 	last := len(providerCases) - 1
 	providerCases[last].Responses = map[string]string{
@@ -2931,7 +2966,7 @@ func TestWriteResultFollowupRead(t *testing.T) {
 		t.Fatalf("check() reported %d failure(s) for the read-after-write provider", len(failures))
 	}
 
-	failedCases := namedWriteCases()
+	failedCases := sharedWriteCases()
 	failedLast := len(failedCases) - 1
 	failedCases[failedLast].Responses = map[string]string{
 		"context": `{"context":true}`,

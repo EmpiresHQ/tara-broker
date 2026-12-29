@@ -67,6 +67,9 @@ type ToolCase struct {
 	// Unknown is the text a lost write must carry instead of the default one;
 	// it must be a text the core lets through.
 	Unknown string
+	// SharedWrite marks a write whose contract returns service.WriteResult
+	// instead of the older service.Delivery receipt.
+	SharedWrite bool
 }
 
 // IdentityCase lets the suite exercise the service methods. Responses hold
@@ -743,11 +746,12 @@ func endpointMap(endpoints []tara.Endpoint) map[string]tara.Endpoint {
 	return out
 }
 
-// checkWriteOK checks the write rows of one successful case: it must return a
-// service.Delivery with status "sent" or a service.WriteResult with status
-// "sent" or "accepted" (a booking with a hold: a service.Booking with status
-// "booked"), and every state-changing request it dispatched must go to an
-// endpoint whose AgentWriteTool is this exact tool.
+// checkWriteOK checks the write rows of one successful case: it must return the
+// receipt type its case declares: service.WriteResult with status "sent" or
+// "accepted" when SharedWrite is set, otherwise service.Delivery with status
+// "sent" (a booking with a hold: a service.Booking with status "booked"). Every
+// state-changing request it dispatched must go to an endpoint whose
+// AgentWriteTool is this exact tool.
 func (s *suite) checkWriteOK(r *findings, c ToolCase, tool service.Tool, result any, client *FakeClient) {
 	if c.Hold != "" {
 		booking, ok := result.(service.Booking)
@@ -758,31 +762,38 @@ func (s *suite) checkWriteOK(r *findings, c ToolCase, tool service.Tool, result 
 		r.want(holds == 1 && writes == 1,
 			"booking tool %q sent %d hold(s) and %d confirmation(s), want one of each", tool.Name, holds, writes)
 	} else {
-		switch delivery := result.(type) {
-		case service.Delivery:
-			r.want(delivery.Status == "sent",
-				"write tool %q returned a delivery with a status other than sent, want sent", tool.Name)
-		case *service.Delivery:
-			r.want(delivery != nil, "write tool %q returned a nil delivery", tool.Name)
-			r.want(delivery == nil || delivery.Status == "sent",
-				"write tool %q returned a delivery with a status other than sent, want sent", tool.Name)
-		case service.WriteResult:
-			r.want(delivery.Status == "sent" || delivery.Status == "accepted",
-				"write tool %q returned a write result with an invalid status, want sent or accepted", tool.Name)
-			if delivery.Status == "accepted" {
-				r.want(delivery.State == nil,
-					"write tool %q returned an accepted write result with state, want state omitted", tool.Name)
+		if c.SharedWrite {
+			switch writeResult := result.(type) {
+			case service.WriteResult:
+				r.want(writeResult.Status == "sent" || writeResult.Status == "accepted",
+					"write tool %q returned a write result with an invalid status, want sent or accepted", tool.Name)
+				if writeResult.Status == "accepted" {
+					r.want(writeResult.State == nil,
+						"write tool %q returned an accepted write result with state, want state omitted", tool.Name)
+				}
+			case *service.WriteResult:
+				r.want(writeResult != nil, "write tool %q returned a nil write result", tool.Name)
+				r.want(writeResult == nil || writeResult.Status == "sent" || writeResult.Status == "accepted",
+					"write tool %q returned a write result with an invalid status", tool.Name)
+				if writeResult != nil && writeResult.Status == "accepted" {
+					r.want(writeResult.State == nil,
+						"write tool %q returned an accepted write result with state, want state omitted", tool.Name)
+				}
+			default:
+				r.add("write tool %q returned %T, want service.WriteResult", tool.Name, result)
 			}
-		case *service.WriteResult:
-			r.want(delivery != nil, "write tool %q returned a nil write result", tool.Name)
-			r.want(delivery == nil || delivery.Status == "sent" || delivery.Status == "accepted",
-				"write tool %q returned a write result with an invalid status", tool.Name)
-			if delivery != nil && delivery.Status == "accepted" {
-				r.want(delivery.State == nil,
-					"write tool %q returned an accepted write result with state, want state omitted", tool.Name)
+		} else {
+			switch delivery := result.(type) {
+			case service.Delivery:
+				r.want(delivery.Status == "sent",
+					"write tool %q returned a delivery with a status other than sent, want sent", tool.Name)
+			case *service.Delivery:
+				r.want(delivery != nil, "write tool %q returned a nil delivery", tool.Name)
+				r.want(delivery == nil || delivery.Status == "sent",
+					"write tool %q returned a delivery with a status other than sent, want sent", tool.Name)
+			default:
+				r.add("write tool %q returned %T, want service.Delivery", tool.Name, result)
 			}
-		default:
-			r.add("write tool %q returned %T, want service.Delivery or service.WriteResult", tool.Name, result)
 		}
 		_, writes := s.namedWrites(c, client)
 		r.want(writes == 1,
