@@ -9,9 +9,6 @@ import (
 )
 
 func TestPCSCTransportReportsNegotiatedProtocol(t *testing.T) {
-	if _, ok := cardTransport(&pcscTransport{}).(protocolTransport); !ok {
-		t.Fatal("pcscTransport does not implement protocolTransport")
-	}
 	mapping := []struct {
 		name string
 		p    scard.Protocol

@@ -199,55 +199,6 @@ func TestUpdateMissingSession(t *testing.T) {
 	}
 }
 
-func TestUnreadableCookies(t *testing.T) {
-	s := openUnlockedTest(t)
-	sess := Session{Service: "health", UserAgent: "agent", Cookies: testCookies(), CreatedAt: 10}
-	if err := s.SaveLogin(Principal{ID: "1", Name: "One"}, sess); err != nil {
-		t.Fatalf("SaveLogin: %v", err)
-	}
-	sealedMalformed, serr := s.encryptSessionCookies("health", "not json at all")
-	if serr != nil {
-		t.Fatalf("sealing malformed cookies: %v", serr)
-	}
-	if err := execRaw(s, `UPDATE sessions SET cookies = ? WHERE service = 'health'`, sealedMalformed); err != nil {
-		t.Fatalf("writing unreadable cookies: %v", err)
-	}
-
-	_, err := s.LoadSession("health")
-	if err == nil {
-		t.Fatal("LoadSession returned nil for unreadable cookies")
-	}
-	if errors.Is(err, ErrNotFound) {
-		t.Errorf("LoadSession returned ErrNotFound for an unreadable row: %v", err)
-	}
-	if !strings.HasPrefix(err.Error(), "unreadable session") {
-		t.Errorf("LoadSession returned %q, want a message starting with %q", err, "unreadable session")
-	}
-}
-
-func TestLoadSessionCorrupt(t *testing.T) {
-	s := openUnlockedTest(t)
-	sess := Session{Service: "health", UserAgent: "agent", Cookies: testCookies(), CreatedAt: 10}
-	if err := s.SaveLogin(Principal{ID: "1", Name: "One"}, sess); err != nil {
-		t.Fatalf("SaveLogin: %v", err)
-	}
-	sealed, serr := s.encryptSessionCookies("health", `{"name": "SESSION"}`)
-	if serr != nil {
-		t.Fatalf("sealing malformed cookies: %v", serr)
-	}
-	if err := execRaw(s, `UPDATE sessions SET cookies = ? WHERE service = 'health'`, sealed); err != nil {
-		t.Fatalf("writing unreadable cookies: %v", err)
-	}
-
-	_, err := s.LoadSession("health")
-	if err == nil {
-		t.Fatal("LoadSession returned nil for an unreadable row")
-	}
-	if !errors.Is(err, ErrCorrupt) {
-		t.Errorf("LoadSession returned %v, want an error wrapping ErrCorrupt", err)
-	}
-}
-
 func TestLoadSessionCorruptFields(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -259,6 +210,8 @@ func TestLoadSessionCorruptFields(t *testing.T) {
 		{name: "created_at is not a number", write: `UPDATE sessions SET created_at = 'invalid' WHERE service = 'health'`},
 		{name: "unsettled_since is not a number", write: `UPDATE sessions SET unsettled_since = 'invalid' WHERE service = 'health'`},
 		{name: "landing_value is not text", write: `UPDATE sessions SET landing_value = x'01' WHERE service = 'health'`},
+		{name: "cookies is not JSON", sealJSON: "not json at all"},
+		{name: "cookies is not a JSON array", sealJSON: `{"name": "SESSION"}`},
 		{name: "cookies is null", sealJSON: "null"},
 	}
 	for _, c := range cases {
@@ -293,6 +246,9 @@ func TestLoadSessionCorruptFields(t *testing.T) {
 			}
 			if !errors.Is(err, ErrCorrupt) {
 				t.Errorf("LoadSession returned %v, want an error wrapping ErrCorrupt", err)
+			}
+			if errors.Is(err, ErrNotFound) {
+				t.Errorf("LoadSession returned an error wrapping ErrNotFound for a corrupt row: %v", err)
 			}
 			if !strings.HasPrefix(err.Error(), "unreadable session") {
 				t.Errorf("LoadSession returned %q, want a message starting with %q", err, "unreadable session")

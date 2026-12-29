@@ -29,21 +29,6 @@ func cardTestScript(t *testing.T, body string) string {
 	return path
 }
 
-func cardTestTerminalDeps(answers ...string) cardDeps {
-	return cardDeps{
-		IsTerminal: func(io.Reader) bool { return true },
-		ReadPassword: func(stdin io.Reader, stderr io.Writer, prompt string) ([]byte, error) {
-			_, _ = io.WriteString(stderr, prompt)
-			answer := ""
-			if len(answers) > 0 {
-				answer = answers[0]
-				answers = answers[1:]
-			}
-			return []byte(answer), nil
-		},
-	}
-}
-
 func TestCardSetPin(t *testing.T) {
 	t.Run("stores nothing and points to the dashboard", func(t *testing.T) {
 		dir := t.TempDir()

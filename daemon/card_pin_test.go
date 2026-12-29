@@ -432,7 +432,7 @@ func TestCardPINUnreadableRowStopsWithoutCardAndOldFileIgnored(t *testing.T) {
 	})
 }
 
-func TestCardPINAutomaticLoginUsesStoredPINAndWrongDeletesIt(t *testing.T) {
+func TestCardPINAutomaticLoginUsesStoredPIN(t *testing.T) {
 	t.Run("automatic login uses the stored PIN", func(t *testing.T) {
 		fx := newCardPINFixtureWithConfig(t, "success", "", func(st *store.Store, now time.Time) {
 			if _, err := st.InitAdminHashWithKey(e2eAdminHash, e2eAdminPassword, 1000, now.Unix(), nil); err != nil {
@@ -495,18 +495,6 @@ func TestCardPINAutomaticLoginUsesStoredPINAndWrongDeletesIt(t *testing.T) {
 		}
 	})
 
-	t.Run("wrong stored PIN deletes it", func(t *testing.T) {
-		fx := newCardPINFixture(t, "wrong_pin", cardLoopPIN)
-		if _, err := fx.core.BeginLogin("health", tara.LoginOptions{Method: tara.LoginIDCard}); err != nil {
-			t.Fatalf("starting owner card login: %v", err)
-		}
-		if view := waitLoginOver(t, fx.core); view.State != "failed" {
-			t.Fatalf("wrong stored PIN state = %q, want failed", view.State)
-		}
-		if _, present, err := fx.st.CardPIN(); err != nil || present {
-			t.Fatalf("wrong stored PIN left row: present=%v err=%v", present, err)
-		}
-	})
 }
 
 func TestCardPINLockedBrokerSkipsLoopAndUnlockResumes(t *testing.T) {

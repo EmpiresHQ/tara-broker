@@ -237,55 +237,51 @@ func TestServiceInstallAlreadyInPlace(t *testing.T) {
 	})
 }
 
-func TestServiceInstallMacOSPointsToBrew(t *testing.T) {
-	home := t.TempDir()
-	stateDir := filepath.Join(t.TempDir(), "state")
-	runner := &serviceRunner{}
-	d := serviceTestDeps(home, stateDir, "", runner)
-	d.GOOS = "darwin"
+func TestServiceInstallUnsupportedGOOS(t *testing.T) {
+	cases := []struct {
+		name     string
+		goos     string
+		want     string
+		homePath string
+	}{
+		{
+			name:     "macOS points to Homebrew",
+			goos:     "darwin",
+			want:     "tara-brokerd: on macOS install with Homebrew: brew services start tara-broker\n",
+			homePath: ".local",
+		},
+		{
+			name:     "windows is unsupported",
+			goos:     "windows",
+			want:     "tara-brokerd: service install is not supported on windows yet\n",
+			homePath: ".config",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			stateDir := filepath.Join(t.TempDir(), "state")
+			runner := &serviceRunner{}
+			d := serviceTestDeps(home, stateDir, "", runner)
+			d.GOOS = tc.goos
 
-	code, stdout, stderr := runServiceTest(d, "install")
-	if code != 1 {
-		t.Fatalf("exit code = %d, want 1", code)
-	}
-	if stdout != "" {
-		t.Errorf("stdout = %q, want empty", stdout)
-	}
-	const want = "tara-brokerd: on macOS install with Homebrew: brew services start tara-broker\n"
-	if stderr != want {
-		t.Errorf("stderr = %q, want %q", stderr, want)
-	}
-	if len(runner.calls) != 0 {
-		t.Errorf("runner calls = %d, want 0", len(runner.calls))
-	}
-	if _, err := os.Stat(filepath.Join(home, ".local")); !errors.Is(err, os.ErrNotExist) {
-		t.Error("macOS install created files under the home directory")
-	}
-}
-
-func TestServiceInstallUnsupported(t *testing.T) {
-	home := t.TempDir()
-	stateDir := filepath.Join(t.TempDir(), "state")
-	runner := &serviceRunner{}
-	d := serviceTestDeps(home, stateDir, "", runner)
-	d.GOOS = "windows"
-
-	code, stdout, stderr := runServiceTest(d, "install")
-	if code != 1 {
-		t.Fatalf("exit code = %d, want 1", code)
-	}
-	if stdout != "" {
-		t.Errorf("stdout = %q, want empty", stdout)
-	}
-	const want = "tara-brokerd: service install is not supported on windows yet\n"
-	if stderr != want {
-		t.Errorf("stderr = %q, want %q", stderr, want)
-	}
-	if len(runner.calls) != 0 {
-		t.Errorf("runner calls = %d, want 0", len(runner.calls))
-	}
-	if _, err := os.Stat(filepath.Join(home, ".config")); !errors.Is(err, os.ErrNotExist) {
-		t.Error("unsupported install created service files under the home directory")
+			code, stdout, stderr := runServiceTest(d, "install")
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1", code)
+			}
+			if stdout != "" {
+				t.Errorf("stdout = %q, want empty", stdout)
+			}
+			if stderr != tc.want {
+				t.Errorf("stderr = %q, want %q", stderr, tc.want)
+			}
+			if len(runner.calls) != 0 {
+				t.Errorf("runner calls = %d, want 0", len(runner.calls))
+			}
+			if _, err := os.Stat(filepath.Join(home, tc.homePath)); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%s install created files under the home directory", tc.goos)
+			}
+		})
 	}
 }
 

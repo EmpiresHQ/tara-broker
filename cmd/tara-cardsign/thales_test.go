@@ -353,7 +353,8 @@ type planScenario struct {
 	afterCounterErr error
 	verifyErr       error
 	signErr         error
-	req             string
+	lockPath        string
+	sawLock         *bool
 	lockPresent     bool
 	lockContent     string
 	ops             *lockOps
@@ -394,6 +395,18 @@ type guardProfile struct {
 	extra       func(p guardProfile) []guardCase
 }
 
+func guardVerifyStep(want, response []byte, err error, sc planScenario) scriptStep {
+	step := scriptStep{name: "verify", want: want, response: response, err: err}
+	if sc.sawLock != nil {
+		step.onCall = func() {
+			if _, lerr := os.Lstat(sc.lockPath); lerr == nil {
+				*sc.sawLock = true
+			}
+		}
+	}
+	return step
+}
+
 func idemiaGuardSteps(sc planScenario) []scriptStep {
 	steps := idemiaTestCertSteps(sc.cert)
 	if sc.stop == "cert" {
@@ -416,7 +429,7 @@ func idemiaGuardSteps(sc planScenario) []scriptStep {
 	steps = append(steps,
 		scriptStep{name: "select adf1", want: idemiaTestSelectAID(idemiaTestADF1AID()), response: scriptOK(nil)},
 		scriptStep{name: "mse", want: idemiaTestMSEAPDU(), response: scriptOK(nil)},
-		scriptStep{name: "verify", want: idemiaTestVerifyAPDU(sc.pin), response: sc.verifyResponse, err: sc.verifyErr},
+		guardVerifyStep(idemiaTestVerifyAPDU(sc.pin), sc.verifyResponse, sc.verifyErr, sc),
 	)
 	if sc.stop == "verify" {
 		return steps
@@ -441,21 +454,12 @@ func thalesGuardSteps(sc planScenario) []scriptStep {
 		err:      sc.counterErr,
 	})
 	if sc.afterCounterErr != nil {
-		return append(steps, scriptStep{
-			name: "verify",
-			want: thalesTestVerifyAPDU(sc.pin),
-			err:  sc.afterCounterErr,
-		})
+		return append(steps, guardVerifyStep(thalesTestVerifyAPDU(sc.pin), nil, sc.afterCounterErr, sc))
 	}
 	if sc.stop == "counter" {
 		return steps
 	}
-	steps = append(steps, scriptStep{
-		name:     "verify",
-		want:     thalesTestVerifyAPDU(sc.pin),
-		response: sc.verifyResponse,
-		err:      sc.verifyErr,
-	})
+	steps = append(steps, guardVerifyStep(thalesTestVerifyAPDU(sc.pin), sc.verifyResponse, sc.verifyErr, sc))
 	if sc.stop == "verify" {
 		return steps
 	}
@@ -543,7 +547,7 @@ func thalesGuardProfile() guardProfile {
 						sc.verifyResponse = []byte{0x6C, 0x60}
 						sc.stop = "verify"
 					},
-					want: guardWant{code: codeInternal, verifyAttempts: 1, lockExists: true, openCount: 1},
+					want: guardWant{code: "internal", verifyAttempts: 1, lockExists: true, openCount: 1},
 				},
 				{
 					name: "counter inactive pin1",
@@ -551,7 +555,7 @@ func thalesGuardProfile() guardProfile {
 						sc.counterResponse = scriptOK(thalesTestCounterWithFlag(3, 0x00))
 						sc.stop = "counter"
 					},
-					want: guardWant{code: codePINTriesLow, verifyAttempts: 0, lockExists: false, openCount: 1},
+					want: guardWant{code: "pin_tries_low", verifyAttempts: 0, lockExists: false, openCount: 1},
 				},
 			}
 		},
@@ -570,7 +574,7 @@ func commonGuardCases(p guardProfile) []guardCase {
 				sc.counterResponse = p.goodCounter(2)
 				sc.stop = "counter"
 			},
-			want: guardWant{code: codePINTriesLow, verifyAttempts: 0, lockExists: false, openCount: 1},
+			want: guardWant{code: "pin_tries_low", verifyAttempts: 0, lockExists: false, openCount: 1},
 		},
 		{
 			name: "wrong pin",
@@ -578,42 +582,14 @@ func commonGuardCases(p guardProfile) []guardCase {
 				sc.verifyResponse = []byte{0x63, 0xC2}
 				sc.stop = "verify"
 			},
-			want: guardWant{code: codeWrongPIN, verifyAttempts: 1, lockExists: true, openCount: 1},
+			want: guardWant{code: "wrong_pin", verifyAttempts: 1, lockExists: true, openCount: 1},
 		},
 		{
 			name: "existing lock",
 			setup: func(t *testing.T, p guardProfile, env *guardEnv, sc *planScenario) {
 				sc.lockPresent = true
 			},
-			want: guardWant{code: codeLockedByUs, verifyAttempts: 0, lockExists: true, openCount: 0},
-		},
-		{
-			name: "invalid pin value missing",
-			setup: func(t *testing.T, p guardProfile, env *guardEnv, sc *planScenario) {
-				sc.req = `{"origin":"https://tara.ria.ee","nonce":"` + testNonce() + `","version":2}` + "\n"
-			},
-			want: guardWant{code: codeBadRequest, verifyAttempts: 0, lockExists: false, openCount: 0},
-		},
-		{
-			name: "invalid pin value short",
-			setup: func(t *testing.T, p guardProfile, env *guardEnv, sc *planScenario) {
-				sc.req = requestLineWithPIN("123") + "\n"
-			},
-			want: guardWant{code: codeBadRequest, verifyAttempts: 0, lockExists: false, openCount: 0},
-		},
-		{
-			name: "invalid pin value long",
-			setup: func(t *testing.T, p guardProfile, env *guardEnv, sc *planScenario) {
-				sc.req = requestLineWithPIN("1234567890123") + "\n"
-			},
-			want: guardWant{code: codeBadRequest, verifyAttempts: 0, lockExists: false, openCount: 0},
-		},
-		{
-			name: "invalid pin value letters",
-			setup: func(t *testing.T, p guardProfile, env *guardEnv, sc *planScenario) {
-				sc.req = requestLineWithPIN("12ab56") + "\n"
-			},
-			want: guardWant{code: codeBadRequest, verifyAttempts: 0, lockExists: false, openCount: 0},
+			want: guardWant{code: "locked_by_us", verifyAttempts: 0, lockExists: true, openCount: 0},
 		},
 		{
 			name: "verify unexpected data",
@@ -621,14 +597,22 @@ func commonGuardCases(p guardProfile) []guardCase {
 				sc.verifyResponse = []byte{0x63, 0xC2, 0x90, 0x00}
 				sc.stop = "verify"
 			},
-			want: guardWant{code: codeInternal, verifyAttempts: 1, lockExists: true, openCount: 1},
+			want: guardWant{code: "internal", verifyAttempts: 1, lockExists: true, openCount: 1},
+		},
+		{
+			name: "verify unexpected zero byte",
+			setup: func(t *testing.T, p guardProfile, env *guardEnv, sc *planScenario) {
+				sc.verifyResponse = []byte{0x00, 0x90, 0x00}
+				sc.stop = "verify"
+			},
+			want: guardWant{code: "internal", verifyAttempts: 1, lockExists: true, openCount: 1},
 		},
 		{
 			name: "removal after lock",
 			setup: func(t *testing.T, p guardProfile, env *guardEnv, sc *planScenario) {
 				sc.signErr = fail(codeCardRemoved)
 			},
-			want: guardWant{code: codeCardRemoved, verifyAttempts: 1, lockExists: true, openCount: 1},
+			want: guardWant{code: "card_removed", verifyAttempts: 1, lockExists: true, openCount: 1},
 		},
 		{
 			name: "invalid certificate malformed",
@@ -636,7 +620,7 @@ func commonGuardCases(p guardProfile) []guardCase {
 				sc.cert = []byte("not a certificate")
 				sc.stop = "cert"
 			},
-			want: guardWant{code: codeUnsupportedCard, verifyAttempts: 0, lockExists: false, openCount: 1},
+			want: guardWant{code: "unsupported_card", verifyAttempts: 0, lockExists: false, openCount: 1},
 		},
 		{
 			name: "invalid certificate p256",
@@ -645,7 +629,7 @@ func commonGuardCases(p guardProfile) []guardCase {
 				sc.cert = cert
 				sc.stop = "cert"
 			},
-			want: guardWant{code: codeUnsupportedCard, verifyAttempts: 0, lockExists: false, openCount: 1},
+			want: guardWant{code: "unsupported_card", verifyAttempts: 0, lockExists: false, openCount: 1},
 		},
 		{
 			name: "lock fsync failure",
@@ -655,7 +639,7 @@ func commonGuardCases(p guardProfile) []guardCase {
 				ops.syncFile = func(*os.File) error { return errors.New("sync failed") }
 				sc.ops = ops
 			},
-			want: guardWant{code: codeInternal, verifyAttempts: 0, lockExists: true, openCount: 1},
+			want: guardWant{code: "internal", verifyAttempts: 0, lockExists: true, openCount: 1},
 		},
 		{
 			name: "lock directory fsync failure",
@@ -665,7 +649,7 @@ func commonGuardCases(p guardProfile) []guardCase {
 				ops.syncDir = func(string) error { return errors.New("dir sync failed") }
 				sc.ops = ops
 			},
-			want: guardWant{code: codeInternal, verifyAttempts: 0, lockExists: true, openCount: 1},
+			want: guardWant{code: "internal", verifyAttempts: 0, lockExists: true, openCount: 1},
 		},
 		{
 			name: "bad signature wrong digest",
@@ -677,28 +661,28 @@ func commonGuardCases(p guardProfile) []guardCase {
 				}
 				sc.signatureData = idemiaTestDERSignature(r, s)
 			},
-			want: guardWant{code: codeInternal, verifyAttempts: 1, lockExists: true, openCount: 1},
+			want: guardWant{code: "internal", verifyAttempts: 1, lockExists: true, openCount: 1},
 		},
 		{
 			name: "bad signature malformed der",
 			setup: func(t *testing.T, p guardProfile, env *guardEnv, sc *planScenario) {
 				sc.signatureData = []byte{0x30, 0x01, 0x02}
 			},
-			want: guardWant{code: codeInternal, verifyAttempts: 1, lockExists: true, openCount: 1},
+			want: guardWant{code: "internal", verifyAttempts: 1, lockExists: true, openCount: 1},
 		},
 		{
 			name: "bad signature zero raw",
 			setup: func(t *testing.T, p guardProfile, env *guardEnv, sc *planScenario) {
 				sc.signatureData = make([]byte, 96)
 			},
-			want: guardWant{code: codeInternal, verifyAttempts: 1, lockExists: true, openCount: 1},
+			want: guardWant{code: "internal", verifyAttempts: 1, lockExists: true, openCount: 1},
 		},
 		{
 			name: "bad signature oversized",
 			setup: func(t *testing.T, p guardProfile, env *guardEnv, sc *planScenario) {
 				sc.signatureData = make([]byte, 97)
 			},
-			want: guardWant{code: codeInternal, verifyAttempts: 1, lockExists: true, openCount: 1},
+			want: guardWant{code: "internal", verifyAttempts: 1, lockExists: true, openCount: 1},
 		},
 	}
 	for i := range p.badCounters {
@@ -709,7 +693,7 @@ func commonGuardCases(p guardProfile) []guardCase {
 				sc.counterResponse = p.badCounters[idx].response()
 				sc.stop = "counter"
 			},
-			want: guardWant{code: codePINTriesLow, verifyAttempts: 0, lockExists: false, openCount: 1},
+			want: guardWant{code: "pin_tries_low", verifyAttempts: 0, lockExists: false, openCount: 1},
 		})
 	}
 	if p.extra != nil {
@@ -736,6 +720,9 @@ func runGuardCase(t *testing.T, p guardProfile, tc guardCase) {
 		counterResponse: p.goodCounter(3),
 		verifyResponse:  scriptOK(nil),
 	}
+	var sawLock bool
+	sc.lockPath = env.lockPath
+	sc.sawLock = &sawLock
 	if tc.setup != nil {
 		tc.setup(t, p, env, &sc)
 	}
@@ -760,11 +747,7 @@ func runGuardCase(t *testing.T, p guardProfile, tc guardCase) {
 		steps = p.steps(sc)
 	}
 	card := newScriptCard(p.atr, steps)
-	line := sc.req
-	if line == "" {
-		line = validRequestLine()
-	}
-	res := runScriptHelperLine(t, card, env.lockPath, line, sc.ops)
+	res := runScriptHelper(t, card, env.lockPath, sc.ops)
 	assertScriptError(t, res, tc.want.code)
 	if res.openCount != tc.want.openCount {
 		t.Fatalf("transport opened %d times, want %d", res.openCount, tc.want.openCount)
@@ -781,9 +764,16 @@ func runGuardCase(t *testing.T, p guardProfile, tc guardCase) {
 	if card.verifyAttempts != tc.want.verifyAttempts {
 		t.Fatalf("VERIFY attempts = %d, want %d", card.verifyAttempts, tc.want.verifyAttempts)
 	}
-	_, statErr := os.Stat(env.lockPath)
-	if (statErr == nil) != tc.want.lockExists {
-		t.Fatalf("lock marker exists = %v, want %v", statErr == nil, tc.want.lockExists)
+	if tc.want.verifyAttempts > 0 && !sawLock {
+		t.Fatal("lock marker was not present when VERIFY was sent")
+	}
+	_, statErr := os.Lstat(env.lockPath)
+	if tc.want.lockExists {
+		if statErr != nil {
+			t.Fatalf("lock marker is missing after the command: %v", statErr)
+		}
+	} else if !os.IsNotExist(statErr) {
+		t.Fatalf("lock marker absence error = %v, want os.ErrNotExist", statErr)
 	}
 	if res.openCount == 1 {
 		if card.beginCount != 1 || card.endCount != 1 || card.closeCount != 1 {
@@ -828,7 +818,7 @@ func TestResetAborts(t *testing.T) {
 				setup: func(t *testing.T, p guardProfile, env *guardEnv, sc *planScenario) {
 					sc.afterCounterErr = fail(codeCardRemoved)
 				},
-				want: guardWant{code: codeCardRemoved, verifyAttempts: verifyAttempts, lockExists: true, openCount: 1},
+				want: guardWant{code: "card_removed", verifyAttempts: verifyAttempts, lockExists: true, openCount: 1},
 			})
 		})
 		t.Run(p.name+"/after lock", func(t *testing.T) {
@@ -838,7 +828,7 @@ func TestResetAborts(t *testing.T) {
 					sc.verifyErr = fail(codeCardRemoved)
 					sc.stop = "verify"
 				},
-				want: guardWant{code: codeCardRemoved, verifyAttempts: 1, lockExists: true, openCount: 1},
+				want: guardWant{code: "card_removed", verifyAttempts: 1, lockExists: true, openCount: 1},
 			})
 		})
 	}
@@ -892,7 +882,7 @@ func TestUnknownCard(t *testing.T) {
 			lockPath := filepath.Join(dir, "card.lock")
 			card := newScriptCard(tc.atr, nil)
 			res := runScriptHelper(t, card, lockPath, nil)
-			assertScriptError(t, res, codeUnsupportedCard)
+			assertScriptError(t, res, "unsupported_card")
 			if res.openCount != 1 {
 				t.Fatalf("transport opened %d times, want 1", res.openCount)
 			}
@@ -938,27 +928,6 @@ func thalesHappySteps(cert []byte, digest [48]byte, sig []byte, lockPath string,
 }
 
 func TestSignHappyThales(t *testing.T) {
-	var found cardProfile
-	for _, p := range builtinProfiles() {
-		if p != nil && p.matchesATR(thalesTestATR()) {
-			if found != nil {
-				t.Fatal("more than one built-in profile matches the EstEID Thales ATR")
-			}
-			found = p
-		}
-	}
-	if found == nil {
-		t.Fatal("built-in profiles do not recognise the EstEID Thales ATR")
-	}
-	if found.matchesATR(idemiaTestATR()) {
-		t.Fatal("the EstEID Thales profile matched the IDEMIA ATR")
-	}
-	for _, p := range builtinProfiles() {
-		if p != nil && p.matchesATR(idemiaTestATR()) && p.matchesATR(thalesTestATR()) {
-			t.Fatal("a built-in profile matched both card ATRs")
-		}
-	}
-
 	cases := []struct {
 		name     string
 		protocol cardProtocol

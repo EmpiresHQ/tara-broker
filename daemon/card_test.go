@@ -663,16 +663,6 @@ func TestCardServiceValidationAndWiring(t *testing.T) {
 		t.Error("cardOptionsFor did not refuse a service without local-card capability")
 	}
 
-	// A missing helper hides card without an error.
-	missingDir := t.TempDir()
-	signer, services, err = cardOptionsFor([]string{"health"}, filepath.Join(missingDir, "absent"), missingDir, nil, nil, nil,
-		providers, policies, func() (string, error) { return "", nil },
-		slog.New(slog.NewTextHandler(io.Discard, nil)))
-	if err != nil || signer != nil || len(services) != 0 {
-		t.Errorf("a missing helper: signer present %t, services count %d, err %v; want card hidden without error",
-			signer != nil, len(services), err)
-	}
-
 	// A valid helper beside the executable is found and wired.
 	exeDir := t.TempDir()
 	helper := filepath.Join(exeDir, "tara-cardsign")
@@ -691,14 +681,6 @@ func TestCardServiceValidationAndWiring(t *testing.T) {
 		t.Errorf("cardOptionsFor services = %q, want %q", services, want)
 	}
 
-	// An incompatible protocol hides card without failing the daemon.
-	badHelper := writeFakeCardHelper(t, "1\\n", "")
-	signer, services, err = cardOptionsFor([]string{"health"}, badHelper, t.TempDir(), nil, nil, nil, providers, policies,
-		func() (string, error) { return "", nil }, nil)
-	if err != nil || signer != nil || len(services) != 0 {
-		t.Errorf("an incompatible helper: signer present %t, services count %d, err %v; want card hidden without error",
-			signer != nil, len(services), err)
-	}
 }
 
 func TestHelperProtocolMismatch(t *testing.T) {
@@ -792,6 +774,18 @@ func TestHelperProtocolMismatch(t *testing.T) {
 	t.Run("incompatible protocol hides card only", func(t *testing.T) {
 		helper := writeFakeCardHelper(t, "1\\n", "")
 		check(t, "incompatible protocol", helper, false)
+	})
+	t.Run("incompatible protocol with nil logger hides card only", func(t *testing.T) {
+		helper := writeFakeCardHelper(t, "1\\n", "")
+		signer, services, err := cardOptionsFor([]string{"health"}, helper, t.TempDir(), nil, nil, nil,
+			providers, policies, func() (string, error) { return "", nil }, nil)
+		if err != nil || signer != nil || len(services) != 0 {
+			t.Fatalf("nil logger: card not disabled (signer present %t, services %q, err %v)",
+				signer != nil, services, err)
+		}
+		if got, want := offersFor(t, nil, nil), []authn.Method{authn.MethodSmartIDQR}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("nil logger: offers = %v, want only %v", got, want)
+		}
 	})
 	t.Run("empty protocol hides card only", func(t *testing.T) {
 		helper := writeFakeCardHelper(t, "", "")

@@ -76,28 +76,20 @@ func TestDefaults(t *testing.T) {
 	}
 }
 
-func TestRejectsWildcard(t *testing.T) {
-	for _, addr := range []string{"0.0.0.0:1", "[::]:1", ":8787", "localhost:8787"} {
+func TestRejectsExposedAddresses(t *testing.T) {
+	for _, addr := range []string{
+		"0.0.0.0:1", "[::]:1", ":8787", "localhost:8787",
+		"192.168.1.5:1", "8.8.8.8:1",
+	} {
 		wantListenAddrRejected(t, addr)
 	}
 }
 
-func TestRejectsLANAndPublic(t *testing.T) {
-	for _, addr := range []string{"192.168.1.5:1", "8.8.8.8:1"} {
-		wantListenAddrRejected(t, addr)
-	}
-}
-
-func TestAcceptsLoopback(t *testing.T) {
-	for _, addr := range []string{"127.0.0.1:1", "[::1]:1", "127.0.0.1:0"} {
-		if err := checkListenAddr(addr); err != nil {
-			t.Errorf("checkListenAddr(%q) = %v, want nil", addr, err)
-		}
-	}
-}
-
-func TestAcceptsTailscale(t *testing.T) {
-	for _, addr := range []string{"100.101.102.103:1", "[fd7a:115c:a1e0::1]:1"} {
+func TestAcceptsLoopbackAndTailscale(t *testing.T) {
+	for _, addr := range []string{
+		"127.0.0.1:1", "[::1]:1", "127.0.0.1:0",
+		"100.101.102.103:1", "[fd7a:115c:a1e0::1]:1",
+	} {
 		if err := checkListenAddr(addr); err != nil {
 			t.Errorf("checkListenAddr(%q) = %v, want nil", addr, err)
 		}

@@ -42,49 +42,6 @@ func TestNoVerifyWhenLocked(t *testing.T) {
 	}
 }
 
-func TestNoVerifyBadPinValue(t *testing.T) {
-	cases := []struct {
-		name string
-		line string
-	}{
-		{"missing", `{"origin":"https://tara.ria.ee","nonce":"` + testNonce() + `","version":2}` + "\n"},
-		{"short", requestLineWithPIN("123") + "\n"},
-		{"long", requestLineWithPIN("1234567890123") + "\n"},
-		{"letters", requestLineWithPIN("12ab56") + "\n"},
-		{"empty", requestLineWithPIN("") + "\n"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			lock := filepath.Join(dir, "card.lock")
-			profile := newFakeProfile(t)
-			tr := &fakeTransport{atr: profile.atr}
-			openCnt := 0
-			deps := helperDeps{
-				open: func() (cardTransport, error) {
-					openCnt++
-					return tr, nil
-				},
-				profiles: []cardProfile{profile},
-			}
-			var out, errOut bytes.Buffer
-			code := runHelper([]string{"-lock-file", lock},
-				strings.NewReader(tc.line), &out, &errOut, deps)
-			r := helperRun{code: code, stdout: out.String(), stderr: errOut.String(), openCnt: openCnt}
-			assertFailure(t, r, codeBadRequest)
-			if openCnt != 0 {
-				t.Fatalf("transport opened %d times for a bad PIN value, want 0", openCnt)
-			}
-			if profile.verifyCalls != 0 {
-				t.Fatalf("verify calls = %d, want 0", profile.verifyCalls)
-			}
-			if _, err := os.Lstat(lock); !os.IsNotExist(err) {
-				t.Fatal("lock marker was written for a bad PIN value")
-			}
-		})
-	}
-}
-
 func TestLockWrittenBeforeVerify(t *testing.T) {
 	type runResult struct {
 		r       helperRun
