@@ -322,8 +322,8 @@ func TestDiscoveryBlockedWhileDirty(t *testing.T) {
 	sess.nextRefreshAt = now.Add(time.Hour)
 	s.mu.Unlock()
 	s.signal()
-	p.Clock.Advance(time.Minute + time.Second)
-	fakeportal.Eventually(t, func() bool { return stateOf(s) == StateNotConnected })
+	// The worker may arm its timer only after the clock moved, so keep moving it.
+	p.Clock.AdvanceUntil(t, time.Minute+time.Second, func() bool { return stateOf(s) == StateNotConnected })
 }
 
 // TestSwitchUnsettledPersistence checks the durable pre-switch marker: the

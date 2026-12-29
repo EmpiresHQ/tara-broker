@@ -498,6 +498,9 @@ func TestConnectCarePass(t *testing.T) {
 		s.mu.Unlock()
 		s.signal()
 
+		// The worker must have armed its timer before the clock moves, or the
+		// timer starts from the later time and the refresh never comes.
+		fakeportal.Eventually(t, func() bool { return p.Clock.HasWaiter(now.Add(time.Minute)) })
 		p.Clock.Advance(2 * time.Minute)
 		fakeportal.Eventually(t, func() bool {
 			for _, rec := range p.Requests() {
@@ -632,12 +635,14 @@ func TestCareOfflineNoTraffic(t *testing.T) {
 			s.mu.Unlock()
 			t.Fatal("the care test service has no live session")
 		}
-		s.sess.expiresAt = p.Clock.Now().Add(10 * time.Minute)
+		expiry := p.Clock.Now().Add(10 * time.Minute)
+		s.sess.expiresAt = expiry
 		s.sess.nextRefreshAt = p.Clock.Now().Add(72 * time.Hour)
 		s.mu.Unlock()
 		s.signal()
 		p.ResetRequests()
 
+		fakeportal.Eventually(t, func() bool { return p.Clock.HasWaiter(expiry) })
 		p.Clock.Advance(10*time.Minute + time.Second)
 		fakeportal.Eventually(t, func() bool { return stateOf(s) == StateNotConnected })
 		if got := len(p.Requests()); got != 0 {
@@ -836,12 +841,14 @@ func TestCareDoesNotKeepAlive(t *testing.T) {
 			s.mu.Unlock()
 			t.Fatal("the care test service has no live session")
 		}
-		s.sess.expiresAt = p.Clock.Now().Add(10 * time.Minute)
+		expiry := p.Clock.Now().Add(10 * time.Minute)
+		s.sess.expiresAt = expiry
 		s.sess.nextRefreshAt = p.Clock.Now().Add(72 * time.Hour)
 		s.mu.Unlock()
 		s.signal()
 		p.ResetRequests()
 
+		fakeportal.Eventually(t, func() bool { return p.Clock.HasWaiter(expiry) })
 		p.Clock.Advance(10*time.Minute + time.Second)
 		fakeportal.Eventually(t, func() bool { return stateOf(s) == StateNotConnected })
 		p.Clock.Advance(30 * time.Hour)
