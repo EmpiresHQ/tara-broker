@@ -413,7 +413,7 @@ func TestApplicationsMalformedShapesFailClearly(t *testing.T) {
 		{"comments element object", replace(`"comments":[]`, `"comments":[{"marker":"MARKER"}]`)},
 		{"missing currentUserApplication", replace(`"currentUserApplication":true,`, "")},
 		{"currentUserApplication string", replace(`"currentUserApplication":true`, `"currentUserApplication":"yes"`)},
-		{"missing deletable", replace(`"deletable":false`, ``)},
+		{"missing deletable", replace(`,"deletable":false`, ``)},
 		{"waiting string", withSections("[]", `"MARKER"`, "[]")},
 		{"waiting too deep", withSections("[]", `[`+deep+`]`, "[]")},
 		{"document string", withSections("[]", "[]", `"MARKER"`)},
@@ -890,8 +890,8 @@ func TestRestrictionsMalformedShapesFailClearly(t *testing.T) {
 		{"element string", `{"advertPersonRestrictions":{"type":"ADVERT","restrictions":["RESTRICT-MARKER"]},"researchPersonRestrictions":` + research + `}`},
 		{"empty restriction row", `{"advertPersonRestrictions":{"type":"ADVERT","restrictions":[{}]},"researchPersonRestrictions":` + research + `}`},
 		{"null restriction row", `{"advertPersonRestrictions":{"type":"ADVERT","restrictions":[null]},"researchPersonRestrictions":` + research + `}`},
-		{"nested firstName object", `{"advertPersonRestrictions":{"type":"ADVERT","restrictions":[{"firstName":{"marker":"RESTRICT-MARKER"}}]},"researchPersonRestrictions":` + research + `}`},
-		{"nested unlimited string", `{"advertPersonRestrictions":{"type":"ADVERT","restrictions":[{"unlimited":"yes"}]},"researchPersonRestrictions":` + research + `}`},
+		{"nested firstName object", `{"advertPersonRestrictions":{"type":"ADVERT","restrictions":[{"code":"48001010001","firstName":{"marker":"RESTRICT-MARKER"},"lastName":"MAASIKAS","startDate":null,"endDate":null,"unlimited":false,"valid":true}]},"researchPersonRestrictions":` + research + `}`},
+		{"nested unlimited string", `{"advertPersonRestrictions":{"type":"ADVERT","restrictions":[{"code":"48001010001","firstName":"MARI","lastName":"MAASIKAS","startDate":null,"endDate":null,"unlimited":"yes","valid":true}]},"researchPersonRestrictions":` + research + `}`},
 		{"research type wrong", `{"advertPersonRestrictions":` + branch + `,"researchPersonRestrictions":{"type":"ADVERT","restrictions":[]}}`},
 	}
 	for _, tc := range cases {

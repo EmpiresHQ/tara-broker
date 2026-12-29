@@ -1,12 +1,13 @@
 # Rahvastikuregister portal plugin
 
-**Lets an AI assistant read Rahvastikuregister (the Estonian population register, `www.rahvastikuregister.ee`) for the logged-in person and the children in their care.**
+**Lets an AI assistant read Rahvastikuregister (the Estonian population register, `www.rahvastikuregister.ee`) for the logged-in person and the children in their care, and change the use of their data for advertising or research.**
 
 This is a plugin of [tara-broker](../../README.md). The core logs the person in
 and keeps the session; this plugin knows where the register's data is and
-returns it in a short, useful form. It only reads.
+returns it in a short, useful form. It reads, and it has one previewed write:
+the data-use restrictions.
 
-## What is known about the portal (measured 2026-12-28, GET only)
+## What is known about the portal (measured 2026-12-28, reads only)
 
 - Login starts at `GET /oauth2/authorization/oidc?ui_locales=et` and passes
   through GovSSO to the usual TARA page. The final landing is `/auth?TabId=…`.
@@ -51,9 +52,29 @@ returns it in a short, useful form. It only reads.
   `researchPersonRestrictions`, each with `type`, `language`,
   `restrictionsWithChanges` and `restrictions`. `language`, `startDate` and
   `endDate` were only seen null; the format of `startDate` and `endDate` was not
-  measured, so a non-null value passes through unchanged. `currentDate` is a
-  datetime without a zone.
+  measured in an answer, so a non-null value passes through unchanged in the
+  read tool. `currentDate` is a datetime without a zone. A ban is active when
+  `unlimited` is true or `endDate` is not null.
 - `GET /api/data-tracker` answers `{usageList:[{logTime, receiver, action}]}`.
+- `POST /api/access-restriction/lae` takes one of the two restriction objects
+  as read, `type`, `language` and `restrictionsWithChanges` unchanged, with
+  every restriction row as `{code, firstName, lastName, startDate, endDate,
+  unlimited}` and without `valid`. No answer to this write was ever seen: any
+  2xx is accepted, its body is ignored, and the list is read again afterwards.
+  Error answers carry `customCode` (empty mandatory parameter, the same
+  restriction type only once, dates before the application date, a similar
+  application pending); the portal's numbers and text are not known and are
+  never repeated, only a fixed message is returned.
+- The dates of the write come from the page's public code, not from an answer.
+  A date is `YYYY-MM-DDTHH:MM:SS.mmmZ` with the clock part in Tallinn wall time
+  although it ends in `Z`. A null `startDate` becomes the `currentDate` of that
+  GET with the same wall time; a non-null one goes back unchanged. A chosen end
+  day is noon of that day (`2030-01-15T12:00:00.000Z`), from today in Tallinn
+  to year 2100. A ban with an end day sends `unlimited: false` even when it was
+  unlimited before; a ban without an end sends `endDate: null` and
+  `unlimited: true`; lifting a ban sends `endDate` equal to `currentDate` and
+  `unlimited: false`. Untouched people are sent too: a null `startDate` becomes
+  `currentDate`, a null `endDate` becomes `""`, and `unlimited` stays as read.
 
 ## Tools
 
@@ -101,9 +122,35 @@ returns it in a short, useful form. It only reads.
   `unlimited` and `valid`; `start_date` and `end_date` pass through unchanged
   when non-null. The list includes the logged-in person and the children in
   their care, by the owner's decision for this portal.
-- Every read is GET only. With `ROLE_DATAUPDATEREQUIRED`, every tool except
-  `whoami` answers with the fixed message asking the person to check and save
-  their data on https://www.rahvastikuregister.ee and log in again here.
+- `set_restriction`: previews and then bans or lifts the use of data for one
+  kind (`kind`: `ADVERT` or `RESEARCH`), for the logged-in person or a child
+  (`personal_code`). `action` is `ban` or `lift`; `end_date` is an optional
+  last day `YYYY-MM-DD` for a ban without which it has no end. The preview
+  shows the action, kind, target, end day, the target's resulting dates and
+  every restriction row that would be sent; it sends nothing. The private
+  state bound to the confirmation is the whole chosen branch as read (all
+  members, including unknown extra ones), without `currentDate` or values
+  filled from it, so a change in another row, the language or
+  `restrictionsWithChanges` refuses; `currentDate` alone does not. The POST
+  sends only the documented branch and row fields. Every row must carry both
+  `startDate` and `endDate` keys; a missing one is malformed before any write.
+  The target must be exactly one row of the chosen branch; a child must also
+  be exactly one valid `R4` row of `applicant-people` in the same call, as for
+  `person`. A child code that is malformed is refused before any request, and
+  the data-check role is checked first with the shared helper. A confirmation
+  after midnight whose chosen end day is now past is refused. After an
+  accepted write the list is read again and both branches are validated
+  against the required shape before the observed state is returned as
+  `status: "sent"`; when that read fails or is malformed the answer is
+  `status: "accepted"` with no state, never an error and never a second POST.
+  A lost or unclear write is `delivery_unknown` with the fixed portal advice
+  and is never repeated; a 4xx refusal gives a fixed message without portal
+  text. The tool is a confirmed write with the audit actions `preview`, `ban`
+  and `lift`.
+- Every other request is GET only; `set_restriction` sends exactly one POST.
+  With `ROLE_DATAUPDATEREQUIRED`, every tool except `whoami` answers with the
+  fixed message asking the person to check and save their data on
+  https://www.rahvastikuregister.ee and log in again here.
 - An answer over the tool result limit is never silently cut for `person` and
   `properties`: `left_out` names every omitted field or count. A malformed
   required part is a clear `unreadable person`, `unreadable properties`,
@@ -116,4 +163,5 @@ returns it in a short, useful form. It only reads.
   kept.
 
 The tests are synthetic: `MARI MAASIKAS`, `48001010001`, and a local fake on
-exact origins. No live traffic was recorded in the repository.
+exact origins, including a stateful fake for the restriction write. No live
+traffic was recorded in the repository.

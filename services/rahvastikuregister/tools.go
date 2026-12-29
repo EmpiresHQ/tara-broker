@@ -272,6 +272,48 @@ const (
 			}
 		}
 	}`
+
+	setRestrictionInputSchema = `{
+		"type": "object",
+		"properties": {
+			"kind": {
+				"type": "string",
+				"enum": ["ADVERT", "RESEARCH"],
+				"description": "Which use of data: ADVERT advertising or RESEARCH research."
+			},
+			"personal_code": {
+				"type": "string",
+				"description": "Personal code of a child returned for this account; omit for the logged-in person."
+			},
+			"action": {
+				"type": "string",
+				"enum": ["ban", "lift"],
+				"description": "ban adds or replaces a ban; lift ends the ban."
+			},
+			"end_date": {
+				"type": "string",
+				"description": "Optional last day of a ban in YYYY-MM-DD form, today or later; omit for a ban without an end."
+			}
+		},
+		"required": ["kind", "action"],
+		"additionalProperties": false
+	}`
+	setRestrictionDescription = "Previews then bans or lifts use of the logged-in person's or a child's data for " +
+		"advertising (ADVERT) or research (RESEARCH). personal_code selects a child returned for the account. " +
+		"action is ban or lift; end_date is an optional last day for a ban. Nothing changes without confirm true " +
+		"and the confirmation_id from the preview."
+	setRestrictionOutputSchema = `{
+		"type": "object",
+		"properties": {
+			"status": {"type": "string"},
+			"state": {"type": "object"},
+			"action": {"type": "string"},
+			"type": {"type": "string"},
+			"target": {"type": "object"},
+			"end_day": {},
+			"restrictions": {"type": "array", "items": {"type": "object"}}
+		}
+	}`
 )
 
 // Tools returns the tools this plugin offers an agent, in a fixed order.
@@ -326,6 +368,17 @@ func (s *Service) Tools() []service.Tool {
 			InputSchema:  json.RawMessage(service.NoArguments),
 			OutputSchema: json.RawMessage(restrictionsOutputSchema),
 			Handler:      s.handleRestrictions,
+		},
+		{
+			Name:         setRestrictionTool,
+			Description:  setRestrictionDescription,
+			InputSchema:  json.RawMessage(setRestrictionInputSchema),
+			OutputSchema: json.RawMessage(setRestrictionOutputSchema),
+			Write:        true,
+			Confirmed:    true,
+			Actions:      []string{"preview", restrictionActionBan, restrictionActionLift},
+			Handler:      s.handleSetRestriction,
+			Dispatch:     s.dispatchSetRestriction,
 		},
 	}
 }

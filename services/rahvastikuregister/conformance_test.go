@@ -3,6 +3,7 @@ package rahvastikuregister
 import (
 	"testing"
 
+	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 )
 
@@ -69,8 +70,37 @@ func conformanceCases(t *testing.T) []taratest.ToolCase {
 				"restrictions": syntheticRestrictionsBody,
 			},
 		},
+		{
+			Name: "set_restriction",
+			Tool: "set_restriction",
+			Args: `{"kind":"ADVERT","action":"ban","end_date":"2026-02-14"}`,
+			Responses: map[string]string{
+				"account":          taratest.Testdata(t, "account.json"),
+				"restriction_list": conformanceRestrictionListBody,
+				"restriction_set":  `{}`,
+			},
+			Unknown: tara.PortalUnknownMessage,
+		},
 	}
 }
+
+const conformanceRestrictionListBody = `{
+	"advertPersonRestrictions": {
+		"type": "ADVERT",
+		"language": "et",
+		"restrictionsWithChanges": true,
+		"restrictions": [
+			{"code":"48001010001","firstName":"MARI","lastName":"MAASIKAS","startDate":null,"endDate":null,"unlimited":false,"valid":true}
+		]
+	},
+	"researchPersonRestrictions": {
+		"type": "RESEARCH",
+		"language": null,
+		"restrictionsWithChanges": false,
+		"restrictions": []
+	},
+	"currentDate": "2026-01-01T14:05:33.123Z"
+}`
 
 // conformanceIdentity is the session the suite runs the service methods on.
 func conformanceIdentity(t *testing.T) taratest.IdentityCase {
