@@ -1767,7 +1767,8 @@ struct MenuBarViewModelTests {
         noPasswordModel.unlockForm.password = "synthetic password"
         noPasswordModel.unlockForm.submit()
         var ready = await waitFor {
-            noPasswordModel.unlockForm.phase == .noPassword && !opener.opened.isEmpty
+            noPasswordModel.unlockForm.phase == .noPassword && !opener.opened.isEmpty &&
+                order.snapshot.count >= 2
         }
         #expect(ready)
         #expect(noPasswordModel.unlockForm.password == "")
