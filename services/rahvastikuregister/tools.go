@@ -314,6 +314,45 @@ const (
 			"restrictions": {"type": "array", "items": {"type": "object"}}
 		}
 	}`
+
+	answerResidenceConsentInputSchema = `{
+		"type": "object",
+		"properties": {
+			"application_id": {
+				"type": "integer",
+				"minimum": 1,
+				"description": "Application id from applicationsWaitingForApproval."
+			},
+			"action": {
+				"type": "string",
+				"enum": ["agree", "refuse"],
+				"description": "agree to or refuse the residence registration."
+			}
+		},
+		"required": ["application_id", "action"],
+		"additionalProperties": false
+	}`
+	answerResidenceConsentDescription = "Previews then agrees to or refuses another person's application to " +
+		"register a residence at the logged-in person's address. Only waiting residence applications (A01) are " +
+		"supported. This is a legal act. The preview names the applicant, address and people requiring approval; " +
+		"files are never returned or opened. Nothing changes without confirm true and the confirmation_id from " +
+		"the preview."
+	answerResidenceConsentOutputSchema = `{
+		"type": "object",
+		"properties": {
+			"status": {"type": "string"},
+			"state": {"type": "object"},
+			"action": {"type": "string"},
+			"legal_notice": {"type": "string"},
+			"application_id": {"type": "integer"},
+			"application_type": {"type": "string"},
+			"application_status": {"type": "string"},
+			"address": {"type": "string"},
+			"applicant": {"type": "object"},
+			"people": {"type": "array", "items": {"type": "object"}},
+			"request": {"type": "object"}
+		}
+	}`
 )
 
 // Tools returns the tools this plugin offers an agent, in a fixed order.
@@ -379,6 +418,17 @@ func (s *Service) Tools() []service.Tool {
 			Actions:      []string{"preview", restrictionActionBan, restrictionActionLift},
 			Handler:      s.handleSetRestriction,
 			Dispatch:     s.dispatchSetRestriction,
+		},
+		{
+			Name:         answerResidenceConsentTool,
+			Description:  answerResidenceConsentDescription,
+			InputSchema:  json.RawMessage(answerResidenceConsentInputSchema),
+			OutputSchema: json.RawMessage(answerResidenceConsentOutputSchema),
+			Write:        true,
+			Confirmed:    true,
+			Actions:      []string{"preview", residenceActionAgree, residenceActionRefuse},
+			Handler:      s.handleAnswerResidenceConsent,
+			Dispatch:     s.dispatchAnswerResidenceConsent,
 		},
 	}
 }

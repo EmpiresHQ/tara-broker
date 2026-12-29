@@ -43,7 +43,11 @@ const (
 	fakeRRRestrictionsPath   = "/api/access-restriction/all"
 	fakeRRRestrictionSetPath = "/api/access-restriction/lae"
 	fakeRRDataTrackerPath    = "/api/data-tracker"
-	fakeRRRenewPath          = "/jwt/applyrefreshtoken"
+
+	fakeRRResidenceDetailPrefix  = "/api/application/residence/"
+	fakeRRResidenceConfirmPrefix = "/api/application/residence/confirm/"
+	fakeRRResidenceCancelPrefix  = "/api/application/residence/cancel/"
+	fakeRRRenewPath              = "/jwt/applyrefreshtoken"
 
 	fakeRRSessionCookie = "__Host-sessionHandle"
 )
@@ -109,23 +113,28 @@ type rrFake struct {
 	restrictionWriteBody   string
 	restrictionPosted      bool
 	restrictionAfterReads  []string
+
+	residenceDetails     map[string]string
+	residenceWriteStatus int
+	residenceWriteBody   string
 }
 
 func newRRFake(t *testing.T) *rrFake {
 	t.Helper()
 	f := &rrFake{
-		origin:      fakeRROrigin,
-		clock:       fakeportal.NewFakeClock(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)),
-		attempts:    make(map[string]*rrTARAAttempt),
-		codes:       make(map[string]string),
-		landings:    make(map[string]string),
-		sessions:    make(map[string]*rrPortalSession),
-		arrived:     make(chan struct{}),
-		role:        fakeRRRoleUser,
-		accountMode: "ok",
-		renewMode:   "true",
-		applicants:  "[]",
-		personData:  make(map[string]string),
+		origin:           fakeRROrigin,
+		clock:            fakeportal.NewFakeClock(time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)),
+		attempts:         make(map[string]*rrTARAAttempt),
+		codes:            make(map[string]string),
+		landings:         make(map[string]string),
+		sessions:         make(map[string]*rrPortalSession),
+		arrived:          make(chan struct{}),
+		role:             fakeRRRoleUser,
+		accountMode:      "ok",
+		renewMode:        "true",
+		applicants:       "[]",
+		personData:       make(map[string]string),
+		residenceDetails: make(map[string]string),
 	}
 	f.base = fakeportal.Transport(map[string]http.Handler{
 		fakeRROrigin:       http.HandlerFunc(f.servePortal),
@@ -391,6 +400,30 @@ func (f *rrFake) SetRestrictions(t *testing.T, body string) {
 	f.mu.Unlock()
 }
 
+func (f *rrFake) SetResidenceDetail(t *testing.T, id, body string) {
+	t.Helper()
+	if f == nil || id == "" {
+		t.Fatal("SetResidenceDetail needs a fixture and an id")
+	}
+	f.mu.Lock()
+	if f.residenceDetails == nil {
+		f.residenceDetails = make(map[string]string)
+	}
+	f.residenceDetails[id] = body
+	f.mu.Unlock()
+}
+
+func (f *rrFake) SetResidenceWrite(t *testing.T, status int, body string) {
+	t.Helper()
+	if f == nil {
+		t.Fatal("SetResidenceWrite needs a fixture")
+	}
+	f.mu.Lock()
+	f.residenceWriteStatus = status
+	f.residenceWriteBody = body
+	f.mu.Unlock()
+}
+
 func (f *rrFake) SetDataTracker(t *testing.T, body string) {
 	t.Helper()
 	if f == nil {
@@ -500,6 +533,12 @@ func (f *rrFake) servePortal(w http.ResponseWriter, r *http.Request) {
 		f.serveRestrictions(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == fakeRRDataTrackerPath:
 		f.serveDataTracker(w, r)
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, fakeRRResidenceDetailPrefix):
+		f.serveResidenceDetail(w, r)
+	case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, fakeRRResidenceConfirmPrefix):
+		f.serveResidenceWrite(w, r)
+	case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, fakeRRResidenceCancelPrefix):
+		f.serveResidenceWrite(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == fakeRRRestrictionSetPath:
 		f.serveRestrictionSet(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == fakeRRRenewPath:
@@ -655,6 +694,89 @@ func (f *rrFake) serveApplications(w http.ResponseWriter, r *http.Request) {
 	body := f.applications
 	f.mu.Unlock()
 	f.serveReadAnswer(w, r, body)
+}
+
+func (f *rrFake) serveResidenceDetail(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, fakeRRResidenceDetailPrefix)
+	if id == "" || strings.Contains(id, "/") {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	f.mu.Lock()
+	body := f.residenceDetails[id]
+	f.mu.Unlock()
+	f.serveReadAnswer(w, r, body)
+}
+
+func (f *rrFake) serveResidenceWrite(w http.ResponseWriter, r *http.Request) {
+	var id string
+	if r.Method == http.MethodPut {
+		id = strings.TrimPrefix(r.URL.Path, fakeRRResidenceConfirmPrefix)
+	} else {
+		id = strings.TrimPrefix(r.URL.Path, fakeRRResidenceCancelPrefix)
+	}
+	if id == "" || strings.Contains(id, "/") {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	if r.Header.Get("Accept") != acceptJSON {
+		w.WriteHeader(http.StatusNotAcceptable)
+		return
+	}
+	if r.Method == http.MethodPut {
+		if r.Header.Get("Content-Type") != acceptJSON {
+			w.WriteHeader(http.StatusNotAcceptable)
+			return
+		}
+	} else if r.Header.Get("Content-Type") != "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if r.URL.RawQuery != "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	var body []byte
+	if r.Body != nil {
+		data, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		body = data
+	}
+	if r.Method == http.MethodPut {
+		if string(body) != `{"observe":"response"}` {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+	} else if len(body) != 0 {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	_, ok := f.liveSessionLocked(r)
+	headersOK := false
+	if ok {
+		sess, _ := f.liveSessionLocked(r)
+		headersOK = hasPortalHeaders(r, sess)
+	}
+	status := f.residenceWriteStatus
+	respBody := f.residenceWriteBody
+	f.mu.Unlock()
+	if !ok || !headersOK {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if status == 0 {
+		status = http.StatusOK
+		if respBody == "" {
+			respBody = `{}`
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = io.WriteString(w, respBody)
 }
 
 func (f *rrFake) serveNotices(w http.ResponseWriter, r *http.Request) {

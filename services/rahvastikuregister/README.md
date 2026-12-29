@@ -4,8 +4,8 @@
 
 This is a plugin of [tara-broker](../../README.md). The core logs the person in
 and keeps the session; this plugin knows where the register's data is and
-returns it in a short, useful form. It reads, and it has one previewed write:
-the data-use restrictions.
+returns it in a short, useful form. It reads, and it has two previewed writes:
+the data-use restrictions and answering a residence consent application.
 
 ## What is known about the portal (measured 2026-12-28, reads only)
 
@@ -43,6 +43,21 @@ the data-use restrictions.
 - `GET /api/application/all` answers the applications, those waiting for the
   person's consent, and document applications. The portal takes 6 to 22 s; the
   request timeout is 30 s. One request per call, no parallel requests.
+- In `applicationsWaitingForApproval`, each element has at least
+  `applicationId` (integer) and `applicationType` (string); the element was not
+  otherwise measured. Type `A01` is a residence registration application.
+- `GET /api/application/residence/{id}` answers
+  `{applicationId, applicationStatus, address, applicant:{code, firstName,
+  lastName, valid}, authority, cancelDate, deletable, hasSigned,
+  peopleRequiringApproval:[{code, firstName, lastName, valid, files:[]}]}`.
+  Files are never returned or opened.
+- `PUT /api/application/residence/confirm/{id}` agrees to the application. The
+  page sends the JSON object `{"observe":"response"}` as the body, by its own
+  mistake; the plugin sends the same exact body. `DELETE
+  /api/application/residence/cancel/{id}` refuses it and is bodyless. No answer
+  to either write was ever seen: any 2xx is accepted, its body is ignored, and
+  the result is the shared accepted write result with no invented fields. The
+  portal's `delete` path is never used.
 - `GET /api/notifications/get?page&pageSize&filter` answers `{total,
   teavitamised:[{id, kuupaev, nagemiseKuupaev, pealkiri, sisu, teavitusId}]}`.
   Pages start at 1; the filter `OnNagemata()` gives only unread notices.
@@ -147,9 +162,31 @@ the data-use restrictions.
   and is never repeated; a 4xx refusal gives a fixed message without portal
   text. The tool is a confirmed write with the audit actions `preview`, `ban`
   and `lift`.
-- Every other request is GET only; `set_restriction` sends exactly one POST.
-  With `ROLE_DATAUPDATEREQUIRED`, every tool except `whoami` answers with the
-  fixed message asking the person to check and save their data on
+- `answer_residence_consent`: previews and then agrees to or refuses another
+  person's waiting application to register a residence at the logged-in
+  person's address. `application_id` is the id from
+  `applicationsWaitingForApproval`; `action` is `agree` or `refuse`. Only type
+  `A01` is accepted; any other type is refused with a plain fixed message. The
+  waiting list and `GET /api/application/residence/{id}` are read in the same
+  call; exactly one waiting entry must match the id, the detail's
+  `applicationId` must equal it, and malformed waiting elements or details
+  (including a blank address or unnamed applicant or person) fail clearly. The preview names the applicant, address, people requiring approval,
+  status and the exact request that would be sent, and states that this is a
+  legal act. Files are never returned, opened or put in private state. The
+  private state is the waiting entry and the relevant detail (applicant,
+  address, people, status), so a changed applicant or address refuses; the
+  action is bound to the preview, so switching agree to refuse refuses.
+  `agree` sends exactly one PUT with the page's body `{"observe":"response"}`;
+  `refuse` sends exactly one bodyless DELETE. Both endpoints declare
+  `AcceptAny2xx`: any 2xx returns `status: "accepted"` with no invented fields;
+  an unclear delivery is `delivery_unknown` with the fixed portal advice and is
+  never repeated. The tool is a confirmed write with audit actions `preview`,
+  `agree` and `refuse`; no applicant text, code or id enters audit, logs or
+  errors.
+- Every other request is GET only. `set_restriction` sends exactly one POST;
+  `answer_residence_consent` sends exactly one PUT or DELETE. With
+  `ROLE_DATAUPDATEREQUIRED`, every tool except `whoami` answers with the fixed
+  message asking the person to check and save their data on
   https://www.rahvastikuregister.ee and log in again here.
 - An answer over the tool result limit is never silently cut for `person` and
   `properties`: `left_out` names every omitted field or count. A malformed
@@ -163,5 +200,5 @@ the data-use restrictions.
   kept.
 
 The tests are synthetic: `MARI MAASIKAS`, `48001010001`, and a local fake on
-exact origins, including a stateful fake for the restriction write. No live
-traffic was recorded in the repository.
+exact origins, including stateful fakes for both writes. No live traffic was
+recorded in the repository.
