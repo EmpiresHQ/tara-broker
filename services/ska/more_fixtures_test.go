@@ -190,6 +190,27 @@ const fakeSKAMessageSubjectsJSON = `[
   }
 ]`
 
+const fakeSKAMessageSubjectsMixedJSON = `[
+  {
+    "id": "SUBJ-1",
+    "domain": "FAMILY",
+    "name": {"et": "Peretoetus", "en": "Family benefit", "ru": "Семейное пособие"},
+    "description": {"et": "Küsimus peretoetuse kohta", "en": "Question about a family benefit", "ru": "Вопрос о семейном пособии"},
+    "Dropped": "TOPSECRET"
+  },
+  {
+    "id": "SUBJ-4",
+    "domain": "PENSION",
+    "name": {"et": "Pension", "en": "Pension", "ru": "Пенсия"},
+    "url": "https://example.invalid/subject-link"
+  },
+  {
+    "id": "SUBJ-5",
+    "domain": "PENSION",
+    "name": {"et": "Tulevane pension", "en": "Future pension", "ru": "Будущая пенсия"}
+  }
+]`
+
 const fakeSKAChildLeaveMetaJSON = `{
   "allowedPlanningRange": {"startOn": "2026-01-01", "endOn": "2026-12-31"},
   "disabledDates": ["2026-06-15", "2026-07-01"],

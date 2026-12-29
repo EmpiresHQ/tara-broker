@@ -62,6 +62,132 @@ func TestSendInquiryChoices(t *testing.T) {
 	taratest.RequireNoQuery(t, "choices", reqs[0])
 }
 
+func TestSendInquiryChoicesAllowMissingDescription(t *testing.T) {
+	fc := inquiryClient(t, false)
+	fc.On("message_subjects", 200, fakeSKAMessageSubjectsMixedJSON)
+	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+	got, err := callTool(t, op, inquiryToolName, `{}`)
+	if err != nil {
+		t.Fatalf("mixed choices returned an error with code %q", tara.CodeOf(err))
+	}
+	choices, ok := got.(service.Choices)
+	if !ok {
+		t.Fatalf("mixed choices returned %T, want service.Choices", got)
+	}
+	result, ok := choices.Choices.(inquiryChoices)
+	if !ok {
+		t.Fatalf("mixed choices payload is %T, want inquiryChoices", choices.Choices)
+	}
+	if len(result.Subjects) != 3 {
+		t.Fatalf("mixed choices has %d subject(s), want 3", len(result.Subjects))
+	}
+	if result.Subjects[0].Description == nil || result.Subjects[0].Description.ET != "Küsimus peretoetuse kohta" ||
+		result.Subjects[0].Description.EN != "Question about a family benefit" ||
+		result.Subjects[0].Description.RU != "Вопрос о семейном пособии" {
+		t.Error("subject with a description lost it")
+	}
+	if result.Subjects[1].Description != nil || result.Subjects[2].Description != nil {
+		t.Error("subject without a description got one")
+	}
+	text := taratest.JSONText(t, result)
+	var decoded struct {
+		Subjects []map[string]any `json:"subjects"`
+		Domains  []string         `json:"domains"`
+	}
+	if err := json.Unmarshal([]byte(text), &decoded); err != nil {
+		t.Fatalf("mixed choices result is not valid JSON")
+	}
+	if _, ok := decoded.Subjects[0]["description"]; !ok {
+		t.Error("subject with a description lost the description member")
+	}
+	for i := 1; i < len(decoded.Subjects); i++ {
+		if _, ok := decoded.Subjects[i]["description"]; ok {
+			t.Errorf("subject %d without a description has a description member", i)
+		}
+	}
+	if len(decoded.Domains) != 2 || decoded.Domains[0] != "FAMILY" || decoded.Domains[1] != "PENSION" {
+		t.Errorf("mixed choices domains = %v, want [FAMILY PENSION]", decoded.Domains)
+	}
+	requireNoText(t, "mixed choices", text, "Dropped", "TOPSECRET", "https://example.invalid")
+
+	tool := taratest.ToolNamed(t, newTestService(), inquiryToolName)
+	var schema map[string]any
+	if err := json.Unmarshal(tool.OutputSchema, &schema); err != nil {
+		t.Fatalf("send_inquiry output schema is not a JSON object")
+	}
+	var generic any
+	if err := json.Unmarshal([]byte(text), &generic); err != nil {
+		t.Fatalf("mixed choices result is not valid JSON")
+	}
+	requireValueFitsSchema(t, "send_inquiry", schema, generic)
+}
+
+func TestParseMessageSubjectsRejectsMalformedDescription(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "description string", body: `[{"id":"S-1","domain":"D","name":{"et":"N","en":"N","ru":"N"},"description":"N"}]`},
+		{name: "description null", body: `[{"id":"S-1","domain":"D","name":{"et":"N","en":"N","ru":"N"},"description":null}]`},
+		{name: "description array", body: `[{"id":"S-1","domain":"D","name":{"et":"N","en":"N","ru":"N"},"description":[]}]`},
+		{name: "description missing et", body: `[{"id":"S-1","domain":"D","name":{"et":"N","en":"N","ru":"N"},"description":{"en":"N","ru":"N"}}]`},
+		{name: "description missing en", body: `[{"id":"S-1","domain":"D","name":{"et":"N","en":"N","ru":"N"},"description":{"et":"N","ru":"N"}}]`},
+		{name: "description missing ru", body: `[{"id":"S-1","domain":"D","name":{"et":"N","en":"N","ru":"N"},"description":{"et":"N","en":"N"}}]`},
+		{name: "description non-string", body: `[{"id":"S-1","domain":"D","name":{"et":"N","en":"N","ru":"N"},"description":{"et":1,"en":"N","ru":"N"}}]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseMessageSubjects([]byte(tc.body))
+			if got != nil || err == nil || err.Error() != "upstream_failure: unreadable answer" {
+				t.Fatalf("malformed description returned result %v error %v, want unreadable answer", got, err)
+			}
+		})
+	}
+}
+
+func TestSendInquiryPreviewSubjectWithoutDescription(t *testing.T) {
+	fc := inquiryClient(t, false)
+	fc.On("message_subjects", 200, fakeSKAMessageSubjectsMixedJSON)
+	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
+	got, err := callTool(t, op, inquiryToolName,
+		`{"text":"Synthetic inquiry text","subject_id":"SUBJ-5"}`)
+	if err != nil {
+		t.Fatalf("preview for a subject without a description returned an error with code %q", tara.CodeOf(err))
+	}
+	preview, ok := got.(service.Preview)
+	if !ok {
+		t.Fatalf("preview returned %T, want service.Preview", got)
+	}
+	pv, ok := preview.Preview.(sendInquiryPreview)
+	if !ok {
+		t.Fatalf("preview payload is %T, want sendInquiryPreview", preview.Preview)
+	}
+	if pv.Action != "new_inquiry" || pv.Domain != "PENSION" || pv.SubjectID != "SUBJ-5" ||
+		pv.SubjectName != "Tulevane pension" || pv.Text != "Synthetic inquiry text" {
+		t.Errorf("preview = %+v, want the subject fields and full text", pv)
+	}
+	if op.Action != actionInquiry {
+		t.Errorf("preview action = %q, want %q", op.Action, actionInquiry)
+	}
+	if op.Prepared != "PENSION" {
+		t.Errorf("preview prepared domain = %v, want PENSION", op.Prepared)
+	}
+	var state map[string]any
+	if err := json.Unmarshal(preview.State, &state); err != nil {
+		t.Fatalf("preview private state is not valid JSON")
+	}
+	chosen, ok := state["chosen"].(map[string]any)
+	if !ok {
+		t.Fatalf("preview private state names chosen %T, want an object", state["chosen"])
+	}
+	if _, has := chosen["description"]; has {
+		t.Error("preview private state invented a description for the subject")
+	}
+	if chosen["id"] != "SUBJ-5" || chosen["domain"] != "PENSION" {
+		t.Errorf("preview private state chosen = %v, want SUBJ-5 in PENSION", chosen)
+	}
+}
+
 func TestSendInquiryPreviewNewForms(t *testing.T) {
 	t.Run("selected subject with explicit domain", func(t *testing.T) {
 		fc := inquiryClient(t, false)

@@ -66,7 +66,43 @@ const sendInquiryOutputSchema = `{
 	"type": "object",
 	"properties": {
 		"status": {"type": "string"},
-		"state": {"type": "object"}
+		"state": {"type": "object"},
+		"subjects": {
+			"type": "array",
+			"items": {
+				"type": "object",
+				"properties": {
+					"id": {"type": "string"},
+					"domain": {"type": "string"},
+					"name": {
+						"type": "object",
+						"properties": {
+							"et": {"type": "string"},
+							"en": {"type": "string"},
+							"ru": {"type": "string"}
+						}
+					},
+					"description": {
+						"type": "object",
+						"properties": {
+							"et": {"type": "string"},
+							"en": {"type": "string"},
+							"ru": {"type": "string"}
+						}
+					}
+				}
+			}
+		},
+		"domains": {"type": "array", "items": {"type": "string"}},
+		"action": {"type": "string"},
+		"domain": {"type": "string"},
+		"subject_id": {"type": "string"},
+		"subject_name": {"type": "string"},
+		"subject": {"type": "string"},
+		"inquiry_id": {"type": "string"},
+		"inquiry_subject": {"type": "string"},
+		"received_at": {"type": "string"},
+		"text": {"type": "string"}
 	}
 }`
 
@@ -98,10 +134,10 @@ type localizedText struct {
 }
 
 type messageSubject struct {
-	ID          string        `json:"id"`
-	Domain      string        `json:"domain"`
-	Name        localizedText `json:"name"`
-	Description localizedText `json:"description"`
+	ID          string         `json:"id"`
+	Domain      string         `json:"domain"`
+	Name        localizedText  `json:"name"`
+	Description *localizedText `json:"description,omitempty"`
 }
 
 type inquiryChoices struct {
@@ -478,7 +514,7 @@ func parseMessageSubjects(body []byte) ([]messageSubject, error) {
 		domainRaw, okDomain := obj["domain"]
 		nameRaw, okName := obj["name"]
 		descRaw, okDesc := obj["description"]
-		if !okID || !okDomain || !okName || !okDesc {
+		if !okID || !okDomain || !okName {
 			return nil, errUnreadableAnswer
 		}
 		id, ok := jsonStringValue(idRaw)
@@ -493,15 +529,19 @@ func parseMessageSubjects(body []byte) ([]messageSubject, error) {
 		if !ok {
 			return nil, errUnreadableAnswer
 		}
-		description, ok := parseLocalizedText(descRaw)
-		if !ok {
-			return nil, errUnreadableAnswer
+		subject := messageSubject{ID: id, Domain: domain, Name: name}
+		if okDesc {
+			description, ok := parseLocalizedText(descRaw)
+			if !ok {
+				return nil, errUnreadableAnswer
+			}
+			subject.Description = &description
 		}
 		if seen[id] {
 			return nil, errUnreadableAnswer
 		}
 		seen[id] = true
-		out = append(out, messageSubject{ID: id, Domain: domain, Name: name, Description: description})
+		out = append(out, subject)
 	}
 	return out, nil
 }
@@ -545,7 +585,7 @@ func buildInquiryChoices(subjects []messageSubject) inquiryChoices {
 	}
 	seenDomain := make(map[string]bool)
 	for _, subject := range subjects {
-		out.Subjects = append(out.Subjects, messageSubject{
+		choice := messageSubject{
 			ID:     subject.ID,
 			Domain: subject.Domain,
 			Name: localizedText{
@@ -553,12 +593,15 @@ func buildInquiryChoices(subjects []messageSubject) inquiryChoices {
 				EN: filterText(subject.Name.EN),
 				RU: filterText(subject.Name.RU),
 			},
-			Description: localizedText{
+		}
+		if subject.Description != nil {
+			choice.Description = &localizedText{
 				ET: filterText(subject.Description.ET),
 				EN: filterText(subject.Description.EN),
 				RU: filterText(subject.Description.RU),
-			},
-		})
+			}
+		}
+		out.Subjects = append(out.Subjects, choice)
 		if !seenDomain[subject.Domain] {
 			seenDomain[subject.Domain] = true
 			out.Domains = append(out.Domains, subject.Domain)

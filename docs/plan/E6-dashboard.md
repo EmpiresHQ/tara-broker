@@ -129,7 +129,7 @@ Rules for every page and every task in this epic:
 5. `static/login.js` (served from `/static/login.js`): every 1000 ms `fetch` the status URL (from a `data-status-url` attribute); set the `src` of the QR `<img>`; show the control code; on `state == "done"` go to `/`; on `"failed"` show the error text and stop. No other script, no inline script.
 6. The progress area tells the owner what to do: for QR, "Scan with the Smart-ID app and confirm with PIN1"; for Mobile-ID, "Check that your phone shows the same code, then enter PIN1".
 
-**Tests** (script the fake with `SetLogin`, `FinishLogin`, `FailLogin`): `TestBeginSmartID` (`Calls()` has `BeginLogin` with method `smartid-qr`), `TestBeginMobileIDPassesPhoneAndCode`, `TestStatusPendingWithoutLink` (`qr` empty), `TestStatusHasQR` (set a view with a device link; `qr` decodes to a PNG), `TestStatusQRChangesWithLink`, `TestStatusDone`, `TestStatusFailedShowsOurText`, `TestMobileIDControlCode`, `TestCancel`, `TestStatusNeedsSession` (no cookie → 303), `TestPhoneAndCodeNotAudited`, `TestGetDoesNotStartLogin` (ten GETs; `Calls()` has no `BeginLogin`), `TestDeviceLinkNotInJSON`.
+**Tests** (script the fake with `SetLogin`, `FinishLogin`, `FailLogin`): `TestBeginSmartID` (`Calls()` has `BeginLogin` with method `smartid-qr`), `TestBeginPushSelectorOnly` (the push uses its method and binding only; the saved contact stays in the store), `TestStatusPendingWithoutLink` (`qr` empty), `TestStatusHasQR` (set a view with a device link; `qr` decodes to a PNG), `TestStatusQRChangesWithLink`, `TestStatusDone`, `TestStatusFailedShowsOurText`, `TestMobileIDControlCode`, `TestCancel`, `TestStatusNeedsSession` (no cookie → 303), `TestLoginBeginAuditNoContact`, `TestGetDoesNotStartLogin` (ten GETs; `Calls()` has no `BeginLogin`), `TestDeviceLinkNotInJSON`.
 
 **Accept:** `go test -race -count=1 ./dashboard/`
 
@@ -143,7 +143,7 @@ Rules for every page and every task in this epic:
 3. The response to a successful `POST /tokens` is the page `token_created.html`, rendered directly (no redirect, so the token is never in a URL), showing the token once with the text "Copy it now. It is not stored and cannot be shown again."
 4. `POST /tokens/{id}/revoke`: `store.RevokeToken(id, now, &store.AuditRow{... Tool: "token-revoke" ...})`, 303 to `/tokens`.
 
-**Tests:** `TestCreateTokenShowsItOnce` (the string is in the response; a following `GET /tokens` does not contain it), `TestCreatedTokenIsFindable` (`store.FindToken(tara.HashAgentToken(token))`), `TestCreateWritesAuditInSameTransaction` (one admin row with the label), `TestCreateNeedsGrant`, `TestCreateRejectsUnknownActor`, `TestCreateRejectsStalePrincipal`, `TestLabelValidation`, `TestRevoke`, `TestTokenNotInAudit` (no audit column contains the token string).
+**Tests:** `TestCreateTokenShowsItOnce` (the string is in the response; a following `GET /tokens` does not contain it), `TestCreatedTokenIsFindable` (`store.FindToken(tara.HashAgentToken(token))`), `TestCreateWritesAuditInSameTransaction` (one admin row with the label), `TestCreateNeedsGrant`, `TestCreateRejectsUnknownActor`, `TestPostTokensStalePrincipalWinsOverFailedReads`, `TestLabelValidation`, `TestRevoke`, `TestTokenNotInAudit` (no audit column contains the token string).
 
 **Accept:** `go test -race -count=1 ./dashboard/`
 
@@ -204,7 +204,7 @@ Rules for every page and every task in this epic:
 
 **Tests** (`dashboard/setup_test.go` unless said otherwise; use the helpers the other dashboard tests use)
 - `store`: `TestInitAdminHashOnce` (first call true and one audit row; second call false, the hash unchanged, still one audit row).
-- `TestSetupRedirectsWhenNoPassword` (`GET /`, `GET /tokens`, `GET /login` → redirect to `/setup`; `GET /static/style.css` → 200; `GET /api/grants` → 503 with the new text).
+- `dashboard/middleware_test.go`: `TestNoPasswordSetIs503` (`GET /`, `GET /tokens`, `GET /login` → redirect to `/setup`; `GET /static/style.css` → 200; `GET /api/grants` → 503 with the new text).
 - `TestSetupPageShown` (200, has both fields, has no navigation links).
 - `TestSetupSetsPasswordAndLogsIn` (redirect to `/`, a session cookie that opens `GET /`, `CheckPassword(storedHash, password)` is true, one audit row admin/admin/set-password/ok).
 - `TestSetupMismatch`, `TestSetupShortPassword` (400, the exact sentence, nothing stored).
