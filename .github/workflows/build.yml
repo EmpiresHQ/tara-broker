@@ -118,7 +118,6 @@ jobs:
       matrix:
         include:
           - arch: arm64
-          - arch: amd64
     steps:
       - uses: actions/checkout@v7
       - name: build and test Tara.app

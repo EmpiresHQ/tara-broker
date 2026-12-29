@@ -1066,8 +1066,8 @@ func TestHelperPackagedForLinux(t *testing.T) {
 		if !hasMatrixItem(release, "os: linux", "arch: arm64", "runs-on: ubuntu-24.04-arm") {
 			t.Error("release.yml has no Linux arm64 build on ubuntu-24.04-arm")
 		}
-		if !hasMatrixItem(release, "os: darwin", "arch: amd64", "runs-on: macos-26") {
-			t.Error("release.yml has no macOS amd64 build on macos-26")
+		if hasMatrixItem(release, "os: darwin", "arch: amd64") {
+			t.Error("release.yml builds for Intel Macs, which are not supported")
 		}
 		if !hasMatrixItem(release, "os: darwin", "arch: arm64", "runs-on: macos-26") {
 			t.Error("release.yml has no macOS arm64 build on macos-26")

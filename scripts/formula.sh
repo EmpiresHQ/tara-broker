@@ -38,12 +38,9 @@ sum_for() {
 }
 
 arm_file="tara-broker-darwin-arm64.tar.gz"
-intel_file="tara-broker-darwin-amd64.tar.gz"
 
 arm_sha=$(sum_for "$arm_file") || fail "no sha256 for $arm_file in $sums_file"
-intel_sha=$(sum_for "$intel_file") || fail "no sha256 for $intel_file in $sums_file"
 [ -n "$arm_sha" ] || fail "empty sha256 for $arm_file in $sums_file"
-[ -n "$intel_sha" ] || fail "empty sha256 for $intel_file in $sums_file"
 
 base="https://github.com/EmpiresHQ/tara-broker/releases/download/$tag"
 
@@ -58,11 +55,10 @@ class TaraBroker < Formula
       url "$base/$arm_file"
       sha256 "$arm_sha"
     end
-    on_intel do
-      url "$base/$intel_file"
-      sha256 "$intel_sha"
-    end
   end
+
+  # There is no build for Intel Macs.
+  depends_on arch: :arm64
 
   def install
     bin.install "tara-brokerd"

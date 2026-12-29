@@ -12,16 +12,14 @@ fail() {
 }
 
 arm_sha=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-intel_sha=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+other_sha=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
 tag=v1.2.3
 base="https://github.com/EmpiresHQ/tara-broker/releases/download/$tag"
 arm_url="$base/tara-broker-darwin-arm64.tar.gz"
-intel_url="$base/tara-broker-darwin-amd64.tar.gz"
 
 cat > "$tmp/SHA256SUMS" <<SUM
 $arm_sha  tara-broker-darwin-arm64.tar.gz
-$intel_sha  tara-broker-darwin-amd64.tar.gz
-$intel_sha  tara-broker-linux-amd64.tar.gz
+$other_sha  tara-broker-linux-amd64.tar.gz
 SUM
 
 out=$(sh "$formula" "$tag" "$tmp/SHA256SUMS") || fail "formula.sh failed on the sample SHA256SUMS"
@@ -66,16 +64,17 @@ awk -v url="$arm_url" -v sum="$arm_sha" '
 	END { exit !found }
 ' "$tmp/formula.rb" || fail "the arm url and its sha256 are not paired correctly"
 
-awk -v url="$intel_url" -v sum="$intel_sha" '
-	index($0, "url \"" url "\"") { getline; if (index($0, "sha256 \"" sum "\"") > 0) found = 1 }
-	END { exit !found }
-' "$tmp/formula.rb" || fail "the intel url and its sha256 are not paired correctly"
+grep -Fq 'depends_on arch: :arm64' "$tmp/formula.rb" ||
+	fail "the formula does not say that it needs Apple silicon"
+if grep -Eq 'on_intel|darwin-amd64' "$tmp/formula.rb"; then
+	fail "the formula offers a build for Intel Macs"
+fi
 
 cat > "$tmp/missing" <<SUM
-$arm_sha  tara-broker-darwin-arm64.tar.gz
+$other_sha  tara-broker-linux-amd64.tar.gz
 SUM
 if sh "$formula" "$tag" "$tmp/missing" >/dev/null 2>&1; then
-	fail "formula.sh accepted a SHA256SUMS file without the intel sum"
+	fail "formula.sh accepted a SHA256SUMS file without the arm sum"
 fi
 
 if command -v ruby >/dev/null 2>&1; then

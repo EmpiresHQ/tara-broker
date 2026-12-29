@@ -12,8 +12,8 @@ Homebrew or another installation method. If you trust the installed copy (the
 one Homebrew installed or the release archive from this repository), allow it
 in System Settings > Privacy & Security > Open Anyway.
 
-The app is designed and tested for Apple silicon with macOS 26. Other Macs and
-macOS versions are not tested.
+The app is designed and tested for Apple silicon with macOS 26. Other macOS
+versions are not tested. There is no build for Intel Macs since v0.4.0.
 
 ## Open the app the first time
 
