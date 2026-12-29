@@ -1962,73 +1962,65 @@ func TestNoLaunchTokenOnSocket(t *testing.T) {
 	}
 }
 
-// TestControlLongPathRunsWithout: when the socket path exceeds the platform's
-// limit, the daemon logs a warning and runs without the control socket.
-func TestControlLongPathRunsWithout(t *testing.T) {
-	p := fakeportal.New(t)
-	dir := t.TempDir()
-	for len(filepath.Join(dir, "control.sock")) <= 112 {
-		dir = filepath.Join(dir, strings.Repeat("x", 40))
+// TestControlTooLongPathRunsWithout: when the socket path exceeds the
+// platform's limit, including the exact limit that does not fit with the
+// terminating NUL, the daemon logs a warning and runs without the control
+// socket.
+func TestControlTooLongPathRunsWithout(t *testing.T) {
+	cases := []struct {
+		name  string
+		build func(t *testing.T) (dir, sock string)
+	}{
+		{"over limit", func(t *testing.T) (string, string) {
+			dir := t.TempDir()
+			for len(filepath.Join(dir, "control.sock")) <= 112 {
+				dir = filepath.Join(dir, strings.Repeat("x", 40))
+			}
+			sock := filepath.Join(dir, "control.sock")
+			if len(sock) <= 108 {
+				t.Fatalf("the test's socket path is %d bytes, want more than 108", len(sock))
+			}
+			return dir, sock
+		}},
+		{"at limit", func(t *testing.T) (string, string) {
+			limit := controlSocketPathLimit()
+			base := ctlShortDir(t)
+			needDir := limit - len("/control.sock")
+			fill := needDir - len(base) - 1
+			if fill <= 0 || fill > 200 {
+				t.Fatalf("the short temporary directory cannot be padded to the limit")
+			}
+			dir := filepath.Join(base, strings.Repeat("x", fill))
+			if got := len(filepath.Join(dir, "control.sock")); got != limit {
+				t.Fatalf("the test's socket path is %d bytes, want %d", got, limit)
+			}
+			return dir, filepath.Join(dir, "control.sock")
+		}},
 	}
-	sock := filepath.Join(dir, "control.sock")
-	if len(sock) <= 108 {
-		t.Fatalf("the test's socket path is %d bytes, want more than 108", len(sock))
-	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, sock := tc.build(t)
+			p := fakeportal.New(t)
+			logs := &ctlLogCapture{}
+			d := testDeps(p)
+			d.logger = slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+			h := startRun(t, testConfig(dir), d)
+			h.waitReady(t)
 
-	logs := &ctlLogCapture{}
-	d := testDeps(p)
-	d.logger = slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
-	h := startRun(t, testConfig(dir), d)
-	h.waitReady(t)
-
-	if _, err := os.Lstat(sock); !os.IsNotExist(err) {
-		t.Errorf("a control socket exists at a path too long for one")
-	}
-	out := logs.String()
-	if !strings.Contains(out, "level=WARN") {
-		t.Errorf("the daemon logged no WARN for the too long control socket path")
-	}
-	if !strings.Contains(out, "control socket") {
-		t.Errorf("the daemon's warning does not mention the control socket")
-	}
-
-	if err := h.stop(t); err != nil {
-		t.Errorf("run returned %v after its context ended, want nil", err)
-	}
-}
-
-// TestControlPathAtLimitRunsWithout: a socket path of exactly the platform's
-// limit does not fit with the terminating NUL, so the daemon logs a warning
-// and runs without the control socket.
-func TestControlPathAtLimitRunsWithout(t *testing.T) {
-	limit := controlSocketPathLimit()
-	base := ctlShortDir(t)
-	needDir := limit - len("/control.sock")
-	fill := needDir - len(base) - 1
-	if fill <= 0 || fill > 200 {
-		t.Fatalf("the short temporary directory cannot be padded to the limit")
-	}
-	dir := filepath.Join(base, strings.Repeat("x", fill))
-	if got := len(filepath.Join(dir, "control.sock")); got != limit {
-		t.Fatalf("the test's socket path is %d bytes, want %d", got, limit)
-	}
-
-	p := fakeportal.New(t)
-	logs := &ctlLogCapture{}
-	d := testDeps(p)
-	d.logger = slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
-	h := startRun(t, testConfig(dir), d)
-	h.waitReady(t)
-
-	if _, err := os.Lstat(filepath.Join(dir, "control.sock")); !os.IsNotExist(err) {
-		t.Errorf("a control socket exists at a path of exactly the platform limit")
-	}
-	out := logs.String()
-	if !strings.Contains(out, "level=WARN") || !strings.Contains(out, "control socket") {
-		t.Errorf("the daemon logged no WARN about the control socket path")
-	}
-	if err := h.stop(t); err != nil {
-		t.Errorf("run returned %v after its context ended, want nil", err)
+			if _, err := os.Lstat(sock); !os.IsNotExist(err) {
+				t.Errorf("a control socket exists at a path too long for one")
+			}
+			out := logs.String()
+			if !strings.Contains(out, "level=WARN") {
+				t.Errorf("the daemon logged no WARN for the too long control socket path")
+			}
+			if !strings.Contains(out, "control socket") {
+				t.Errorf("the daemon's warning does not mention the control socket")
+			}
+			if err := h.stop(t); err != nil {
+				t.Errorf("run returned %v after its context ended, want nil", err)
+			}
+		})
 	}
 }
 

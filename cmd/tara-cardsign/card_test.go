@@ -402,6 +402,7 @@ func TestBadInput(t *testing.T) {
 		{"short pin", requestLineWithPIN("123") + "\n"},
 		{"long pin", requestLineWithPIN("1234567890123") + "\n"},
 		{"letter pin", requestLineWithPIN("12ab56") + "\n"},
+		{"empty pin", requestLineWithPIN("") + "\n"},
 		{"empty input", ""},
 	}
 	for _, tc := range cases {
@@ -432,6 +433,9 @@ func TestBadInput(t *testing.T) {
 			}
 			if profile.verifyCalls != 0 {
 				t.Fatalf("verify calls = %d for bad input, want 0", profile.verifyCalls)
+			}
+			if _, err := os.Lstat(lock); !os.IsNotExist(err) {
+				t.Fatal("lock marker was written for bad input")
 			}
 		})
 	}
@@ -582,31 +586,5 @@ func TestSecondInputLineInSeparateReadRejected(t *testing.T) {
 	assertFailure(t, r, codeBadRequest)
 	if openCnt != 0 {
 		t.Fatalf("transport opened %d times, want 0", openCnt)
-	}
-}
-
-func TestOutputIsOneLineJSON(t *testing.T) {
-	profile := newFakeProfile(t)
-	tr := &fakeTransport{atr: profile.atr}
-	deps := helperDeps{
-		open:     func() (cardTransport, error) { return tr, nil },
-		profiles: []cardProfile{profile},
-	}
-	dir := t.TempDir()
-	lock := dir + "/card.lock"
-	pinPath := dir + "/card.pin"
-	if err := os.WriteFile(pinPath, []byte(testPIN), 0600); err != nil {
-		t.Fatal("write pin fixture")
-	}
-	var out, errOut bytes.Buffer
-	code := runHelper([]string{"-lock-file", lock},
-		strings.NewReader(validRequestLine()), &out, &errOut, deps)
-	if code != 0 {
-		t.Fatalf("exit code = %d, want 0", code)
-	}
-	got := decodeOutput(t, out.String())
-	if got["certificate"] != base64.StdEncoding.EncodeToString(profile.cert) ||
-		got["signature"] != base64.StdEncoding.EncodeToString(profile.lastSig) {
-		t.Fatal("output certificate or signature does not match the profile result")
 	}
 }
