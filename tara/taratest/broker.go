@@ -810,6 +810,15 @@ func (b *FakeBroker) Run(ctx context.Context, service, actorID string, hooks tar
 			}
 			return client, nil
 		}
+		grantConfirmedWrite := func(c tara.Client) {
+			if fc, ok := c.(*FakeClient); ok && fc != nil {
+				fc.mu.Lock()
+				fc.hasAuthority = true
+				fc.toolAuthority = tara.Authority{Agent: true, ToolName: hooks.ToolName, Write: true}
+				fc.singleWrite = true
+				fc.mu.Unlock()
+			}
+		}
 		runStep := func(step func(context.Context, *tara.Op) (any, error), c tara.Client, closeClient func()) (any, error) {
 			op.Client = c
 			if closeClient == nil {
@@ -822,30 +831,38 @@ func (b *FakeBroker) Run(ctx context.Context, service, actorID string, hooks tar
 			c, closeClient := newClient(hooks.Write, false)
 			result, err = runStep(fn, c, closeClient)
 		} else {
-			c, closeClient := newClient(false, false)
-			result, err = runStep(fn, c, closeClient)
-			if err == nil {
-				if hooks.Confirm == nil || hooks.Dispatch == nil {
-					result, err = nil, tara.Errf(tara.CodeUpstream, "invalid preview")
-				} else {
-					dispatch, cerr := hooks.Confirm(subject, principal, result)
-					if cerr != nil {
-						result, err = nil, cerr
-					} else if dispatch {
-						b.mu.Lock()
-						cur := b.state[service]
-						same := cur != nil && cur.status.State == tara.StateConnected &&
-							cur.status.SessionGen == status.SessionGen
-						b.mu.Unlock()
-						if !same {
-							result, err = nil, tara.Errf(tara.CodeNotConnected, "session changed")
-						} else {
-							wc, closeWrite := newClient(true, true)
-							result, err = runStep(hooks.Dispatch, wc, closeWrite)
-						}
-					}
+			runConfirmed := func() (any, error) {
+				c, closeClient := newClient(false, false)
+				if closeClient != nil {
+					defer closeClient()
 				}
+				op.Client = c
+				result, err := callHandler(fn, opCtx, op)
+				if err != nil {
+					return result, err
+				}
+				if hooks.Confirm == nil || hooks.Dispatch == nil {
+					return nil, tara.Errf(tara.CodeUpstream, "invalid preview")
+				}
+				dispatch, cerr := hooks.Confirm(subject, principal, result)
+				if cerr != nil {
+					return nil, cerr
+				}
+				if !dispatch {
+					return result, nil
+				}
+				b.mu.Lock()
+				cur := b.state[service]
+				same := cur != nil && cur.status.State == tara.StateConnected &&
+					cur.status.SessionGen == status.SessionGen
+				b.mu.Unlock()
+				if !same {
+					return nil, tara.Errf(tara.CodeNotConnected, "session changed")
+				}
+				grantConfirmedWrite(c)
+				return callHandler(hooks.Dispatch, opCtx, op)
 			}
+			result, err = runConfirmed()
 		}
 	}
 
