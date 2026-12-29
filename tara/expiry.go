@@ -42,15 +42,19 @@ func elapsedCause(sess *session) expiryCause {
 // estimateExhausted reports whether a session's deadline has already run out
 // and no later liveness answer may revive it. A live estimate is exhausted at
 // its bound, and a stored deadline under a policy that can estimate is enforced
-// the same way because the store keeps only the deadline, not its basis. An
-// exhausted estimate is not a confirmed portal logout, but the session must not
-// serve past it.
+// the same way because the store keeps only the deadline, not its basis. A
+// capped session ran out at its recorded real limit, not at an estimate, so the
+// caller records that deadline instead. An exhausted estimate is not a
+// confirmed portal logout, but the session must not serve past it.
 func estimateExhausted(p *Policy, sess *session, now time.Time) bool {
 	if sess == nil || now.Before(sess.expiresAt) {
 		return false
 	}
-	if sess.expiryBasis == expiryBasisEstimated {
+	switch sess.expiryBasis {
+	case expiryBasisEstimated:
 		return true
+	case expiryBasisCapped:
+		return false
 	}
 	return p != nil && p.Session.Estimate > 0
 }

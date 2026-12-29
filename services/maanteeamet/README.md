@@ -35,7 +35,7 @@ Works, as a plugin behind the [plugin contract](../../docs/service-contract.md).
 This first part covers login, session, identity check and `whoami`; vehicle,
 document and fee reading tools follow.
 
-## What is known about the portal (measured 2026-12-28, GET only)
+## What is known about the portal (measured 2026-12-28/29, GET only)
 
 - Login starts at `GET /oauth2/authorization/govsso` and passes through
   `govsso.ria.ee` to the usual TARA page. ID card login worked end to end.
@@ -58,11 +58,25 @@ document and fee reading tools follow.
   `form#rollivalik div.select-role.icon-success > p`. The active role is
   `form#header p.role > span.name`; it is accepted only when it exactly equals
   the person's name from the selected role card. Anything else is refused.
-- The portal shows no expiry and the session lifetime was not measured. The
-  plugin declares Passive maintenance with a local 15-minute estimate, which
-  is a guess, and no keepalive. A clearly logged-out page ends the session; a
-  404 or an unreadable page does not. An exhausted estimate never makes the
-  automatic ID card login start.
+- The portal reports no expiry. Measured live on 2026-12-28/29: with a check
+  every 4 minutes the session lived just under 4 hours; the last good check
+  was 3 h 56 min after login and the next one was logged out. Activity did not
+  extend that absolute limit of about 4 hours, and shorter gaps between checks
+  made no difference. Idle time longer than 4 minutes was not measured, so do
+  not assume the session lasts 4 hours without checks.
+- A logged-out session answers `GET /main.jsf` with 200 and a smaller page
+  (about 38 KB), without the redirect to `/pages/main.jsf` that a logged-in
+  session gets. It was not measured how `/pages/main.jsf`, which the plugin
+  calls, answers after logout.
+- The plugin declares Probe maintenance every 4 minutes and a hard limit of 4
+  hours from authentication. Because the portal reports no expiry, the policy
+  also has a fallback Estimate of 4 hours; that is not a claimed idle
+  lifetime. Probe never renews the session, and its check is only a read of
+  the main page, so it changes nothing on the portal.
+- A clearly logged-out page ends the session; a 404 or an unreadable page does
+  not. An estimate alone never makes the automatic ID card login start. The
+  4-hour limit is a real end, so an enrolled card may log in again when it is
+  reached.
 - Errors never repeat a portal response body.
 
 The tests are synthetic: `MARI MAASIKAS`, `48001010001`, a synthetic company
