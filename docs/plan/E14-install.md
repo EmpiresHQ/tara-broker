@@ -63,7 +63,7 @@
 5. **Homebrew.** `scripts/formula.sh <tag> <SHA256SUMS file>` prints the formula: class `TaraBroker`, `desc`, `homepage`, `version` (the tag without `v`), `on_macos` with `on_arm` / `on_intel` blocks each with the `url` of the darwin archive of that tag and its `sha256` from the file; `def install` puts `tara-brokerd` into `bin`; `service do`: `run [opt_bin/"tara-brokerd", "run"]`, `keep_alive true`, `log_path var/"log/tara-brokerd.log"`, `error_log_path` the same; `test do`: `system bin/"tara-brokerd", "version"` (or the usage, whichever exists). A missing sum → the script fails. `release.yml` gets a last job after `publish`: check out `master`, run the script, commit `Formula/tara-broker.rb` with the message `Formula: <tag>` and push to `master` (`GITHUB_TOKEN`, `contents: write` is already granted). Do not write `Formula/tara-broker.rb` by hand (the sums of a release cannot be known offline): the first release after this task creates it.
    Install on macOS: `brew tap EmpiresHQ/tara-broker https://github.com/EmpiresHQ/tara-broker && brew install tara-broker && brew services start tara-broker`.
 
-**Tests:** `TestServiceInstallLinux` (the unit equals the embedded file, the two systemctl calls), `TestServiceInstallCopiesBinary` / `TestServiceInstallAlreadyInPlace`, `TestServiceInstallMacOSPointsToBrew`, `TestServiceInstallUnsupported`, `TestServiceUninstall` (unit gone, binary and state kept). For the formula: a shell test `scripts/formula_test.sh` run by `build.yml` (a sample `SHA256SUMS`: the exact urls, sums and version in the output; a missing sum fails), and `ruby -c` on the output when `ruby` is present.
+**Tests:** `TestServiceInstallLinux` (the unit equals the embedded file, the two systemctl calls), `TestServiceInstallCopiesBinary` / `TestServiceInstallAlreadyInPlace`, `TestServiceInstallUnsupportedGOOS` (macOS points to Homebrew, other systems refused), `TestServiceUninstall` (unit gone, binary and state kept). For the formula: a shell test `scripts/formula_test.sh` run by `build.yml` (a sample `SHA256SUMS`: the exact urls, sums and version in the output; a missing sum fails), and `ruby -c` on the output when `ruby` is present.
 
 **Accept:** `GOPROXY=off go test -race -count=1 ./cmd/...`, `sh scripts/formula_test.sh` and `sh scripts/check-imports.sh`
 
@@ -76,7 +76,7 @@
 1. When at least one service is connected and the store holds no token that is not revoked, the services page shows a box above the list: `Next: connect an agent`, the sentence `Run this in a terminal on this computer:` and the command `tara-brokerd agents install` in a `<code>` element with the copy button the "token created" page already uses. With a token present the box is not shown.
 2. The dashboard runs nothing and writes nothing for this box.
 
-**Tests:** `TestServicesShowsNextStep` (connected, no token: the box and the exact command), `TestServicesHidesNextStepWithToken`, `TestServicesHidesNextStepNotConnected`.
+**Tests:** `TestServicesShowsNextStep` (connected, no token: the box and the exact command), `TestServicesHidesNextStep` (a live token or a service not connected).
 
 **Accept:** `GOPROXY=off go test -race -count=1 ./dashboard/` and `sh scripts/check-imports.sh`
 

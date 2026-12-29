@@ -202,8 +202,11 @@ Works, as a plugin behind the [plugin contract](../../docs/service-contract.md).
 - `GET /auth/gateway/client-inquiry/portal/api/inbox?page&size` returns
   `{unreadCount, items:[{id, subject, receivedAt, read}]}`.
 - `GET /auth/gateway/client-inquiry/portal/api/message-subjects` returns
-  `[{id, domain, name:{et,en,ru}, description:{et,en,ru}}]`; the plugin returns
-  these subjects and their distinct domains as the choices for a new inquiry.
+  `[{id, domain, name:{et,en,ru}, description:{et,en,ru}}]`; measured on
+  2026-12-29, `description` is missing from some subjects. A missing
+  description is left out of the choices; when present it must have all three
+  keys. The plugin returns these subjects and their distinct domains as the
+  choices for a new inquiry.
 - From the pages' code only, not sent live: `POST
   /auth/gateway/client-inquiry/portal/api/inbox/new` takes multipart part
   `message` with JSON `{content, domain, subjectId, subject}` (exactly one of
