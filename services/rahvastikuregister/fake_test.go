@@ -785,7 +785,12 @@ func (f *rrFake) serveNotices(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	if len(q) != 3 || len(q["page"]) != 1 || len(q["pageSize"]) != 1 || len(q["filter"]) != 1 {
+	filters, filtered := q["filter"]
+	if filtered && (len(filters) != 1 || filters[0] == "") {
+		w.WriteHeader(http.StatusInternalServerError) // what the live portal does
+		return
+	}
+	if len(q["page"]) != 1 || len(q["pageSize"]) != 1 || len(q) > 3 || (len(q) == 3 && !filtered) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}

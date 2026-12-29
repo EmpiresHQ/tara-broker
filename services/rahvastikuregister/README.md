@@ -61,6 +61,7 @@ the data-use restrictions and answering a residence consent application.
 - `GET /api/notifications/get?page&pageSize&filter` answers `{total,
   teavitamised:[{id, kuupaev, nagemiseKuupaev, pealkiri, sisu, teavitusId}]}`.
   Pages start at 1; the filter `OnNagemata()` gives only unread notices.
+  Without that filter the parameter is left out: an empty `filter=` answers 500.
   Reading does not mark a notice as read and this plugin never sends the mark
   request.
 - `GET /api/access-restriction/all` answers `advertPersonRestrictions` and

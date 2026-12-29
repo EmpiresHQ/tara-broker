@@ -528,9 +528,8 @@ func TestNoticesDefaultsAndNoMarkRequest(t *testing.T) {
 	if req.Query.Get("page") != "1" || req.Query.Get("pageSize") != "20" {
 		t.Fatalf("notices default query = %v, want page=1 pageSize=20", req.Query)
 	}
-	values, present := req.Query["filter"]
-	if !present || len(values) != 1 || values[0] != "" {
-		t.Fatalf("notices default filter = %v (present %v), want one empty value", values, present)
+	if values, present := req.Query["filter"]; present {
+		t.Fatalf("notices default filter = %v, want none: the portal answers 500 to an empty one", values)
 	}
 	if len(fc.Requests()) != 2 || len(fc.Refused()) != 0 {
 		t.Fatal("reading notices made a request other than account and notices")

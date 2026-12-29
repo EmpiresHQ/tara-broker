@@ -54,14 +54,13 @@ func (s *Service) handleNotices(ctx context.Context, op *tara.Op, args json.RawM
 	if _, err := s.usableAccount(ctx, op.Client); err != nil {
 		return nil, err
 	}
-	filter := ""
-	if onlyUnread {
-		filter = unreadNoticesFilter
-	}
 	query := map[string][]string{
 		"page":     {strconv.Itoa(page)},
 		"pageSize": {strconv.Itoa(pageSize)},
-		"filter":   {filter},
+	}
+	// The portal answers 500 to an empty filter, so it is sent only when set.
+	if onlyUnread {
+		query["filter"] = []string{unreadNoticesFilter}
 	}
 	resp, err := doJSONQuery(ctx, op.Client, "notices", nil, query, nil)
 	if err != nil {
