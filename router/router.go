@@ -40,6 +40,21 @@ type Options struct {
 		IssueAgent(service, attemptID string, tokenID int64) (string, error)
 		Invalidate(issuedURL string)
 	}
+	// Card is the daemon's compatible card helper state. Nil means the
+	// login_with_card tool is not offered.
+	Card CardLogin
+}
+
+// CardLogin is what the assistant card tool needs to know about the daemon's
+// compatible local ID-card helper without touching the card itself.
+type CardLogin interface {
+	// Ready reports whether a usable stored PIN1 exists, with the fixed
+	// reason when it does not.
+	Ready() (bool, string)
+	// Locked reports the durable card lock or a suspended signer.
+	Locked() bool
+	// Busy reports another card operation holds the shared host guard.
+	Busy() bool
 }
 
 // Router serves the MCP endpoint. It never talks to a portal and never touches
@@ -66,6 +81,11 @@ type Router struct {
 	loginLimitMu  sync.Mutex
 	loginAdmitted map[string][]time.Time
 
+	// cardMu guards the last failed assistant card attempt per service. It
+	// is never held across broker, store or helper calls.
+	cardMu       sync.Mutex
+	cardFailedAt map[string]time.Time
+
 	// unauthenticated counts the requests refused for their bearer token. It
 	// is a counter and not a log line, so that a stranger cannot fill the log.
 	unauthenticated atomic.Int64
@@ -91,7 +111,8 @@ func New(opt Options) (*Router, error) {
 		return nil, err
 	}
 
-	r := &Router{opt: opt, platforms: platforms, loginAdmitted: make(map[string][]time.Time)}
+	r := &Router{opt: opt, platforms: platforms, loginAdmitted: make(map[string][]time.Time),
+		cardFailedAt: make(map[string]time.Time)}
 	r.server = r.newMCPServer(false)
 	if r.opt.Live != nil {
 		r.loginServer = r.newMCPServer(true)
@@ -112,7 +133,7 @@ func New(opt Options) (*Router, error) {
 // the tools stay absent from discovery while their refusal is audited.
 func (r *Router) auditHiddenLoginTools(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if req.Method != http.MethodPost || req.Body == nil || r.serverForRequest(req) != r.server {
+		if req.Method != http.MethodPost || req.Body == nil {
 			next.ServeHTTP(w, req)
 			return
 		}
@@ -122,7 +143,21 @@ func (r *Router) auditHiddenLoginTools(next http.Handler) http.Handler {
 			next.ServeHTTP(w, req)
 			return
 		}
-		hidden := hiddenLoginToolsIn(body)
+		srv := r.serverForRequest(req)
+		names := hiddenLoginToolsIn(body)
+		hidden := make([]string, 0, len(names))
+		for _, name := range names {
+			switch name {
+			case toolLogin, toolLoginStatus:
+				if srv == r.server {
+					hidden = append(hidden, name)
+				}
+			case toolLoginWithCard:
+				if r.opt.Card == nil {
+					hidden = append(hidden, name)
+				}
+			}
+		}
 		if len(hidden) == 0 {
 			next.ServeHTTP(w, req)
 			return
@@ -170,7 +205,8 @@ func hiddenLoginToolsIn(body []byte) []string {
 		if rpc.Method != "tools/call" {
 			continue
 		}
-		if rpc.Params.Name == toolLogin || rpc.Params.Name == toolLoginStatus {
+		if rpc.Params.Name == toolLogin || rpc.Params.Name == toolLoginStatus ||
+			rpc.Params.Name == toolLoginWithCard {
 			names = append(names, rpc.Params.Name)
 		}
 	}
@@ -183,6 +219,9 @@ func hiddenLoginToolsIn(body []byte) []string {
 func (r *Router) newMCPServer(withLogin bool) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "tara-broker", Version: "1"}, nil)
 	r.registerToolsOn(s)
+	if r.opt.Card != nil {
+		r.registerLoginWithCardOn(s)
+	}
 	if withLogin {
 		r.registerLoginToolsOn(s)
 	}

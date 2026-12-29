@@ -36,11 +36,18 @@ func closeAdmissionWith(c *Core, s *svc, shuttingDown error) {
 	s.mu.Lock()
 	s.closing = true
 	s.failPending(shuttingDown)
+	s.failStoredChecksLocked(Errf(CodeUpstream, "could not check the session"))
+	if s.cardCheckCurrent != nil {
+		s.cardCheckCurrent.cancel()
+	}
 	waiters := s.discoverWaiters
 	s.discoverWaiters = nil
 	if s.login != nil {
-		if c != nil && loginAttemptActiveLocked(s, s.login) {
-			c.recordCardCancellationLocked(s, s.login)
+		if c != nil {
+			c.releaseCardAttempt(s.def.Name(), s.login.id)
+			if loginAttemptActiveLocked(s, s.login) {
+				c.recordCardCancellationLocked(s, s.login)
+			}
 		}
 		clearCardPIN(s.login)
 		s.login.cancel()

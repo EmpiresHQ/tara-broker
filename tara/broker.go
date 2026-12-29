@@ -172,7 +172,7 @@ func CardAttemptFromContext(ctx context.Context) (CardAttempt, bool) {
 type attemptCardSigner struct {
 	inner    CardSigner
 	attempt  CardAttempt
-	onResult func(string)
+	onResult func(result, stop string)
 }
 
 func (s attemptCardSigner) Sign(ctx context.Context, origin, nonce string) (cert, sig []byte, err error) {
@@ -186,11 +186,12 @@ func (s attemptCardSigner) Sign(ctx context.Context, origin, nonce string) (cert
 		cert, sig, err = s.inner.Sign(tagged, origin, nonce)
 	}
 	if s.onResult != nil {
-		result := "ok"
+		result, stop := "ok", ""
 		if err != nil {
 			result = cardResultCodeOf(err)
+			stop = cardStopCodeOf(err)
 		}
-		s.onResult(result)
+		s.onResult(result, stop)
 	}
 	return cert, sig, err
 }
@@ -202,6 +203,7 @@ const (
 	Owner LoginSource = iota
 	Agent
 	AutomaticCard
+	AgentCard
 )
 
 // LoginOptions selects a login attempt and carries the legacy Mobile-ID fields
@@ -214,6 +216,9 @@ type LoginOptions struct {
 	Source            LoginSource
 	TokenID           int64  // agent only
 	ExpectedPrincipal string // from trusted state
+	// JoinAttempt is the exact AssistantCard attempt the caller observed and
+	// now joins; an empty value allows a new start when none is active.
+	JoinAttempt string
 	// CardPIN is a newly entered owner ID card PIN1 for this one attempt. It
 	// is accepted only for an owner local-card login and never from an agent.
 	CardPIN string

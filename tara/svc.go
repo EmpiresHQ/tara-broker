@@ -38,6 +38,9 @@ type svc struct {
 	pending []*job // waiting agent operations, oldest first, at most QueueSize
 	running *job
 
+	cardChecks       []*storedCheckReq // waiting worker-serialized session checks
+	cardCheckCurrent *storedCheckReq   // the check the worker is running now
+
 	needRecover     bool         // a liveness check of a restored session is due
 	needDiscover    bool         // the actor list should be re-read
 	discoverWaiters []chan error // Rediscover callers; each channel has capacity 1
@@ -159,7 +162,8 @@ type loginAttempt struct {
 	offer         authn.Offer                              // the selected offer pinned at admission
 	pin           *loginPin                                // expected enrolled person of a guarded attempt
 	cardPIN       []byte                                   // newly entered owner card PIN1, cleared when the attempt ends
-	cardResult    string                                   // fixed result of the card proof, guarded by mu
+	cardResult    string                                   // fixed display result of the card proof, guarded by mu
+	cardStop      string                                   // fixed terminal stop classification of the proof, guarded by mu
 	push          *loginPushInputs                         // pinned owner push inputs, nil when none
 	pushRevision  int64                                    // pinned owner contact revision of a stored push, 0 otherwise
 	starterID     int64                                    // starter token id of an agent attempt
@@ -169,6 +173,7 @@ type loginAttempt struct {
 	auditVerified string                                   // original verified actor of that closure
 	auditFinish   func(int64, string, string, int64) error // defaults to the store's AuditFinish
 	browser       *browserController                       // one browser controller per attempt
+	startedAt     int64                                    // Unix time the attempt started, for guarded tool stops
 }
 
 // publish runs fn under the state mutex, and only while gen is still the

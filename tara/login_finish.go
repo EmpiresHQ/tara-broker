@@ -172,8 +172,12 @@ func (c *Core) completePortalAttemptWithLanding(ctx context.Context, s *svc, a *
 		msg := loginMsgNotCompleted
 		if errors.Is(perr, errLoginDifferentPerson) {
 			msg = loginMsgDifferentPerson
-			if a.view.Source == AutomaticCard {
+			switch a.view.Source {
+			case AutomaticCard:
 				c.failAutomaticDifferentPerson(s, a, msg, principal.ID)
+				return false, loginClientDetail(proved, perr)
+			case AgentCard:
+				c.failAgentCardDifferentPerson(s, a, msg)
 				return false, loginClientDetail(proved, perr)
 			}
 		}
@@ -204,6 +208,20 @@ func (c *Core) completePortalAttemptWithLanding(ctx context.Context, s *svc, a *
 func (c *Core) failAutomaticDifferentPerson(s *svc, a *loginAttempt, msg, verifiedID string) {
 	c.loginUpdate(s, a, func() {
 		if err := c.suspendIncompatibleCard(s.def.Name(), verifiedID); err != nil {
+			s.lastErr = CodeStorage
+		}
+		a.view.State = loginStateFailed
+		a.view.Error = msg
+		s.state = StateNotConnected
+	})
+}
+
+// failAgentCardDifferentPerson stores the attempt-bound guarded stop of an
+// assistant card attempt that verified a different authenticated person. A
+// newer owner session for the original enrolled owner wins inside the guard.
+func (c *Core) failAgentCardDifferentPerson(s *svc, a *loginAttempt, msg string) {
+	c.loginUpdate(s, a, func() {
+		if err := c.suspendAgentCardStop(s, a, cardStopOwnerChanged); err != nil {
 			s.lastErr = CodeStorage
 		}
 		a.view.State = loginStateFailed
@@ -254,8 +272,13 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 			a.view.State = loginStateFailed
 			if errors.Is(perr, errLoginDifferentPerson) {
 				a.view.Error = loginMsgDifferentPerson
-				if a.view.Source == AutomaticCard {
+				switch a.view.Source {
+				case AutomaticCard:
 					if serr := c.suspendIncompatibleCard(name, principal.ID); serr != nil {
+						s.lastErr = CodeStorage
+					}
+				case AgentCard:
+					if serr := c.suspendAgentCardStop(s, a, cardStopOwnerChanged); serr != nil {
 						s.lastErr = CodeStorage
 					}
 				}
@@ -284,7 +307,7 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 			s.state = StateNotConnected
 			return
 		}
-		if a.view.Source == AutomaticCard {
+		if a.view.Source == AutomaticCard || a.view.Source == AgentCard {
 			if !a.offer.LocalCard || a.offer.Method != LoginIDCard ||
 				a.offer.Input != authn.InputNone || a.offer.Surface != authn.SurfaceNone {
 				a.view.State = loginStateFailed
@@ -292,7 +315,13 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 				s.state = StateNotConnected
 				return
 			}
-			if cerr := c.cardEligibilityError(name, a.pin); cerr != nil {
+			var cerr error
+			if a.view.Source == AutomaticCard {
+				cerr = c.cardEligibilityError(name, a.pin)
+			} else {
+				cerr = c.cardToolEligibilityError(name, a)
+			}
+			if cerr != nil {
 				a.view.State = loginStateFailed
 				if errors.Is(cerr, errCardNotEligible) {
 					a.view.Error = loginMsgNotCompleted
@@ -345,6 +374,8 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 		switch {
 		case a.view.Source == Agent:
 			saveErr = c.opts.Store.SaveAgentLogin(principalRow, row, a.starterID, a.pushRevision)
+		case a.view.Source == AgentCard:
+			saveErr = c.opts.Store.SaveAgentCardLogin(principalRow, row, a.starterID)
 		case a.view.Source == AutomaticCard:
 			saveErr = c.opts.Store.SaveCardLogin(principalRow, row, true)
 		case a.push != nil && a.push.push.stored:
@@ -355,7 +386,8 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 		if saveErr != nil {
 			a.view.State = loginStateFailed
 			switch {
-			case errors.Is(saveErr, store.ErrNotFound) && a.view.Source == AutomaticCard:
+			case errors.Is(saveErr, store.ErrNotFound) &&
+				(a.view.Source == AutomaticCard || a.view.Source == AgentCard):
 				a.view.Error = loginMsgNotCompleted
 			case errors.Is(saveErr, store.ErrNotFound) && (a.view.Source == Agent || a.pin != nil):
 				a.view.Error = loginMsgDifferentPerson
@@ -386,7 +418,7 @@ func (c *Core) publishLogin(ctx context.Context, s *svc, a *loginAttempt, sess *
 		s.clearWorkLocked()
 		c.armCarePassLocked(s, fresh)
 		a.view.State = loginStateDone
-		if a.view.Source == Agent {
+		if a.view.Source == Agent || a.view.Source == AgentCard {
 			c.closeLoginAuditLocked(a, "ok", principal.ID)
 		}
 		published = true
@@ -405,7 +437,7 @@ var (
 // captured from a prior enrollment before it may publish.
 func guardedLoginSource(source LoginSource) bool {
 	switch source {
-	case Agent, AutomaticCard:
+	case Agent, AutomaticCard, AgentCard:
 		return true
 	default:
 		return false

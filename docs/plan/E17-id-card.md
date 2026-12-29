@@ -5,7 +5,7 @@
 ## Decisions (owner, 2026-12-16)
 
 - GovSSO has a 12 h cap. A portal on another route has its own policy. The owner leaves an Estonian ID or supported residence permit card in a reader on a Linux host. Machines without a reader retain E16. Only explicitly opted-in, previously enrolled services can reconnect automatically after expiry. E17-T1a extends the existing authn placeholder with the Web eID token JSON tags and wire validation.
-- PIN1 (4–12 digits) is entered on the dashboard and stored encrypted inside the broker only after a successful card login, using the password-wrapped data key of task 062 (one row in `card_pin` with associated data naming purpose and format version). **Never request, store or use PIN2.** No PIN in plain form in the database, environment, flags, dashboard, socket, agent, audit, logs or errors. Old `<StateDir>/card.pin` is never read or taken over; while it exists the dashboard says PIN1 has to be entered and the old file can be deleted. `card set-pin` stores nothing and fails; `card status` reads nothing from the database and reports no PIN file. No APDU dumps, certificate identifiers, proof payloads or helper stderr. No agent card invocation.
+- PIN1 (4–12 digits) is entered on the dashboard and stored encrypted inside the broker only after a successful card login, using the password-wrapped data key of task 062 (one row in `card_pin` with associated data naming purpose and format version). **Never request, store or use PIN2.** No PIN in plain form in the database, environment, flags, dashboard, socket, agent, audit, logs or errors. Old `<StateDir>/card.pin` is never read or taken over; while it exists the dashboard says PIN1 has to be entered and the old file can be deleted. `card set-pin` stores nothing and fails; `card status` reads nothing from the database and reports no PIN file. No APDU dumps, certificate identifiers, proof payloads or helper stderr. **No agent card login** except the separate `login_with_card` tool (owner, 2026-12-28): an assistant may ask the broker to log in by ID card for a disconnected portal when the card switch is on, an enrolled or eligible owner exists, the token holds a normal grant, the broker and card are unlocked, a usable stored PIN1 exists, one attempt at a time is free and ten minutes have passed after a failure. The tool starts the broker's own card attempt, never unlocks, changes the PIN or switch, chooses another method or enrols anyone, and refuses while the broker or card is locked or suspended.
 - A separate Linux/cgo helper uses direct exclusive PC/SC, a fresh verified 3/3 retry count and a durable lock before a single VERIFY. Failed counter reads cannot be inferred from clear PKCS#11 flags. The daemon stays cgo-free. The provider owns challenge and proof format. No signing code in portals.
 - SENIOR supplies the pinned dependency offline, a build host with pcsc-lite headers and reviewed offline profile references before T2. No live hardware in CODER tasks.
 
@@ -131,7 +131,7 @@ Include `EstEIDThales.hpp` for the Estonian profile. Confirm the authentication 
 
 **Accept:** `GOPROXY=off go test -race -count=1 ./store ./tara/... && sh scripts/check-imports.sh`
 
-**Do not** use not_connected alone or enroll from an agent login.
+**Do not** use not_connected alone or enroll from an agent login. The assistant `login_with_card` tool also never enrols and only uses an existing enrolled or eligible owner; automatic reconnect keeps its stricter eligible-only rule.
 
 ## E17-T3c. Scan for eligible expirations
 

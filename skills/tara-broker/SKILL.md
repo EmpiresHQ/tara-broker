@@ -55,6 +55,30 @@ List tools return `{items, total, offset, complete}` and, when there is more,
 `next_offset`. An empty `items` with `complete: true` means there is nothing,
 not that something failed.
 
+## Logging in with an ID card
+
+When the broker offers `login_with_card`, you may ask it to log in to a
+disconnected portal by the owner's ID card. It needs no separate login flag:
+your token already needs a normal grant for that portal's person, and the owner
+must have turned ID card login on and enrolled themselves there.
+
+- Call `login_with_card` with `{"service": "<service name>"}`. It takes no other
+  arguments. It waits up to fifty seconds and answers `connected`, `in_progress`
+  (ask again later; a later call joins the running attempt), or a fixed reason.
+- The broker uses the owner's stored PIN1 only. You can never supply a PIN,
+  unlock the card or broker, change the card switch or choose another login
+  method. If the answer says the owner must act, tell the owner and stop; do not
+  retry around it.
+- The broker refuses an attempt while it or the card is locked, the card login
+  is suspended, the portal has no enrolled owner, no usable stored PIN1 exists,
+  another attempt is busy, or a previous failure on that portal is less than ten
+  minutes old. Wait before asking again after a failure.
+- A portal tool that answers `not_connected` mentions `login_with_card` only when
+  your token could use it right now. If the mention is absent, ask the owner to
+  log in on the dashboard.
+- Never ask the owner for their PIN or card details in chat. If the card login is
+  available but needs the owner to act, tell them to open the dashboard.
+
 ## Errors
 
 **A tool that writes (`book`, `cancel_appointment`, a message to the doctor) is never retried**,
@@ -65,7 +89,7 @@ sure that there is no booking. The table below is for reading.
 
 | Code | Meaning | What to do |
 |------|---------|------------|
-| `not_connected` | No live session with the portal | Ask the owner to log in on the dashboard. You cannot log in yourself. |
+| `not_connected` | No live session with the portal | Ask the owner to log in on the dashboard, or use `login_with_card` when the broker says it is available (see Logging in with an ID card). |
 | `denied` | Your token may not use this service or read this person | Tell the owner; they change the token's grants. |
 | `actor_refused` | The portal refuses to act as this person | Tell the owner; do not retry as someone else. |
 | `resource_denied` | The portal does not give this data for this person | Report it as unavailable. |

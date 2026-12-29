@@ -348,6 +348,85 @@ func (s *Store) GuardCardStop(service, owner, stop string) (bool, error) {
 	return changed, nil
 }
 
+// GuardAgentCardStop suspends an enrolled or eligible card owner after a
+// terminal failure of an assistant card attempt. It applies only while the
+// stored enrollment is still that owner's, not already suspended, and no
+// owner session newer than the attempt exists. An older session row is
+// removed with the stop; a newer owner login or session leaves everything
+// untouched. It is the wider tool-attempt guard; GuardCardStop keeps the
+// stricter automatic-loop predicate.
+func (s *Store) GuardAgentCardStop(service, owner, stop string, startedAt int64) (bool, error) {
+	if service == "" || strings.TrimSpace(service) != service {
+		return false, userError(errors.New("card stop has no valid service"))
+	}
+	if owner == "" {
+		return false, userError(errors.New("card stop has no owner"))
+	}
+	if stop == "" || !validCardStop(stop) {
+		return false, userError(errors.New("card stop is invalid"))
+	}
+	if _, ok := canonicalPersonCode(service, owner); !ok {
+		return false, userError(errors.New("card owner is invalid"))
+	}
+	if startedAt < 0 {
+		startedAt = 0
+	}
+	changed := false
+	err := s.write(func(tx *sql.Tx) error {
+		var enabled int64
+		var storedOwner, state, cardStop string
+		err := tx.QueryRow(
+			`SELECT enabled, card_owner, card_state, card_stop FROM services WHERE name = ?`, service).
+			Scan(&enabled, &storedOwner, &state, &cardStop)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if enabled == 0 || cardStop != "" || storedOwner == "" || storedOwner != owner ||
+			(state != cardStateEnrolled && state != cardStateEligible) {
+			return nil
+		}
+		var newer int64
+		if startedAt > 0 {
+			err = tx.QueryRow(
+				`SELECT COUNT(*) FROM sessions WHERE service = ? AND (created_at >= ? OR COALESCE(auth_at, 0) >= ?)`,
+				service, startedAt, startedAt).Scan(&newer)
+		} else {
+			err = tx.QueryRow(`SELECT COUNT(*) FROM sessions WHERE service = ?`, service).Scan(&newer)
+		}
+		if err != nil {
+			return err
+		}
+		if newer != 0 {
+			return nil
+		}
+		res, err := tx.Exec(
+			`UPDATE services SET card_state = ?, card_stop = ?
+			 WHERE name = ? AND card_owner = ? AND card_state IN (?, ?) AND card_stop = ''`,
+			cardStateSuspended, stop, service, owner, cardStateEnrolled, cardStateEligible)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 1 {
+			changed = true
+			if _, derr := tx.Exec(`DELETE FROM sessions WHERE service = ?`, service); derr != nil {
+				return derr
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return changed, nil
+}
+
 // applyOwnerCardTx records the card enrollment transitions of an owner login
 // save path in the caller's transaction. An explicit enrollment stores the
 // verified principal key as owner and marks the service enrolled; a login by
@@ -502,6 +581,77 @@ func (s *Store) SaveCardLogin(p Principal, sess Session, automatic bool) error {
 			return err
 		}
 		return applyOwnerCardTx(tx, p, sess)
+	})
+}
+
+// SaveAgentCardLogin stores the session of a tool-started assistant card
+// login. It requires the exact enrolled owner to be the verified principal,
+// an enrollment in enrolled or eligible state, and rechecks the caller token's
+// normal grant without MayLogin inside the same transaction. It never changes
+// the enrolled owner or enrolls anyone.
+func (s *Store) SaveAgentCardLogin(p Principal, sess Session, tokenID int64) error {
+	if tokenID <= 0 {
+		return userError(errors.New("agent card login needs a positive token id"))
+	}
+	if sess.Service == "" {
+		return userError(errors.New("card login has no service"))
+	}
+	if p.ID == "" {
+		return userError(errors.New("card login has no principal"))
+	}
+	if !sess.LoginPerson {
+		return userError(errors.New("card login needs a verified person"))
+	}
+	if sess.ExpectedPersonID <= 0 {
+		return userError(errors.New("agent card login needs a positive expected person"))
+	}
+	if sess.EnrollCard {
+		return userError(errors.New("agent card login may not enroll card use"))
+	}
+	if sess.PhoneHint != "" && !validPhone(sess.PhoneHint) {
+		return userError(errors.New("card login has an invalid phone suggestion"))
+	}
+	return s.writeClearingRoster(sess.Service, func(tx *sql.Tx) error {
+		var enabled int64
+		err := tx.QueryRow(`SELECT enabled FROM services WHERE name = ?`, sess.Service).Scan(&enabled)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && enabled == 0) {
+			return userError(ErrNotFound)
+		}
+		if err != nil {
+			return err
+		}
+		var owner, state, stop string
+		err = tx.QueryRow(
+			`SELECT card_owner, card_state, card_stop FROM services WHERE name = ?`, sess.Service).
+			Scan(&owner, &state, &stop)
+		if errors.Is(err, sql.ErrNoRows) {
+			return userError(ErrNotFound)
+		}
+		if err != nil {
+			return err
+		}
+		if owner == "" || owner != p.ID || stop != "" ||
+			(state != cardStateEnrolled && state != cardStateEligible) {
+			return userError(ErrNotFound)
+		}
+		allowed, err := canCardLoginTx(tx, tokenID, sess.Service, p.ID, s.suppressed)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return userError(ErrNotFound)
+		}
+		if err := saveLoginTx(tx, p, sess); err != nil {
+			return err
+		}
+		res, err := tx.Exec(
+			`UPDATE services SET card_state = ?, card_stop = ''
+			 WHERE name = ? AND card_owner = ? AND card_state IN (?, ?) AND card_stop = ''`,
+			cardStateEnrolled, sess.Service, p.ID, cardStateEnrolled, cardStateEligible)
+		if err != nil {
+			return err
+		}
+		return requireOneRow(res)
 	})
 }
 
