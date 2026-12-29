@@ -231,7 +231,7 @@ func TestSetRestrictionBanAndLiftBothKindsSelfAndChild(t *testing.T) {
 			}
 			if preview.Action != tc.action || preview.Type != tc.kind || preview.Target.Code != targetCode ||
 				preview.Child != tc.child || preview.ActiveBefore != tc.active ||
-				preview.Unlimited != tc.wantUnl || preview.StartDate.String() == "" {
+				preview.Unlimited != tc.wantUnl || len(preview.StartDate) == 0 {
 				t.Fatal("preview does not name the chosen action, kind and target")
 			}
 			if string(preview.StartDate) != fmt.Sprintf("%q", targetStart) {
