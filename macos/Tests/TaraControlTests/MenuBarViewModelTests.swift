@@ -1621,6 +1621,185 @@ struct MenuBarViewModelTests {
         #expect(ready)
         model.stopPolling()
     }
+
+    @Test func lockedStateShowsLockIconOneNotificationAndUnlockWindowEntry() async throws {
+        let lockedService = makeService(
+            service: "health",
+            title: "Terviseportaal",
+            state: "not_connected",
+            reason: "never",
+            offers: [makeOffer(method: "smartid-qr", surface: "qr-link")],
+            locked: true
+        )
+        let unlockedService = makeService(
+            service: "health",
+            title: "Terviseportaal",
+            state: "connected",
+            expiresAt: "2026-12-15T18:40:00Z"
+        )
+        let box = ServiceListBox([lockedService])
+        let center = FakeNotificationCenter()
+        let store = MemoryNotifiedStore()
+        let client = FakeAppBroker(services: { box.services() })
+        let model = MenuBarViewModel(
+            client: client,
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false },
+            notificationCenter: center,
+            notifiedStore: store
+        )
+        let openedUnlock = CounterBox()
+        model.setOnOpenUnlock {
+            _ = openedUnlock.increment()
+        }
+
+        await model.refreshStatus()
+        #expect(model.brokerLocked)
+        #expect(model.iconState == .locked)
+        #expect(center.delivered == [
+            AppNotification(
+                kind: .brokerLocked,
+                message: "The broker is locked. Enter the password in Tara."
+            ),
+        ])
+        #expect(store.snapshot.lockedNotified == true)
+
+        model.requestUnlock()
+        #expect(openedUnlock.current == 1)
+
+        await model.refreshStatus()
+        #expect(center.delivered.count == 1)
+
+        box.set([unlockedService])
+        await model.refreshStatus()
+        #expect(!model.brokerLocked)
+        #expect(model.iconState == .allFine)
+        #expect(store.snapshot.lockedNotified == false)
+        #expect(center.delivered.count == 1)
+
+        box.set([lockedService])
+        await model.refreshStatus()
+        #expect(center.delivered.count == 2)
+        #expect(center.delivered.last?.kind == .brokerLocked)
+    }
+
+    @Test func olderDaemonWithoutLockedFieldsBehavesAsBefore() async throws {
+        let connected = makeService(
+            service: "health",
+            title: "Terviseportaal",
+            state: "connected",
+            expiresAt: "2026-12-15T18:40:00Z"
+        )
+        let expired = makeService(
+            service: "health",
+            title: "Terviseportaal",
+            state: "not_connected",
+            reason: "expired"
+        )
+        let box = ServiceListBox([connected])
+        let center = FakeNotificationCenter()
+        let store = MemoryNotifiedStore()
+        let model = MenuBarViewModel(
+            client: FakeAppBroker(services: { box.services() }),
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false },
+            notificationCenter: center,
+            notifiedStore: store
+        )
+
+        await model.refreshStatus()
+        #expect(!model.brokerLocked)
+        #expect(model.iconState == .allFine)
+        #expect(center.delivered.isEmpty)
+        #expect(store.snapshot.lockedNotified == false)
+
+        box.set([expired])
+        await model.refreshStatus()
+        #expect(!model.brokerLocked)
+        #expect(model.iconState == .loginEnded)
+        #expect(center.delivered == [
+            AppNotification(kind: .loginEnded, message: "Login ended: Terviseportaal"),
+        ])
+    }
+
+    @Test func unlockFormOpensDashboardAndRefreshesAfterUnlock() async throws {
+        let lockedService = makeService(
+            service: "health",
+            title: "Terviseportaal",
+            state: "not_connected",
+            reason: "never",
+            locked: true
+        )
+        let unlockedService = makeService(
+            service: "health",
+            title: "Terviseportaal",
+            state: "connected",
+            expiresAt: "2026-12-15T18:40:00Z"
+        )
+        let box = ServiceListBox([lockedService])
+        let about = makeAbout(latest: "", newer: false, dashboardURL: "http://127.0.0.1:8788/")
+        let order = OperationLog()
+        let opener = FakeURLOpener { url in
+            order.record("open:\(url.absoluteString)")
+        }
+        let noPasswordClient = FakeAppBroker(
+            services: { box.services() },
+            about: { about },
+            unlock: { _ in .noPassword }
+        )
+        let noPasswordModel = MenuBarViewModel(
+            client: noPasswordClient,
+            opener: opener,
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false }
+        )
+        noPasswordModel.unlockForm.setOnChange { phase in
+            if let message = phase.message {
+                order.record("message:\(message)")
+            }
+        }
+        await noPasswordModel.refreshStatus()
+        noPasswordModel.unlockForm.password = "synthetic password"
+        noPasswordModel.unlockForm.submit()
+        var ready = await waitFor {
+            noPasswordModel.unlockForm.phase == .noPassword && !opener.opened.isEmpty
+        }
+        #expect(ready)
+        #expect(noPasswordModel.unlockForm.password == "")
+        #expect(opener.opened == [URL(string: "http://127.0.0.1:8788/")!])
+        #expect(order.snapshot == [
+            "message:No password is set yet. Opening the dashboard.",
+            "open:http://127.0.0.1:8788/",
+        ])
+
+        let unlockClient = FakeAppBroker(
+            services: { box.services() },
+            about: { about },
+            unlock: { _ in .unlocked }
+        )
+        let unlockModel = MenuBarViewModel(
+            client: unlockClient,
+            opener: FakeURLOpener(),
+            processRunner: FakeProcessRunner(),
+            stateDirectory: makeStateDirectory(),
+            fileExists: { _ in false }
+        )
+        await unlockModel.refreshStatus()
+        #expect(unlockModel.brokerLocked)
+        box.set([unlockedService])
+        unlockModel.unlockForm.password = "synthetic password"
+        unlockModel.unlockForm.submit()
+        ready = await waitFor {
+            unlockModel.unlockForm.phase == .unlocked && !unlockModel.brokerLocked
+        }
+        #expect(ready)
+        #expect(unlockModel.unlockForm.password == "")
+    }
 }
 
 private struct ProcessCall: Equatable, Sendable {
@@ -1632,6 +1811,11 @@ private struct ProcessCall: Equatable, Sendable {
 private final class FakeURLOpener: URLOpener, @unchecked Sendable {
     private let lock = NSLock()
     private var _opened: [URL] = []
+    private let onOpen: (@Sendable (URL) -> Void)?
+
+    init(onOpen: (@Sendable (URL) -> Void)? = nil) {
+        self.onOpen = onOpen
+    }
 
     var opened: [URL] {
         lock.lock()
@@ -1643,6 +1827,7 @@ private final class FakeURLOpener: URLOpener, @unchecked Sendable {
         lock.lock()
         _opened.append(url)
         lock.unlock()
+        onOpen?(url)
     }
 }
 
@@ -1713,6 +1898,7 @@ private final class FakeAppBroker: BrokerStatusClient, @unchecked Sendable {
     private let beginHandler: @Sendable (String, String?, String?) async throws -> String
     private let eventsHandler: @Sendable (String, String?) -> AsyncThrowingStream<LoginEvent, Error>
     private let cancelHandler: @Sendable (String, String) async throws -> Void
+    private let unlockHandler: @Sendable (String) async throws -> UnlockStatus
 
     init(
         services: @escaping @Sendable () async throws -> [ServiceStatus] = { [] },
@@ -1723,13 +1909,15 @@ private final class FakeAppBroker: BrokerStatusClient, @unchecked Sendable {
                 continuation.finish()
             }
         },
-        cancel: @escaping @Sendable (String, String) async throws -> Void = { _, _ in }
+        cancel: @escaping @Sendable (String, String) async throws -> Void = { _, _ in },
+        unlock: @escaping @Sendable (String) async throws -> UnlockStatus = { _ in .unlocked }
     ) {
         self.servicesHandler = services
         self.aboutHandler = about
         self.beginHandler = begin
         self.eventsHandler = events
         self.cancelHandler = cancel
+        self.unlockHandler = unlock
     }
 
     var servicesCalls: Int {
@@ -1786,6 +1974,10 @@ private final class FakeAppBroker: BrokerStatusClient, @unchecked Sendable {
         _cancels.append(CancelCall(service: service, attemptID: attemptID))
         lock.unlock()
         try await cancelHandler(service, attemptID)
+    }
+
+    func unlock(password: String) async throws -> UnlockStatus {
+        try await unlockHandler(password)
     }
 }
 

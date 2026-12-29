@@ -29,9 +29,11 @@ func makeService(
     expiresAt: String = "",
     lastError: String = "",
     reason: String = "",
-    offers: [[String: Any]] = []
+    offers: [[String: Any]] = [],
+    locked: Bool = false,
+    lockedMessage: String = ""
 ) -> ServiceStatus {
-    let object: [String: Any] = [
+    var object: [String: Any] = [
         "service": service,
         "title": title,
         "state": state,
@@ -40,6 +42,12 @@ func makeService(
         "reason": reason,
         "offers": offers,
     ]
+    if locked {
+        object["locked"] = true
+        object["locked_message"] = lockedMessage.isEmpty
+            ? "the broker is locked, the owner must enter the password"
+            : lockedMessage
+    }
     let data = try! JSONSerialization.data(withJSONObject: object)
     return try! JSONDecoder().decode(ServiceStatus.self, from: data)
 }

@@ -146,6 +146,28 @@ public struct ControlSocketClient: Sendable {
         _ = try checkedBody(result)
     }
 
+    public func unlock(password: String) async throws -> UnlockStatus {
+        let body: Data
+        do {
+            body = try JSONEncoder().encode(UnlockRequest(password: password))
+        } catch {
+            throw ControlError.invalidResponse("cannot encode the unlock request")
+        }
+        let result = try await perform(
+            method: "POST",
+            path: "/v1/unlock",
+            headers: ["Content-Type": "application/json"],
+            body: body,
+            timeout: requestTimeout
+        )
+        if let reply = try? JSONDecoder().decode(UnlockReply.self, from: result.body),
+           let status = reply.value {
+            return status
+        }
+        let message = (try? JSONDecoder().decode(Refusal.self, from: result.body))?.error ?? "request failed"
+        throw ControlError.refused(status: result.status, message: message)
+    }
+
     public func about() async throws -> About? {
         let result = try await perform(
             method: "GET",
@@ -307,6 +329,37 @@ private struct LoginStarted: Decodable {
 
 private struct Refusal: Decodable {
     let error: String
+}
+
+private struct UnlockRequest: Encodable {
+    let password: String
+}
+
+private struct UnlockReply: Decodable {
+    let status: String
+    let waitSeconds: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case waitSeconds = "wait_seconds"
+    }
+
+    var value: UnlockStatus? {
+        switch status {
+        case "unlocked":
+            return .unlocked
+        case "wrong_password":
+            return .wrongPassword
+        case "wait":
+            return .wait(seconds: Swift.max(1, waitSeconds ?? 1))
+        case "no_password":
+            return .noPassword
+        case "recovery_needed":
+            return .recoveryNeeded
+        default:
+            return nil
+        }
+    }
 }
 
 private struct HTTPResult: Sendable {

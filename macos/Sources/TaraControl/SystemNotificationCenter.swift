@@ -101,6 +101,8 @@ public final class SystemNotificationCenter: NSObject, NotificationCenterClient,
             return "tara.loginEnded"
         case .versionAvailable:
             return "tara.versionAvailable"
+        case .brokerLocked:
+            return "tara.brokerLocked"
         case .test:
             return "tara.test"
         }
@@ -112,6 +114,8 @@ public final class SystemNotificationCenter: NSObject, NotificationCenterClient,
             return .loginEnded
         case "tara.versionAvailable":
             return .versionAvailable
+        case "tara.brokerLocked":
+            return .brokerLocked
         case "tara.test":
             return .test
         default:

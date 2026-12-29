@@ -3,6 +3,13 @@ import Foundation
 public protocol BrokerStatusClient: LoginClient {
     func services() async throws -> [ServiceStatus]
     func about() async throws -> About?
+    func unlock(password: String) async throws -> UnlockStatus
+}
+
+extension BrokerStatusClient {
+    public func unlock(password: String) async throws -> UnlockStatus {
+        throw ControlError.refused(status: 404, message: "unlock is not available")
+    }
 }
 
 extension ControlSocketClient: BrokerStatusClient {}
@@ -17,6 +24,7 @@ public final class MenuBarViewModel: @unchecked Sendable {
     private let pollInterval: TimeInterval
     private let fileExists: @Sendable (String) -> Bool
     private let loginController: LoginAttemptController
+    public let unlockForm: UnlockFormController
     private let notificationCenter: (any NotificationCenterClient)?
     private let notificationModel: NotificationModel?
     private let updateController: UpdateController
@@ -24,6 +32,7 @@ public final class MenuBarViewModel: @unchecked Sendable {
 
     private var _rows: [ServiceRow] = []
     private var _brokerRunning = false
+    private var _brokerLocked = false
     private var _statusMessage: String?
     private var _dashboardBaseURL: URL?
     private var _brokerVersion: String?
@@ -32,6 +41,7 @@ public final class MenuBarViewModel: @unchecked Sendable {
     private var _restartError: String?
     private var _onChange: (@Sendable () -> Void)?
     private var _onOpenWindow: (@Sendable () -> Void)?
+    private var _onOpenUnlock: (@Sendable () -> Void)?
     private var _authorizationRequest: Task<Bool, Never>?
     private var _authorizationCompleted = false
     private var _pollTask: Task<Void, Never>?
@@ -71,6 +81,8 @@ public final class MenuBarViewModel: @unchecked Sendable {
         }
         let controller = LoginAttemptController(client: client)
         self.loginController = controller
+        let unlockForm = UnlockFormController(client: client)
+        self.unlockForm = unlockForm
         let probeTimeout = updateProbeTimeout
         self.updateController = UpdateController(
             processRunner: processRunner,
@@ -87,6 +99,12 @@ public final class MenuBarViewModel: @unchecked Sendable {
         }
         controller.setOnCancelFinished { [weak self] in
             self?.cancelFinished()
+        }
+        unlockForm.setOnUnlocked { [weak self] in
+            self?.unlockFinished()
+        }
+        unlockForm.setOnOpenDashboard { [weak self] in
+            self?.openDashboard()
         }
         notificationCenter?.setOnClick { [weak self] _ in
             self?.notificationClicked()
@@ -114,12 +132,22 @@ public final class MenuBarViewModel: @unchecked Sendable {
         }
     }
 
+    public func setOnOpenUnlock(_ handler: (@Sendable () -> Void)?) {
+        withLock {
+            _onOpenUnlock = handler
+        }
+    }
+
     public var rows: [ServiceRow] {
         withLock { _rows }
     }
 
     public var brokerRunning: Bool {
         withLock { _brokerRunning }
+    }
+
+    public var brokerLocked: Bool {
+        withLock { _brokerLocked }
     }
 
     public var statusMessage: String? {
@@ -216,7 +244,7 @@ public final class MenuBarViewModel: @unchecked Sendable {
     }
 
     public var iconState: IconState {
-        IconRules.state(brokerRunning: brokerRunning, rows: rows)
+        IconRules.state(brokerRunning: brokerRunning, rows: rows, brokerLocked: brokerLocked)
     }
 
     public var login: LoginAttemptSnapshot {
@@ -244,6 +272,7 @@ public final class MenuBarViewModel: @unchecked Sendable {
         do {
             let statuses = try await client.services()
             let rows = ServiceRows.make(from: statuses)
+            let locked = statuses.contains { $0.locked }
             var aboutBase: URL?
             var about: About?
             do {
@@ -262,6 +291,7 @@ public final class MenuBarViewModel: @unchecked Sendable {
                 }
                 _lastAppliedRefreshSequence = sequence
                 _brokerRunning = true
+                _brokerLocked = locked
                 _rows = rows
                 _statusMessage = nil
                 _dashboardBaseURL = aboutBase
@@ -270,7 +300,7 @@ public final class MenuBarViewModel: @unchecked Sendable {
                 guard let model = self.notificationModel else {
                     return (true, [])
                 }
-                model.observe(services: statuses, about: about)
+                model.observe(services: statuses, about: about, locked: locked)
                 return (true, model.takePendingAlerts())
             }
             guard result.applied else {
@@ -317,6 +347,7 @@ public final class MenuBarViewModel: @unchecked Sendable {
                 }
                 _lastAppliedRefreshSequence = sequence
                 _brokerRunning = false
+                _brokerLocked = false
                 _rows = []
                 _statusMessage = Self.message(for: error)
                 return true
@@ -392,6 +423,11 @@ public final class MenuBarViewModel: @unchecked Sendable {
 
     public func closePanel() {
         loginController.cancel()
+    }
+
+    public func requestUnlock() {
+        let handler = withLock { _onOpenUnlock }
+        handler?()
     }
 
     public func openDashboard() {
@@ -479,6 +515,11 @@ public final class MenuBarViewModel: @unchecked Sendable {
         requestRefresh()
     }
 
+    private func unlockFinished() {
+        notifyChange()
+        requestRefresh()
+    }
+
     private func requestRefresh() {
         Task { [weak self] in
             await self?.refreshStatus()
@@ -489,6 +530,10 @@ public final class MenuBarViewModel: @unchecked Sendable {
         case running([ServiceStatus])
         case timedOut
         case failure(String)
+    }
+
+    private static func locked(_ statuses: [ServiceStatus]) -> Bool {
+        statuses.contains { $0.locked }
     }
 
     private func nextRefreshSequence() -> Int {
@@ -516,6 +561,7 @@ public final class MenuBarViewModel: @unchecked Sendable {
             applyBrokerProbeState(
                 sequence: sequence,
                 running: false,
+                locked: false,
                 rows: [],
                 status: "The broker did not respond."
             )
@@ -526,6 +572,7 @@ public final class MenuBarViewModel: @unchecked Sendable {
             applyBrokerProbeState(
                 sequence: sequence,
                 running: true,
+                locked: Self.locked(statuses),
                 rows: ServiceRows.make(from: statuses),
                 status: nil
             )
@@ -534,6 +581,7 @@ public final class MenuBarViewModel: @unchecked Sendable {
             applyBrokerProbeState(
                 sequence: sequence,
                 running: false,
+                locked: false,
                 rows: [],
                 status: "The broker did not respond."
             )
@@ -542,6 +590,7 @@ public final class MenuBarViewModel: @unchecked Sendable {
             applyBrokerProbeState(
                 sequence: sequence,
                 running: false,
+                locked: false,
                 rows: [],
                 status: message
             )
@@ -552,6 +601,7 @@ public final class MenuBarViewModel: @unchecked Sendable {
     private func applyBrokerProbeState(
         sequence: Int,
         running: Bool,
+        locked: Bool,
         rows: [ServiceRow],
         status: String?
     ) {
@@ -561,6 +611,7 @@ public final class MenuBarViewModel: @unchecked Sendable {
             }
             _lastAppliedRefreshSequence = sequence
             _brokerRunning = running
+            _brokerLocked = locked
             _rows = rows
             _statusMessage = status
             return true

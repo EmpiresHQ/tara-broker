@@ -3,10 +3,16 @@ import Foundation
 public struct NotifiedState: Equatable, Sendable {
     public var endedServices: Set<String>
     public var versions: Set<String>
+    public var lockedNotified: Bool
 
-    public init(endedServices: Set<String> = [], versions: Set<String> = []) {
+    public init(
+        endedServices: Set<String> = [],
+        versions: Set<String> = [],
+        lockedNotified: Bool = false
+    ) {
         self.endedServices = endedServices
         self.versions = versions
+        self.lockedNotified = lockedNotified
     }
 }
 
@@ -31,14 +37,16 @@ public struct UserDefaultsNotifiedStateStore: NotifiedStateStore {
         }
         return NotifiedState(
             endedServices: Set(stored.endedServices),
-            versions: Set(stored.versions)
+            versions: Set(stored.versions),
+            lockedNotified: stored.lockedNotified ?? false
         )
     }
 
     public func save(_ state: NotifiedState) {
         let stored = Stored(
             endedServices: state.endedServices.sorted(),
-            versions: state.versions.sorted()
+            versions: state.versions.sorted(),
+            lockedNotified: state.lockedNotified
         )
         guard let data = try? JSONEncoder().encode(stored) else {
             return
@@ -49,6 +57,7 @@ public struct UserDefaultsNotifiedStateStore: NotifiedStateStore {
     private struct Stored: Codable {
         let endedServices: [String]
         let versions: [String]
+        let lockedNotified: Bool?
     }
 }
 
@@ -76,6 +85,7 @@ public struct AppNotification: Equatable, Sendable {
     public enum Kind: Equatable, Sendable {
         case loginEnded
         case versionAvailable
+        case brokerLocked
         case test
     }
 
@@ -104,17 +114,21 @@ public final class NotificationModel {
     private var state: NotifiedState
     private var pendingLogins: [PendingLogin] = []
     private var pendingVersions: [String] = []
+    private var pendingLocked = false
     private var loginInFlight = false
     private var versionInFlight: String?
+    private var lockedInFlight = false
 
     public init(store: NotifiedStateStore) {
         self.store = store
         self.state = store.load()
     }
 
-    func observe(services: [ServiceStatus]?, about: About?) {
+    func observe(services: [ServiceStatus]?, about: About?, locked: Bool = false) {
         observeServices(services)
         observeAbout(about)
+        let isLocked = locked || (services?.contains(where: { $0.locked }) ?? false)
+        observeLock(isLocked)
     }
 
     func takePendingAlerts() -> [PendingAlert] {
@@ -126,6 +140,10 @@ public final class NotificationModel {
         if versionInFlight == nil, let version = pendingVersions.first {
             versionInFlight = version
             alerts.append(versionAlert(version))
+        }
+        if !lockedInFlight, pendingLocked {
+            lockedInFlight = true
+            alerts.append(lockedAlert())
         }
         return alerts
     }
@@ -150,6 +168,15 @@ public final class NotificationModel {
                 return nil
             }
             return versionAlert(version)
+        case .brokerLocked:
+            guard lockedInFlight else {
+                return nil
+            }
+            guard pendingLocked else {
+                lockedInFlight = false
+                return nil
+            }
+            return lockedAlert()
         case .test:
             return nil
         }
@@ -178,6 +205,14 @@ public final class NotificationModel {
             if versionInFlight == version {
                 versionInFlight = nil
             }
+        case .brokerLocked:
+            let accepted = pendingLocked
+            pendingLocked = false
+            lockedInFlight = false
+            if accepted, !state.lockedNotified {
+                state.lockedNotified = true
+                store.save(state)
+            }
         case .test:
             return
         }
@@ -191,20 +226,33 @@ public final class NotificationModel {
             if versionInFlight == alert.version {
                 versionInFlight = nil
             }
+        case .brokerLocked:
+            lockedInFlight = false
         case .test:
             return
         }
     }
 
     @discardableResult
-    public func servicesUpdated(_ services: [ServiceStatus]?) -> [AppNotification] {
+    public func servicesUpdated(_ services: [ServiceStatus]?, locked: Bool = false) -> [AppNotification] {
         observeServices(services)
-        guard !pendingLogins.isEmpty else {
-            return []
+        let isLocked = locked || (services?.contains(where: { $0.locked }) ?? false)
+        observeLock(isLocked)
+        var notifications: [AppNotification] = []
+        if !pendingLogins.isEmpty {
+            let alert = loginAlert()
+            accept(alert)
+            notifications.append(alert.notification)
         }
-        let alert = loginAlert()
-        accept(alert)
-        return [alert.notification]
+        if !pendingLocked {
+            return notifications
+        }
+        lockedInFlight = true
+        if let alert = revalidate(lockedAlert()) {
+            accept(alert)
+            notifications.append(alert.notification)
+        }
+        return notifications
     }
 
     @discardableResult
@@ -260,6 +308,20 @@ public final class NotificationModel {
         pendingVersions.append(about.latest)
     }
 
+    private func observeLock(_ locked: Bool) {
+        if locked {
+            if !state.lockedNotified, !pendingLocked, !lockedInFlight {
+                pendingLocked = true
+            }
+            return
+        }
+        pendingLocked = false
+        if state.lockedNotified {
+            state.lockedNotified = false
+            store.save(state)
+        }
+    }
+
     private func loginAlert() -> PendingAlert {
         let services = pendingLogins.map(\.service)
         let titles = pendingLogins.map(\.title)
@@ -281,6 +343,17 @@ public final class NotificationModel {
             ),
             services: [],
             version: version
+        )
+    }
+
+    private func lockedAlert() -> PendingAlert {
+        PendingAlert(
+            notification: AppNotification(
+                kind: .brokerLocked,
+                message: "The broker is locked. Enter the password in Tara."
+            ),
+            services: [],
+            version: nil
         )
     }
 }

@@ -63,6 +63,74 @@ struct ControlSocketClientTests {
         }
         #expect(service.reason == "")
         #expect(service.offers.isEmpty)
+        #expect(service.locked == false)
+        #expect(service.lockedMessage == "")
+    }
+
+    @Test func servicesDecodeLockedFields() async throws {
+        let body = #"[{"service":"health","title":"Terviseportaal","state":"not_connected","expires_at":"","last_error":"","reason":"","offers":[],"locked":true,"locked_message":"the broker is locked, the owner must enter the password"}]"#
+        let broker = try FakeBroker { _, connection in
+            connection.sendJSON(status: 200, body: body)
+        }
+        defer { broker.stop() }
+
+        let client = ControlSocketClient(socketPath: broker.socketPath)
+        let services = try await client.services()
+
+        #expect(services.count == 1)
+        guard let service = services.first else {
+            Issue.record("missing service")
+            return
+        }
+        #expect(service.locked == true)
+        #expect(service.lockedMessage == "the broker is locked, the owner must enter the password")
+    }
+
+    @Test func unlockRouteSendsPasswordAndDecodesFixedAnswers() async throws {
+        let cases: [(Int, String, UnlockStatus)] = [
+            (200, #"{"status":"unlocked"}"#, .unlocked),
+            (401, #"{"status":"wrong_password"}"#, .wrongPassword),
+            (429, #"{"status":"wait","wait_seconds":42}"#, .wait(seconds: 42)),
+            (409, #"{"status":"no_password"}"#, .noPassword),
+            (409, #"{"status":"recovery_needed"}"#, .recoveryNeeded),
+        ]
+        for item in cases {
+            let broker = try FakeBroker { _, connection in
+                connection.sendJSON(status: item.0, reason: "Fixed", body: item.1)
+            }
+            defer { broker.stop() }
+            let client = ControlSocketClient(socketPath: broker.socketPath)
+            let answer = try await client.unlock(password: "synthetic password")
+            #expect(answer == item.2)
+            guard let request = broker.requests().first else {
+                Issue.record("missing unlock request")
+                continue
+            }
+            #expect(request.method == "POST")
+            #expect(request.target == "/v1/unlock")
+            #expect(request.headers["content-type"] == "application/json")
+            let fields = try JSONSerialization.jsonObject(with: request.body) as? [String: String]
+            #expect(fields == ["password": "synthetic password"])
+        }
+    }
+
+    @Test func olderBrokerWithoutUnlockRouteIsRefused() async throws {
+        let broker = try FakeBroker { _, connection in
+            connection.sendJSON(status: 404, reason: "Not Found", body: #"{"error":"not found"}"#)
+        }
+        defer { broker.stop() }
+
+        let client = ControlSocketClient(socketPath: broker.socketPath)
+        do {
+            _ = try await client.unlock(password: "synthetic password")
+            Issue.record("an older broker without /v1/unlock answered an unlock")
+        } catch let error as ControlError {
+            guard case let .refused(status, _) = error else {
+                Issue.record("unexpected unlock error: \(error)")
+                return
+            }
+            #expect(status == 404)
+        }
     }
 
     @Test func beginLoginRoute() async throws {

@@ -287,10 +287,11 @@ func TestDaemonLockedStateAndUnlock(t *testing.T) {
 		t.Fatalf("GET /v1/services locked=%v message=%q, want locked with the fixed message",
 			services[0].Locked, services[0].LockedMessage)
 	}
-	// The control socket has no unlock route.
-	resp, _ = ctlDo(t, ctlUnixClient(sock), http.MethodPost, "/v1/unlock", `{"password":"synthetic"}`)
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("POST /v1/unlock = %d, want 404", resp.StatusCode)
+	// A wrong tray unlock is refused with the fixed result and leaves the
+	// broker locked; the dashboard login below still unlocks it.
+	resp, body = ctlDo(t, ctlUnixClient(sock), http.MethodPost, "/v1/unlock", `{"password":"synthetic wrong password"}`)
+	if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(string(body), `"status":"wrong_password"`) {
+		t.Fatalf("POST /v1/unlock with a wrong password = %d %q, want 401 wrong_password", resp.StatusCode, string(body))
 	}
 
 	sess := connectMCP(t, info.MCPURL, token)
