@@ -145,20 +145,21 @@ func parseCategoryRows(container *html.Node) ([]licenceCategory, error) {
 	out := make([]licenceCategory, 0)
 	for _, tr := range trs {
 		cells := directCells(tr)
-		if len(cells) == 0 {
-			continue
+		if len(cells) != 4 {
+			return nil, errUnreadableAnswer
 		}
 		header := hasAncestorTag(tr, "thead")
+		cellTag := "td"
+		if header {
+			cellTag = "th"
+		}
 		for _, c := range cells {
-			if isTag(c, "th") {
-				header = true
+			if !isTag(c, cellTag) {
+				return nil, errUnreadableAnswer
 			}
 		}
 		if header {
 			continue
-		}
-		if len(cells) != 4 {
-			return nil, errUnreadableAnswer
 		}
 		out = append(out, licenceCategory{
 			Category:     normalizeText(textOf(cells[0])),

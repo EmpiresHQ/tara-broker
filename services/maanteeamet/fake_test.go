@@ -327,7 +327,7 @@ func (f *mntFake) SetContentMode(t *testing.T, mode string) {
 	case "", "changed_person", "company_role", "missing_label", "trailer",
 		"empty_vehicles", "missing_balance", "fees_incomplete_more",
 		"fees_incomplete_missing_script", "fees_incomplete_mismatch",
-		"identity_only_documents", "missing_category_table", "mixed_vehicle",
+		"identity_only_documents", "missing_category_table", "mixed_category_row", "mixed_vehicle",
 		"vehicle_error_no_marker", "bad_balance_double_comma",
 		"bad_balance_two_amounts", "fees_adjacent_before",
 		"fees_adjacent_after", "fees_missing_paginator_next":
@@ -1150,10 +1150,15 @@ func fakeDocumentsContent(mode string) string {
 	if mode == "missing_label" {
 		untilRow = ""
 	}
+	categoryRows := `<tr data-ri="0"><td>B</td><td>02.02.2024</td><td>Kehtiv</td><td>–</td></tr>` +
+		`<tr data-ri="1"><td>BE</td><td>01.01.2020</td><td>Kehtiv</td><td>Kood 123</td></tr>`
+	if mode == "mixed_category_row" {
+		categoryRows = `<tr data-ri="0"><th>B</th><td>02.02.2024</td><td>Kehtiv</td><td>–</td></tr>` +
+			`<tr data-ri="1"><td>BE</td><td>01.01.2020</td><td>Kehtiv</td><td>Kood 123</td></tr>`
+	}
 	categories := `<div id="docsTable:kategooriad"><table>` +
 		`<thead><tr><th>Kategooria</th><th>Algus</th><th>Tekst</th><th>Piirangud</th></tr></thead>` +
-		`<tbody><tr data-ri="0"><td>B</td><td>02.02.2024</td><td>Kehtiv</td><td>–</td></tr>` +
-		`<tr data-ri="1"><td>BE</td><td>01.01.2020</td><td>Kehtiv</td><td>Kood 123</td></tr></tbody>` +
+		`<tbody>` + categoryRows + `</tbody>` +
 		`</table></div>`
 	if mode == "missing_category_table" {
 		categories = `<div id="docsTable:kategooriad"></div>`
