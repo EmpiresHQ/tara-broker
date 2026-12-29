@@ -223,6 +223,7 @@ func (c *FakeClient) Refused() []tara.Request {
 func (c *FakeClient) Do(ctx context.Context, req tara.Request) (*tara.Response, error) {
 	c.mu.Lock()
 	closed := c.closed
+	authority := c.authority()
 	c.mu.Unlock()
 	if closed {
 		return nil, tara.Errf(tara.CodeBadRequest, "operation is over")
@@ -240,7 +241,7 @@ func (c *FakeClient) Do(ctx context.Context, req tara.Request) (*tara.Response, 
 		ConstantHeaders: c.constantHeaders,
 		CSRF:            tara.CSRFPolicy{Header: c.csrfHeader},
 	}
-	ep, path, err := tara.CheckAuthorizedForPolicy(c.endpoints, c.authority(), req, policy)
+	ep, path, err := tara.CheckAuthorizedForPolicy(c.endpoints, authority, req, policy)
 	if err != nil {
 		c.reject(req)
 		return nil, err
