@@ -17,7 +17,7 @@ Module `github.com/EmpiresHQ/tara-broker`, Go 1.26.0. Declarations below take ef
 | `tara/` | `tara` | `store`, `authn`, `internal/loginqr` |
 | `tara/taratest/` | `taratest` | `tara`, `service`, `authn`, `store`, `testutil/fakeportal` |
 | `service/` | `service` | `tara`, `authn` |
-| `services/**` | portal | `tara`, `service`, `authn`, reviewed `providers/{govsso,direct,dokobit}` |
+| `services/**` | portal | `tara`, `service`, `authn`, reviewed `providers/{govsso,direct,dokobit}`, and exact `golang.org/x/net/html` for strict HTML parsing |
 | `catalog/` | `catalog` | `service`, generated file alone imports portal leaves |
 | `internal/portalgen/` | `main` | none |
 | `internal/loginqr/` | `loginqr` | none |
@@ -35,7 +35,7 @@ Module `github.com/EmpiresHQ/tara-broker`, Go 1.26.0. Declarations below take ef
 
 Until E18-T8 keep the three existing daemon imports. Test files may additionally use `testutil/writecheck`, `tara/taratest`, `testutil/fakeportal`, `authn/authntest`, `authn`, `store`, `service` and the MCP SDK. Core and edge integration tests may import existing fixture portals and `providers/govsso`. Portal tests never import sibling portals. Allow tara/taratest to use testutil/fakeportal. No production dependencies on test helpers. No MVP imports.
 
-Review all in-process Go. Provider and portal production files may use pure data, encoding, URL, text, validation, context and time types. For `net/http` allow Header, Status* and Method* selectors only. Reject dot/blank imports, disguised selectors, raw networking, filesystem, environment, unsafe, cgo, exec, logging, escape directives, goroutines, init, mutable caches and real-time waits, including build-tagged files. Allow existing immutable declaration tables and compiled regexes. Only the helper uses scard.
+Review all in-process Go. Provider and portal production files may use pure data, encoding, URL, text, validation, context and time types. Portal production files may also import the exact package `golang.org/x/net/html` for strict HTML parsing; no subpackage, no other x/net package and no third-party import in provider source. For `net/http` allow Header, Status* and Method* selectors only. Reject dot/blank imports, disguised selectors, raw networking, filesystem, environment, unsafe, cgo, exec, logging, escape directives, goroutines, init, mutable caches and real-time waits, including build-tagged files. Allow existing immutable declaration tables and compiled regexes. Only the helper uses scard.
 
 `scripts/check-imports.sh` enforces this table.
 
@@ -48,7 +48,7 @@ Third-party modules, exact versions:
 | `github.com/skip2/go-qrcode` | v0.0.0-20200617195104-da1b6568686e | `internal/loginqr`, legacy `dashboard` and `cmd/tara-brokerd` during migration |
 | `github.com/ebfe/scard` | v0.0.0-20241214075232-7af069cabc25 | `cmd/tara-cardsign` (E17) |
 | `golang.org/x/term` | v0.49.0 | `cmd/tara-brokerd` (reading a password without echo) |
-| `golang.org/x/net` | v0.57.0 | `dashboard` (E22-T2b public suffix validation) |
+| `golang.org/x/net` | v0.57.0 | `dashboard` (E22-T2b public suffix validation), `services/maanteeamet` (exact `golang.org/x/net/html` parsing) |
 
 ## 2. Time
 

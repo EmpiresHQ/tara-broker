@@ -10,8 +10,9 @@ import (
 	p2 "github.com/EmpiresHQ/tara-broker/services/health"
 	p3 "github.com/EmpiresHQ/tara-broker/services/health/providers/eperearstikeskus"
 	p4 "github.com/EmpiresHQ/tara-broker/services/health/providers/perearst24"
-	p5 "github.com/EmpiresHQ/tara-broker/services/rahvastikuregister"
-	p6 "github.com/EmpiresHQ/tara-broker/services/ska"
+	p5 "github.com/EmpiresHQ/tara-broker/services/maanteeamet"
+	p6 "github.com/EmpiresHQ/tara-broker/services/rahvastikuregister"
+	p7 "github.com/EmpiresHQ/tara-broker/services/ska"
 )
 
 // builtins returns one fresh plugin per registered portal, ordered by import
@@ -25,5 +26,6 @@ func builtins() []service.Plugin {
 		p4.Plugin(),
 		p5.Plugin(),
 		p6.Plugin(),
+		p7.Plugin(),
 	}
 }
