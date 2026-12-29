@@ -633,40 +633,32 @@ func TestLoginDetour(t *testing.T) {
 }
 
 // TestFailLogin covers FailLogin: the next poll reports an error and the one
-// after it is normal again.
+// after it is normal again, with or without a message.
 func TestFailLogin(t *testing.T) {
-	p, c, _ := confirmedSetup(t)
+	for _, tc := range []struct {
+		name    string
+		message string
+		want    string
+	}{
+		{"message", "SECRET", `{"status":"ERROR","error":"X","message":"SECRET"}`},
+		{"empty message", "", `{"status":"ERROR","error":"X","message":""}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, c, _ := confirmedSetup(t)
 
-	p.FailLogin("SECRET")
-	status, body := pollQR(t, c, p, "")
-	if status != http.StatusOK {
-		t.Fatalf("the poll after FailLogin answered %d, want 200", status)
-	}
-	if want := `{"status":"ERROR","error":"X","message":"SECRET"}`; body != want {
-		t.Fatalf("the poll after FailLogin does not answer %q", want)
-	}
+			p.FailLogin(tc.message)
+			status, body := pollQR(t, c, p, "")
+			if status != http.StatusOK {
+				t.Fatalf("the poll after FailLogin answered %d, want 200", status)
+			}
+			if body != tc.want {
+				t.Fatalf("the poll after FailLogin does not answer %q", tc.want)
+			}
 
-	if got := decodeQR(t, mustPoll(t, c, p, "")).Status; got != "PENDING" {
-		t.Fatalf("the poll after the failed one reports %q, want PENDING", got)
-	}
-}
-
-// TestFailLoginEmptyMessage covers FailLogin with an empty message: TARA still
-// reports the failure it was asked for.
-func TestFailLoginEmptyMessage(t *testing.T) {
-	p, c, _ := confirmedSetup(t)
-
-	p.FailLogin("")
-	status, body := pollQR(t, c, p, "")
-	if status != http.StatusOK {
-		t.Fatalf("the poll after FailLogin answered %d, want 200", status)
-	}
-	if want := `{"status":"ERROR","error":"X","message":""}`; body != want {
-		t.Fatalf("the poll after FailLogin does not answer %q", want)
-	}
-
-	if got := decodeQR(t, mustPoll(t, c, p, "")).Status; got != "PENDING" {
-		t.Fatalf("the poll after the failed one reports %q, want PENDING", got)
+			if got := decodeQR(t, mustPoll(t, c, p, "")).Status; got != "PENDING" {
+				t.Fatalf("the poll after the failed one reports %q, want PENDING", got)
+			}
+		})
 	}
 }
 

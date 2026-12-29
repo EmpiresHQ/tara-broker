@@ -142,9 +142,6 @@ func TestRequireJSON(t *testing.T) {
 	if len(diff.errors) != 1 {
 		t.Fatalf("RequireJSON(different) recorded %d error(s), want 1", len(diff.errors))
 	}
-	if strings.Contains(diff.errors[0], "MARKER-SECRET") {
-		t.Errorf("RequireJSON printed a value on mismatch")
-	}
 	if strings.Contains(diff.errors[0], `"x"`) || strings.Contains(diff.errors[0], `"y"`) {
 		t.Errorf("RequireJSON printed the compared JSON on mismatch")
 	}

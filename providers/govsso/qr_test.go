@@ -534,14 +534,16 @@ func TestQRPollFailures(t *testing.T) {
 // are fixed failures, and no link of such an answer is exposed.
 func TestQRInitAnswerRefusals(t *testing.T) {
 	cases := []struct {
-		label  string
-		init   authn.Reply
-		wanted error
+		label     string
+		init      authn.Reply
+		wanted    error
+		forbidden string
 	}{
-		{"a server failure is not understood", authn.Reply{Status: 500, Body: []byte(`{}`)}, errNotUnderstood},
-		{"a refused answer is not understood", authn.Reply{Status: 403, Body: []byte(`{"error":"Ei"]}`)}, errNotUnderstood},
-		{"an errored JSON answer is a rejection", pending(`{"error":"Liiga palju päringuid"}`), errRejected},
-		{"an errored answer's link is not shown", pending(`{"error":"x","deviceLink":"` + testLinkOne + `"}`), errRejected},
+		{"a server failure is not understood", authn.Reply{Status: 500, Body: []byte(`{}`)}, errNotUnderstood, "{}"},
+		{"a refused answer is not understood", authn.Reply{Status: 403, Body: []byte(`{"error":"Ei"]}`)}, errNotUnderstood, "Ei"},
+		{"a refused HTML answer is not understood", authn.Reply{Status: 403, Body: []byte(`<html>Keelatud p&auml;ring</html>`)}, errNotUnderstood, "Keelatud"},
+		{"an errored JSON answer is a rejection", pending(`{"error":"Liiga palju päringuid"}`), errRejected, "Liiga palju"},
+		{"an errored answer's link is not shown", pending(`{"error":"x","deviceLink":"` + testLinkOne + `"}`), errRejected, testLinkOne},
 	}
 	for _, tc := range cases {
 		t.Run(tc.label, func(t *testing.T) {
@@ -557,6 +559,9 @@ func TestQRInitAnswerRefusals(t *testing.T) {
 			}
 			if len(s.rt.Prompts) != 0 {
 				t.Error("the attempt showed a link from an answer that must be refused before it is read")
+			}
+			if strings.Contains(err.Error(), tc.forbidden) {
+				t.Error("the failure echoed the portal answer")
 			}
 		})
 	}
@@ -582,22 +587,6 @@ func TestQRInitAnswersWithPage(t *testing.T) {
 	}
 	if len(s.rt.Prompts) != 1 {
 		t.Errorf("the attempt showed %d prompts, want the one link from the poll", len(s.rt.Prompts))
-	}
-}
-
-func TestQRInitRejected(t *testing.T) {
-	s := newQRScript(t, testNow)
-	s.landing = goodLanding()
-	s.init = authn.Reply{Status: 403, Body: []byte(`<html>Keelatud p&auml;ring</html>`)}
-	_, err := runQRTest(t, s)
-	if !errors.Is(err, errNotUnderstood) {
-		t.Fatalf("Run: err = %v, want the fixed init failure", err)
-	}
-	if len(s.rt.Requests) != 2 {
-		t.Errorf("the attempt sent %d requests after the failed init, want 2", len(s.rt.Requests))
-	}
-	if strings.Contains(err.Error(), "Keelatud") {
-		t.Error("the failure echoed the portal answer")
 	}
 }
 

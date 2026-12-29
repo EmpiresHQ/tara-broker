@@ -407,6 +407,9 @@ func TestFetchWrongSum(t *testing.T) {
 	if err == nil {
 		t.Fatalf("Fetch accepted an archive whose sha256 does not match, returned %d bytes", len(got))
 	}
+	if want := "the release archive does not match its SHA-256 in SHA256SUMS"; err.Error() != want {
+		t.Errorf("error = %q, want %q", err.Error(), want)
+	}
 	if strings.Contains(err.Error(), wrongHex) {
 		t.Error("the error contains the downloaded checksum from SHA256SUMS")
 	}

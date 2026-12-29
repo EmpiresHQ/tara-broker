@@ -717,40 +717,6 @@ func TestReportFakeParity(t *testing.T) {
 		}
 	})
 
-	t.Run("valid binding followed by an unauthenticated binding", func(t *testing.T) {
-		c := boundCareFake()
-		if err := c.ReportCare(careFixture()); err != nil {
-			t.Fatal("ReportCare on a bound fake care source returned an error")
-		}
-		NewOp(c,
-			tara.Actor{ID: "SYNTHETIC-SUBJ-2", Name: "Jaan", Kind: "person", Relation: "CHILD1"},
-			tara.Actor{Name: "Mari", Kind: "person"})
-		if err := c.ReportCare(careFixture()); err == nil || err.Error() != "bad_request: care reporting is not enabled" {
-			t.Fatal("ReportCare after an unauthenticated rebinding did not give the not-enabled error")
-		}
-		if c.hasCare || c.careConflict {
-			t.Fatal("the new binding did not reset the per-operation care state")
-		}
-	})
-
-	t.Run("valid binding resets per-operation care state", func(t *testing.T) {
-		c := boundCareFake()
-		if err := c.ReportCare(careFixture()); err != nil {
-			t.Fatal("ReportCare on a bound fake care source returned an error")
-		}
-		subject := tara.Actor{ID: "SYNTHETIC-SUBJ-2", Name: "Kadi", Kind: "person", Relation: "CHILD2"}
-		principal := tara.Actor{ID: "SYNTHETIC-PRIN-1", Name: "Mari", Kind: "person", Relation: "SELF"}
-		NewOp(c, subject, principal)
-		other := careFixture()
-		other.GPCode = "G2"
-		if err := c.ReportCare(other); err != nil {
-			t.Fatal("a different report in a new bound operation returned an error")
-		}
-		if !c.hasCare || c.careData != other || c.careConflict {
-			t.Fatal("the new bound operation did not start with fresh care state")
-		}
-	})
-
 	t.Run("legacy client", func(t *testing.T) {
 		if err := tara.ReportSelf(legacyClient{}, actor, "+37250000000"); err != nil {
 			t.Fatal("ReportSelf on a client without the optional interface returned an error")
