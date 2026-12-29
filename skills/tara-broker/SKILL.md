@@ -1,6 +1,6 @@
 ---
 name: tara-broker
-description: Use when the owner asks about their own or their children's data in Estonian state portals (health records, prescriptions, referrals, vaccinations, appointments, certificates from Terviseportaal; benefits, leave days, pensions and applications from Sotsiaalkindlustusamet). Reads through the tara-broker MCP server and books appointments when the owner agrees.
+description: Use when the owner asks about their own or their children's data in Estonian state portals (health records, prescriptions, referrals, vaccinations, appointments, certificates from Terviseportaal; benefits, leave days, pensions and applications from Sotsiaalkindlustusamet; driver's licence, vehicle and state fee data from Maanteeamet/Transpordiamet). Reads through the tara-broker MCP server and books appointments when the owner agrees.
 ---
 
 # tara-broker
@@ -102,6 +102,13 @@ sure that there is no booking. The table below is for reading.
 - The four tools return only named typed fields; unmeasured array entries are
   represented by counts only. Free text is returned as written except
   link-shaped words, which become `[link]`.
+
+## Reading Maanteeamet fields
+
+Maanteeamet (Transpordiamet) currently offers only `whoami`: the personal
+code (without the `EE` prefix) and name of the person logged in. The broker
+always stays the person who logged in; a company role on the portal is
+refused. Reading tools for vehicles, documents and state fees follow.
 
 ## Booking an appointment
 
