@@ -799,6 +799,7 @@ func TestCarePerPatient(t *testing.T) {
 		t.Error("a represented actor with unknown switchability was not recorded")
 	}
 
+	unlockTestStore(t, s)
 	// A new login resets roster readiness: the cached child row is not enough
 	// until a fresh principal-scoped discovery marks the roster ready again.
 	if err := s.SaveLogin(Principal{ID: identityOwnerCode, Name: "Mari Maasikas"}, Session{

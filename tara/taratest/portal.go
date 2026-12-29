@@ -19,6 +19,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 // PortalCase is one portal's lifecycle case for CheckPortal. Login drives one
@@ -367,10 +368,7 @@ func (r *portalRun) openCore() error {
 		}
 		r.storeDir = dir
 	}
-	st, err := store.Open(r.storeDir)
-	if err != nil {
-		return err
-	}
+	st := storetest.Open(r.t, r.storeDir)
 	opts := r.options
 	opts.Store = st
 	core, err := tara.New(opts)

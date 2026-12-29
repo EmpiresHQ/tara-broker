@@ -52,6 +52,7 @@ func newGrantFormFixture(t *testing.T, broker *taratest.FakeBroker, providers []
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	unlockTestStore(t, s)
 	return &grantFormFixture{d: d, store: s, broker: broker}
 }
 

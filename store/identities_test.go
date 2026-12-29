@@ -93,7 +93,7 @@ func expectSource(t *testing.T, id KnownIdentity, index int, service, role, name
 }
 
 func TestIdentityMerge(t *testing.T) {
-	s := openTest(t)
+	s := openUnlockedTest(t)
 
 	// Two portals with different spellings, plus an out-of-order older
 	// observation that widens first_seen without rolling the name back.
@@ -460,7 +460,7 @@ func TestSeedOwnerAndChild(t *testing.T) {
 // failed session write leaves no observation behind, and a save without the
 // verified-login marker records nothing. Failure messages never print codes.
 func TestLoginRegistryAtomic(t *testing.T) {
-	s := openTest(t)
+	s := openUnlockedTest(t)
 
 	if err := execRaw(s, `CREATE TEMP TRIGGER sessions_fail BEFORE INSERT ON sessions
 		BEGIN SELECT RAISE(ABORT, 'test'); END`); err != nil {
@@ -562,7 +562,7 @@ func TestLoginRegistryAtomic(t *testing.T) {
 // in the login transaction and rolled back with it, and that ObservePerson
 // persists a principal hint only for the matching verified person.
 func TestLoginPhoneHintAtomic(t *testing.T) {
-	s := openTest(t)
+	s := openUnlockedTest(t)
 	const hint = "+37250000000"
 
 	ownerContact := func(t *testing.T) (hintPerson sql.NullInt64, hintPhone string, revision int64) {
@@ -659,7 +659,7 @@ func TestLoginPhoneHintAtomic(t *testing.T) {
 // automatically in auto mode, with no owner input and no extra revision bump
 // for the second portal.
 func TestOneKnownOwner(t *testing.T) {
-	s := openTest(t)
+	s := openUnlockedTest(t)
 	seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
 	seedPrincipal(t, s, "eesti", "EE"+identityOwnerCode, "MARI MAASIKAS", 200, "")
 
@@ -698,7 +698,7 @@ func TestOneKnownOwner(t *testing.T) {
 // mode without any silent choice and that a represented child never becomes a
 // candidate.
 func TestOwnerAmbiguity(t *testing.T) {
-	s := openTest(t)
+	s := openUnlockedTest(t)
 	seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
 	seedPrincipal(t, s, "fines", identityFinesCode, "Fines Person", 200, "")
 
@@ -841,7 +841,7 @@ func TestClearSurvivesRediscovery(t *testing.T) {
 // another owner and that its portal hint is not shown for the other owner.
 func TestOwnerChangeClearsPhone(t *testing.T) {
 	const phone = "+37250000006"
-	s := openTest(t)
+	s := openUnlockedTest(t)
 	seedAdminSetup(t, s)
 	seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, phone)
 	seedPrincipal(t, s, "fines", identityFinesCode, "Fines Person", 200, "")
@@ -918,7 +918,7 @@ func TestOwnerChangeClearsPhone(t *testing.T) {
 // when it changes, and is suppressed after a clear.
 func TestPhoneHintNeedsConfirmation(t *testing.T) {
 	const hint = "+37250000007"
-	s := openTest(t)
+	s := openUnlockedTest(t)
 	seedAdminSetup(t, s)
 	seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, hint)
 
@@ -1074,7 +1074,7 @@ func TestOtherPrincipalHintIgnored(t *testing.T) {
 		ownerHint = "+37250000009"
 		otherHint = "+37250000010"
 	)
-	s := openTest(t)
+	s := openUnlockedTest(t)
 	seedAdminSetup(t, s)
 	seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
 	seedPrincipal(t, s, "fines", identityFinesCode, "Fines Person", 200, "")
@@ -1134,7 +1134,7 @@ func TestOtherPrincipalHintIgnored(t *testing.T) {
 
 	// A manual selection ignores hints of other people and keeps the exact
 	// entered code's own hint when its portal proof arrives.
-	m := openTest(t)
+	m := openUnlockedTest(t)
 	seedAdminSetup(t, m)
 	if err := m.SaveOwnerContact(OwnerContact{IDCode: identityOtherCode, Revision: 1}, 10); err != nil {
 		t.Fatal("SaveOwnerContact rejected a manual personal code")
@@ -1174,7 +1174,7 @@ func TestOtherPrincipalHintIgnored(t *testing.T) {
 // even when the service's current principal row names them.
 func TestChildIsNotOwner(t *testing.T) {
 	t.Run("enrolled principal", func(t *testing.T) {
-		s := openTest(t)
+		s := openUnlockedTest(t)
 		seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
 		owner, err := s.KnownIdentity(identityOwnerCode)
 		if err != nil {
@@ -1202,7 +1202,7 @@ func TestChildIsNotOwner(t *testing.T) {
 	})
 
 	t.Run("represented candidate as current principal", func(t *testing.T) {
-		s := openTest(t)
+		s := openUnlockedTest(t)
 		seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
 		if err := s.ReplaceActors("health", identityOwnerCode, []ActorRow{
 			{ID: identityOwnerCode, Name: "Mari Maasikas", Kind: "person", Relation: "SELF", Switchable: "no", CheckedAt: 110},
@@ -1219,7 +1219,7 @@ func TestChildIsNotOwner(t *testing.T) {
 	})
 
 	t.Run("other service enrollment as current principal", func(t *testing.T) {
-		s := openTest(t)
+		s := openUnlockedTest(t)
 		seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
 		seedPrincipal(t, s, "eesti", "EE"+identityOtherCode, "Other Person", 120, "")
 		if err := execRaw(s, `UPDATE principals SET id = ? WHERE service = 'health'`, identityOtherCode); err != nil {

@@ -16,6 +16,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 // Synthetic practitioner answers and identities for the care observation
@@ -906,10 +907,7 @@ func newRefusalHealthEnv(t *testing.T, withChild bool, uncapped ...bool) *refusa
 	p.SetTTL(48 * time.Hour)
 
 	dir := filepath.Join(t.TempDir(), "state")
-	st, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("store.Open returned an error")
-	}
+	st := storetest.Open(t, dir)
 	t.Cleanup(func() { st.Close() })
 
 	svc := New(Options{Origin: p.URL})
@@ -1105,8 +1103,9 @@ func TestOnlyPractitionerDenied(t *testing.T) {
 		if page := healthCarePage(t, env.st, env.ownerPerson); page.Current != nil {
 			t.Error("a denied background GET stored a care assignment")
 		}
-		// The row is written after the GET that login waits for.
-		fakeportal.Eventually(t, func() bool { return len(readHealthRefusalRows(t, env)) > 0 })
+		// The refusal is written after the GET that login waits for; wait for the
+		// care pass's audit row before closing the core and reading the store file.
+		waitHealthCareAudits(t, env.st, 1)
 		rows := readHealthRefusalRows(t, env)
 		if len(rows) != 1 {
 			t.Fatalf("the background GET stored %d refusal row(s), want 1", len(rows))

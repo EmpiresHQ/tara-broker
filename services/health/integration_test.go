@@ -14,6 +14,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 // The synthetic people this file's integration tests use. The ids are
@@ -66,10 +67,7 @@ func newIntegrationCoreFor(t *testing.T, principalID, principalName, childID, ch
 	p.AddChild(principalID, childID)
 	p.SetTTL(integrationTTL)
 
-	st, err := store.Open(filepath.Join(t.TempDir(), "state"))
-	if err != nil {
-		t.Fatalf("store.Open returned an error: %v", err)
-	}
+	st := storetest.Open(t, filepath.Join(t.TempDir(), "state"))
 	t.Cleanup(func() { st.Close() })
 
 	svc := New(Options{Origin: p.URL})
@@ -478,10 +476,7 @@ func newDailyCareIntegrationCore(t *testing.T) (*tara.Core, *fakeportal.Portal, 
 	p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, taratest.Testdata(t, "contact-details.json"))
 	p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, taratest.Testdata(t, "ehic.json"))
 
-	st, err := store.Open(filepath.Join(t.TempDir(), "state"))
-	if err != nil {
-		t.Fatalf("store.Open returned an error")
-	}
+	st := storetest.Open(t, filepath.Join(t.TempDir(), "state"))
 	t.Cleanup(func() { st.Close() })
 
 	svc := New(Options{Origin: p.URL})
@@ -754,10 +749,7 @@ func TestRecoveredChildNotAssumed(t *testing.T) {
 	p.SetTTL(integrationTTL)
 
 	dir := filepath.Join(t.TempDir(), "state")
-	st, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("store.Open returned an error: %v", err)
-	}
+	st := storetest.Open(t, dir)
 	var current *tara.Core
 	var currentStore *store.Store = st
 	t.Cleanup(func() {
@@ -829,10 +821,7 @@ func TestRecoveredChildNotAssumed(t *testing.T) {
 	}
 	currentStore = nil
 
-	st2, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("reopening the store returned an error: %v", err)
-	}
+	st2 := storetest.Open(t, dir)
 	currentStore = st2
 	release := p.Hold(http.MethodGet, "/api/auth/representatives")
 	defer release()

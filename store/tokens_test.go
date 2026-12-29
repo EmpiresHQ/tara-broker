@@ -1551,7 +1551,7 @@ func TestRevokedMayLogin(t *testing.T) {
 	})
 
 	t.Run("known matching principal", func(t *testing.T) {
-		s := openTest(t)
+		s := openUnlockedTest(t)
 		if err := s.SetServiceEnabled("eesti", true, nil); err != nil {
 			t.Fatalf("SetServiceEnabled: %v", err)
 		}

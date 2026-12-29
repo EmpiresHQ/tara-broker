@@ -1,6 +1,10 @@
 package tara
 
-import "context"
+import (
+	"context"
+
+	"github.com/EmpiresHQ/tara-broker/store"
+)
 
 // Run executes fn as one exclusive operation on the service's session, with
 // that session verified to resolve to actorID. "" means the principal.
@@ -21,6 +25,9 @@ func (c *Core) Run(ctx context.Context, service, actorID string, hooks RunHooks,
 	s, ok := c.svcs[service]
 	if !ok {
 		return nil, Actor{}, reject(hooks, Errf(CodeBadRequest, "unknown service"))
+	}
+	if c.locked() {
+		return nil, Actor{}, reject(hooks, Errf(CodeNotConnected, "%s", store.LockedMessage))
 	}
 	if !c.opts.Store.Healthy() {
 		return nil, Actor{}, reject(hooks, Errf(CodeStorage, "store is not available"))

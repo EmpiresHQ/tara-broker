@@ -3,7 +3,6 @@ package liveqr
 import (
 	"errors"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +13,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 const (
@@ -39,16 +39,7 @@ var (
 
 func openTestStore(t *testing.T) *store.Store {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "state"))
-	if err != nil {
-		t.Fatal("store.Open failed")
-	}
-	t.Cleanup(func() {
-		if err := st.Close(); err != nil {
-			t.Error("store.Close failed")
-		}
-	})
-	return st
+	return storetest.OpenTemp(t)
 }
 
 func newTestManager(t *testing.T, clock tara.Clock, broker tara.Broker, st *store.Store) *Manager {

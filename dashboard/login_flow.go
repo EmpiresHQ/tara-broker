@@ -185,6 +185,10 @@ func (d *Dashboard) postServiceLogin(w http.ResponseWriter, r *http.Request) {
 		writeText(w, http.StatusBadRequest, loginSetupMissingText)
 		return
 	}
+	if d.lock != nil && d.lock.Locked() {
+		writeText(w, http.StatusConflict, store.LockedMessage)
+		return
+	}
 
 	opt := tara.LoginOptions{Binding: offer.Binding, Method: method}
 	if offer.Card {

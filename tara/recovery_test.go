@@ -19,6 +19,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 // recoverySession stores what an earlier run of the daemon leaves behind: the
@@ -86,19 +87,22 @@ func countRequests(p *fakeportal.Portal, method, path string) int {
 // is edited by a short-lived second connection while the store is closed.
 type recoveryStore struct {
 	*store.Store
-	dir string
+	dir  string
+	keys *store.Keyring
 }
 
 // openRecoveryStore opens a store in a directory the test keeps the path of.
 func openRecoveryStore(t *testing.T) *recoveryStore {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "state")
-	st, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("store.Open returned an error: %v", err)
+	st := storetest.Open(t, dir)
+	keyring := store.NewKeyring(st, func() time.Time { return time.Unix(1700000000, 0) }, 1000,
+		func(_, password string) bool { return password == storetest.TestPassword })
+	// Keep a keyring that can seal malformed test values with the same open key.
+	if res := keyring.Unlock(storetest.TestPassword); res.Status != store.UnlockUnlocked {
+		t.Fatalf("reopening the test keyring: %q", res.Status)
 	}
-	t.Cleanup(func() { st.Close() })
-	return &recoveryStore{Store: st, dir: dir}
+	return &recoveryStore{Store: st, dir: dir, keys: keyring}
 }
 
 // rawSQL runs one statement against the store's file with the store closed,
@@ -120,12 +124,21 @@ func (rs *recoveryStore) rawSQL(t *testing.T, stmt string, args ...any) {
 	if err := db.Close(); err != nil {
 		t.Fatalf("closing the direct connection returned an error")
 	}
-	reopened, err := store.Open(rs.dir)
-	if err != nil {
-		t.Fatalf("reopening the store returned an error")
+	rs.Store = storetest.Open(t, rs.dir)
+	rs.keys = store.NewKeyring(rs.Store, func() time.Time { return time.Unix(1700000000, 0) }, 1000,
+		func(_, password string) bool { return password == storetest.TestPassword })
+	if res := rs.keys.Unlock(storetest.TestPassword); res.Status != store.UnlockUnlocked {
+		t.Fatalf("reopening the test keyring: %q", res.Status)
 	}
-	rs.Store = reopened
-	t.Cleanup(func() { reopened.Close() })
+}
+
+func (rs *recoveryStore) sealCookies(t *testing.T, service, plaintext string) string {
+	t.Helper()
+	sealed, err := rs.keys.Encrypt([]byte(plaintext), "tara-broker:session:cookies:v1:"+service)
+	if err != nil {
+		t.Fatalf("sealing malformed cookies: %v", err)
+	}
+	return sealed
 }
 
 // TestRecoverLiveSession checks the ordinary restart: the stored session is
@@ -258,7 +271,7 @@ func TestRecoverUnreadable(t *testing.T) {
 	p := fakeportal.New(t)
 	now := p.Clock.Now()
 	recoverySession(t, rs.Store, p, now.Add(time.Hour), time.Time{})
-	rs.rawSQL(t, `UPDATE sessions SET cookies = ? WHERE service = ?`, `{"broken":`, runService)
+	rs.rawSQL(t, `UPDATE sessions SET cookies = ? WHERE service = ?`, rs.sealCookies(t, runService, `{"broken":`), runService)
 	p.ResetRequests()
 
 	c := newTestCore(t, rs.Store, p, newTestService(p))
@@ -1532,7 +1545,7 @@ func TestRestartPreservesSuspension(t *testing.T) {
 		}
 		expectCardState(t, "after the saved owner login", cardStateOf(t, rs.Store, runService),
 			registryOwnerCode, "enrolled", "")
-		rs.rawSQL(t, `UPDATE sessions SET cookies = ? WHERE service = ?`, `{"broken":`, runService)
+		rs.rawSQL(t, `UPDATE sessions SET cookies = ? WHERE service = ?`, rs.sealCookies(t, runService, `{"broken":`), runService)
 		p.ResetRequests()
 
 		c := newCardCoreWith(t, rs.Store, p, signer, nil)
@@ -1583,7 +1596,7 @@ func TestRestartPreservesSuspension(t *testing.T) {
 			t.Fatalf("SaveLogin returned an error: %v", err)
 		}
 		rs.rawSQL(t, `UPDATE services SET card_state = 'suspended', card_stop = 'cancelled' WHERE name = ?`, runService)
-		rs.rawSQL(t, `UPDATE sessions SET cookies = ? WHERE service = ?`, `{"broken":`, runService)
+		rs.rawSQL(t, `UPDATE sessions SET cookies = ? WHERE service = ?`, rs.sealCookies(t, runService, `{"broken":`), runService)
 		p.ResetRequests()
 
 		c := newCardCoreWith(t, rs.Store, p, signer, nil)

@@ -13,6 +13,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 func newLoginCore(t *testing.T, f *fakePortal) (*tara.Core, *fakeportal.FakeClock) {
@@ -25,10 +26,7 @@ func newLoginCoreStore(t *testing.T, f *fakePortal) (*tara.Core, *fakeportal.Fak
 	t.Helper()
 	clock := fakeportal.NewFakeClock(time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC))
 	f.SetNow(clock.Now)
-	st, err := store.Open(filepath.Join(t.TempDir(), "state"))
-	if err != nil {
-		t.Fatalf("store.Open returned an error: %v", err)
-	}
+	st := storetest.Open(t, filepath.Join(t.TempDir(), "state"))
 	svc := newService(f.Origin())
 	policy := tara.Policy{
 		Session: sessionPolicy(),

@@ -41,6 +41,27 @@ type Core struct {
 	cardMu        sync.Mutex
 	cardService   string
 	cardAttemptID string
+
+	// restoreMu guards restored: stored sessions are restored once per
+	// locked-to-unlocked transition, on the workers Start already launched.
+	restoreMu sync.Mutex
+	restored  bool
+}
+
+func (c *Core) locked() bool {
+	return c != nil && c.opts.Locked != nil && c.opts.Locked()
+}
+
+// Wake signals every service worker after the public lock opens.
+func (c *Core) Wake() {
+	if c == nil {
+		return
+	}
+	for _, name := range c.order {
+		if s := c.svcs[name]; s != nil {
+			s.signal()
+		}
+	}
 }
 
 // A *Core is what the router and the dashboard take.
@@ -361,24 +382,74 @@ func (c *Core) bindPolicies(policies map[string]Policy) error {
 
 // Start reads the stored state of every service first, and starts one worker
 // per service only when every read succeeded: a core that half remembers its
-// services is worse than one that does not start. A stored session is not
-// waited for here: the worker hands it to the portal's session check after
-// Start has returned.
+// services is worse than one that does not start. Only the non-secret state is
+// read while the broker is locked; stored sessions are restored on unlock. A
+// stored session is not waited for here: the worker hands it to the portal's
+// session check after Start has returned.
 func (c *Core) Start() error {
-	type stored struct {
-		enabled   bool
-		principal *Actor
-		session   storedSession
-		card      store.CardState
-		cardKnown bool
-	}
-	restored := make(map[string]stored, len(c.order))
 	now := c.clock.Now()
+	locked := c.locked()
+	restored, err := c.readStoredServices(!locked, now)
+	if err != nil {
+		return err
+	}
+	if err := c.applyStoredServices(restored, now, !locked); err != nil {
+		return err
+	}
+	if !locked {
+		c.restoreMu.Lock()
+		c.restored = true
+		c.restoreMu.Unlock()
+	}
 
+	for _, name := range c.order {
+		c.wg.Add(1)
+		go c.worker(c.svcs[name])
+	}
+	return nil
+}
+
+// RestoreSessions restores the stored sessions after the owner unlocked the
+// data key. It runs once per locked-to-unlocked transition, on the workers
+// Start already launched; the unlock step retries it after a failed step.
+func (c *Core) RestoreSessions() error {
+	if c == nil {
+		return nil
+	}
+	c.restoreMu.Lock()
+	defer c.restoreMu.Unlock()
+	if c.restored {
+		return nil
+	}
+	now := c.clock.Now()
+	restored, err := c.readStoredServices(true, now)
+	if err != nil {
+		return err
+	}
+	if err := c.applyStoredServices(restored, now, true); err != nil {
+		return err
+	}
+	c.restored = true
+	for _, name := range c.order {
+		c.svcs[name].signal()
+	}
+	return nil
+}
+
+type storedServiceState struct {
+	enabled   bool
+	principal *Actor
+	session   storedSession
+	card      store.CardState
+	cardKnown bool
+}
+
+func (c *Core) readStoredServices(withSessions bool, now time.Time) (map[string]storedServiceState, error) {
+	restored := make(map[string]storedServiceState, len(c.order))
 	for _, name := range c.order {
 		enabled, err := c.opts.Store.ServiceEnabled(name)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		var principal *Actor
 		p, err := c.opts.Store.LoadPrincipal(name)
@@ -390,18 +461,18 @@ func (c *Core) Start() error {
 		case errors.Is(err, store.ErrNotFound):
 			// Nobody has logged in to this service yet.
 		default:
-			return err
+			return nil, err
 		}
-		found := stored{enabled: enabled, principal: principal}
+		found := storedServiceState{enabled: enabled, principal: principal}
 		card, cardErr := c.opts.Store.CardState(name)
 		switch {
 		case cardErr == nil:
 			found.card, found.cardKnown = card, true
 		case errors.Is(cardErr, store.ErrNotFound):
 		default:
-			return cardErr
+			return nil, cardErr
 		}
-		if enabled {
+		if withSessions && enabled {
 			portalOrigin := ""
 			if s := c.svcs[name]; s != nil && s.def != nil {
 				if canonical, _, ok := normalizeOrigin(s.def.Origin()); ok {
@@ -410,17 +481,20 @@ func (c *Core) Start() error {
 			}
 			found.session, err = readStoredSession(c.opts.Store, name, principal != nil, c.svcs[name].policy, portalOrigin, now)
 			if err != nil {
-				return err
+				return nil, err
 			}
 		}
 		restored[name] = found
 	}
+	return restored, nil
+}
 
+func (c *Core) applyStoredServices(restored map[string]storedServiceState, now time.Time, reconcile bool) error {
 	for _, name := range c.order {
 		s := c.svcs[name]
 		got := restored[name]
 		var dropErr error
-		if got.enabled {
+		if reconcile && got.enabled && !got.session.decryptFailed {
 			// A row nobody may use is removed before the worker starts, together
 			// with the durable card transition its reason calls for. It is not a
 			// read: a store that cannot take the write does not keep the daemon
@@ -435,7 +509,13 @@ func (c *Core) Start() error {
 				got.session.row = nil
 				got.session.reason = "expired"
 			}
-		} else if got.session.drop {
+		} else if got.enabled && got.session.decryptFailed {
+			// A value that cannot be decrypted keeps its row and its card state.
+			// It is not expired and no automatic card attempt may treat it as
+			// eligible.
+			got.session.row = nil
+			got.session.reason = "unreadable"
+		} else if !got.enabled && got.session.drop {
 			dropErr = c.opts.Store.DeleteSession(name)
 		}
 		if got.session.row != nil {
@@ -475,11 +555,6 @@ func (c *Core) Start() error {
 		}
 		s.mu.Unlock()
 	}
-
-	for _, name := range c.order {
-		c.wg.Add(1)
-		go c.worker(c.svcs[name])
-	}
 	return nil
 }
 
@@ -497,6 +572,9 @@ func (c *Core) adoptSession(service string, principal Actor, sess store.Session)
 	}
 	if principal.ID == "" {
 		return Errf(CodeBadRequest, "principal is required")
+	}
+	if c.locked() {
+		return Errf(CodeNotConnected, "%s", store.LockedMessage)
 	}
 	if sess.UserAgent == "" {
 		sess.UserAgent = DefaultUserAgent
@@ -640,7 +718,7 @@ func (c *Core) status(s *svc) Status {
 			status.CardLastResult = card.LastResult
 		}
 		if s.state == StateNotConnected && card.State == cardStateEligible &&
-			card.Owner != "" && cardOn {
+			card.Owner != "" && cardOn && !c.locked() && s.reason != "unreadable" {
 			status.CardEligible = true
 		}
 	}
@@ -698,6 +776,9 @@ func (c *Core) Disable(service, by string) error {
 	s, err := c.adminArgs(service, by)
 	if err != nil {
 		return err
+	}
+	if c.locked() {
+		return Errf(CodeNotConnected, "%s", store.LockedMessage)
 	}
 	now := c.clock.Now().Unix()
 	disabled := Errf(CodeNotConnected, "service disabled")

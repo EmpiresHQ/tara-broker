@@ -29,6 +29,51 @@ func openTest(t *testing.T) *Store {
 	return s
 }
 
+const (
+	unlockedTestPassword = "synthetic storetest password"
+	unlockedTestAdmin    = "synthetic storetest admin hash"
+)
+
+func unlockTestStore(t *testing.T, s *Store) *Keyring {
+	t.Helper()
+	if _, err := s.AdminHash(); errors.Is(err, ErrNotFound) {
+		if err := s.SetAdminHash(unlockedTestAdmin, 1700000000, nil); err != nil {
+			t.Fatalf("SetAdminHash for test unlock: %v", err)
+		}
+	} else if err != nil {
+		t.Fatalf("AdminHash for test unlock: %v", err)
+	}
+	k := NewKeyring(s, func() time.Time { return time.Unix(1700000000, 0) }, 1000,
+		func(_, password string) bool { return password == unlockedTestPassword })
+	if res := k.Unlock(unlockedTestPassword); res.Status != UnlockUnlocked {
+		t.Fatalf("test keyring unlock = %q, want unlocked", res.Status)
+	}
+	if err := s.TakeoverSessions(); err != nil {
+		t.Fatalf("TakeoverSessions: %v", err)
+	}
+	return k
+}
+
+// openUnlockedTest is openTest with the synthetic data key open and the
+// session takeover completed, as a running daemon has it.
+func openUnlockedTest(t *testing.T) *Store {
+	t.Helper()
+	s := openTest(t)
+	unlockTestStore(t, s)
+	return s
+}
+
+func openUnlockedDir(t *testing.T, dir string) *Store {
+	t.Helper()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+	unlockTestStore(t, s)
+	return s
+}
+
 // queryOne runs one query on the store's pinned connection and scans the first
 // row into dest. It is the test-only way of looking at the file behind the API.
 func queryOne(s *Store, dest []any, query string, args ...any) error {
@@ -123,8 +168,8 @@ func TestMigrateV1ToV2(t *testing.T) {
 	}
 	defer s.Close()
 
-	if v := metaValue(t, s, "schema_version"); v != "15" {
-		t.Errorf("schema_version is %q after the migration, want \"15\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "16" {
+		t.Errorf("schema_version is %q after the migration, want \"16\"", v)
 	}
 	got, err := s.GrantsOf(tokenID)
 	if err != nil {
@@ -193,8 +238,8 @@ func TestMigrateV2ToV3(t *testing.T) {
 	}
 	defer s.Close()
 
-	if v := metaValue(t, s, "schema_version"); v != "15" {
-		t.Errorf("schema_version is %q after the migration, want \"15\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "16" {
+		t.Errorf("schema_version is %q after the migration, want \"16\"", v)
 	}
 	got, err := s.GrantsOf(tokenID)
 	if err != nil {
@@ -257,8 +302,8 @@ func TestMigrateV1ToV3InOneOpen(t *testing.T) {
 	}
 	defer s.Close()
 
-	if v := metaValue(t, s, "schema_version"); v != "15" {
-		t.Errorf("schema_version is %q after one Open, want \"15\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "16" {
+		t.Errorf("schema_version is %q after one Open, want \"16\"", v)
 	}
 	if n := tableCount(t, s, "grant_tools"); n != 1 {
 		t.Errorf("table \"grant_tools\" exists %d times after the migration, want 1", n)
@@ -328,8 +373,8 @@ func TestMigrateNegativeVersionAsZero(t *testing.T) {
 	}
 	defer s.Close()
 
-	if v := metaValue(t, s, "schema_version"); v != "15" {
-		t.Errorf("schema_version is %q after the migration, want \"15\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "16" {
+		t.Errorf("schema_version is %q after the migration, want \"16\"", v)
 	}
 	if n := tableCount(t, s, "grant_tools"); n != 1 {
 		t.Errorf("table \"grant_tools\" exists %d times after the migration, want 1", n)
@@ -338,8 +383,8 @@ func TestMigrateNegativeVersionAsZero(t *testing.T) {
 
 func TestOpenNewDatabaseIsV7(t *testing.T) {
 	s := openTest(t)
-	if v := metaValue(t, s, "schema_version"); v != "15" {
-		t.Errorf("schema_version of a new database is %q, want \"15\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "16" {
+		t.Errorf("schema_version of a new database is %q, want \"16\"", v)
 	}
 	if n := tableCount(t, s, "grant_tools"); n != 1 {
 		t.Errorf("table \"grant_tools\" exists %d times in a new database, want 1", n)
@@ -365,7 +410,7 @@ func TestOpenRefusesNewerSchema(t *testing.T) {
 	if _, err := raw.Exec(`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
 		t.Fatalf("creating meta: %v", err)
 	}
-	if _, err := raw.Exec(`INSERT INTO meta(key, value) VALUES('schema_version', '16')`); err != nil {
+	if _, err := raw.Exec(`INSERT INTO meta(key, value) VALUES('schema_version', '17')`); err != nil {
 		t.Fatalf("writing schema_version: %v", err)
 	}
 	if err := raw.Close(); err != nil {
@@ -374,9 +419,9 @@ func TestOpenRefusesNewerSchema(t *testing.T) {
 
 	_, err = Open(dir)
 	if err == nil {
-		t.Fatal("Open accepted a database at schema version 16")
+		t.Fatal("Open accepted a database at schema version 17")
 	}
-	const want = "database is newer than this binary (schema version 16)"
+	const want = "database is newer than this binary (schema version 17)"
 	if err.Error() != want {
 		t.Errorf("Open returned %q, want %q", err, want)
 	}
@@ -411,8 +456,8 @@ func TestReopenAfterClose(t *testing.T) {
 	}
 	defer s2.Close()
 
-	if v := metaValue(t, s2, "schema_version"); v != "15" {
-		t.Errorf("schema_version is %q after a reopen, want \"15\"", v)
+	if v := metaValue(t, s2, "schema_version"); v != "16" {
+		t.Errorf("schema_version is %q after a reopen, want \"16\"", v)
 	}
 }
 

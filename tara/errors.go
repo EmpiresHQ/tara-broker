@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/EmpiresHQ/tara-broker/store"
 )
 
 var (
@@ -312,6 +314,7 @@ var safeMessages = map[errorKey]bool{
 	{code: CodeDenied, msg: "not allowed to use this tool"}:                                                               true,
 	{code: CodeDenied, msg: "unauthenticated"}:                                                                            true,
 	{code: CodeNotConnected, msg: "log in through the dashboard"}:                                                         true,
+	{code: CodeNotConnected, msg: store.LockedMessage}:                                                                    true,
 	{code: CodeNotConnected, msg: "recovering"}:                                                                           true,
 	{code: CodeNotConnected, msg: "service disabled"}:                                                                     true,
 	{code: CodeNotConnected, msg: "session changed"}:                                                                      true,

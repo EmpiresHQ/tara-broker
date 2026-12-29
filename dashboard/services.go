@@ -242,6 +242,10 @@ func (d *Dashboard) postEnable(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Dashboard) postDisable(w http.ResponseWriter, r *http.Request) {
+	if d.lock != nil && d.lock.Locked() {
+		writeText(w, http.StatusConflict, store.LockedMessage)
+		return
+	}
 	d.changeService(w, r, func(name string) error { return d.broker.Disable(name, adminAgent) })
 }
 

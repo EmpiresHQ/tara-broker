@@ -12,6 +12,7 @@ import (
 
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 const cardToolAgentLabel = "card-assistant"
@@ -33,15 +34,12 @@ func newToolCardFixture(t *testing.T, options func(*Options)) *toolCardFixture {
 	p, base := cardPortal(t)
 	signer := &codedCardSigner{testCardSigner: base}
 	dir := filepath.Join(t.TempDir(), "state")
-	st, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
+	st := storetest.Open(t, dir)
 	if err := st.SetServiceEnabled(runService, true, nil); err != nil {
 		t.Fatalf("SetServiceEnabled: %v", err)
 	}
 	now := p.Clock.Now().Unix()
-	err = st.SaveLogin(store.Principal{ID: registryOwnerCode, Name: registryOwnerName}, store.Session{
+	err := st.SaveLogin(store.Principal{ID: registryOwnerCode, Name: registryOwnerName}, store.Session{
 		Service:     runService,
 		UserAgent:   DefaultUserAgent,
 		Cookies:     []store.Cookie{},
@@ -468,15 +466,12 @@ func TestAgentCardToolRevocationAndJoin(t *testing.T) {
 func newToolCardFixtureWithSigner(t *testing.T, p *fakeportal.Portal, signer CardSigner, options func(*Options)) *toolCardFixture {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "state")
-	st, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
+	st := storetest.Open(t, dir)
 	if err := st.SetServiceEnabled(runService, true, nil); err != nil {
 		t.Fatalf("SetServiceEnabled: %v", err)
 	}
 	now := p.Clock.Now().Unix()
-	err = st.SaveLogin(store.Principal{ID: registryOwnerCode, Name: registryOwnerName}, store.Session{
+	err := st.SaveLogin(store.Principal{ID: registryOwnerCode, Name: registryOwnerName}, store.Session{
 		Service: runService, UserAgent: DefaultUserAgent, Cookies: []store.Cookie{},
 		ExpiresAt: now + 3600, RefreshedAt: now, CreatedAt: now,
 		LoginPerson: true, EnrollCard: true,
@@ -564,10 +559,7 @@ func TestAgentCardWrongPINStopsLaterAttemptsAndSurvivesRestart(t *testing.T) {
 	if err := f.st.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	reopened, err := store.Open(f.dir)
-	if err != nil {
-		t.Fatalf("reopen: %v", err)
-	}
+	reopened := storetest.Open(t, f.dir)
 	restarted := newCardCoreWith(t, reopened, f.p, f.signer, func(o *Options) {
 		o.Card = f.signer
 		o.CardServices = []string{runService}
@@ -839,12 +831,9 @@ func TestAgentCardSharedStopClassificationTimeout(t *testing.T) {
 	if err := f.st.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	reopened, err := store.Open(f.dir)
-	if err != nil {
-		t.Fatalf("reopen: %v", err)
-	}
+	reopened := storetest.Open(t, f.dir)
 	defer reopened.Close()
-	cs, err = reopened.CardState(runService)
+	cs, err := reopened.CardState(runService)
 	if err != nil || cs.State != "suspended" || cs.Stop != "ambiguous_proof" || cs.LastResult != "timeout" {
 		t.Fatalf("durable timeout stop after restart = %+v, %v", cs, err)
 	}
@@ -1277,15 +1266,12 @@ func TestCheckStoredSessionDeleteSessionFailure(t *testing.T) {
 	p := fakeportal.New(t)
 	p.AddPerson(registryOwnerCode, registryOwnerName)
 	dir := filepath.Join(t.TempDir(), "state")
-	st, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
+	st := storetest.Open(t, dir)
 	if err := st.SetServiceEnabled(runService, true, nil); err != nil {
 		t.Fatalf("SetServiceEnabled: %v", err)
 	}
 	now := p.Clock.Now()
-	err = st.SaveLogin(store.Principal{ID: registryOwnerCode, Name: registryOwnerName}, store.Session{
+	err := st.SaveLogin(store.Principal{ID: registryOwnerCode, Name: registryOwnerName}, store.Session{
 		Service: runService, UserAgent: DefaultUserAgent, Cookies: []store.Cookie{},
 		ExpiresAt: now.Add(-time.Hour).Unix(), RefreshedAt: now.Unix(), CreatedAt: now.Unix(),
 		LoginPerson: true,
@@ -1307,10 +1293,7 @@ func TestCheckStoredSessionDeleteSessionFailure(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatalf("closing trigger db: %v", err)
 	}
-	st2, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("reopen: %v", err)
-	}
+	st2 := storetest.Open(t, dir)
 	t.Cleanup(func() { _ = st2.Close() })
 	def := newTestService(p)
 	opts := testCoreOptions(st2, p, def)

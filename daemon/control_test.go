@@ -210,6 +210,7 @@ func ctlClassicCore(t *testing.T, st *store.Store, clock tara.Clock, logger *slo
 // with no audit rows, so a test can check that no control answer carries them.
 func ctlSeedRegistry(t *testing.T, st *store.Store) {
 	t.Helper()
+	unlockDaemonStore(t, st)
 	for i, person := range []struct{ code, name string }{
 		{ctlRegistryCodeOne, "Mari Tamm"},
 		{ctlRegistryCodeTwo, "Jaan Tamm"},

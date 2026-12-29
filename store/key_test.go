@@ -454,6 +454,35 @@ func TestEncryptedColumnsRegistryCoversSchema(t *testing.T) {
 	if !mustHasEncrypted(t, st) {
 		t.Fatal("HasEncryptedValues did not see the registered encrypted row")
 	}
+
+	// The landing value alone is a registered encrypted column: plain empty
+	// cookies beside an encrypted landing value must still count as encrypted,
+	// and a missing wrapped key must not silently create a new key for it.
+	if err := execRaw(st, `DELETE FROM sessions`); err != nil {
+		t.Fatalf("clearing sessions: %v", err)
+	}
+	if err := execRaw(st, `INSERT INTO sessions(service, user_agent, cookies, landing_value, expires_at, refreshed_at, created_at)
+		VALUES('health', 'test', '[]', ?, 0, 0, 0)`, encryptedPrefix+"bGFuZGluZw"); err != nil {
+		t.Fatalf("inserting an encrypted landing value: %v", err)
+	}
+	if bad := scan(); len(bad) != 0 {
+		t.Fatalf("encrypted landing_value outside encryptedColumns: %v", bad)
+	}
+	if !mustHasEncrypted(t, st) {
+		t.Fatal("HasEncryptedValues did not see the encrypted landing_value row")
+	}
+	if err := st.SetAdminHash("synthetic-admin-hash", 1700000000, nil); err != nil {
+		t.Fatalf("SetAdminHash: %v", err)
+	}
+	now := time.Date(2026, 4, 5, 10, 0, 0, 0, time.UTC)
+	k := NewKeyring(st, func() time.Time { return now }, 1000, keyTestCheck(keyTestPassword))
+	res := k.Unlock(keyTestPassword)
+	if res.Status != UnlockRecoveryNeeded || k.KeyStatus() != KeyStatusMissing {
+		t.Fatalf("unlock with only an encrypted landing value = %q status %q, want recovery_needed missing", res.Status, k.KeyStatus())
+	}
+	if n := rowCount(t, st, `SELECT count(*) FROM data_key`); n != 0 {
+		t.Fatalf("a new key was created silently for an encrypted landing value (%d data_key rows)", n)
+	}
 }
 
 func mustHasEncrypted(t *testing.T, st *Store) bool {
@@ -480,8 +509,8 @@ func TestMigrateV12ToV13KeepsData(t *testing.T) {
 		t.Fatalf("Open of a version-12 database: %v", err)
 	}
 	defer s.Close()
-	if v := metaValue(t, s, "schema_version"); v != "15" {
-		t.Fatalf("schema_version = %q, want 15", v)
+	if v := metaValue(t, s, "schema_version"); v != "16" {
+		t.Fatalf("schema_version = %q, want 16", v)
 	}
 	hash, err := s.AdminHash()
 	if err != nil || hash != "synthetic-hash" {

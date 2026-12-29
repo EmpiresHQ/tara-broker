@@ -721,6 +721,7 @@ func openOwnerSessionStore(t *testing.T) *store.Store {
 		t.Fatal("opening the test store failed")
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	unlockDaemonStore(t, st)
 	if err := st.SetServiceEnabled("health", true, nil); err != nil {
 		t.Fatal("seeding the enabled service failed")
 	}
@@ -1521,6 +1522,7 @@ func TestOwnerWinsRace(t *testing.T) {
 		t.Fatal("opening the store failed")
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	unlockDaemonStore(t, st)
 	seedCardEligibleService(t, st, "health", cardLoopPersonCode, cardLoopPersonName, p.Clock.Now())
 
 	svc := health.New(health.Options{Origin: p.URL})
@@ -1962,6 +1964,7 @@ func TestCardLoopAutomaticLastResult(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopening store after success: %v", err)
 	}
+	unlockCardTestKeys(t, st2, p.Clock.Now)
 	if err := st2.SetCardState("health", store.CardState{
 		Owner: cardLoopPersonCode, State: "eligible", Stop: "",
 	}); err != nil {

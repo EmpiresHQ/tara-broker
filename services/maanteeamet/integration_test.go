@@ -14,6 +14,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 // TestPortalLifecycle runs the Maanteeamet portal on the shared offline
@@ -180,10 +181,7 @@ func openMntCoreWith(t *testing.T, f *mntFake, svc *Service, dir string, tweak f
 	if f == nil || svc == nil || dir == "" {
 		t.Fatal("openMntCoreWith needs a fake, a service and a state directory")
 	}
-	st, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("store.Open returned an error: %v", err)
-	}
+	st := storetest.Open(t, dir)
 	opts := tara.Options{
 		Store:      st,
 		Services:   []tara.Service{svc},

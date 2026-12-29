@@ -20,6 +20,21 @@ import (
 // that an idle timeout is a subtraction and never a sleep.
 var testStart = time.Date(2026, 2, 3, 9, 0, 0, 0, time.UTC)
 
+// unlockTestStore opens the synthetic data key with testPassword so a test
+// can seed encrypted sessions before the dashboard login runs.
+func unlockTestStore(t *testing.T, s *store.Store) *store.Keyring {
+	t.Helper()
+	k := store.NewKeyring(s, func() time.Time { return testStart }, testPasswordIterations,
+		func(_, password string) bool { return password == testPassword })
+	if res := k.Unlock(testPassword); res.Status != store.UnlockUnlocked {
+		t.Fatalf("unlocking the test store = %q, want unlocked", res.Status)
+	}
+	if err := s.TakeoverSessions(); err != nil {
+		t.Fatalf("session takeover: %v", err)
+	}
+	return k
+}
+
 // authFixture is a dashboard over a store that already has an admin password,
 // with a clock and a broker no test has to wait for.
 type authFixture struct {

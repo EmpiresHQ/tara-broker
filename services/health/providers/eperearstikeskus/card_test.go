@@ -23,6 +23,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 func newEperCardIdentity(t *testing.T) (*ecdsa.PrivateKey, []byte) {
@@ -139,10 +140,7 @@ func openCardCore(t *testing.T, f *fakePortal, opt cardCoreOptions) (*tara.Core,
 		opt.clock = fakeportal.NewFakeClock(time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC))
 	}
 	f.SetNow(opt.clock.Now)
-	st, err := store.Open(opt.dir)
-	if err != nil {
-		t.Fatalf("store.Open returned an error: %v", err)
-	}
+	st := storetest.Open(t, opt.dir)
 	svc := newService(f.Origin())
 	policy := tara.Policy{
 		Session: sessionPolicy(),
@@ -574,10 +572,7 @@ func TestNativeCardAutomatic(t *testing.T) {
 		t.Fatalf("closing the store failed: %v", err)
 	}
 
-	st2, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("reopening the store failed: %v", err)
-	}
+	st2 := storetest.Open(t, dir)
 	if err := st2.SetCardState(portalName, store.CardState{
 		Owner: testOwnerCode, State: "eligible", Stop: "",
 	}); err != nil {
@@ -640,10 +635,7 @@ func TestNativeCardAutomaticDifferentPerson(t *testing.T) {
 		t.Fatalf("closing the store failed: %v", err)
 	}
 
-	st2, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("reopening the store failed: %v", err)
-	}
+	st2 := storetest.Open(t, dir)
 	if err := st2.SetCardState(portalName, store.CardState{
 		Owner: testOwnerCode, State: "eligible", Stop: "",
 	}); err != nil {

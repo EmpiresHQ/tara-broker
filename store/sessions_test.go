@@ -69,7 +69,7 @@ func lastAudit(t *testing.T, s *Store) auditRow {
 }
 
 func TestSaveAndLoadSession(t *testing.T) {
-	s := openTest(t)
+	s := openUnlockedTest(t)
 	p := Principal{ID: "60001019906", Name: "Mari Maasikas"}
 	sess := Session{
 		Service:        "health",
@@ -102,7 +102,7 @@ func TestSaveAndLoadSession(t *testing.T) {
 }
 
 func TestSaveLoginReplaces(t *testing.T) {
-	s := openTest(t)
+	s := openUnlockedTest(t)
 	first := Session{
 		Service:     "health",
 		UserAgent:   "first agent",
@@ -149,7 +149,7 @@ func TestSaveLoginReplaces(t *testing.T) {
 }
 
 func TestDeleteSessionKeepsPrincipal(t *testing.T) {
-	s := openTest(t)
+	s := openUnlockedTest(t)
 	p := Principal{ID: "60001019906", Name: "Mari Maasikas"}
 	sess := Session{Service: "health", UserAgent: "agent", Cookies: testCookies(), CreatedAt: 10}
 	if err := s.SaveLogin(p, sess); err != nil {
@@ -175,7 +175,7 @@ func TestDeleteSessionKeepsPrincipal(t *testing.T) {
 }
 
 func TestUpdateMissingSession(t *testing.T) {
-	s := openTest(t)
+	s := openUnlockedTest(t)
 	cases := []struct {
 		name string
 		call func() error
@@ -200,12 +200,16 @@ func TestUpdateMissingSession(t *testing.T) {
 }
 
 func TestUnreadableCookies(t *testing.T) {
-	s := openTest(t)
+	s := openUnlockedTest(t)
 	sess := Session{Service: "health", UserAgent: "agent", Cookies: testCookies(), CreatedAt: 10}
 	if err := s.SaveLogin(Principal{ID: "1", Name: "One"}, sess); err != nil {
 		t.Fatalf("SaveLogin: %v", err)
 	}
-	if err := execRaw(s, `UPDATE sessions SET cookies = 'not json at all' WHERE service = 'health'`); err != nil {
+	sealedMalformed, serr := s.encryptSessionCookies("health", "not json at all")
+	if serr != nil {
+		t.Fatalf("sealing malformed cookies: %v", serr)
+	}
+	if err := execRaw(s, `UPDATE sessions SET cookies = ? WHERE service = 'health'`, sealedMalformed); err != nil {
 		t.Fatalf("writing unreadable cookies: %v", err)
 	}
 
@@ -222,12 +226,16 @@ func TestUnreadableCookies(t *testing.T) {
 }
 
 func TestLoadSessionCorrupt(t *testing.T) {
-	s := openTest(t)
+	s := openUnlockedTest(t)
 	sess := Session{Service: "health", UserAgent: "agent", Cookies: testCookies(), CreatedAt: 10}
 	if err := s.SaveLogin(Principal{ID: "1", Name: "One"}, sess); err != nil {
 		t.Fatalf("SaveLogin: %v", err)
 	}
-	if err := execRaw(s, `UPDATE sessions SET cookies = '{"name": "SESSION"}' WHERE service = 'health'`); err != nil {
+	sealed, serr := s.encryptSessionCookies("health", `{"name": "SESSION"}`)
+	if serr != nil {
+		t.Fatalf("sealing malformed cookies: %v", serr)
+	}
+	if err := execRaw(s, `UPDATE sessions SET cookies = ? WHERE service = 'health'`, sealed); err != nil {
 		t.Fatalf("writing unreadable cookies: %v", err)
 	}
 
@@ -242,19 +250,20 @@ func TestLoadSessionCorrupt(t *testing.T) {
 
 func TestLoadSessionCorruptFields(t *testing.T) {
 	cases := []struct {
-		name  string
-		write string
+		name     string
+		write    string
+		sealJSON string
 	}{
-		{"expires_at is not a number", `UPDATE sessions SET expires_at = 'invalid' WHERE service = 'health'`},
-		{"refreshed_at is not a number", `UPDATE sessions SET refreshed_at = 'invalid' WHERE service = 'health'`},
-		{"created_at is not a number", `UPDATE sessions SET created_at = 'invalid' WHERE service = 'health'`},
-		{"unsettled_since is not a number", `UPDATE sessions SET unsettled_since = 'invalid' WHERE service = 'health'`},
-		{"landing_value is not text", `UPDATE sessions SET landing_value = x'01' WHERE service = 'health'`},
-		{"cookies is null", `UPDATE sessions SET cookies = 'null' WHERE service = 'health'`},
+		{name: "expires_at is not a number", write: `UPDATE sessions SET expires_at = 'invalid' WHERE service = 'health'`},
+		{name: "refreshed_at is not a number", write: `UPDATE sessions SET refreshed_at = 'invalid' WHERE service = 'health'`},
+		{name: "created_at is not a number", write: `UPDATE sessions SET created_at = 'invalid' WHERE service = 'health'`},
+		{name: "unsettled_since is not a number", write: `UPDATE sessions SET unsettled_since = 'invalid' WHERE service = 'health'`},
+		{name: "landing_value is not text", write: `UPDATE sessions SET landing_value = x'01' WHERE service = 'health'`},
+		{name: "cookies is null", sealJSON: "null"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			s := openTest(t)
+			s := openUnlockedTest(t)
 			sess := Session{
 				Service:     "health",
 				UserAgent:   "agent",
@@ -266,7 +275,15 @@ func TestLoadSessionCorruptFields(t *testing.T) {
 			if err := s.SaveLogin(Principal{ID: "1", Name: "One"}, sess); err != nil {
 				t.Fatalf("SaveLogin: %v", err)
 			}
-			if err := execRaw(s, c.write); err != nil {
+			if c.sealJSON != "" {
+				sealed, serr := s.encryptSessionCookies("health", c.sealJSON)
+				if serr != nil {
+					t.Fatalf("sealing %s: %v", c.name, serr)
+				}
+				if err := execRaw(s, `UPDATE sessions SET cookies = ? WHERE service = 'health'`, sealed); err != nil {
+					t.Fatalf("writing %s: %v", c.name, err)
+				}
+			} else if err := execRaw(s, c.write); err != nil {
 				t.Fatalf("writing %s: %v", c.name, err)
 			}
 
@@ -294,6 +311,8 @@ func TestRotatedCookieAtomic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open returned an error: %v", err)
 	}
+	t.Cleanup(func() { _ = s.Close() })
+	unlockTestStore(t, s)
 	before := Session{
 		Service:       "health",
 		UserAgent:     "agent",
@@ -334,6 +353,7 @@ func TestRotatedCookieAtomic(t *testing.T) {
 		t.Fatalf("reopen returned an error: %v", err)
 	}
 	defer reopened.Close()
+	unlockTestStore(t, reopened)
 
 	got, err := reopened.LoadSession("health")
 	if err != nil {
@@ -361,7 +381,7 @@ func TestRotatedCookieAtomic(t *testing.T) {
 }
 
 func TestServiceEnabledDefault(t *testing.T) {
-	s := openTest(t)
+	s := openUnlockedTest(t)
 	enabled, err := s.ServiceEnabled("health")
 	if err != nil {
 		t.Fatalf("ServiceEnabled for an unknown service: %v", err)
@@ -390,7 +410,7 @@ func TestServiceEnabledDefault(t *testing.T) {
 }
 
 func TestDisableServiceIsAtomic(t *testing.T) {
-	s := openTest(t)
+	s := openUnlockedTest(t)
 	sess := Session{Service: "health", UserAgent: "agent", Cookies: testCookies(), CreatedAt: 10}
 	if err := s.SaveLogin(Principal{ID: "1", Name: "One"}, sess); err != nil {
 		t.Fatalf("SaveLogin: %v", err)
@@ -419,7 +439,7 @@ func TestDisableServiceIsAtomic(t *testing.T) {
 }
 
 func TestSetServiceEnabledWritesAudit(t *testing.T) {
-	s := openTest(t)
+	s := openUnlockedTest(t)
 	at := int64(1767225600)
 	row := &AuditRow{
 		Kind:    "call", // forced to "admin"
@@ -547,7 +567,7 @@ func TestSaveOwnerLoginGuards(t *testing.T) {
 		otherPhone = "+37250000008"
 		otherCode  = "51203011234"
 	)
-	s := openTest(t)
+	s := openUnlockedTest(t)
 	seedAdminSetup(t, s)
 	if err := s.SaveOwnerContact(OwnerContact{IDCode: legacyHealthCode, Phone: ownerPhone, Revision: 1}, 10); err != nil {
 		t.Fatalf("SaveOwnerContact returned an error: %v", err)
@@ -679,7 +699,7 @@ func TestSaveOwnerLoginGuards(t *testing.T) {
 // for the same personal code under another spelling is accepted, keeps the
 // stable registry reference and records the newer name.
 func TestPinSameCodeDifferentName(t *testing.T) {
-	s := openTest(t)
+	s := openUnlockedTest(t)
 	seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
 	personID, err := s.LoginPerson("health", identityOwnerCode)
 	if err != nil || personID <= 0 {
@@ -727,7 +747,7 @@ func TestPinSameCodeDifferentName(t *testing.T) {
 // code and service principal, never a display name: an equal name with a
 // different code is refused and changes nothing.
 func TestPinNamesakesDiffer(t *testing.T) {
-	s := openTest(t)
+	s := openUnlockedTest(t)
 	seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
 	personID, err := s.LoginPerson("health", identityOwnerCode)
 	if err != nil || personID <= 0 {
@@ -784,7 +804,7 @@ func TestPinNamesakesDiffer(t *testing.T) {
 // registry and grants unchanged.
 func TestPinChangeBeforeSave(t *testing.T) {
 	t.Run("different authenticated code", func(t *testing.T) {
-		s := openTest(t)
+		s := openUnlockedTest(t)
 		seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
 		personID, err := s.LoginPerson("health", identityOwnerCode)
 		if err != nil || personID <= 0 {
@@ -817,7 +837,7 @@ func TestPinChangeBeforeSave(t *testing.T) {
 	})
 
 	t.Run("service principal changed", func(t *testing.T) {
-		s := openTest(t)
+		s := openUnlockedTest(t)
 		seedPrincipal(t, s, "health", identityOwnerCode, "Mari Maasikas", 100, "")
 		personID, err := s.LoginPerson("health", identityOwnerCode)
 		if err != nil || personID <= 0 {
@@ -891,7 +911,7 @@ func assertPinStateUnchanged(t *testing.T, s *Store, tokenID int64, prior Sessio
 // TestFirstOwnerEnrollment checks that a guarded save cannot enroll a new
 // identity on a fresh service, while an explicit owner setup establishes it.
 func TestFirstOwnerEnrollment(t *testing.T) {
-	s := openTest(t)
+	s := openUnlockedTest(t)
 	sess := Session{
 		Service: "health", UserAgent: "agent", Cookies: testCookies(),
 		ExpiresAt: 500, RefreshedAt: 400, CreatedAt: 300,
@@ -944,7 +964,7 @@ func TestFirstOwnerEnrollment(t *testing.T) {
 // save must leave alone when it refuses.
 func newAgentSaveTest(t *testing.T) (*Store, Token, int64, OwnerContact, Session) {
 	t.Helper()
-	s := openTest(t)
+	s := openUnlockedTest(t)
 	seedAdminSetup(t, s)
 	if err := s.SetServiceEnabled("health", true, nil); err != nil {
 		t.Fatalf("SetServiceEnabled: %v", err)
@@ -1206,7 +1226,7 @@ func TestGuardCardStop(t *testing.T) {
 	}
 
 	t.Run("eligible owner with no session is suspended", func(t *testing.T) {
-		s := openTest(t)
+		s := openUnlockedTest(t)
 		enroll(t, s, identityOwnerCode)
 		expireEligible(t, s, identityOwnerCode)
 		applied, err := s.GuardCardStop("health", identityOwnerCode, "pin_file")
@@ -1229,7 +1249,7 @@ func TestGuardCardStop(t *testing.T) {
 	})
 
 	t.Run("newer owner session is left alone", func(t *testing.T) {
-		s := openTest(t)
+		s := openUnlockedTest(t)
 		enroll(t, s, identityOwnerCode)
 		applied, err := s.GuardCardStop("health", identityOwnerCode, "pin_file")
 		if err != nil {
@@ -1251,7 +1271,7 @@ func TestGuardCardStop(t *testing.T) {
 	})
 
 	t.Run("different owner is left alone", func(t *testing.T) {
-		s := openTest(t)
+		s := openUnlockedTest(t)
 		enroll(t, s, identityOwnerCode)
 		expireEligible(t, s, identityOwnerCode)
 		applied, err := s.GuardCardStop("health", identityOtherCode, "pin_file")
@@ -1271,7 +1291,7 @@ func TestGuardCardStop(t *testing.T) {
 	})
 
 	t.Run("validates arguments", func(t *testing.T) {
-		s := openTest(t)
+		s := openUnlockedTest(t)
 		enroll(t, s, identityOwnerCode)
 		expireEligible(t, s, identityOwnerCode)
 		for _, tc := range []struct {
@@ -1399,8 +1419,8 @@ func TestMigrateV9ToV10(t *testing.T) {
 		t.Fatalf("Open of a version-9 database: %v", err)
 	}
 	defer s.Close()
-	if v := metaValue(t, s, "schema_version"); v != "15" {
-		t.Errorf("schema_version is %q after the upgrade, want \"15\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "16" {
+		t.Errorf("schema_version is %q after the upgrade, want \"16\"", v)
 	}
 	after := beforeCounts(t, s)
 	for _, table := range tables {
@@ -1408,6 +1428,7 @@ func TestMigrateV9ToV10(t *testing.T) {
 			t.Errorf("table %s holds %d row(s) after the upgrade, want %d", table, after[table], before[table])
 		}
 	}
+	unlockTestStore(t, s)
 	sess, err := s.LoadSession("health")
 	if err != nil {
 		t.Fatalf("LoadSession after the upgrade: %v", err)
@@ -1502,14 +1523,15 @@ func TestMigrateV10ToV11(t *testing.T) {
 		t.Fatalf("Open of a version-10 database: %v", err)
 	}
 	defer s.Close()
-	if v := metaValue(t, s, "schema_version"); v != "15" {
-		t.Errorf("schema_version is %q after the upgrade, want \"15\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "16" {
+		t.Errorf("schema_version is %q after the upgrade, want \"16\"", v)
 	}
 	for _, table := range tables {
 		if got := rowCount(t, s, `SELECT count(*) FROM `+table); got != before[table] {
 			t.Errorf("table %s holds %d row(s) after the upgrade, want %d", table, got, before[table])
 		}
 	}
+	unlockTestStore(t, s)
 	sess, err := s.LoadSession("health")
 	if err != nil {
 		t.Fatalf("LoadSession after the upgrade: %v", err)
@@ -1533,7 +1555,7 @@ func TestMigrateV10ToV11(t *testing.T) {
 // monotonic last card result: turning on enrolls nobody, turning off clears the
 // enrollment and stop, and an older success cannot replace a newer failure.
 func TestCardSwitchAndResult(t *testing.T) {
-	s := openTest(t)
+	s := openUnlockedTest(t)
 	if err := s.SetServiceEnabled("health", true, nil); err != nil {
 		t.Fatalf("SetServiceEnabled: %v", err)
 	}

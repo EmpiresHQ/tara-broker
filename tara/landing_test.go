@@ -20,6 +20,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 const (
@@ -1080,10 +1081,7 @@ func TestLandingRecoveryChecksStoredOrigin(t *testing.T) {
 		p := fakeportal.New(t)
 		p.AddPerson(testPrincipalID, runPrincipalName)
 		dir := filepath.Join(t.TempDir(), "state")
-		st, err := store.Open(dir)
-		if err != nil {
-			t.Fatalf("store.Open returned an error: %v", err)
-		}
+		st := storetest.Open(t, dir)
 		var logs bytes.Buffer
 		c := landingLoginCore(t, st, p, landingTestQuery, &logs)
 		view := finishLandingLogin(t, c, p)
@@ -1103,10 +1101,7 @@ func TestLandingRecoveryChecksStoredOrigin(t *testing.T) {
 			t.Fatalf("closing store: %v", err)
 		}
 
-		st2, err := store.Open(dir)
-		if err != nil {
-			t.Fatalf("reopening store: %v", err)
-		}
+		st2 := storetest.Open(t, dir)
 		t.Cleanup(func() { st2.Close() })
 		def := &originChangingService{testService: newTestService(p), origin: p.URL}
 		policy, ok := landingPolicyFor(def)
@@ -1144,10 +1139,7 @@ func TestLandingRecoveryChecksStoredOrigin(t *testing.T) {
 	t.Run("optional cookies and none stored", func(t *testing.T) {
 		p := fakeportal.New(t)
 		dir := filepath.Join(t.TempDir(), "state")
-		st, err := store.Open(dir)
-		if err != nil {
-			t.Fatalf("store.Open returned an error: %v", err)
-		}
+		st := storetest.Open(t, dir)
 		now := p.Clock.Now()
 		if err := st.SetServiceEnabled(runService, true, nil); err != nil {
 			t.Fatalf("SetServiceEnabled: %v", err)
@@ -1164,10 +1156,7 @@ func TestLandingRecoveryChecksStoredOrigin(t *testing.T) {
 		if err := st.Close(); err != nil {
 			t.Fatalf("closing store: %v", err)
 		}
-		st2, err := store.Open(dir)
-		if err != nil {
-			t.Fatalf("reopening store: %v", err)
-		}
+		st2 := storetest.Open(t, dir)
 		t.Cleanup(func() { st2.Close() })
 		def := &originChangingService{testService: newTestService(p), origin: p.URL}
 		policy, ok := landingPolicyFor(def)
@@ -2041,10 +2030,7 @@ func TestLandingSurvivesRotationRestartAndEndsWithSession(t *testing.T) {
 	p := fakeportal.New(t)
 	p.AddPerson(testPrincipalID, runPrincipalName)
 	dir := filepath.Join(t.TempDir(), "state")
-	st, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("store.Open returned an error: %v", err)
-	}
+	st := storetest.Open(t, dir)
 	var logs bytes.Buffer
 	c := landingLoginCore(t, st, p, landingTestQuery, &logs)
 	view := finishLandingLogin(t, c, p)
@@ -2088,10 +2074,7 @@ func TestLandingSurvivesRotationRestartAndEndsWithSession(t *testing.T) {
 		t.Fatalf("closing the first store: %v", err)
 	}
 
-	st2, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("reopening the store: %v", err)
-	}
+	st2 := storetest.Open(t, dir)
 	t.Cleanup(func() { st2.Close() })
 	c2 := landingLoginCore(t, st2, p, landingTestQuery, &logs)
 	t.Cleanup(c2.Close)

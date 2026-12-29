@@ -12,6 +12,7 @@ import (
 
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 // The two synthetic phone hints the observation tests report; neither is a
@@ -91,10 +92,7 @@ func reportedSelf(name string) Actor {
 // that owner_contact can be read once the core and the store are closed.
 func openSelfStore(t *testing.T, dir string) *store.Store {
 	t.Helper()
-	st, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("store.Open returned an error")
-	}
+	st := storetest.Open(t, dir)
 	t.Cleanup(func() { st.Close() })
 	return st
 }

@@ -16,6 +16,7 @@ type storedSession struct {
 	row           *store.Session // the session to recover; nil when there is none
 	reason        string         // "never", "expired" or "unreadable"; empty with a row
 	drop          bool           // the stored row has to be deleted
+	decryptFailed bool           // the row holds a secret that cannot be decrypted
 	provenHardCap bool           // the stored deadline was a binding or portal hard cap now due
 }
 
@@ -35,6 +36,8 @@ func readStoredSession(st *store.Store, name string, havePrincipal bool, policy 
 		return storedSession{reason: "never"}, nil
 	case errors.Is(err, store.ErrCorrupt):
 		return storedSession{reason: "unreadable", drop: true}, nil
+	case errors.Is(err, store.ErrSecretUnreadable):
+		return storedSession{reason: "unreadable", decryptFailed: true}, nil
 	case err != nil:
 		return storedSession{}, err
 	}

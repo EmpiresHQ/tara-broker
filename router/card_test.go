@@ -19,6 +19,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 type fakeCardControl struct {
@@ -718,10 +719,7 @@ func TestLoginWithCardSingleDeadlineAcrossSlowSessionCheck(t *testing.T) {
 
 func TestLoginWithCardAuditOpenFailureBeforePortalCheck(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "state")
-	s, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
+	s := storetest.Open(t, dir)
 	seedRuleLogin(t, s)
 	if err := s.DeleteSession(testProviderName); err != nil {
 		t.Fatalf("DeleteSession: %v", err)
@@ -744,10 +742,7 @@ func TestLoginWithCardAuditOpenFailureBeforePortalCheck(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatalf("closing trigger db: %v", err)
 	}
-	s2, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("reopen store: %v", err)
-	}
+	s2 := storetest.Open(t, dir)
 	t.Cleanup(func() { _ = s2.Close() })
 	owner := standardOwnerActor()
 	base := taratest.NewFakeBroker(taratest.FakeService{

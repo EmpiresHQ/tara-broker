@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -12,6 +11,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 // testStore opens a store in a directory Open has to create, so that the
@@ -19,12 +19,7 @@ import (
 // test ends.
 func testStore(t *testing.T) *store.Store {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "state"))
-	if err != nil {
-		t.Fatalf("store.Open returned an error: %v", err)
-	}
-	t.Cleanup(func() { st.Close() })
-	return st
+	return storetest.OpenTemp(t)
 }
 
 // testCoreOptions returns the options every core test uses: the fake portal's

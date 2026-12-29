@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/EmpiresHQ/tara-broker/store"
+	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
@@ -975,6 +976,91 @@ func checkNoSecretInLogsAudit(t *testing.T, logs string, s *store.Store, secrets
 			if secret != "" && strings.Contains(text, secret) {
 				t.Fatal("an audit row contains a secret")
 			}
+		}
+	}
+}
+
+// TestLockedDashboardRefusesServiceLogin: while the data key is missing, the
+// dashboard admin session can recover but starting any new portal login is
+// refused with the fixed locked message and never reaches the broker.
+func TestLockedDashboardRefusesServiceLogin(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	hash, err := hashPassword(testPassword, testPasswordIterations)
+	if err != nil {
+		t.Fatalf("hashPassword: %v", err)
+	}
+	if inserted, err := s.InitAdminHashWithKey(hash, testPassword, testPasswordIterations, testStart.Unix(), nil); err != nil || !inserted {
+		t.Fatalf("InitAdminHashWithKey = %v, %v", inserted, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	rawDashboardSQL(t, dir, `DELETE FROM data_key`)
+	s, err = store.Open(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	fake := taratest.NewFakeBroker(loginService())
+	clock := fakeportal.NewFakeClock(testStart)
+	d, err := New(Options{
+		Broker:             fake,
+		Store:              s,
+		Clock:              clock,
+		Hosts:              []string{testHost},
+		PasswordIterations: testPasswordIterations,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	fx := &authFixture{d: d, store: s, clock: clock, broker: fake}
+	rec := fx.send(authRequest{
+		method: http.MethodPost, path: "/login",
+		form: url.Values{"password": {testPassword}},
+	})
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /login on a missing wrapper: status %d, want 303", rec.Code)
+	}
+	cookie, ok := cookieNamed(rec, adminCookieName)
+	if !ok {
+		t.Fatal("POST /login set no session cookie")
+	}
+	page := fx.send(authRequest{method: http.MethodGet, path: "/", cookie: cookie.Value})
+	html := body(t, page)
+	m := csrfField.FindStringSubmatch(html)
+	if m == nil {
+		t.Fatal("locked page carries no CSRF token")
+	}
+	fake.ResetCalls()
+	rec = fx.send(authRequest{
+		method: http.MethodPost, path: "/services/health/login", cookie: cookie.Value,
+		form: url.Values{
+			"csrf": {m[1]}, "binding": {"govsso"}, "method": {string(tara.LoginSmartIDQR)},
+		},
+	})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("POST service login while locked: status %d, want 409", rec.Code)
+	}
+	if got := body(t, rec); strings.TrimSpace(got) != store.LockedMessage {
+		t.Fatalf("locked service login answer = %q, want the fixed locked message", got)
+	}
+	rec = fx.send(authRequest{
+		method: http.MethodPost, path: "/services/health/disable", cookie: cookie.Value,
+		form: url.Values{"csrf": {m[1]}},
+	})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("POST service disable while locked: status %d, want 409", rec.Code)
+	}
+	if got := body(t, rec); strings.TrimSpace(got) != store.LockedMessage {
+		t.Fatalf("locked service disable answer = %q, want the fixed locked message", got)
+	}
+	for _, call := range fake.Calls() {
+		if call.Method == "BeginLogin" || call.Method == "Disable" {
+			t.Fatalf("a locked dashboard request reached the broker: %s", call.Method)
 		}
 	}
 }

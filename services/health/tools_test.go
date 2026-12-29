@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 // listResultLinear is the old linear-scan implementation of listResult, kept
@@ -231,10 +231,7 @@ func newLoggedIntegrationCore(t *testing.T, logger *slog.Logger) (*tara.Core, *f
 	p.AddChild(integrationPrincipalID, integrationChildID)
 	p.SetTTL(integrationTTL)
 
-	st, err := store.Open(filepath.Join(t.TempDir(), "state"))
-	if err != nil {
-		t.Fatalf("store.Open returned an error: %v", err)
-	}
+	st := storetest.Open(t, filepath.Join(t.TempDir(), "state"))
 	t.Cleanup(func() { st.Close() })
 
 	svc := New(Options{Origin: p.URL})

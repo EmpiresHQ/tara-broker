@@ -57,6 +57,9 @@ func (c *Core) CheckStoredSession(ctx context.Context, service string) (bool, er
 	if c == nil || c.opts.Store == nil {
 		return false, Errf(CodeStorage, "could not check the session")
 	}
+	if c.locked() {
+		return false, Errf(CodeNotConnected, "%s", store.LockedMessage)
+	}
 	s, ok := c.svcs[service]
 	if !ok || s == nil {
 		return false, Errf(CodeBadRequest, "unknown service")
@@ -174,6 +177,9 @@ func (c *Core) checkStoredSessionNow(ctx context.Context, s *svc) (bool, error) 
 		return false, fixed
 	}
 	if stored.row == nil {
+		if stored.decryptFailed {
+			return false, nil
+		}
 		if stored.reason == "unreadable" {
 			return false, fixed
 		}

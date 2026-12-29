@@ -112,6 +112,9 @@ func (r restrictedPortalIO) JSON(ctx context.Context, key string, in, out any) e
 // shared completion. The service is StateLoggingIn from the moment this
 // returns.
 func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
+	if c.locked() {
+		return "", Errf(CodeNotConnected, "%s", store.LockedMessage)
+	}
 	s, ok := c.svcs[service]
 	if !ok || s == nil {
 		return "", Errf(CodeBadRequest, "unknown service")

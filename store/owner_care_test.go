@@ -298,6 +298,7 @@ func TestOwnerCareClearAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	unlockTestStore(t, s)
 	if err := s.SetServiceEnabled("health", true, nil); err != nil {
 		s.Close()
 		t.Fatalf("SetServiceEnabled: %v", err)

@@ -10,6 +10,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 // openFinesCore opens a temporary store and starts the real core on the
@@ -19,10 +20,7 @@ func openFinesCore(t *testing.T, f *finesFake, svc *Service) (*tara.Core, *store
 	if f == nil || svc == nil {
 		t.Fatal("openFinesCore needs a fake and the service")
 	}
-	st, err := store.Open(filepath.Join(t.TempDir(), "state"))
-	if err != nil {
-		t.Fatalf("store.Open returned an error: %v", err)
-	}
+	st := storetest.Open(t, filepath.Join(t.TempDir(), "state"))
 	c, err := tara.New(tara.Options{
 		Store:     st,
 		Services:  []tara.Service{svc},

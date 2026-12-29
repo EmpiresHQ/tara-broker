@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -12,9 +11,9 @@ import (
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/authn"
-	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 // FakeBroker must be the tara.Broker the router and the dashboard take.
@@ -1459,10 +1458,7 @@ func parityBinding(key string, offers []authn.Offer) authn.Binding {
 func newParityCore(t *testing.T, bindings ...authn.Binding) (*tara.Core, *fakeportal.Portal) {
 	t.Helper()
 	p := fakeportal.New(t)
-	st, err := store.Open(filepath.Join(t.TempDir(), "state"))
-	if err != nil {
-		t.Fatalf("store.Open returned an error: %v", err)
-	}
+	st := storetest.OpenTemp(t)
 	t.Cleanup(func() { st.Close() })
 	c, err := tara.New(tara.Options{
 		Store:      st,
