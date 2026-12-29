@@ -85,20 +85,98 @@ func cardMCPText(t *testing.T, res *mcp.CallToolResult) string {
 	return text.Text
 }
 
-func callCardToolAdvancing(t *testing.T, sess *mcp.ClientSession, p *fakeportal.Portal) *mcp.CallToolResult {
+type cardToolReply struct {
+	res *mcp.CallToolResult
+	err error
+}
+
+// finishedCardLogins counts the assistant card logins that have already closed
+// their completion audit row.
+func finishedCardLogins(t *testing.T, st *store.Store) int {
 	t.Helper()
-	type reply struct {
-		res *mcp.CallToolResult
-		err error
+	if st == nil {
+		return 0
 	}
-	ch := make(chan reply, 1)
+	rows, err := st.AuditList(0, 200)
+	if err != nil {
+		t.Fatalf("AuditList: %v", err)
+	}
+	n := 0
+	for _, row := range rows {
+		if row.Tool == "login-with-card-complete" && row.Outcome != "pending" {
+			n++
+		}
+	}
+	return n
+}
+
+// advanceWhenWaiting moves the fake clock by one poll when a timer is waiting
+// within that poll from now.
+func advanceWhenWaiting(clock *fakeportal.FakeClock) {
+	now := clock.Now()
+	limit := now.Add(tara.LoginPoll)
+	for _, due := range clock.PendingDeadlines() {
+		if due.After(now) && !due.After(limit) {
+			clock.Advance(tara.LoginPoll)
+			return
+		}
+	}
+}
+
+// awaitCardToolReply waits for one login_with_card reply without moving the
+// fake clock while a real card login is still running. Once the login has
+// finished, it advances the clock by one poll when the router is waiting on it.
+func awaitCardToolReply(t *testing.T, clock *fakeportal.FakeClock, st *store.Store, before int, ch <-chan cardToolReply) cardToolReply {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		select {
+		case r := <-ch:
+			return r
+		default:
+		}
+		if st != nil && finishedCardLogins(t, st) > before {
+			advanceWhenWaiting(clock)
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatal("login_with_card did not answer within 5s of real time")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func callCardToolAdvancing(t *testing.T, sess *mcp.ClientSession, p *fakeportal.Portal, st *store.Store) *mcp.CallToolResult {
+	t.Helper()
+	before := finishedCardLogins(t, st)
+	ch := make(chan cardToolReply, 1)
 	go func() {
 		res, err := sess.CallTool(context.Background(), &mcp.CallToolParams{
 			Name: "login_with_card", Arguments: map[string]any{"service": "health"},
 		})
-		ch <- reply{res, err}
+		ch <- cardToolReply{res, err}
 	}()
-	deadline := time.Now().Add(1500 * time.Millisecond)
+	r := awaitCardToolReply(t, p.Clock, st, before, ch)
+	if r.err != nil {
+		t.Fatalf("login_with_card call failed: %v", r.err)
+	}
+	if r.res == nil {
+		t.Fatal("login_with_card returned no result")
+	}
+	return r.res
+}
+
+// callCardToolInProgress ends the tool's wait window while the login is held
+// and returns the in-progress answer.
+func callCardToolInProgress(t *testing.T, sess *mcp.ClientSession, p *fakeportal.Portal) *mcp.CallToolResult {
+	t.Helper()
+	ch := make(chan cardToolReply, 1)
+	go func() {
+		res, err := sess.CallTool(context.Background(), &mcp.CallToolParams{
+			Name: "login_with_card", Arguments: map[string]any{"service": "health"},
+		})
+		ch <- cardToolReply{res, err}
+	}()
+	deadline := time.Now().Add(5 * time.Second)
 	for {
 		select {
 		case r := <-ch:
@@ -110,12 +188,12 @@ func callCardToolAdvancing(t *testing.T, sess *mcp.ClientSession, p *fakeportal.
 			}
 			return r.res
 		default:
-			if !time.Now().Before(deadline) {
-				t.Fatal("login_with_card did not answer within 1.5s")
-			}
-			p.Clock.Advance(tara.LoginPoll)
-			time.Sleep(10 * time.Millisecond)
 		}
+		advanceWhenWaiting(p.Clock)
+		if !time.Now().Before(deadline) {
+			t.Fatal("login_with_card did not answer within 5s of real time")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
@@ -134,7 +212,7 @@ func TestLoginWithCardDaemonSuccessAndNoSecrets(t *testing.T) {
 	}, cardDaemonDeps(p, &logs, func(st *store.Store) { liveStore = st }))
 	info := h.waitReady(t)
 	sess := connectMCP(t, info.MCPURL, tokens[0])
-	res := callCardToolAdvancing(t, sess, p)
+	res := callCardToolAdvancing(t, sess, p, liveStore)
 	if res.IsError {
 		t.Fatalf("login_with_card failed: %s", cardMCPText(t, res))
 	}
@@ -219,7 +297,7 @@ func TestLoginWithCardDaemonMissingOrUnreadablePIN(t *testing.T) {
 			}, cardDaemonDeps(p, &logs, nil))
 			info := h.waitReady(t)
 			sess := connectMCP(t, info.MCPURL, tokens[0])
-			res := callCardToolAdvancing(t, sess, p)
+			res := callCardToolAdvancing(t, sess, p, nil)
 			if !res.IsError || !strings.Contains(cardMCPText(t, res), tc.want) {
 				t.Fatalf("answer = %q, want an error containing %q", cardMCPText(t, res), tc.want)
 			}
@@ -260,7 +338,7 @@ func TestLoginWithCardDaemonMissingOrUnreadablePIN(t *testing.T) {
 		}, cardDaemonDeps(p, &logs, nil))
 		info := h.waitReady(t)
 		sess := connectMCP(t, info.MCPURL, tokens[0])
-		res := callCardToolAdvancing(t, sess, p)
+		res := callCardToolAdvancing(t, sess, p, nil)
 		if !res.IsError || !strings.Contains(cardMCPText(t, res), "the stored ID card PIN1 cannot be used") {
 			t.Fatalf("mismatched key answer = %q", cardMCPText(t, res))
 		}
@@ -289,7 +367,7 @@ func TestLoginWithCardDaemonLockedAndBusy(t *testing.T) {
 		}, d)
 		info := h.waitReady(t)
 		sess := connectMCP(t, info.MCPURL, tokens[0])
-		res := callCardToolAdvancing(t, sess, p)
+		res := callCardToolAdvancing(t, sess, p, nil)
 		if !res.IsError || !strings.Contains(cardMCPText(t, res), store.LockedMessage) {
 			t.Fatalf("locked answer = %q, want locked message", cardMCPText(t, res))
 		}
@@ -318,7 +396,7 @@ func TestLoginWithCardDaemonLockedAndBusy(t *testing.T) {
 		}, cardDaemonDeps(p, &logs, nil))
 		info := h.waitReady(t)
 		sess := connectMCP(t, info.MCPURL, tokens[0])
-		res := callCardToolAdvancing(t, sess, p)
+		res := callCardToolAdvancing(t, sess, p, nil)
 		if !res.IsError || !strings.Contains(cardMCPText(t, res), "the ID card is locked") {
 			t.Fatalf("locked card answer = %q", cardMCPText(t, res))
 		}
@@ -349,7 +427,7 @@ func TestLoginWithCardDaemonLockedAndBusy(t *testing.T) {
 		}, cardDaemonDeps(p, &logs, nil))
 		info := h.waitReady(t)
 		sess := connectMCP(t, info.MCPURL, tokens[0])
-		res := callCardToolAdvancing(t, sess, p)
+		res := callCardToolAdvancing(t, sess, p, nil)
 		if !res.IsError || !strings.Contains(cardMCPText(t, res), "the card is busy") {
 			t.Fatalf("busy answer = %q", cardMCPText(t, res))
 		}
@@ -378,7 +456,7 @@ func TestLoginWithCardDaemonWrongPINStopsAllLaterAttempts(t *testing.T) {
 	}, d)
 	info := h.waitReady(t)
 	sess := connectMCP(t, info.MCPURL, tokens[0])
-	first := callCardToolAdvancing(t, sess, p)
+	first := callCardToolAdvancing(t, sess, p, liveStore)
 	if !first.IsError || !strings.Contains(cardMCPText(t, first), "PIN1 was wrong") {
 		t.Fatalf("wrong PIN answer = %q", cardMCPText(t, first))
 	}
@@ -390,7 +468,7 @@ func TestLoginWithCardDaemonWrongPINStopsAllLaterAttempts(t *testing.T) {
 		t.Fatalf("card state after wrong PIN = %+v, %v", cs, err)
 	}
 	sess2 := connectMCP(t, info.MCPURL, tokens[1])
-	second := callCardToolAdvancing(t, sess2, p)
+	second := callCardToolAdvancing(t, sess2, p, liveStore)
 	if !second.IsError || !strings.Contains(cardMCPText(t, second), "suspended") {
 		t.Fatalf("later attempt answer = %q, want suspended reason", cardMCPText(t, second))
 	}
@@ -408,7 +486,7 @@ func TestLoginWithCardDaemonWrongPINStopsAllLaterAttempts(t *testing.T) {
 	}, cardDaemonDeps(p, &syncLogBuffer{}, nil))
 	info2 := h2.waitReady(t)
 	sess3 := connectMCP(t, info2.MCPURL, tokens[0])
-	third := callCardToolAdvancing(t, sess3, p)
+	third := callCardToolAdvancing(t, sess3, p, nil)
 	if !third.IsError || !strings.Contains(cardMCPText(t, third), "suspended") {
 		t.Fatalf("after restart answer = %q, want suspended reason", cardMCPText(t, third))
 	}
@@ -480,16 +558,13 @@ func TestLoginWithCardDaemonRecoveringDeadStoredSession(t *testing.T) {
 	sess := connectMCP(t, info.MCPURL, token)
 	p.WaitRequest(t, http.MethodGet, "/sso/token-info")
 
-	type reply struct {
-		res *mcp.CallToolResult
-		err error
-	}
-	ch := make(chan reply, 1)
+	before := finishedCardLogins(t, liveStore)
+	ch := make(chan cardToolReply, 1)
 	go func() {
 		res, err := sess.CallTool(context.Background(), &mcp.CallToolParams{
 			Name: "login_with_card", Arguments: map[string]any{"service": "health"},
 		})
-		ch <- reply{res, err}
+		ch <- cardToolReply{res, err}
 	}()
 	fakeportal.Eventually(t, func() bool {
 		if liveStore == nil {
@@ -514,13 +589,7 @@ func TestLoginWithCardDaemonRecoveringDeadStoredSession(t *testing.T) {
 		_, err := liveStore.LoadSession("health")
 		return err == nil
 	})
-	p.Clock.Advance(tara.LoginPoll)
-	var got reply
-	select {
-	case got = <-ch:
-	case <-time.After(1500 * time.Millisecond):
-		t.Fatal("login_with_card did not answer in the recovering state")
-	}
+	got := awaitCardToolReply(t, p.Clock, liveStore, before, ch)
 	if got.err != nil {
 		t.Fatalf("login_with_card call failed: %v", got.err)
 	}
@@ -554,7 +623,7 @@ func TestLoginWithCardDaemonTerminalFailureAfterInProgress(t *testing.T) {
 	}, cardDaemonDeps(p, &syncLogBuffer{}, func(st *store.Store) { liveStore = st }))
 	info := h.waitReady(t)
 	sess := connectMCP(t, info.MCPURL, tokens[0])
-	res := callCardToolAdvancing(t, sess, p)
+	res := callCardToolInProgress(t, sess, p)
 	if res.IsError || !strings.Contains(cardMCPText(t, res), `"in_progress"`) {
 		t.Fatalf("held attempt answer = %q, want in_progress", cardMCPText(t, res))
 	}
@@ -581,7 +650,7 @@ func TestLoginWithCardDaemonTerminalFailureAfterInProgress(t *testing.T) {
 	}, cardDaemonDeps(p, &syncLogBuffer{}, nil))
 	info2 := h2.waitReady(t)
 	sess2 := connectMCP(t, info2.MCPURL, tokens[1])
-	later := callCardToolAdvancing(t, sess2, p)
+	later := callCardToolAdvancing(t, sess2, p, nil)
 	if !later.IsError || !strings.Contains(cardMCPText(t, later), "suspended") {
 		t.Fatalf("after restart answer = %q, want suspended reason", cardMCPText(t, later))
 	}
@@ -677,15 +746,16 @@ func TestLoginWithCardDaemonConnectedSessionVerification(t *testing.T) {
 		dir, token, _ := seedDaemonConnectedCardSession(t, p, certDER, "")
 		callsPath := writeFakeCardHelperConfig(t, dir, "success", certDER, keyDER)
 		helper := fakeCardHelperPath(t)
+		var liveStore *store.Store
 		h := startRun(t, Config{
 			StateDir: dir, MCPAddr: "127.0.0.1:0", DashboardAddr: "127.0.0.1:0",
 			CardHelper: helper,
-		}, cardDaemonDeps(p, &syncLogBuffer{}, nil))
+		}, cardDaemonDeps(p, &syncLogBuffer{}, func(st *store.Store) { liveStore = st }))
 		info := h.waitReady(t)
 		sess := connectMCP(t, info.MCPURL, token)
 		eventuallyConnected(t, sess)
 		p.ResetRequests()
-		res := callCardToolAdvancing(t, sess, p)
+		res := callCardToolAdvancing(t, sess, p, liveStore)
 		if res.IsError || !strings.Contains(cardMCPText(t, res), `"connected"`) {
 			t.Fatalf("live connected answer = %q", cardMCPText(t, res))
 		}
@@ -707,16 +777,17 @@ func TestLoginWithCardDaemonConnectedSessionVerification(t *testing.T) {
 		dir, token, sessionValue := seedDaemonConnectedCardSession(t, p, certDER, cardLoopPIN)
 		callsPath := writeFakeCardHelperConfig(t, dir, "success", certDER, keyDER)
 		helper := fakeCardHelperPath(t)
+		var liveStore *store.Store
 		h := startRun(t, Config{
 			StateDir: dir, MCPAddr: "127.0.0.1:0", DashboardAddr: "127.0.0.1:0",
 			CardHelper: helper,
-		}, cardDaemonDeps(p, &syncLogBuffer{}, nil))
+		}, cardDaemonDeps(p, &syncLogBuffer{}, func(st *store.Store) { liveStore = st }))
 		info := h.waitReady(t)
 		sess := connectMCP(t, info.MCPURL, token)
 		eventuallyConnected(t, sess)
 		p.ResetRequests()
 		p.Expire(sessionValue)
-		res := callCardToolAdvancing(t, sess, p)
+		res := callCardToolAdvancing(t, sess, p, liveStore)
 		if res.IsError || !strings.Contains(cardMCPText(t, res), `"connected"`) {
 			t.Fatalf("expired-then-card answer = %q", cardMCPText(t, res))
 		}
@@ -738,16 +809,17 @@ func TestLoginWithCardDaemonConnectedSessionVerification(t *testing.T) {
 		dir, token, _ := seedDaemonConnectedCardSession(t, p, certDER, cardLoopPIN)
 		callsPath := writeFakeCardHelperConfig(t, dir, "success", certDER, keyDER)
 		helper := fakeCardHelperPath(t)
+		var liveStore *store.Store
 		h := startRun(t, Config{
 			StateDir: dir, MCPAddr: "127.0.0.1:0", DashboardAddr: "127.0.0.1:0",
 			CardHelper: helper,
-		}, cardDaemonDeps(p, &syncLogBuffer{}, nil))
+		}, cardDaemonDeps(p, &syncLogBuffer{}, func(st *store.Store) { liveStore = st }))
 		info := h.waitReady(t)
 		sess := connectMCP(t, info.MCPURL, token)
 		eventuallyConnected(t, sess)
 		p.ResetRequests()
 		p.FailNext(http.MethodGet, "/sso/token-info", http.StatusInternalServerError, "")
-		res := callCardToolAdvancing(t, sess, p)
+		res := callCardToolAdvancing(t, sess, p, liveStore)
 		if !res.IsError || !strings.Contains(cardMCPText(t, res), "could not be checked") {
 			t.Fatalf("transient connected answer = %q", cardMCPText(t, res))
 		}
@@ -780,7 +852,7 @@ func TestLoginWithCardDaemonInternalHelperReplySuspends(t *testing.T) {
 	}, cardDaemonDeps(p, &syncLogBuffer{}, func(st *store.Store) { liveStore = st }))
 	info := h.waitReady(t)
 	sess := connectMCP(t, info.MCPURL, tokens[0])
-	res := callCardToolAdvancing(t, sess, p)
+	res := callCardToolAdvancing(t, sess, p, liveStore)
 	if !res.IsError {
 		t.Fatalf("internal helper reply answered success: %q", cardMCPText(t, res))
 	}
@@ -804,7 +876,7 @@ func TestLoginWithCardDaemonInternalHelperReplySuspends(t *testing.T) {
 	}, cardDaemonDeps(p, &syncLogBuffer{}, nil))
 	info2 := h2.waitReady(t)
 	sess2 := connectMCP(t, info2.MCPURL, tokens[0])
-	later := callCardToolAdvancing(t, sess2, p)
+	later := callCardToolAdvancing(t, sess2, p, nil)
 	if !later.IsError || !strings.Contains(cardMCPText(t, later), "suspended") {
 		t.Fatalf("after restart internal-reply answer = %q", cardMCPText(t, later))
 	}
@@ -860,7 +932,7 @@ func TestLoginWithCardDaemonThreeInconclusiveChecksNeverSign(t *testing.T) {
 	p.FailAlways(http.MethodGet, "/sso/token-info", http.StatusInternalServerError, "")
 	p.ResetRequests()
 	for i := 1; i <= 3; i++ {
-		res := callCardToolAdvancing(t, sess, p)
+		res := callCardToolAdvancing(t, sess, p, liveStore)
 		if !res.IsError || !strings.Contains(cardMCPText(t, res), "could not be checked") {
 			t.Fatalf("inconclusive check %d answer = %q", i, cardMCPText(t, res))
 		}
