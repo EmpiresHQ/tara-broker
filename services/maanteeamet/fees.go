@@ -55,7 +55,7 @@ func parseStateFees(body []byte) (stateFeesResult, error) {
 		return stateFeesResult{}, errUnreadableAnswer
 	}
 	headers := findElements(tables[0], func(n *html.Node) bool { return isTag(n, "th") })
-	wantHeaders := []string{"Kuupäev", "Makse number", "Summa", "Makse jääk"}
+	wantHeaders := []string{"", "Kuupäev", "Makse number", "Summa", "Makse jääk", ""}
 	if len(headers) != len(wantHeaders) {
 		return stateFeesResult{}, errUnreadableAnswer
 	}
@@ -69,14 +69,14 @@ func parseStateFees(body []byte) (stateFeesResult, error) {
 		return isTag(n, "tr") && hasAttr(n, "data-ri")
 	}) {
 		cells := directCells(tr)
-		if len(cells) != 4 {
+		if len(cells) != 6 {
 			return stateFeesResult{}, errUnreadableAnswer
 		}
 		fees = append(fees, stateFee{
-			Date:          normalizeText(textOf(cells[0])),
-			PaymentNumber: normalizeText(textOf(cells[1])),
-			Amount:        normalizeText(textOf(cells[2])),
-			Remaining:     normalizeText(textOf(cells[3])),
+			Date:          normalizeText(textOf(cells[1])),
+			PaymentNumber: normalizeText(textOf(cells[2])),
+			Amount:        normalizeText(textOf(cells[3])),
+			Remaining:     normalizeText(textOf(cells[4])),
 		})
 	}
 	var scripts []string

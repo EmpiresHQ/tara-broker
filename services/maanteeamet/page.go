@@ -27,10 +27,10 @@ type parsedPage struct {
 
 // parsePage reads the main HTML page strictly. A logged-in page must carry
 // the Väljun button, the greeting "Tere, <name>!", the selected person's name
-// and 11-digit code, and an active role name equal to that person's name. A
-// company or other active role is refused. A page without a recognizable
-// logged-in or logged-out marker is not understood. A logged-out page carries
-// SISENEN and no Väljun.
+// and 11-digit code, and an active role name equal to that person's name
+// ignoring letter case. A company or other active role is refused. A page
+// without a recognizable logged-in or logged-out marker is not understood. A
+// logged-out page carries SISENEN and no Väljun.
 func parsePage(body []byte) (parsedPage, error) {
 	return parseIdentityPage(body, true)
 }
@@ -60,7 +60,7 @@ func parseIdentityPage(body []byte, requireGreeting bool) (parsedPage, error) {
 	if err != nil {
 		return parsedPage{}, err
 	}
-	if active != name {
+	if !strings.EqualFold(active, name) {
 		return parsedPage{}, errWrongRole
 	}
 	if requireGreeting && !hasGreeting(root, name) {

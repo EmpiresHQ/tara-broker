@@ -266,8 +266,10 @@ func validateNavigationReply(body []byte, origin, expectedPath string) error {
 		return errUnreadableAnswer
 	}
 	raw := doc.Redirects[0].URL
-	if raw != expectedPath && raw != origin+expectedPath {
-		return errNavigation
+	switch raw {
+	case expectedPath, origin + expectedPath,
+		expectedPath + "?lang=et", origin + expectedPath + "?lang=et":
+		return nil
 	}
-	return nil
+	return errNavigation
 }
