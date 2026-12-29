@@ -417,6 +417,44 @@ func TestCheckAuthorizedAnswerAcceptsPortalUnknownMessage(t *testing.T) {
 	}
 }
 
+// TestCheckAuthorizedAnswerRequiresExplicitAcceptedStatus checks that sent is
+// the default ok receipt, accepted must be named explicitly, and each
+// expectation rejects the other status.
+func TestCheckAuthorizedAnswerRequiresExplicitAcceptedStatus(t *testing.T) {
+	answer := func(status string, withState bool) callResult {
+		data := map[string]any{"status": status}
+		if withState {
+			data["state"] = map[string]any{"draft": true}
+		}
+		body, err := json.Marshal(map[string]any{
+			"subject": map[string]any{"id": writePrincipal, "name": "Synthetic Person"},
+			"data":    data,
+		})
+		if err != nil {
+			t.Fatal("cannot build synthetic answer")
+		}
+		return callResult{text: string(body)}
+	}
+	defaultCase := Case{Outcome: "ok", PrincipalID: writePrincipal}
+	if msg := checkAuthorizedAnswer(defaultCase, answer("sent", false)); msg != "" {
+		t.Errorf("default ok case rejected sent: %s", msg)
+	}
+	if msg := checkAuthorizedAnswer(defaultCase, answer("accepted", false)); msg == "" {
+		t.Error("default ok case accepted an accepted receipt without naming it")
+	}
+
+	acceptedCase := Case{Outcome: "ok", PrincipalID: writePrincipal, Status: "accepted"}
+	if msg := checkAuthorizedAnswer(acceptedCase, answer("accepted", false)); msg != "" {
+		t.Errorf("explicit accepted case rejected accepted without state: %s", msg)
+	}
+	if msg := checkAuthorizedAnswer(acceptedCase, answer("sent", false)); msg == "" {
+		t.Error("explicit accepted case accepted a sent receipt")
+	}
+	if msg := checkAuthorizedAnswer(acceptedCase, answer("accepted", true)); msg == "" {
+		t.Error("explicit accepted case accepted a receipt carrying state")
+	}
+}
+
 // TestWriteCheckFindsLeak finds a synthetic audit marker without printing it.
 func TestWriteCheckFindsLeak(t *testing.T) {
 	e := newWriteEnv(t, false)
@@ -485,5 +523,51 @@ func TestWriteCheckCountsPartial(t *testing.T) {
 	broken.plugin.broken = true
 	if failures := check(broken.writeCase("partial", 2)); len(failures) == 0 {
 		t.Error("writecheck accepted a malformed mutation sequence and payload")
+	}
+}
+
+// confirmedWritePlugin exposes the write tool as a confirmed preview/dispatch
+// pair so the harness exercises its confirmed path.
+type confirmedWritePlugin struct {
+	*writePlugin
+}
+
+func (p *confirmedWritePlugin) Tools() []service.Tool {
+	tools := p.writePlugin.Tools()
+	send, other := tools[0], tools[1]
+	orig := send.Handler
+	send.Confirmed = true
+	send.Actions = []string{"preview", "send"}
+	send.Handler = func(_ context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		op.Action = "send"
+		return service.Preview{
+			Preview: map[string]any{"note": json.RawMessage(args)},
+			State:   append([]byte(nil), args...),
+		}, nil
+	}
+	send.Dispatch = orig
+	return []service.Tool{send, other}
+}
+
+func TestWriteCheckConfirmedTool(t *testing.T) {
+	e := newWriteEnv(t, false)
+	c := e.writeCase("ok", 1)
+	c.Plugin = &confirmedWritePlugin{writePlugin: e.plugin}
+	c.Action = "send"
+	if failures := check(c); len(failures) != 0 {
+		t.Errorf("writecheck reported %d failure(s) for a valid confirmed case", len(failures))
+	}
+	if got := int(e.plugin.mutations.Load()); got != 1 {
+		t.Errorf("mutation attempts = %d, want 1 after confirmation", got)
+	}
+	rows := e.auditRows()
+	if len(rows) != 4 {
+		t.Fatalf("audit rows = %d, want 2 denied and preview plus confirmed call", len(rows))
+	}
+	if rows[0].Outcome != "ok" || rows[0].Action != "send" {
+		t.Errorf("newest audit row = outcome %q action %q, want ok/send", rows[0].Outcome, rows[0].Action)
+	}
+	if rows[1].Outcome != "ok" || rows[1].Action != "preview" {
+		t.Errorf("preview audit row = outcome %q action %q, want ok/preview", rows[1].Outcome, rows[1].Action)
 	}
 }

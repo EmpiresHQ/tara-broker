@@ -1,12 +1,14 @@
 # Sotsiaalkindlustusamet portal plugin
 
-**Lets an AI assistant read Sotsiaalkindlustusamet (SKA) self-service data for the logged-in person (`iseteenindus.sotsiaalkindlustusamet.ee`).**
+**Lets an AI assistant read Sotsiaalkindlustusamet (SKA) self-service data and
+preview and send one client inquiry for the logged-in person
+(`iseteenindus.sotsiaalkindlustusamet.ee`).**
 
 This is a plugin of [tara-broker](../../README.md). The core logs the person in
 and keeps the session; this plugin knows where the data is and returns it under
 English snake_case names.
 
-## What an assistant can read
+## What an assistant can do
 
 | Tool | What it returns |
 | --- | --- |
@@ -17,20 +19,48 @@ English snake_case names.
 | `pension` | seniority total, pension date and funded pension visibility with the number of payments |
 | `applications` | disability qualifications, maintenance eligibility, and counts of disability, pension and maintenance allowance applications in separate sections; a failed section is named in `failed_sections` |
 | `inbox` | client inquiry subjects, dates and read flags, plus only the total counts of incoming and other documents |
+| `send_inquiry` | choices for a new inquiry; a preview and, with confirmation, one new inquiry or reply to an inbox entry |
+
+### Sending an inquiry
+
+`send_inquiry` is a confirmed write tool under the existing write grant. With
+neither a subject nor a reply target it returns the subjects and domains from
+the choices list and issues no confirmation id. A new inquiry takes `text` and
+either `subject_id` from the list or a free `subject` of up to 100 characters
+with a `domain` from the list; a supplied domain must belong to the chosen
+subject. A reply takes `text` and `reply_to_id` from the chosen `inbox` page
+(`page`, default the first), with no subject. Mixed inputs are refused.
+
+A call without `confirm: true` and the issued `confirmation_id` sends nothing
+and returns the full text, chosen subject or inbox entry in a plain preview.
+The confirmation id is one-time, lives in broker memory only, and an unchanged
+state is required. The write is sent once as multipart JSON (part `message` or
+`reply`) and a 2xx answer is reported as accepted with no invented fields. A
+5xx or lost answer is `delivery_unknown` and is never repeated. Audit records
+only the fixed action words `preview`, `inquiry` and `reply`, never the text, a
+code or an id.
+
+The portal's text limit was not measured; no separate text cap is added. The
+broker's 64 KiB encoded request body limit applies (JSON escaping included),
+and the preview answer with the full text must fit the broker's result limit.
+Text is never shortened.
 
 ## What it never touches
 
-- Writes are not declared and not prepared. Only GET endpoints for the session
-  and reads are declared.
+- Only one write tool is declared: `send_inquiry` with its two named write
+  endpoints (`POST /client-inquiry/portal/api/inbox/new` and
+  `POST /client-inquiry/portal/api/inbox/{id}/reply`). No files, attachments or
+  other writes are declared or prepared.
 - Decision files, documents and combined offerings are never opened; their ids
   and names are only listed where the benefit detail carries them.
 - Inquiry text and document contents or entries are never opened; opening them
   may count as received. The inbox reports only inquiry summaries and the total
-  counts of the two document lists. Document titles are not supported yet
-  because no document element has been seen.
+  counts of the two document lists. A reply is checked only against the inbox
+  page read in the same call and never opens the inquiry body. Document titles
+  are not supported yet because no document element has been seen.
 - Maintenance allowance debtors are left out: they are data of other people,
   not an application.
-- The four tools return an allowlist of named typed fields only. Unlisted
+- The read tools return an allowlist of named typed fields only. Unlisted
   fields and keys never pass at any depth. `subjects` is left out because its
   shape has not been measured.
 - Arrays whose element shape has not been seen (the application lists, the
@@ -47,7 +77,11 @@ English snake_case names.
   `Represented-Id` header.
 - Full bank account numbers are also masked in `payout_info` and
   `payout_channel`.
-- `XSRF-TOKEN` is not persisted; only the required `SESSION` cookie is.
+- `SESSION` is required and `XSRF-TOKEN` is optional; both are persisted on the
+  portal host at path `/` under the strict Secure rule. Only a named write
+  sends `X-XSRF-TOKEN` from `XSRF-TOKEN`; login, reads and renewal work without
+  it, and a write without it is refused with "log in again" without dropping
+  the session. Saved sessions without the optional cookie are kept as they are.
 
 ## State
 
@@ -58,8 +92,9 @@ Works, as a plugin behind the [plugin contract](../../docs/service-contract.md).
 - Login starts at `GET /auth/login` and passes through GovSSO to the usual TARA
   page. No extra hosts are needed.
 - After login the portal sets `SESSION` (path `/`) and `XSRF-TOKEN` (path `/`).
-  Only `SESSION` is persisted, required, at `/` on the portal host under the
-  strict Secure rule.
+  Both are persisted at `/` on the portal host under the strict Secure rule;
+  `SESSION` is required and `XSRF-TOKEN` is optional. A named write sends
+  `X-XSRF-TOKEN` from `XSRF-TOKEN`; reads and renewal never send that header.
 - `GET /auth/session/userinfo` answers the logged-in person's data
   (`name`, `personalCode`, `representations`, `sessionExpiry` in milliseconds,
   and other fields). It does not extend the session. Without a session it
@@ -103,6 +138,17 @@ Works, as a plugin behind the [plugin contract](../../docs/service-contract.md).
   returns `{eligible}`. The debtors route is not declared.
 - `GET /auth/gateway/client-inquiry/portal/api/inbox?page&size` returns
   `{unreadCount, items:[{id, subject, receivedAt, read}]}`.
+- `GET /auth/gateway/client-inquiry/portal/api/message-subjects` returns
+  `[{id, domain, name:{et,en,ru}, description:{et,en,ru}}]`; the plugin returns
+  these subjects and their distinct domains as the choices for a new inquiry.
+- From the pages' code only, not sent live: `POST
+  /auth/gateway/client-inquiry/portal/api/inbox/new` takes multipart part
+  `message` with JSON `{content, domain, subjectId, subject}` (exactly one of
+  `subjectId` and `subject` is null), and `POST
+  /auth/gateway/client-inquiry/portal/api/inbox/{id}/reply` takes multipart part
+  `reply` with JSON `{content}`. No file parts exist. Any 2xx is accepted as
+  accepted by the portal and no response fields are read; the answers to these
+  writes were never seen live.
 - `GET /auth/gateway/document-management/portal/api/documents/incoming` and
   `…/documents/other` (`?page&size`) return pages `{content, totalElements, …}`;
   no element was seen, so the plugin reads only `totalElements` and never

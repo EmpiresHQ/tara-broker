@@ -20,6 +20,8 @@ const (
 	fakeSKAAlimonyReportsPath    = "/auth/gateway/maintenance-allowance/portal/api/alimony-reports"
 	fakeSKAEligibilityPath       = "/auth/gateway/maintenance-allowance/portal/api/alimony-reports/eligibility"
 	fakeSKAInboxPath             = "/auth/gateway/client-inquiry/portal/api/inbox"
+	fakeSKAMessageSubjectsPath   = "/auth/gateway/client-inquiry/portal/api/message-subjects"
+	fakeSKAInboxNewPath          = "/auth/gateway/client-inquiry/portal/api/inbox/new"
 	fakeSKADocumentsIncomingPath = "/auth/gateway/document-management/portal/api/documents/incoming"
 	fakeSKADocumentsOtherPath    = "/auth/gateway/document-management/portal/api/documents/other"
 
@@ -164,6 +166,29 @@ const fakeSKAAlimonyReportsJSON = `[
 
 const fakeSKAEligibilityJSON = `{"eligible":true,"Dropped":"TOPSECRET"}`
 
+const fakeSKAMessageSubjectsJSON = `[
+  {
+    "id": "SUBJ-1",
+    "domain": "FAMILY",
+    "name": {"et": "Peretoetus", "en": "Family benefit", "ru": "Семейное пособие"},
+    "description": {"et": "Küsimus peretoetuse kohta", "en": "Question about a family benefit", "ru": "Вопрос о семейном пособии"},
+    "Dropped": "TOPSECRET"
+  },
+  {
+    "id": "SUBJ-2",
+    "domain": "PENSION",
+    "name": {"et": "Pension", "en": "Pension", "ru": "Пенсия"},
+    "description": {"et": "Küsimus pensioni kohta", "en": "Question about a pension", "ru": "Вопрос о пенсии"},
+    "url": "https://example.invalid/subject-link"
+  },
+  {
+    "id": "SUBJ-3",
+    "domain": "FAMILY",
+    "name": {"et": "Lapsehoolduspuhkus", "en": "Parental leave", "ru": "Отпуск по уходу за ребенком"},
+    "description": {"et": "Küsimus lapsehoolduspuhkuse kohta", "en": "Question about parental leave", "ru": "Вопрос об отпуске по уходу за ребенком"}
+  }
+]`
+
 var fakeSKAInquiries = []string{
 	`{"id":"INQ-1","subject":"Synthetic inquiry one /secret/path Metadata: received","receivedAt":"2026-02-01T10:00:00","read":false,"body":"SYNTHETICINQUIRYBODY","url":"https://example.invalid/inquiry-link","iBAN":123456789,"hRef":"/relative/inquiry"}`,
 	`{"id":"INQ-2","subject":"Synthetic inquiry two ZZ00 1234 5678 9012 3456 100,50€","receivedAt":"2026-02-02T11:00:00","read":true}`,
@@ -171,15 +196,19 @@ var fakeSKAInquiries = []string{
 }
 
 func fakeSKAInboxPageJSON(page, size int) string {
+	return fakeSKAInboxPageItemsJSON(fakeSKAInquiries, page, size)
+}
+
+func fakeSKAInboxPageItemsJSON(items []string, page, size int) string {
 	content := "[]"
 	if page >= 0 && size > 0 {
 		start := page * size
-		if start < len(fakeSKAInquiries) {
+		if start < len(items) {
 			end := start + size
-			if end > len(fakeSKAInquiries) {
-				end = len(fakeSKAInquiries)
+			if end > len(items) {
+				end = len(items)
 			}
-			content = "[" + strings.Join(fakeSKAInquiries[start:end], ",") + "]"
+			content = "[" + strings.Join(items[start:end], ",") + "]"
 		}
 	}
 	return fmt.Sprintf(`{"unreadCount":2,"items":%s}`, content)

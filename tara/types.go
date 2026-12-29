@@ -200,6 +200,7 @@ type Op struct {
 	Contact    OwnerContact
 	SessionGen uint64        // generation of the active session this operation runs on
 	Action     string        // optional fixed audit action word chosen by the tool
+	Prepared   any           // per-operation value from a confirmed Handler to its Dispatch
 	refusal    *refusalState // core, service and generation of this operation
 }
 

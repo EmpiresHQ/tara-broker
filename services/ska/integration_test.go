@@ -29,6 +29,7 @@ func skaPortalCase(t *testing.T) taratest.PortalCase {
 
 	var (
 		initialSession string
+		initialCSRF    string
 		loginStatus    tara.Status
 		firstRenewalAt time.Time
 	)
@@ -46,6 +47,10 @@ func skaPortalCase(t *testing.T) taratest.PortalCase {
 			initialSession = f.latestSessionValue()
 			if initialSession == "" {
 				t.Fatal("the login did not issue the declared SESSION cookie")
+			}
+			initialCSRF = f.latestCSRFValue()
+			if initialCSRF == "" {
+				t.Fatal("the login did not issue the optional XSRF-TOKEN cookie")
 			}
 		},
 		Call: func(t *testing.T, broker tara.Broker) {
@@ -77,7 +82,7 @@ func skaPortalCase(t *testing.T) taratest.PortalCase {
 				if len(proof) != 1 {
 					t.Fatalf("login made %d plain userinfo request(s), want 1", len(proof))
 				}
-				requireSKAOnlySessionCookie(t, "the login proof request", proof[0], initialSession)
+				requireSKASessionCookies(t, "the login proof request", proof[0], initialSession, initialCSRF)
 				if got := f.countOriginMethodPath(f.origin, http.MethodGet, fakeSKALoginStartPath); got != 1 {
 					t.Fatalf("the login chain requested the portal start %d time(s), want 1", got)
 				}
@@ -118,7 +123,7 @@ func skaPortalCase(t *testing.T) taratest.PortalCase {
 				if len(userinfos) < 2 {
 					t.Fatal("the call made no plain userinfo request")
 				}
-				requireSKAOnlySessionCookie(t, "the call request", userinfos[len(userinfos)-1], initialSession)
+				requireSKASessionCookies(t, "the call request", userinfos[len(userinfos)-1], initialSession, initialCSRF)
 
 			case "recovery":
 				st := skaStatusNow(t, broker, label)
@@ -137,7 +142,7 @@ func skaPortalCase(t *testing.T) taratest.PortalCase {
 				if !st.ExpiresAt.Equal(firstRenewalAt.Add(fakeSKASessionTTL)) {
 					t.Fatal("the renewed expiry is not ten minutes from the extend request")
 				}
-				requireSKAOnlySessionCookie(t, "the extend request", extended[0], initialSession)
+				requireSKASessionCookies(t, "the extend request", extended[0], initialSession, initialCSRF)
 				userinfos := f.requestsToQuery(f.origin, http.MethodGet, fakeSKAUserinfoPath, "")
 				if len(userinfos) < 3 {
 					t.Fatal("recovery made no plain userinfo session check")
@@ -146,7 +151,7 @@ func skaPortalCase(t *testing.T) taratest.PortalCase {
 				if !last.At.Equal(f.clock.Now()) {
 					t.Fatal("the recovered session was not checked at the recovery instant")
 				}
-				requireSKAOnlySessionCookie(t, "the recovery session check", last, initialSession)
+				requireSKASessionCookies(t, "the recovery session check", last, initialSession, initialCSRF)
 
 			case "expiry":
 				st := skaStatusNow(t, broker, label)
@@ -257,20 +262,36 @@ func TestSessionCookieRenewalRestartAndExpiry(t *testing.T) {
 	if initial == "" {
 		t.Fatal("the login did not set the SESSION cookie")
 	}
-
-	// Only SESSION is persisted, on its exact root path, without XSRF-TOKEN.
-	cookies := storedSkaCookies(t, st)
-	if len(cookies) != 1 {
-		t.Fatalf("stored session holds %d cookie(s), want exactly SESSION", len(cookies))
+	initialCSRF := f.latestCSRFValue()
+	if initialCSRF == "" {
+		t.Fatal("the login did not set the XSRF-TOKEN cookie")
 	}
-	if cookies[0].Name != sessionCookie || cookies[0].Path != "/" || cookies[0].Value != initial {
+
+	// SESSION and XSRF-TOKEN are persisted, both on the exact root path.
+	cookies := storedSkaCookies(t, st)
+	if len(cookies) != 2 {
+		t.Fatalf("stored session holds %d cookie(s), want SESSION and XSRF-TOKEN", len(cookies))
+	}
+	var gotSession, gotCSRF *store.Cookie
+	for i := range cookies {
+		switch cookies[i].Name {
+		case sessionCookie:
+			gotSession = &cookies[i]
+		case csrfCookie:
+			gotCSRF = &cookies[i]
+		}
+	}
+	if gotSession == nil || gotSession.Path != "/" || gotSession.Value != initial || !gotSession.Secure {
 		t.Fatal("stored session cookie is not the measured SESSION cookie on /")
+	}
+	if gotCSRF == nil || gotCSRF.Path != "/" || gotCSRF.Value != initialCSRF || !gotCSRF.Secure {
+		t.Fatal("stored session cookie is not the measured XSRF-TOKEN cookie on /")
 	}
 	userinfos := f.requestsToQuery(f.origin, http.MethodGet, fakeSKAUserinfoPath, "")
 	if len(userinfos) != 1 {
 		t.Fatalf("login made %d plain userinfo request(s), want 1", len(userinfos))
 	}
-	requireSKAOnlySessionCookie(t, "the login proof", userinfos[0], initial)
+	requireSKASessionCookies(t, "the login proof", userinfos[0], initial, initialCSRF)
 
 	loginStatus := skaStatusNow(t, c, "after login")
 	requireSKAIdentity(t, "after login", loginStatus, "SELF")
@@ -301,9 +322,20 @@ func TestSessionCookieRenewalRestartAndExpiry(t *testing.T) {
 	if !renewed.ExpiresAt.Equal(extended[0].At.Add(fakeSKASessionTTL)) {
 		t.Fatal("the renewed expiry is not ten minutes from the extension")
 	}
-	requireSKAOnlySessionCookie(t, "the extend request", extended[0], initial)
-	if got := storedSkaCookies(t, st); len(got) != 1 || got[0].Name != sessionCookie || got[0].Value != initial {
-		t.Fatal("the renewal changed the stored session cookie")
+	requireSKASessionCookies(t, "the extend request", extended[0], initial, initialCSRF)
+	if extended[0].Header.Get(csrfHeader) != "" {
+		t.Fatal("the renewal sent X-XSRF-TOKEN, want none")
+	}
+	if got := storedSkaCookies(t, st); len(got) != 2 {
+		t.Fatal("the renewal changed the stored session cookies")
+	} else {
+		seen := map[string]string{}
+		for _, cookie := range got {
+			seen[cookie.Name] = cookie.Value
+		}
+		if seen[sessionCookie] != initial || seen[csrfCookie] != initialCSRF {
+			t.Fatal("the renewal changed a stored session cookie value")
+		}
 	}
 
 	// Restart: recovery uses the same SESSION cookie and keeps the identity.
@@ -333,7 +365,7 @@ func TestSessionCookieRenewalRestartAndExpiry(t *testing.T) {
 	if check == nil {
 		t.Fatal("recovery made no plain userinfo session check")
 	}
-	requireSKAOnlySessionCookie(t, "the recovery session check", *check, initial)
+	requireSKASessionCookies(t, "the recovery session check", *check, initial, initialCSRF)
 
 	// The portal says the session is dead: the next tool check expires it.
 	f.SetUserinfoMode(t, "expired")
@@ -360,7 +392,7 @@ func TestSessionCookieRenewalRestartAndExpiry(t *testing.T) {
 			rec.Path != fakeSKAUserinfoPath || rec.Query != "" {
 			t.Fatal("the expired tool call read an undeclared portal route")
 		}
-		requireSKAOnlySessionCookie(t, "the expired session check", rec, initial)
+		requireSKASessionCookies(t, "the expired session check", rec, initial, initialCSRF)
 	}
 	after := skaStatusNow(t, c, "after expiry")
 	if after.State != tara.StateNotConnected || after.Reason != "expired" {

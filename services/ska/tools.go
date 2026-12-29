@@ -36,6 +36,7 @@ func (s *Service) Tools() []service.Tool {
 		s.pensionTool(),
 		s.applicationsTool(),
 		s.inboxTool(),
+		s.sendInquiryTool(),
 	}
 }
 
