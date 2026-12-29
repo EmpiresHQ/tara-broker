@@ -20,7 +20,7 @@ const (
 // E12 exception and is permitted only on the two declared Andmejalgija
 // endpoints, matched by name, method and path because endpoint names are
 // service-local.
-func baseRequestHeaderAllowed(name string, ep Endpoint) bool {
+func baseRequestHeaderAllowed(name, value string, ep Endpoint) bool {
 	switch name {
 	case "Accept", "Content-Type", "x-upp-personal-code", "X-Upp-Personal-Code":
 		return true
@@ -34,6 +34,9 @@ func baseRequestHeaderAllowed(name string, ep Endpoint) bool {
 		case "usages":
 			return ep.Path == "/andmejalgija/api/v1/usages"
 		}
+	case "X-Requested-With":
+		return value == "XMLHttpRequest" && ep.Name == "navigate" &&
+			ep.Method == "POST" && ep.Path == "/pages/main.jsf"
 	}
 	return false
 }
@@ -506,7 +509,7 @@ func requestHeaderAllowed(name, value string, ep Endpoint, hp requestHeaderPolic
 	if hp.csrfHeader != "" && strings.EqualFold(name, hp.csrfHeader) {
 		return false
 	}
-	if baseRequestHeaderAllowed(name, ep) {
+	if baseRequestHeaderAllowed(name, value, ep) {
 		return true
 	}
 	for _, c := range hp.constants {

@@ -35,6 +35,17 @@ const (
 	fakeMntAuthenticatePath = "/oauth2/callback"
 	fakeMntMainPath         = "/main.jsf"
 	fakeMntPagePath         = "/pages/main.jsf"
+	fakeMntDocumentsPath    = "/pages/juht/minudokumendid/dokumendid.jsf"
+	fakeMntVehiclesPath     = "/pages/soiduk/minusoidukid/minuSoidukid.jsf"
+	fakeMntFeesPath         = "/pages/juht/riigiloivud/riigiloivudeVaatamine.jsf"
+
+	fakeViewState      = "VS-SYNTHETIC"
+	fakeNavToken       = "NAV-SYNTHETIC"
+	fakeOtherPersonID  = "48001010002"
+	fakeMenuFormID     = "menuForm"
+	fakeUnrelatedPath  = "/pages/main.jsf"
+	fakePagerNextPath  = "/pages/juht/riigiloivud/leht2.jsf"
+	fakeVehicleActPath = "/pages/soiduk/minusoidukid/kustuta.jsf"
 )
 
 // mntCookieValues holds the four synthetic cookies of one logged-in fixture
@@ -64,7 +75,8 @@ type mntTARAAttempt struct {
 }
 
 type mntPortalSession struct {
-	person string
+	person     string
+	navVisited map[string]bool
 	mntCookieValues
 }
 
@@ -86,6 +98,10 @@ type mntFake struct {
 	sessions    map[string]*mntPortalSession
 	lastCookies mntCookieValues
 	pageMode    string
+	menuMode    string
+	navMode     string
+	contentMode string
+	navSources  []string
 }
 
 func newMntFake(t *testing.T) *mntFake {
@@ -268,7 +284,7 @@ func (f *mntFake) SetPageMode(t *testing.T, mode string) {
 		t.Fatal("SetPageMode needs a fixture")
 	}
 	switch mode {
-	case "person", "logged_out", "company", "missing_role", "missing_name", "missing_code",
+	case "person", "changed_person", "logged_out", "company", "missing_role", "missing_name", "missing_code",
 		"missing_greeting", "notfound", "garbage", "both_markers",
 		"hidden_login_input", "title_login", "hidden_logout", "hidden_ancestor_login", "partial_login":
 	default:
@@ -276,6 +292,62 @@ func (f *mntFake) SetPageMode(t *testing.T, mode string) {
 	}
 	f.mu.Lock()
 	f.pageMode = mode
+	f.mu.Unlock()
+}
+
+func (f *mntFake) SetMenuMode(t *testing.T, mode string) {
+	t.Helper()
+	switch mode {
+	case "", "duplicate", "missing", "changed", "hidden_duplicate",
+		"hidden_override_source", "hidden_override_id", "source_mismatch",
+		"duplicate_source_field":
+	default:
+		t.Fatalf("unknown maanteeamet menu mode %q", mode)
+	}
+	f.mu.Lock()
+	f.menuMode = mode
+	f.mu.Unlock()
+}
+
+func (f *mntFake) SetNavMode(t *testing.T, mode string) {
+	t.Helper()
+	switch mode {
+	case "", "foreign_redirect", "mismatch_redirect", "bad_xml", "no_redirect":
+	default:
+		t.Fatalf("unknown maanteeamet nav mode %q", mode)
+	}
+	f.mu.Lock()
+	f.navMode = mode
+	f.mu.Unlock()
+}
+
+func (f *mntFake) SetContentMode(t *testing.T, mode string) {
+	t.Helper()
+	switch mode {
+	case "", "changed_person", "company_role", "missing_label", "trailer",
+		"empty_vehicles", "missing_balance", "fees_incomplete_more",
+		"fees_incomplete_missing_script", "fees_incomplete_mismatch",
+		"identity_only_documents", "missing_category_table", "mixed_vehicle",
+		"vehicle_error_no_marker", "bad_balance_double_comma",
+		"bad_balance_two_amounts", "fees_adjacent_before",
+		"fees_adjacent_after", "fees_missing_paginator_next":
+	default:
+		t.Fatalf("unknown maanteeamet content mode %q", mode)
+	}
+	f.mu.Lock()
+	f.contentMode = mode
+	f.mu.Unlock()
+}
+
+func (f *mntFake) NavigationSources() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.navSources...)
+}
+
+func (f *mntFake) noteNavSource(source string) {
+	f.mu.Lock()
+	f.navSources = append(f.navSources, source)
 	f.mu.Unlock()
 }
 
@@ -318,6 +390,14 @@ func (f *mntFake) servePortal(w http.ResponseWriter, r *http.Request) {
 		f.servePortalAuthenticate(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == fakeMntPagePath:
 		f.serveMainPage(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == fakeMntPagePath:
+		f.serveNavigation(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == fakeMntDocumentsPath:
+		f.serveContentPage(w, r, "documents")
+	case r.Method == http.MethodGet && r.URL.Path == fakeMntVehiclesPath:
+		f.serveContentPage(w, r, "vehicles")
+	case r.Method == http.MethodGet && r.URL.Path == fakeMntFeesPath:
+		f.serveContentPage(w, r, "fees")
 	case r.Method == http.MethodGet && r.URL.Path == fakeMntMainPath:
 		// Measured: /main.jsf answers 302 to /pages/main.jsf?lang=et. The
 		// plugin must call the page directly; the core client refuses redirects.
@@ -365,7 +445,9 @@ func (f *mntFake) servePortalAuthenticate(w http.ResponseWriter, r *http.Request
 		RouteID:    f.tokenLocked("route"),
 		CFBM:       f.tokenLocked("cfbm"),
 	}
-	f.sessions[cookies.JSessionID] = &mntPortalSession{person: person, mntCookieValues: cookies}
+	f.sessions[cookies.JSessionID] = &mntPortalSession{
+		person: person, navVisited: make(map[string]bool), mntCookieValues: cookies,
+	}
 	f.lastCookies = cookies
 	f.mu.Unlock()
 
@@ -389,6 +471,7 @@ func (f *mntFake) serveMainPage(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	mode := f.pageMode
+	menuMode := f.menuMode
 	sess := f.liveSessionLocked(r)
 	f.mu.Unlock()
 
@@ -410,6 +493,8 @@ func (f *mntFake) serveMainPage(w http.ResponseWriter, r *http.Request) {
 	switch mode {
 	case "person":
 		body = loggedInHTML(testSubjectName, testSubjectName, testSubjectCode, pageOptions{})
+	case "changed_person":
+		body = loggedInHTML(testSubjectName, testSubjectName, fakeOtherPersonID, pageOptions{})
 	case "company":
 		body = loggedInHTML(fakeCompanyName, testSubjectName, testSubjectCode, pageOptions{})
 	case "logged_out":
@@ -437,6 +522,9 @@ func (f *mntFake) serveMainPage(w http.ResponseWriter, r *http.Request) {
 		body = `<html><body><div hidden><button>SISENEN</button></div></body></html>`
 	default:
 		body = loggedInHTML(testSubjectName, testSubjectName, testSubjectCode, pageOptions{})
+	}
+	if strings.Contains(body, `id="roleDialog"`) && !strings.Contains(body, `id="menuForm"`) {
+		body = strings.Replace(body, "</body>", fakeMenusHTML(menuMode)+"</body>", 1)
 	}
 	body = strings.Replace(body, "</body>", strings.Repeat(`<div class="pad"></div>`, 2500)+"</body>", 1)
 	mntWriteHTML(w, http.StatusOK, body)
@@ -857,4 +945,331 @@ func mntRunTool(t *testing.T, broker tara.Broker, svc *Service, tool, args strin
 			return chosen.Handler(ctx, op, json.RawMessage(args))
 		})
 	return result, subject, err, ran
+}
+
+func fakeMenusHTML(mode string) string {
+	hidden := `<input type="hidden" name="javax.faces.ViewState" value="` + fakeViewState + `"/>` +
+		`<input type="hidden" name="navToken" value="` + fakeNavToken + `"/>`
+	switch mode {
+	case "hidden_duplicate":
+		hidden += `<input type="hidden" name="javax.faces.ViewState" value="` + fakeViewState + `"/>`
+	case "hidden_override_source":
+		hidden += `<input type="hidden" name="javax.faces.source" value="evil"/>`
+	case "hidden_override_id":
+		hidden += `<input type="hidden" name="menuForm:documentsLink" value="evil"/>`
+	}
+	link := func(text, source string) string {
+		return `<a id="` + source + `" href="#" onclick='PrimeFaces.ab({s:"` + source + `"}); return false;'>` + text + `</a>`
+	}
+	var links strings.Builder
+	switch mode {
+	case "missing":
+	case "changed":
+		links.WriteString(link("Minu dokumendid", "menuForm:documentsLink"))
+	case "source_mismatch":
+		links.WriteString(`<a id="menuForm:documentsLink" href="#" onclick='PrimeFaces.ab({s:"menuForm:unrelatedLink"}); return false;'>` + menuDocumentsText + `</a>`)
+	case "duplicate_source_field":
+		links.WriteString(`<a id="menuForm:documentsLink" href="#" onclick='PrimeFaces.ab({s:"menuForm:documentsLink",s:"menuForm:unrelatedLink"}); return false;'>` + menuDocumentsText + `</a>`)
+	default:
+		links.WriteString(link(menuDocumentsText, "menuForm:documentsLink"))
+		if mode == "duplicate" {
+			links.WriteString(link(menuDocumentsText, "menuForm:documentsLink2"))
+		}
+	}
+	links.WriteString(link(menuVehiclesText, "menuForm:vehiclesLink"))
+	links.WriteString(link(menuFeesText, "menuForm:feesLink"))
+	links.WriteString(link("Minu teated »", "menuForm:unrelatedLink"))
+	return `<form id="menuForm">` + hidden + links.String() + `</form>`
+}
+
+func fakeMenuTarget(source string) string {
+	switch source {
+	case "menuForm:documentsLink":
+		return fakeMntDocumentsPath
+	case "menuForm:vehiclesLink":
+		return fakeMntVehiclesPath
+	case "menuForm:feesLink":
+		return fakeMntFeesPath
+	}
+	return ""
+}
+
+func (f *mntFake) serveNavigation(w http.ResponseWriter, r *http.Request) {
+	if r.URL.RawQuery != "" ||
+		r.Header.Get("X-Requested-With") != "XMLHttpRequest" ||
+		r.Header.Get("Content-Type") != "application/x-www-form-urlencoded" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	sess := f.liveSessionLocked(r)
+	navMode := f.navMode
+	f.mu.Unlock()
+	if sess == nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	form := r.PostForm
+	source := ""
+	if values := form["javax.faces.source"]; len(values) == 1 {
+		source = values[0]
+	}
+	f.noteNavSource(source)
+	if len(form) != 6 {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	for _, values := range form {
+		if len(values) != 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+	}
+	if source == "" || fakeMenuTarget(source) == "" ||
+		form.Get("javax.faces.ViewState") != fakeViewState ||
+		form.Get("navToken") != fakeNavToken ||
+		form.Get("javax.faces.partial.ajax") != "true" ||
+		form.Get("javax.faces.partial.execute") != "@all" ||
+		form.Get(source) != source {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	target := fakeMenuTarget(source)
+	var reply string
+	switch navMode {
+	case "foreign_redirect":
+		reply = `<partial-response><redirect url="https://evil.test` + target + `"/></partial-response>`
+	case "mismatch_redirect":
+		other := fakeMntDocumentsPath
+		if target == fakeMntDocumentsPath {
+			other = fakeMntVehiclesPath
+		}
+		reply = `<partial-response><redirect url="` + other + `"/></partial-response>`
+	case "bad_xml":
+		reply = `<partial-response><redirect url="`
+	case "no_redirect":
+		reply = `<partial-response><changes/></partial-response>`
+	default:
+		f.mu.Lock()
+		if s := f.sessions[sess.JSessionID]; s != nil {
+			s.navVisited[target] = true
+		}
+		f.mu.Unlock()
+		reply = `<partial-response><redirect url="` + target + `"/></partial-response>`
+	}
+	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, reply)
+}
+
+func (f *mntFake) serveContentPage(w http.ResponseWriter, r *http.Request, kind string) {
+	if r.URL.RawQuery != "" || r.Header.Get("Accept") != acceptHTML {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	sess := f.liveSessionLocked(r)
+	contentMode := f.contentMode
+	visited := false
+	if sess != nil {
+		visited = sess.navVisited[r.URL.Path]
+	}
+	f.mu.Unlock()
+	if sess == nil {
+		mntWriteHTML(w, http.StatusOK, loggedOutPageHTML())
+		return
+	}
+	if !visited {
+		mntWriteHTML(w, http.StatusOK, fakeEmptyContentHTML(kind, contentMode))
+		return
+	}
+	mntWriteHTML(w, http.StatusOK, fakeContentHTML(kind, contentMode))
+}
+
+func fakeContentIdentityHTML(active, name, code string) string {
+	return `<form id="header"><p class="role"><span class="name">` + active + `</span></p>` +
+		`<button type="submit">Väljun</button></form>` +
+		`<div id="roleDialog"><form id="rollivalik">` +
+		`<div class="select-role icon icon-success"><h2><a href="#">` + name + `</a></h2><p>` + code + `</p></div>` +
+		`<ul class="role-list"><li><h2><a href="#">` + fakeCompanyName + `</a></h2><p>` + fakeCompanyCode + `</p></li></ul>` +
+		`</form></div>`
+}
+
+func fakeContentHTML(kind, mode string) string {
+	active, name, code := testSubjectName, testSubjectName, testSubjectCode
+	if mode == "changed_person" {
+		code = fakeOtherPersonID
+	}
+	if mode == "company_role" {
+		active = fakeCompanyName
+	}
+	identity := fakeContentIdentityHTML(active, name, code)
+	switch kind {
+	case "documents":
+		return `<!DOCTYPE html><html><body>` + identity + fakeDocumentsContent(mode) + `</body></html>`
+	case "vehicles":
+		return `<!DOCTYPE html><html><body>` + identity + fakeVehiclesContent(mode) + `</body></html>`
+	default:
+		return `<!DOCTYPE html><html><body>` + identity + fakeFeesContent(mode) + `</body></html>`
+	}
+}
+
+func fakeEmptyContentHTML(kind, mode string) string {
+	active, name, code := testSubjectName, testSubjectName, testSubjectCode
+	if mode == "changed_person" {
+		code = fakeOtherPersonID
+	}
+	identity := fakeContentIdentityHTML(active, name, code)
+	switch kind {
+	case "documents":
+		return `<!DOCTYPE html><html><body>` + identity + `<p>Ühtegi kirjet ei leitud.</p></body></html>`
+	case "vehicles":
+		return `<!DOCTYPE html><html><body>` + identity +
+			`<div id="minusoidukid:dataTable"><p>Ühtegi kirjet ei leitud.</p></div></body></html>`
+	default:
+		return `<!DOCTYPE html><html><body>` + identity +
+			`<div class="titleTooltipsContainer"><span class="nowrap">` + testSubjectName +
+			` ettemaksu jääk on</span> 0,00 €</div>` +
+			`<div id="mainForm:riigiloivuEttemaksud"><table><thead><tr>` +
+			`<th>Kuupäev</th><th>Makse number</th><th>Summa</th><th>Makse jääk</th>` +
+			`</tr></thead><tbody></tbody></table></div>` +
+			`<script>PrimeFaces.cw("DataTable","widget_mainForm_riigiloivuEttemaksud",` +
+			`{paginator:{rows:10,rowCount:0,page:0}});</script></body></html>`
+	}
+}
+
+func fakeDocumentsContent(mode string) string {
+	if mode == "identity_only_documents" {
+		return ""
+	}
+	untilRow := `<tr><th>Kehtivuse lõpp:</th><td>01.02.2034</td></tr>`
+	if mode == "missing_label" {
+		untilRow = ""
+	}
+	categories := `<div id="docsTable:kategooriad"><table>` +
+		`<thead><tr><th>Kategooria</th><th>Algus</th><th>Tekst</th><th>Piirangud</th></tr></thead>` +
+		`<tbody><tr data-ri="0"><td>B</td><td>02.02.2024</td><td>Kehtiv</td><td>–</td></tr>` +
+		`<tr data-ri="1"><td>BE</td><td>01.01.2020</td><td>Kehtiv</td><td>Kood 123</td></tr></tbody>` +
+		`</table></div>`
+	if mode == "missing_category_table" {
+		categories = `<div id="docsTable:kategooriad"></div>`
+	}
+	return `<div class="asset"><h2>Juhiluba</h2>` +
+		`<div class="asset-details"><p>AB123456</p><p>Transpordiamet</p>` +
+		`<table class="asset-rows">` +
+		`<tr><th>Sünniaeg:</th><td>01.01.1980</td></tr>` +
+		`<tr><th>Kehtivuse algus:</th><td>02.02.2024</td></tr>` +
+		untilRow +
+		`<tr><th>Kategooria:</th><td>B</td></tr>` +
+		`</table></div>` +
+		`<ul class="asset-info"><li>Kehtiv</li></ul>` +
+		categories +
+		`<a href="/pages/juht/minudokumendid/dokumendid/987.jsf">Ava dokument</a></div>`
+}
+
+func fakeVehiclesContent(mode string) string {
+	identityTable := func(rows string) string {
+		return `<table class="soiduk-yldinfo">` + rows + `</table>`
+	}
+	if mode == "empty_vehicles" {
+		return `<div id="minusoidukid:dataTable"><p>Ühtegi kirjet ei leitud.</p></div>`
+	}
+	if mode == "vehicle_error_no_marker" {
+		return `<div id="minusoidukid:dataTable"><p>Sõidukeid ei saanud laadida.</p></div>`
+	}
+	if mode == "trailer" {
+		return `<div id="minusoidukid:dataTable"><div class="asset asset-2">` +
+			`<h2>T123456</h2><div class="asset-status">Registreeritud</div>` +
+			`<div class="asset-details"><p>Näidishaagis</p><p>1234567890</p></div>` +
+			identityTable(`<tr><th>Esmane registreerimine:</th><td>03.03.2021</td></tr>`+
+				`<tr><th>Kategooria:</th><td>O2</td></tr>`+
+				`<tr><th>Kere nimetus:</th><td>Haagis</td></tr>`+
+				`<tr><th>Kere värvus:</th><td>Hall</td></tr>`+
+				`<tr><th>Täismass:</th><td>1300 kg</td></tr>`+
+				`<tr><th>Registreerimistunnistus:</th><td>CD654321</td></tr>`+
+				`<tr><th>Registreerimistasu:</th><td>Tasutud</td></tr>`) +
+			`<ul class="asset-info"></ul></div></div>`
+	}
+	if mode == "missing_label" {
+		return `<div id="minusoidukid:dataTable"><div class="asset asset-2">` +
+			`<div class="asset-status">Registreeritud</div></div></div>`
+	}
+	car := `<div class="asset asset-2">` +
+		`<h2>123ABC</h2><div class="asset-status">Registreeritud</div>` +
+		`<div class="asset-details"><p>Näidismark Näidismudel</p><p>WVWZZZ00000000001</p></div>` +
+		identityTable(`<tr><th>Esmane registreerimine:</th><td>01.01.2020</td></tr>`+
+			`<tr><th>Kategooria:</th><td>M1</td></tr>`+
+			`<tr><th>Kere nimetus:</th><td>Luukpära</td></tr>`+
+			`<tr><th>Kere värvus:</th><td>Valge</td></tr>`+
+			`<tr><th>Mootor:</th><td>1984 cm3</td></tr>`+
+			`<tr><th>Mootori võimsus:</th><td>140 kW</td></tr>`+
+			`<tr><th>Kütus:</th><td>Bensiin</td></tr>`+
+			`<tr><th>Käigukast:</th><td>Automaat</td></tr>`+
+			`<tr><th>Veoskeem:</th><td>Esivedu</td></tr>`+
+			`<tr><th>Registreerimistunnistus:</th><td>AB123456</td></tr>`+
+			`<tr><th>Registreerimistasu:</th><td>Tasutud</td></tr>`) +
+		`<ul class="asset-info"><li>Kehtiv ülevaatus</li></ul>` +
+		`<a href="` + fakeVehicleActPath + `">Kustuta sõiduk</a></div>`
+	if mode == "mixed_vehicle" {
+		return `<div id="minusoidukid:dataTable">` + car +
+			`<div class="asset"><h2>CHANGED</h2><div class="asset-status">Registreeritud</div></div></div>`
+	}
+	return `<div id="minusoidukid:dataTable">` + car + `</div>`
+}
+func fakeFeesContent(mode string) string {
+	balanceText := "9,99 €"
+	if mode == "bad_balance_double_comma" {
+		balanceText = "9,,99 €"
+	}
+	if mode == "bad_balance_two_amounts" {
+		balanceText = "9,99 € 10,00 €"
+	}
+	balance := `<div class="titleTooltipsContainer"><span class="nowrap">` + testSubjectName +
+		` ettemaksu jääk on</span> ` + balanceText + `</div>`
+	if mode == "missing_balance" {
+		balance = ""
+	}
+	headers := `<th>Kuupäev</th><th>Makse number</th><th>Summa</th><th>Makse jääk</th>`
+	if mode == "missing_label" {
+		headers = `<th>Kuupäev</th><th>Summa</th><th>Makse jääk</th>`
+	}
+	rows := `<tr data-ri="0"><td>01.02.2026</td><td>M-1001</td><td>20,00 €</td><td>9,99 €</td></tr>` +
+		`<tr data-ri="1"><td>15.01.2026</td><td>M-1000</td><td>10,00 €</td><td>-10,01 €</td></tr>`
+	script := `<script>PrimeFaces.cw("DataTable","widget_mainForm_riigiloivuEttemaksud",` +
+		`{id:"mainForm:riigiloivuEttemaksud",paginator:{rows:10,rowCount:2,page:0}});</script>`
+	switch mode {
+	case "fees_incomplete_more":
+		script = `<script>PrimeFaces.cw("DataTable","widget_mainForm_riigiloivuEttemaksud",` +
+			`{paginator:{rows:2,rowCount:5,page:0}});</script>`
+	case "fees_incomplete_missing_script":
+		script = ""
+	case "fees_incomplete_mismatch":
+		script = `<script>PrimeFaces.cw("DataTable","widget_mainForm_riigiloivuEttemaksud",` +
+			`{paginator:{rows:10,rowCount:5,page:0}});</script>`
+	case "fees_adjacent_before":
+		script = `<script>PrimeFaces.cw("DataTable","widget_unrelated",` +
+			`{paginator:{rows:10,rowCount:2,page:0}});` +
+			`PrimeFaces.cw("DataTable","widget_mainForm_riigiloivuEttemaksud",` +
+			`{paginator:{rows:10,rowCount:5,page:0}});</script>`
+	case "fees_adjacent_after":
+		script = `<script>PrimeFaces.cw("DataTable","widget_mainForm_riigiloivuEttemaksud",` +
+			`{paginator:{rows:10,rowCount:2,page:0}});` +
+			`PrimeFaces.cw("DataTable","widget_unrelated",` +
+			`{paginator:{rows:10,rowCount:5,page:0}});</script>`
+	case "fees_missing_paginator_next":
+		script = `<script>PrimeFaces.cw("DataTable","widget_mainForm_riigiloivuEttemaksud",` +
+			`{id:"mainForm:riigiloivuEttemaksud"});` +
+			`PrimeFaces.cw("DataTable","widget_unrelated",` +
+			`{paginator:{rows:10,rowCount:2,page:0}});</script>`
+	}
+	return balance +
+		`<div id="mainForm:riigiloivuEttemaksud"><table><thead><tr>` + headers +
+		`</tr></thead><tbody>` + rows + `</tbody></table>` +
+		`<div id="mainForm:riigiloivuEttemaksud_paginator_bottom">` +
+		`<a class="ui-paginator-page ui-state-active" href="#">1</a>` +
+		`<a class="ui-paginator-next" href="` + fakePagerNextPath + `">2</a></div></div>` + script
 }
