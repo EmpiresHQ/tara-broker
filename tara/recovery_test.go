@@ -1234,7 +1234,6 @@ func TestBothGrantScopeWritesBlockedSuppressesRepresented(t *testing.T) {
 	p.AddPerson(registryChildCode, registryChildName)
 	p.AddChild(registryOwnerCode, registryChildCode)
 	rs := openRecoveryStore(t)
-	now := p.Clock.Now()
 
 	blockHash := make([]byte, 32)
 	blockHash[0] = 13
@@ -1273,7 +1272,6 @@ func TestBothGrantScopeWritesBlockedSuppressesRepresented(t *testing.T) {
 	if err != nil {
 		t.Fatalf("creating the blocking token: %v", err)
 	}
-	_ = now
 	self := store.Grant{Service: runService, PrincipalID: registryOwnerCode, ActorID: registryOwnerCode}
 	child := store.Grant{Service: runService, PrincipalID: registryOwnerCode, ActorID: registryChildCode}
 	expectEffectiveGrants(t, rs.Store, tok.ID, "before the blocked time jump", []store.Grant{self, child})

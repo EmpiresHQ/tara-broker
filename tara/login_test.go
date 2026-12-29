@@ -1172,6 +1172,11 @@ func TestFinalizeOnce(t *testing.T) {
 		t.Fatalf("the login ended in state %q with error %q, want %q without error",
 			view.State, view.Error, loginStateDone)
 	}
+	status, err := c.Status(runService)
+	if err != nil || status.State != StateConnected || status.Principal == nil ||
+		status.Principal.ID != testPrincipalID {
+		t.Fatalf("the QR login did not connect the authenticated principal (err %v)", err)
+	}
 	if got := counts.prepare.Load(); got != 1 {
 		t.Errorf("Prepare ran %d times, want exactly 1", got)
 	}
@@ -1321,55 +1326,10 @@ func TestCancelDuringFinalize(t *testing.T) {
 	}
 }
 
-// TestExistingTARAFlows keeps the real TARA QR and Mobile-ID flows, and the
-// SMIT plain-http landing upgrade, working through the shared provider runner
-// and the real core.
+// TestExistingTARAFlows keeps the real TARA Mobile-ID flow and the SMIT
+// plain-http landing upgrade working through the shared provider runner and
+// the real core. The real TARA QR flow is covered by TestFinalizeOnce.
 func TestExistingTARAFlows(t *testing.T) {
-	t.Run("qr", func(t *testing.T) {
-		p := fakeportal.New(t)
-		p.AddPerson(testPrincipalID, runPrincipalName)
-		p.LoginAs(testPrincipalID)
-		var counts loginCallbackCounts
-		def := &countingCompleteService{testService: newTestService(p), completes: &counts.completes}
-		base, ok := testGovssoBinding(def, true)
-		if !ok {
-			t.Fatal("the test service has no login start")
-		}
-		c, _ := newBindingLoginTest(t, p, def, wrapCountingBinding(base, &counts))
-		p.ResetRequests()
-		beginTestLogin(t, c)
-		p.WaitRequest(t, http.MethodPost, "/auth/sid/qr-code/init")
-		p.Confirm()
-		p.Clock.AdvanceUntil(t, LoginPoll, func() bool { return loginIsOver(loginOf(c).State) })
-
-		if view := loginOf(c); view.State != loginStateDone || view.Error != "" {
-			t.Fatalf("the QR login ended in state %q with error %q, want %q",
-				view.State, view.Error, loginStateDone)
-		}
-		status, err := c.Status(runService)
-		if err != nil || status.State != StateConnected || status.Principal == nil ||
-			status.Principal.ID != testPrincipalID {
-			t.Fatalf("the QR login did not connect the authenticated principal (err %v)", err)
-		}
-		for name, got := range map[string]int32{
-			"Prepare": counts.prepare.Load(), "Run": counts.run.Load(),
-			"Finalize": counts.finalize.Load(), "CompleteLogin": counts.completes.Load(),
-		} {
-			if got != 1 {
-				t.Errorf("QR %s ran %d times, want exactly 1", name, got)
-			}
-		}
-		if got := authn.ProofKind(counts.proofKind.Load()); got != authn.Landed {
-			t.Errorf("QR provider proof kind = %d, want Landed", got)
-		}
-		if got := countRequests(p, http.MethodPost, "/auth/accept"); got != 1 {
-			t.Errorf("QR accepted %d times, want 1", got)
-		}
-		if got := countRequests(p, http.MethodGet, "/toolaud/et/"); got != 1 {
-			t.Errorf("QR landed %d times, want 1", got)
-		}
-	})
-
 	t.Run("mobile-id", func(t *testing.T) {
 		p := fakeportal.New(t)
 		p.AddPerson(testPrincipalID, runPrincipalName)
