@@ -271,7 +271,7 @@ func TestUnrecognizedContentIsNotEmpty(t *testing.T) {
 		}
 	})
 
-	for _, mode := range []string{"identity_only_documents", "missing_category_table"} {
+	for _, mode := range []string{"identity_only_documents", "missing_category_table", "mixed_category_row"} {
 		t.Run("documents "+mode, func(t *testing.T) {
 			env := newMntToolEnv(t)
 			env.f.SetContentMode(t, mode)
