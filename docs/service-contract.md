@@ -57,6 +57,8 @@ A portal implements service.Plugin. An identity provider implements authn.Provid
 | `Switch` | when `Current` is not the wanted actor | service | not the wanted actor |
 | `ListActors` | after login, after recovery, on "rediscover" | service | verified to be the principal |
 | a tool's `Handler` | inside an agent operation | agent | verified to be `op.Subject` |
+| a confirmed tool's read `Handler` | before the confirmation check | agent, read-only | verified to be `op.Subject` |
+| a confirmed tool's `Dispatch` | after the broker validated and consumed the one-time id | agent, one named write | verified to be `op.Subject` |
 
 ## What the core guarantees to a plugin
 
@@ -74,7 +76,7 @@ A portal implements service.Plugin. An identity provider implements authn.Provid
 2. **Only declared endpoints, only through the client.** No `net/http` client of its own, no other network access, no file access, no goroutines, no timers.
 3. **Effects follow tool authority.** Read endpoints require AgentReadable and any OnlyTool match. A write requires the exact AgentWriteTool, Write and an execution-time grant. A `DELETE` endpoint is a named write only: it has StateChanging, no body, and is never retried. A write declaring `MultipartJSONPart` supplies only JSON in `Request.Body`, never sets the boundary or `Content-Type`, and is never retried after an unclear result. No generic SAVE mode or undeclared DELETE operation. Validate shared paths by exact payload. Only the reviewed E11 acknowledgment is a read-grant effect. Release the client on return.
 4. **Patient scope comes from verified identity.** Derive patient IDs from verified portal context. An explicit clinic, thread or action ID is a target that must be checked for membership. Reject uncertain scope or roles.
-5. **Strict arguments.** Every handler starts with `service.DecodeArgs`; an unknown argument is `bad_request` and no request is sent.
+5. **Strict arguments.** Every handler starts with `service.DecodeArgs`; an unknown argument is `bad_request` and no request is sent. For a confirmed tool the broker removes `confirm` and `confirmation_id` before calling `Handler` and `Dispatch`, and the published schema adds those two shared fields. A confirmed tool returns `service.Preview{Preview,State}` (State is opaque `[]byte` copied verbatim, compared exactly and kept in broker memory only, never serialized) or `service.Choices` from its read handler; its Dispatch performs exactly one named mutation after the broker has checked the fresh state and consumed the id. Existing write tools without `Confirmed` behave as before.
 6. **The status mapping below, without exceptions.**
 7. **Nothing from a response body in an error.** Error messages are fixed strings written in the plugin, plus at most a status code.
 8. **Bounded projected results.** Use contracts §7 whole-item paging and explicit delivery receipts. Never log clinical content, stored inputs or authentication data, including any landing value or portal header.

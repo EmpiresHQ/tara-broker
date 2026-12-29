@@ -190,12 +190,13 @@ type OwnerContact struct{ Phone, Email string }
 
 // Op is what a tool handler receives.
 type Op struct {
-	Client    Client // agent mode
-	Subject   Actor  // verified: the portal resolves the session to this identity
-	Principal Actor
-	Now       time.Time
-	Contact   OwnerContact
-	refusal   *refusalState // core, service and generation of this operation
+	Client     Client // agent mode
+	Subject    Actor  // verified: the portal resolves the session to this identity
+	Principal  Actor
+	Now        time.Time
+	Contact    OwnerContact
+	SessionGen uint64        // generation of the active session this operation runs on
+	refusal    *refusalState // core, service and generation of this operation
 }
 
 // PrincipalID is the id of the principal a status names, and "" when it names

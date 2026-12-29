@@ -24,6 +24,25 @@ type Tool struct {
 	StoredRead   string // empty, or "care_team" only for the registered CareSource
 	Write        bool   // the tool changes something on the portal; needs a grant with write access
 	Effect       string // empty except "acknowledges receipt" on fines.fine
+	// Confirmed marks a write tool that previews first and dispatches only
+	// after a one-time confirmation id. Its Handler reads the current state
+	// and returns Preview or Choices; Dispatch performs the one mutation.
+	Confirmed bool
+	Dispatch  Handler // required when Confirmed; nil otherwise
+}
+
+// Preview is the result of a confirmed tool's read step: Preview is public,
+// State is opaque private state bytes the broker copies verbatim and compares
+// exactly in memory only. The plugin must put every relevant field in State.
+type Preview struct {
+	Preview any    `json:"preview"`
+	State   []byte `json:"-"`
+}
+
+// Choices is a public list a confirmed tool returns instead of a preview.
+// It has no confirmation id, no private state and cannot be dispatched.
+type Choices struct {
+	Choices any `json:"choices"`
 }
 
 // Delivery is the receipt of a confirmed clinical write (contracts section 7).

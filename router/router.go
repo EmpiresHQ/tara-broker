@@ -69,6 +69,12 @@ type Router struct {
 	// unauthenticated counts the requests refused for their bearer token. It
 	// is a counter and not a log line, so that a stranger cannot fill the log.
 	unauthenticated atomic.Int64
+
+	// confirmations holds the one-time confirmation ids in memory only. Each
+	// entry binds the public preview's private state to the token, tool,
+	// normalized arguments, actor selection, active session and principal.
+	confirmMu     sync.Mutex
+	confirmations map[string]confirmationRecord
 }
 
 // New checks the options the router cannot work without and returns it. A
@@ -91,7 +97,12 @@ func New(opt Options) (*Router, error) {
 		return nil, err
 	}
 
-	r := &Router{opt: opt, platforms: platforms, loginAdmitted: make(map[string][]time.Time)}
+	r := &Router{
+		opt:           opt,
+		platforms:     platforms,
+		loginAdmitted: make(map[string][]time.Time),
+		confirmations: make(map[string]confirmationRecord),
+	}
 	r.server = r.newMCPServer(false)
 	if r.opt.Live != nil {
 		r.loginServer = r.newMCPServer(true)

@@ -792,3 +792,44 @@ func TestNamedWriteOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestCompileConfirmedTool(t *testing.T) {
+	confirmed := func() Tool {
+		tl := validTool("transfer")
+		tl.Write = true
+		tl.Confirmed = true
+		tl.Dispatch = func(context.Context, *tara.Op, json.RawMessage) (any, error) {
+			return nil, nil
+		}
+		return tl
+	}
+
+	t.Run("valid confirmed tool compiles", func(t *testing.T) {
+		p := validPlugin("bank")
+		p.tools = []Tool{confirmed()}
+		if _, err := Compile([]Provider{p}); err != nil {
+			t.Fatalf("Compile of a valid confirmed tool returned %v", err)
+		}
+	})
+	t.Run("confirmed tool must write", func(t *testing.T) {
+		p := validPlugin("bank")
+		tl := confirmed()
+		tl.Write = false
+		p.tools = []Tool{tl}
+		wantCompileFails(t, []Provider{p}, "must write")
+	})
+	t.Run("confirmed tool needs dispatch", func(t *testing.T) {
+		p := validPlugin("bank")
+		tl := confirmed()
+		tl.Dispatch = nil
+		p.tools = []Tool{tl}
+		wantCompileFails(t, []Provider{p}, "no dispatch")
+	})
+	t.Run("dispatch requires confirmed", func(t *testing.T) {
+		p := validPlugin("bank")
+		tl := confirmed()
+		tl.Confirmed = false
+		p.tools = []Tool{tl}
+		wantCompileFails(t, []Provider{p}, "requires a confirmed tool")
+	})
+}

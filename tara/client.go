@@ -89,13 +89,14 @@ func logPortalBlock(logger *slog.Logger, service, host, path string, status int,
 // contracts section 5 says. agent is true for a client handed to a tool
 // handler; closed and opCtx belong to the operation such a client lives in.
 type client struct {
-	sess      *session
-	def       Service
-	agent     bool            // agent mode
-	toolName  string          // selected tool name in agent mode
-	toolWrite bool            // selected tool's write authority
-	closed    *atomic.Bool    // set when the operation is over; nil for service-mode clients
-	opCtx     context.Context // the operation's context; nil for service-mode clients
+	sess        *session
+	def         Service
+	agent       bool            // agent mode
+	toolName    string          // selected tool name in agent mode
+	toolWrite   bool            // selected tool's write authority
+	singleWrite bool            // a confirmed dispatch may send one named write
+	closed      *atomic.Bool    // set when the operation is over; nil for service-mode clients
+	opCtx       context.Context // the operation's context; nil for service-mode clients
 
 	refusedMu       sync.Mutex // guards the two fields below
 	refusedEndpoint string     // endpoint of the last refusal, "" when none
@@ -122,7 +123,8 @@ type client struct {
 	careErrMu sync.Mutex // guards the latched care storage failure
 	careErr   error
 
-	requests atomic.Int64 // requests sent by this operation client
+	requests    atomic.Int64 // requests sent by this operation client
+	namedWrites atomic.Int64 // named writes dispatched by a confirmed operation
 }
 
 var (
@@ -232,6 +234,13 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	if n := c.requests.Add(1); n > maxOperationRequests {
 		c.requests.Add(-1)
 		return nil, Errf(CodeBadRequest, "too many requests for this operation")
+	}
+	if ep.AgentWriteTool != "" && c.singleWrite {
+		if c.namedWrites.Add(1) > 1 {
+			c.namedWrites.Add(-1)
+			c.requests.Add(-1)
+			return nil, Errf(CodeBadRequest, "only one write is allowed")
+		}
 	}
 	hc := *c.sess.httpc
 	hc.Jar = nil

@@ -428,6 +428,20 @@ var safePortalMessages = map[errorKey]bool{
 	{code: CodeBadRequest, msg: "csrf cookie is declared more than once"}:          true,
 }
 
+// safeConfirmMessages are the fixed confirmation messages, kept outside the
+// large tables so adding one does not reflow them.
+var safeConfirmMessages = map[errorKey]bool{
+	{code: CodeBadRequest, msg: "confirmed operation requires write authority"}: true,
+	{code: CodeBadRequest, msg: "confirmation id is required"}:                  true,
+	{code: CodeUpstream, msg: "could not create a confirmation"}:                true,
+	{code: CodeBadRequest, msg: "confirmation is not valid"}:                    true,
+	{code: CodeBadRequest, msg: "confirmation has expired"}:                     true,
+	{code: CodeBadRequest, msg: "confirmation requires confirm true"}:           true,
+	{code: CodeBadRequest, msg: "nothing to confirm"}:                           true,
+	{code: CodeBadRequest, msg: "only one write is allowed"}:                    true,
+	{code: CodeUpstream, msg: "invalid preview"}:                                true,
+}
+
 // safeStatusPrefixes are the fixed phrases whose message is the phrase and a
 // three-digit HTTP status. Nothing else may follow them.
 var safeStatusPrefixes = map[string]Code{
@@ -444,7 +458,8 @@ var safeStatusPrefixes = map[string]Code{
 // safe messages or a known status phrase with a three-digit code.
 func safeMessage(code Code, msg string) bool {
 	if safeMessages[errorKey{code: code, msg: msg}] ||
-		safePortalMessages[errorKey{code: code, msg: msg}] {
+		safePortalMessages[errorKey{code: code, msg: msg}] ||
+		safeConfirmMessages[errorKey{code: code, msg: msg}] {
 		return true
 	}
 	for prefix, want := range safeStatusPrefixes {
