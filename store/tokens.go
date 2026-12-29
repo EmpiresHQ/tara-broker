@@ -149,6 +149,19 @@ func (s *Store) ReplaceAccess(id int64, a Access, at int64, audit *AuditRow) err
 // verified registry principal source, and at least one effective grant bound
 // to that principal (a child-only grant suffices). It never writes anything.
 func (s *Store) CanLogin(id int64, service, principal string) (bool, error) {
+	return s.canLoginWithFlag(id, service, principal, true)
+}
+
+// CanCardLogin reports whether the token holds a normal grant on the stored
+// principal of service for an assistant card login. It needs no MayLogin flag
+// and shares every other condition of CanLogin. It never writes anything.
+func (s *Store) CanCardLogin(id int64, service, principal string) (bool, error) {
+	return s.canLoginWithFlag(id, service, principal, false)
+}
+
+// canLoginWithFlag runs the shared login authorization predicate with or
+// without the token's MayLogin flag.
+func (s *Store) canLoginWithFlag(id int64, service, principal string, needMayLogin bool) (bool, error) {
 	if id <= 0 {
 		return false, userError(errors.New("token id is invalid"))
 	}
@@ -163,7 +176,11 @@ func (s *Store) CanLogin(id int64, service, principal string) (bool, error) {
 	defer s.mu.Unlock()
 	err := s.readLocked(func(tx *sql.Tx) error {
 		var err error
-		allowed, err = canLoginTx(tx, id, service, principal, s.suppressed)
+		if needMayLogin {
+			allowed, err = canLoginTx(tx, id, service, principal, s.suppressed)
+		} else {
+			allowed, err = canCardLoginTx(tx, id, service, principal, s.suppressed)
+		}
 		return err
 	})
 	if err != nil {
@@ -190,8 +207,30 @@ func canLoginTx(tx *sql.Tx, id int64, service, principal string, suppressed map[
 	if mayLogin == 0 {
 		return false, nil
 	}
+	return cardLoginAllowedTx(tx, id, service, principal, suppressed)
+}
+
+// canCardLoginTx is the transaction-local assistant card login authorization
+// predicate: the same as canLoginTx without the MayLogin requirement.
+func canCardLoginTx(tx *sql.Tx, id int64, service, principal string, suppressed map[string]bool) (bool, error) {
+	var live int64
+	err := tx.QueryRow(
+		`SELECT 1 FROM tokens WHERE id = ? AND revoked_at IS NULL`, id).Scan(&live)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return cardLoginAllowedTx(tx, id, service, principal, suppressed)
+}
+
+// cardLoginAllowedTx checks the shared part of the login authorization: an
+// enabled service, the stored principal, its verified registry source and one
+// effective grant bound to that principal.
+func cardLoginAllowedTx(tx *sql.Tx, id int64, service, principal string, suppressed map[string]bool) (bool, error) {
 	var enabled int64
-	err = tx.QueryRow(`SELECT enabled FROM services WHERE name = ?`, service).Scan(&enabled)
+	err := tx.QueryRow(`SELECT enabled FROM services WHERE name = ?`, service).Scan(&enabled)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

@@ -323,6 +323,10 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	}
 	cleanup = append(cleanup, live.Close)
 
+	var cardAccess router.CardLogin
+	if cardSigner != nil {
+		cardAccess = cardToolAccess{signer: cardSigner}
+	}
 	rt, err := router.New(router.Options{
 		Broker:   core,
 		Store:    st,
@@ -331,6 +335,7 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 		Hosts:    allowedHosts(mcpLn, cfg.ExtraHosts),
 		Locked:   locker.Locked,
 		Live:     live,
+		Card:     cardAccess,
 		Logger:   logger,
 	})
 	if err != nil {

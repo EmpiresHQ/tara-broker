@@ -36,6 +36,11 @@ type Core struct {
 	// failed and whose recovery must retry that reset before being accepted.
 	rosterMu      sync.Mutex
 	rosterPending map[string]bool
+
+	// cardMu guards the one shared automatic or assistant card attempt.
+	cardMu        sync.Mutex
+	cardService   string
+	cardAttemptID string
 }
 
 // A *Core is what the router and the dashboard take.
@@ -709,6 +714,7 @@ func (c *Core) Disable(service, by string) error {
 		return Errf(CodeStorage, "could not save")
 	}
 	if s.login != nil {
+		c.releaseCardAttempt(service, s.login.id)
 		if loginAttemptActiveLocked(s, s.login) {
 			c.recordCardCancellationLocked(s, s.login)
 		}
@@ -771,6 +777,7 @@ func (c *Core) SetCardEnabled(service, by string, enabled bool) error {
 		return Errf(CodeStorage, "could not save")
 	}
 	if !enabled && loginAttemptActiveLocked(s, s.login) && s.login.offer.LocalCard {
+		c.releaseCardAttempt(service, s.login.id)
 		c.recordCardCancellationLocked(s, s.login)
 		c.closeLoginAuditLocked(s.login, "cancelled", "")
 		clearCardPIN(s.login)

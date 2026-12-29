@@ -56,9 +56,17 @@ const (
 	loginErrCardPIN            = "the card PIN is not accepted for this login"
 	loginErrAgentDenied        = "login is not allowed for this token"
 	loginErrAttemptConflict    = "another login attempt is in progress"
+	loginErrAttemptGone        = "the login attempt is no longer running"
+	loginErrCardBusy           = "the card is busy, wait and try again"
+	loginErrCardWait           = "too many card login attempts, wait"
+	loginErrCardPINMissing     = "no usable ID card PIN1 is stored; the owner must enter it on the dashboard"
+	loginErrCardPINUnreadable  = "the stored ID card PIN1 cannot be used; the owner must enter it on the dashboard"
 	loginErrPushOwner          = "the stored login details do not match the enrolled person"
 
-	loginCompleteTool = "login-complete"
+	cardToolFailureWindow = 10 * time.Minute
+
+	loginCompleteTool     = "login-complete"
+	loginCardCompleteTool = "login-with-card-complete"
 )
 
 // The production issuer origins whose test base overrides may be aliased.
@@ -124,10 +132,13 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 	serviceName := s.def.Name()
 	switch opt.Source {
 	case Owner:
-		if opt.TokenID != 0 || opt.ExpectedPrincipal != "" {
+		if opt.TokenID != 0 || opt.ExpectedPrincipal != "" || opt.JoinAttempt != "" {
 			return "", Errf(CodeBadRequest, loginErrSourceConflict)
 		}
 	case Agent:
+		if opt.JoinAttempt != "" {
+			return "", Errf(CodeBadRequest, loginErrSourceConflict)
+		}
 		if opt.CardPIN != "" {
 			return "", Errf(CodeBadRequest, loginErrCardPIN)
 		}
@@ -141,6 +152,9 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 			return "", Errf(CodeBadRequest, loginErrAgentCard)
 		}
 	case AutomaticCard:
+		if opt.JoinAttempt != "" {
+			return "", Errf(CodeBadRequest, loginErrSourceConflict)
+		}
 		if opt.CardPIN != "" {
 			return "", Errf(CodeBadRequest, loginErrCardPIN)
 		}
@@ -158,6 +172,23 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 		}
 		if s.state == StateLoggingIn {
 			return "", Errf(CodeBadRequest, loginErrAttemptConflict)
+		}
+		opt.Method = LoginIDCard
+	case AgentCard:
+		if opt.CardPIN != "" {
+			return "", Errf(CodeBadRequest, loginErrCardPIN)
+		}
+		if opt.TokenID <= 0 || opt.ExpectedPrincipal == "" {
+			return "", Errf(CodeBadRequest, loginErrAgentArgs)
+		}
+		if opt.Phone != "" || opt.IDCode != "" {
+			return "", Errf(CodeBadRequest, loginErrSourceInputs)
+		}
+		if !c.cardCapable(serviceName) {
+			return "", Errf(CodeBadRequest, loginErrSourceUnavailable)
+		}
+		if opt.Method != "" && opt.Method != LoginIDCard {
+			return "", Errf(CodeBadRequest, loginErrMethodUnsupported)
 		}
 		opt.Method = LoginIDCard
 	default:
@@ -186,6 +217,11 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 		if !offer.LocalCard {
 			return "", Errf(CodeBadRequest, loginErrMethodUnsupported)
 		}
+		if opt.Source == AgentCard {
+			if offer.Input != authn.InputNone || offer.Surface != authn.SurfaceNone {
+				return "", Errf(CodeBadRequest, loginErrSourceUnavailable)
+			}
+		}
 	default:
 		return "", Errf(CodeBadRequest, loginErrMethodUnsupported)
 	}
@@ -206,6 +242,39 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 			return "", perr
 		}
 		pin = p
+	}
+	if opt.Source == AgentCard {
+		if !offer.LocalCard || offer.Method != LoginIDCard ||
+			offer.Input != authn.InputNone || offer.Surface != authn.SurfaceNone {
+			return "", Errf(CodeBadRequest, loginErrSourceUnavailable)
+		}
+		p, perr := c.admitAgentCard(serviceName, opt.TokenID, opt.ExpectedPrincipal)
+		if perr != nil {
+			return "", perr
+		}
+		pin = p
+		active := c.activeLoginAttemptLocked(s)
+		if opt.JoinAttempt != "" {
+			if active == nil || active.id != opt.JoinAttempt || !sameAgentCardAttempt(active, offer, pin) {
+				return "", Errf(CodeDenied, loginErrAttemptGone)
+			}
+			if err := c.recheckAgentCardJoin(serviceName, active, opt.TokenID, opt.ExpectedPrincipal); err != nil {
+				return "", err
+			}
+			return active.id, nil
+		}
+		if active != nil {
+			if sameAgentCardAttempt(active, offer, pin) {
+				if err := c.recheckAgentCardJoin(serviceName, active, opt.TokenID, opt.ExpectedPrincipal); err != nil {
+					return "", err
+				}
+				return active.id, nil
+			}
+			return "", Errf(CodeBadRequest, loginErrAttemptConflict)
+		}
+		if err := c.agentCardStartAllowed(serviceName); err != nil {
+			return "", err
+		}
 	}
 	if opt.Source == Agent {
 		allowed, cerr := c.opts.Store.CanLogin(opt.TokenID, serviceName, opt.ExpectedPrincipal)
@@ -292,7 +361,7 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 		PushRevision: pushRevision,
 	}
 	starterID := int64(0)
-	if opt.Source == Agent {
+	if opt.Source == Agent || opt.Source == AgentCard {
 		starterID = opt.TokenID
 		view.StarterID = opt.TokenID
 		view.PinnedPersonID = pin.personID
@@ -311,10 +380,28 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 		push:         push,
 		pushRevision: pushRevision,
 		starterID:    starterID,
+		startedAt:    c.clock.Now().Unix(),
 	}
 	a.browser = newBrowserController(ctx, c.clock, service, id, s.gen, opt.Source, offer.Method, deadline)
 	jar := NewJar(c.clock.Now, c.opts.AllowInsecureHTTP)
 	var recheck func(context.Context) error
+	if opt.Source == AgentCard {
+		tokenID := opt.TokenID
+		principal := pin.principalID
+		recheck = func(checkCtx context.Context) error {
+			if checkCtx == nil {
+				return errLoginRuntimeContext
+			}
+			if cerr := checkCtx.Err(); cerr != nil {
+				return errLoginRuntimeOver
+			}
+			ok, cerr := c.opts.Store.CanCardLogin(tokenID, serviceName, principal)
+			if cerr != nil || !ok {
+				return errLoginRuntimeAuth
+			}
+			return nil
+		}
+	}
 	if opt.Source == Agent {
 		tokenID := opt.TokenID
 		expected := opt.ExpectedPrincipal
@@ -358,9 +445,10 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 				Source:    opt.Source,
 				PIN:       opt.CardPIN,
 			},
-			onResult: func(result string) {
+			onResult: func(result, stop string) {
 				s.mu.Lock()
 				a.cardResult = result
+				a.cardStop = stop
 				s.mu.Unlock()
 			},
 		}
@@ -402,29 +490,43 @@ func (c *Core) BeginLogin(service string, opt LoginOptions) (string, error) {
 		cancel()
 		return "", Errf(CodeBadRequest, "could not start a login")
 	}
+	if opt.Source == AutomaticCard || opt.Source == AgentCard {
+		if !c.reserveCardAttempt(serviceName, id) {
+			rt.Close()
+			cancel()
+			return "", Errf(CodeDenied, loginErrCardBusy)
+		}
+	}
 
-	if opt.Source == Agent {
+	if opt.Source == Agent || opt.Source == AgentCard {
 		label, lerr := c.agentTokenLabel(opt.TokenID)
 		if lerr != nil {
 			rt.Close()
 			cancel()
+			c.releaseCardAttempt(serviceName, id)
 			return "", Errf(CodeStorage, "could not audit the login")
+		}
+		tool := loginCompleteTool
+		if opt.Source == AgentCard {
+			tool = loginCardCompleteTool
 		}
 		auditID, aerr := c.opts.Store.AuditBegin(store.AuditRow{
 			At:      c.clock.Now().Unix(),
 			Agent:   label,
 			Service: serviceName,
-			Tool:    loginCompleteTool,
+			Tool:    tool,
 		})
 		if aerr != nil {
 			rt.Close()
 			cancel()
+			c.releaseCardAttempt(serviceName, id)
 			return "", Errf(CodeStorage, "could not audit the login")
 		}
 		a.auditID = auditID
 	}
 
 	if s.login != nil {
+		c.releaseCardAttempt(serviceName, s.login.id)
 		if loginAttemptActiveLocked(s, s.login) {
 			c.recordCardCancellationLocked(s, s.login)
 		}
@@ -573,6 +675,8 @@ func (c *Core) checkCardBeforeSign(s *svc, a *loginAttempt) error {
 		return nil
 	case AutomaticCard:
 		return c.cardEligibilityError(name, a.pin)
+	case AgentCard:
+		return c.cardToolEligibilityError(name, a)
 	default:
 		return errCardNotEligible
 	}
@@ -631,6 +735,35 @@ func (c *Core) recheckAgentPush(service string, pin *loginPin, push *loginPushIn
 		(push.push.personID > 0 && contact.PersonID > 0 && contact.PersonID != push.push.personID) ||
 		!loginCodeMatches(service, pin.principalID, contact.IDCode) {
 		return Errf(CodeBadRequest, loginErrPushOwner)
+	}
+	return nil
+}
+
+// sameAgentCardAttempt reports whether an active attempt is the same
+// assistant card login attempt this caller may join: same source, offer and
+// pinned enrolled person.
+func sameAgentCardAttempt(a *loginAttempt, offer authn.Offer, pin *loginPin) bool {
+	if a == nil || a.view.Source != AgentCard || a.pin == nil || pin == nil {
+		return false
+	}
+	if a.pin.personID != pin.personID || a.pin.principalID != pin.principalID {
+		return false
+	}
+	return sameLoginOffer(a.offer, offer)
+}
+
+// recheckAgentCardJoin verifies the joining caller's live card login
+// authorization against the enrolled person before returning the shared id.
+func (c *Core) recheckAgentCardJoin(service string, a *loginAttempt, tokenID int64, expected string) error {
+	if a == nil || a.pin == nil || tokenID <= 0 || expected == "" || expected != a.pin.principalID {
+		return Errf(CodeDenied, loginErrAgentDenied)
+	}
+	allowed, err := c.opts.Store.CanCardLogin(tokenID, service, a.pin.principalID)
+	if err != nil {
+		return Errf(CodeStorage, "could not check the login authorization")
+	}
+	if !allowed {
+		return Errf(CodeDenied, loginErrAgentDenied)
 	}
 	return nil
 }
@@ -880,6 +1013,7 @@ func (c *Core) CancelLogin(service string) {
 	if err := c.suspendCardIfActive(s.def.Name(), cardStopCancelled); err != nil {
 		s.lastErr = CodeStorage
 	}
+	c.releaseCardAttempt(s.def.Name(), s.login.id)
 	c.recordCardCancellationLocked(s, s.login)
 	c.closeLoginAuditLocked(s.login, "cancelled", "")
 	clearCardPIN(s.login)
@@ -909,6 +1043,7 @@ func (c *Core) CancelAttempt(service, attemptID string) bool {
 	if err := c.suspendCardIfActive(s.def.Name(), cardStopCancelled); err != nil {
 		s.lastErr = CodeStorage
 	}
+	c.releaseCardAttempt(s.def.Name(), s.login.id)
 	c.recordCardCancellationLocked(s, s.login)
 	c.closeLoginAuditLocked(s.login, "cancelled", "")
 	clearCardPIN(s.login)
@@ -962,9 +1097,20 @@ func (c *Core) loginUpdate(s *svc, a *loginAttempt, fn func()) bool {
 			c.recordCardResultLocked(s, a, "ok")
 		case loginStateFailed:
 			result := cardFailureResult(a, after.Error)
-			if a.offer.LocalCard && a.view.Source == Owner && validCardTerminalStop(result) {
-				if err := c.suspendCardIfActive(s.def.Name(), result); err != nil {
-					s.lastErr = CodeStorage
+			stop := a.cardStop
+			if !validCardTerminalStop(stop) && validCardTerminalStop(result) {
+				stop = result
+			}
+			if a.offer.LocalCard && validCardTerminalStop(stop) {
+				switch a.view.Source {
+				case Owner:
+					if err := c.suspendCardIfActive(s.def.Name(), stop); err != nil {
+						s.lastErr = CodeStorage
+					}
+				case AgentCard:
+					if err := c.suspendAgentCardStop(s, a, stop); err != nil {
+						s.lastErr = CodeStorage
+					}
 				}
 			}
 			outcome := "failed"
@@ -975,6 +1121,9 @@ func (c *Core) loginUpdate(s *svc, a *loginAttempt, fn func()) bool {
 			c.closeLoginAuditLocked(a, outcome, "")
 		}
 		if after.State == loginStateDone || after.State == loginStateFailed {
+			if s.def != nil {
+				c.releaseCardAttempt(s.def.Name(), a.id)
+			}
 			clearCardPIN(a)
 		}
 	}

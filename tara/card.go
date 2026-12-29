@@ -5,8 +5,10 @@ import (
 	"encoding/base64"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/EmpiresHQ/tara-broker/authn"
+	"github.com/EmpiresHQ/tara-broker/store"
 )
 
 // The fixed Web eID wire fields the runtime puts into a card proof. The
@@ -93,6 +95,21 @@ func cardResultCodeOf(err error) string {
 	return "failed"
 }
 
+// cardStopCodeOf reads the signer's fixed terminal stop classification from
+// its error, separate from the dashboard display result word.
+func cardStopCodeOf(err error) string {
+	if err == nil {
+		return ""
+	}
+	var coder interface{ CardStopCode() string }
+	if errors.As(err, &coder) {
+		if code := coder.CardStopCode(); code != "" && validCardTerminalStop(code) {
+			return code
+		}
+	}
+	return ""
+}
+
 // cardFailureResult chooses the fixed result of a failed card attempt: the
 // signer's own code when it has one that is not a success, otherwise the
 // fixed failure word.
@@ -131,7 +148,8 @@ func (c *Core) recordCardResultLocked(s *svc, a *loginAttempt, result string) {
 	if c == nil || s == nil || s.def == nil || a == nil || c.opts.Store == nil {
 		return
 	}
-	if !a.offer.LocalCard || (a.view.Source != Owner && a.view.Source != AutomaticCard) {
+	if !a.offer.LocalCard ||
+		(a.view.Source != Owner && a.view.Source != AutomaticCard && a.view.Source != AgentCard) {
 		return
 	}
 	if result == "" || !validCardResult(result) {
@@ -143,6 +161,172 @@ func (c *Core) recordCardResultLocked(s *svc, a *loginAttempt, result string) {
 			c.opts.Logger.Error("card result not saved", "service", name)
 		}
 	}
+}
+
+// reserveCardAttempt atomically reserves the one shared automatic or assistant
+// card attempt for service and id. It fails when another card attempt is live.
+func (c *Core) reserveCardAttempt(service, id string) bool {
+	if c == nil || service == "" || id == "" {
+		return false
+	}
+	c.cardMu.Lock()
+	defer c.cardMu.Unlock()
+	if c.cardService != "" && c.cardAttemptID != "" {
+		return false
+	}
+	c.cardService = service
+	c.cardAttemptID = id
+	return true
+}
+
+// releaseCardAttempt releases the shared card reservation when it belongs to
+// this exact service and attempt.
+func (c *Core) releaseCardAttempt(service, id string) {
+	if c == nil {
+		return
+	}
+	c.cardMu.Lock()
+	defer c.cardMu.Unlock()
+	if c.cardService == service && (id == "" || c.cardAttemptID == id) {
+		c.cardService = ""
+		c.cardAttemptID = ""
+	}
+}
+
+// agentCardStartAllowed rechecks, under the service admission lock, the
+// assistant card failure window and usable stored PIN before a new attempt.
+func (c *Core) agentCardStartAllowed(service string) error {
+	card, known, err := c.storedCardState(service)
+	if err != nil {
+		return Errf(CodeStorage, "could not check the login authorization")
+	}
+	if known && card.LastResult != "" && card.LastResult != "ok" && card.LastAt > 0 {
+		if c.clock.Now().Before(time.Unix(card.LastAt, 0).Add(cardToolFailureWindow)) {
+			return Errf(CodeDenied, loginErrCardWait)
+		}
+	}
+	if checker, ok := c.opts.Card.(interface{ CardPINReady() (bool, string) }); ok {
+		if ready, reason := checker.CardPINReady(); !ready {
+			switch reason {
+			case "pin_unreadable":
+				return Errf(CodeDenied, loginErrCardPINUnreadable)
+			case "":
+				return Errf(CodeNotConnected, store.LockedMessage)
+			default:
+				return Errf(CodeDenied, loginErrCardPINMissing)
+			}
+		}
+	}
+	return nil
+}
+
+// admitAgentCard applies the admission guard of an assistant card login: an
+// enabled card-capable service, an enrolled or eligible owner that is not
+// suspended, the exact expected enrolled principal and a live normal grant on
+// the caller token without MayLogin.
+func (c *Core) admitAgentCard(service string, tokenID int64, expected string) (*loginPin, error) {
+	if c == nil || c.opts.Store == nil || !c.cardCapable(service) {
+		return nil, Errf(CodeBadRequest, loginErrSourceUnavailable)
+	}
+	if reporter, ok := c.opts.Card.(interface{ CardLocked() bool }); ok && reporter.CardLocked() {
+		return nil, Errf(CodeBadRequest, loginErrSourceUnavailable)
+	}
+	enabled, err := c.opts.Store.ServiceEnabled(service)
+	if err != nil {
+		return nil, Errf(CodeStorage, "could not check the login authorization")
+	}
+	if !enabled {
+		return nil, Errf(CodeBadRequest, loginErrSourceUnavailable)
+	}
+	card, known, err := c.storedCardState(service)
+	if err != nil {
+		return nil, Errf(CodeStorage, "could not check the login authorization")
+	}
+	if !known || card.Owner == "" || card.Stop != "" ||
+		(card.State != cardStateEnrolled && card.State != cardStateEligible) {
+		return nil, Errf(CodeBadRequest, loginErrSourceUnavailable)
+	}
+	if expected != card.Owner {
+		return nil, Errf(CodeDenied, loginErrAgentDenied)
+	}
+	allowed, err := c.opts.Store.CanCardLogin(tokenID, service, card.Owner)
+	if err != nil {
+		return nil, Errf(CodeStorage, "could not check the login authorization")
+	}
+	if !allowed {
+		return nil, Errf(CodeDenied, loginErrAgentDenied)
+	}
+	pin, err := c.pinLoginPerson(service, card.Owner)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, Errf(CodeBadRequest, loginErrSourceUnavailable)
+		}
+		return nil, Errf(CodeStorage, "could not check the login authorization")
+	}
+	return pin, nil
+}
+
+// cardToolEligibilityError rechecks the assistant card attempt's durable
+// conditions immediately before a signer call and publication: the switch,
+// helper capability, enabled service, enrolled or eligible owner, pinned
+// enrolled person and the caller token's live normal grant without MayLogin.
+func (c *Core) cardToolEligibilityError(service string, a *loginAttempt) error {
+	if c == nil || c.opts.Store == nil || a == nil || a.pin == nil || a.starterID <= 0 {
+		return errCardNotEligible
+	}
+	if !c.cardCapable(service) {
+		return errCardNotEligible
+	}
+	if reporter, ok := c.opts.Card.(interface{ CardLocked() bool }); ok && reporter.CardLocked() {
+		return errCardNotEligible
+	}
+	enabled, err := c.opts.Store.ServiceEnabled(service)
+	if err != nil {
+		return err
+	}
+	if !enabled {
+		return errCardNotEligible
+	}
+	card, known, err := c.storedCardState(service)
+	if err != nil {
+		return err
+	}
+	if !known || card.Owner == "" || card.Stop != "" ||
+		(card.State != cardStateEnrolled && card.State != cardStateEligible) {
+		return errCardNotEligible
+	}
+	if card.Owner != a.pin.principalID {
+		return errCardNotEligible
+	}
+	resolved, err := c.pinLoginPerson(service, card.Owner)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return errCardNotEligible
+		}
+		return err
+	}
+	if resolved.personID != a.pin.personID || resolved.principalID != a.pin.principalID {
+		return errCardNotEligible
+	}
+	allowed, err := c.opts.Store.CanCardLogin(a.starterID, service, card.Owner)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return errCardNotEligible
+	}
+	return nil
+}
+
+// suspendAgentCardStop stores the durable stop of a terminal assistant card
+// failure for the exact attempt's enrolled owner, widening the guard to an
+// enrolled state. A newer owner session wins inside the store transaction.
+func (c *Core) suspendAgentCardStop(s *svc, a *loginAttempt, stop string) error {
+	if c == nil || c.opts.Store == nil || s == nil || s.def == nil || a == nil || a.pin == nil {
+		return nil
+	}
+	_, err := c.opts.Store.GuardAgentCardStop(s.def.Name(), a.pin.principalID, stop, a.startedAt)
+	return err
 }
 
 // validCardPINBytes reports whether pin has the PIN1 shape: 4 to 12 digits.
@@ -201,7 +385,7 @@ func (c *Core) saveOwnerCardPINLocked(s *svc, a *loginAttempt) {
 func localCardAttempt(offer authn.Offer, source LoginSource) bool {
 	return offer.LocalCard && offer.Method == authn.MethodIDCard &&
 		offer.Input == authn.InputNone && offer.Surface == authn.SurfaceNone &&
-		(source == Owner || source == AutomaticCard)
+		(source == Owner || source == AutomaticCard || source == AgentCard)
 }
 
 // cardProviderRoutes merges the adapter's card routes into a copy of the
