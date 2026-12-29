@@ -1233,51 +1233,43 @@ func TestServicesShowsNextStep(t *testing.T) {
 	}
 }
 
-// TestServicesHidesNextStepWithToken: a live token already connects an agent,
-// so the services page offers no next step.
-func TestServicesHidesNextStepWithToken(t *testing.T) {
-	fx := newServicesFixture(t, healthService(tara.StateConnected))
-	if page := fx.getServicesPage(t); !strings.Contains(page, "Next: connect an agent") {
-		t.Fatal("the services page with a connected service and no token does not show the next step")
+// TestServicesHidesNextStep: a live token or a service that is not connected
+// means the agent connection is complete or blocked earlier, so the services
+// page offers no next-step box for connecting an agent.
+func TestServicesHidesNextStep(t *testing.T) {
+	cases := []struct {
+		name string
+		hide func(*testing.T, *servicesFixture)
+	}{
+		{"with live token", func(t *testing.T, fx *servicesFixture) {
+			seedToken(t, fx.store, "laptop")
+		}},
+		{"not connected", func(t *testing.T, fx *servicesFixture) {
+			fx.setHealthStatus(tara.StateNotConnected, nil)
+		}},
 	}
-	seedToken(t, fx.store, "laptop")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newServicesFixture(t, healthService(tara.StateConnected))
+			if page := fx.getServicesPage(t); !strings.Contains(page, "Next: connect an agent") {
+				t.Fatal("the services page with a connected service and no token does not show the next step")
+			}
+			tc.hide(t, fx)
 
-	page := fx.getServicesPage(t)
-	for _, notWant := range []string{
-		"Next: connect an agent",
-		"Run this in a terminal on this computer:",
-		"tara-brokerd agents install",
-	} {
-		if strings.Contains(page, notWant) {
-			t.Errorf("the services page with a live token contains %q", notWant)
-		}
-	}
-	if !strings.Contains(page, "Terviseportaal") {
-		t.Error("the services page does not show the connected service")
-	}
-}
-
-// TestServicesHidesNextStepNotConnected: nothing is connected yet, so the next
-// step is to connect a service, not to connect an agent.
-func TestServicesHidesNextStepNotConnected(t *testing.T) {
-	fx := newServicesFixture(t, healthService(tara.StateConnected))
-	if page := fx.getServicesPage(t); !strings.Contains(page, "Next: connect an agent") {
-		t.Fatal("the services page with a connected service and no token does not show the next step")
-	}
-	fx.setHealthStatus(tara.StateNotConnected, nil)
-
-	page := fx.getServicesPage(t)
-	for _, notWant := range []string{
-		"Next: connect an agent",
-		"Run this in a terminal on this computer:",
-		"tara-brokerd agents install",
-	} {
-		if strings.Contains(page, notWant) {
-			t.Errorf("the services page with no connected service contains %q", notWant)
-		}
-	}
-	if !strings.Contains(page, "Terviseportaal") {
-		t.Error("the services page does not show the service")
+			page := fx.getServicesPage(t)
+			for _, notWant := range []string{
+				"Next: connect an agent",
+				"Run this in a terminal on this computer:",
+				"tara-brokerd agents install",
+			} {
+				if strings.Contains(page, notWant) {
+					t.Errorf("the services page contains %q", notWant)
+				}
+			}
+			if !strings.Contains(page, "Terviseportaal") {
+				t.Error("the services page does not show the service")
+			}
+		})
 	}
 }
 

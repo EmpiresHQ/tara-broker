@@ -2183,37 +2183,6 @@ func TestWriteAuditNoBody(t *testing.T) {
 		scanAuditAndLogs(t, f, logs)
 	})
 
-	t.Run("uncertain follow-up audits partial", func(t *testing.T) {
-		f, fc, logs := newDeliveryCallFixture(t, limitedWriteGrant("send_message"), func(fc *taratest.FakeClient) {
-			fc.On("send", 200, writeReceiptBody()).On("followup", 503, `{"error":"`+writeBodyMarker+`"}`)
-		})
-		res := f.call(toolCall, writeArgs())
-		if res.IsError {
-			t.Fatalf("an accepted first send with an uncertain follow-up answered an error")
-		}
-		text := resultText(t, res)
-		checkAnswerHasNoMarker(t, text, writeTextMarker, writeBodyMarker, f.token)
-		data := deliveryData(t, text)
-		if data["status"] != "partial" {
-			t.Errorf("delivery status is not partial")
-		}
-		if data["message_id"] != writeMessageID || data["conversation_id"] != writeConversationID {
-			t.Errorf("the partial delivery did not preserve the accepted receipt")
-		}
-		if data["completion"] != "unknown" || data["operation"] != "send" {
-			t.Errorf("the partial delivery does not name an unknown send follow-up")
-		}
-		if got, want := fakeClientRequestEndpoints(fc), []string{"send", "followup"}; !reflect.DeepEqual(got, want) {
-			t.Errorf("the partial write dispatched %v, want %v", got, want)
-		}
-		row := requireOneAuditRow(t, f.auditRows())
-		if row.Kind != "call" || row.Outcome != "partial" || row.Tool != "send_message" {
-			t.Errorf("audit row = kind %q outcome %q tool %q, want call/partial/send_message",
-				row.Kind, row.Outcome, row.Tool)
-		}
-		scanAuditAndLogs(t, f, logs)
-	})
-
 	t.Run("lost first response audits delivery unknown", func(t *testing.T) {
 		f, fc, logs := newDeliveryCallFixture(t, limitedWriteGrant("send_message"), func(fc *taratest.FakeClient) {
 			fc.FailTransport("send").On("followup", 200, writeActionBody())
@@ -2290,45 +2259,49 @@ func TestWriteAuditNoBody(t *testing.T) {
 // answer as a partial Delivery, never leaks the provider's response body, and
 // audits the outcome as partial.
 func TestPartialReceipt(t *testing.T) {
-	f, fc, logs := newDeliveryCallFixture(t, limitedWriteGrant("send_message"), func(fc *taratest.FakeClient) {
-		fc.On("send", 200, writeReceiptBody()).
-			On("followup", 500, `{"error":"`+writeBodyMarker+`"}`)
-	})
-	res := f.call(toolCall, callPayload(testProviderName, "send_message", map[string]any{"text": writeTextMarker}, ""))
-	if res.IsError {
-		t.Fatalf("a partial write answered a tool error: %s", resultText(t, res))
+	for _, status := range []int{500, 503} {
+		t.Run(fmt.Sprintf("follow-up status %d", status), func(t *testing.T) {
+			f, fc, logs := newDeliveryCallFixture(t, limitedWriteGrant("send_message"), func(fc *taratest.FakeClient) {
+				fc.On("send", 200, writeReceiptBody()).
+					On("followup", status, `{"error":"`+writeBodyMarker+`"}`)
+			})
+			res := f.call(toolCall, callPayload(testProviderName, "send_message", map[string]any{"text": writeTextMarker}, ""))
+			if res.IsError {
+				t.Fatalf("a partial write answered a tool error: %s", resultText(t, res))
+			}
+			text := resultText(t, res)
+			checkAnswerHasNoMarker(t, text, writeTextMarker, writeBodyMarker, f.token)
+			data := deliveryData(t, text)
+			if data["status"] != "partial" {
+				t.Errorf("delivery status is not partial")
+			}
+			if data["message_id"] != writeMessageID {
+				t.Errorf("the partial delivery did not preserve the accepted message id")
+			}
+			if data["conversation_id"] != writeConversationID {
+				t.Errorf("the partial delivery did not preserve the accepted conversation id")
+			}
+			if data["completion"] != "unknown" || data["operation"] != "send" {
+				t.Errorf("the partial delivery does not name an unknown send follow-up")
+			}
+			wantKeys := []string{"completion", "conversation_id", "message_id", "operation", "status"}
+			if got := sortedKeys(data); !reflect.DeepEqual(got, wantKeys) {
+				t.Errorf("the partial delivery has keys %v, want %v", got, wantKeys)
+			}
+			if got, want := fakeClientRequestEndpoints(fc), []string{"send", "followup"}; !reflect.DeepEqual(got, want) {
+				t.Errorf("the partial write dispatched %v, want %v", got, want)
+			}
+			row := requireOneAuditRow(t, f.auditRows())
+			if row.Kind != "call" || row.Outcome != "partial" || row.Tool != "send_message" {
+				t.Errorf("audit row = kind %q outcome %q tool %q, want call/partial/send_message",
+					row.Kind, row.Outcome, row.Tool)
+			}
+			if row.FinishedAt != tokenTestNow.Unix() {
+				t.Errorf("the audit row is open, want finished at the clock")
+			}
+			scanAuditAndLogs(t, f, logs)
+		})
 	}
-	text := resultText(t, res)
-	checkAnswerHasNoMarker(t, text, writeTextMarker, writeBodyMarker, f.token)
-	data := deliveryData(t, text)
-	if data["status"] != "partial" {
-		t.Errorf("delivery status is not partial")
-	}
-	if data["message_id"] != writeMessageID {
-		t.Errorf("the partial delivery did not preserve the accepted message id")
-	}
-	if data["conversation_id"] != writeConversationID {
-		t.Errorf("the partial delivery did not preserve the accepted conversation id")
-	}
-	if data["completion"] != "unknown" || data["operation"] != "send" {
-		t.Errorf("the partial delivery does not name an unknown send follow-up")
-	}
-	wantKeys := []string{"completion", "conversation_id", "message_id", "operation", "status"}
-	if got := sortedKeys(data); !reflect.DeepEqual(got, wantKeys) {
-		t.Errorf("the partial delivery has keys %v, want %v", got, wantKeys)
-	}
-	if got, want := fakeClientRequestEndpoints(fc), []string{"send", "followup"}; !reflect.DeepEqual(got, want) {
-		t.Errorf("the partial write dispatched %v, want %v", got, want)
-	}
-	row := requireOneAuditRow(t, f.auditRows())
-	if row.Kind != "call" || row.Outcome != "partial" || row.Tool != "send_message" {
-		t.Errorf("audit row = kind %q outcome %q tool %q, want call/partial/send_message",
-			row.Kind, row.Outcome, row.Tool)
-	}
-	if row.FinishedAt != tokenTestNow.Unix() {
-		t.Errorf("the audit row is open, want finished at the clock")
-	}
-	scanAuditAndLogs(t, f, logs)
 }
 
 // finishRecorderBroker wraps a broker and records what the router's Finish
