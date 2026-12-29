@@ -76,50 +76,44 @@ func TestValidateServiceGoodDeclaration(t *testing.T) {
 }
 
 func TestValidateAcceptsPOST(t *testing.T) {
-	def := goodDeclaration()
-	def.endpoints = append(def.endpoints, Endpoint{
-		Name:          "search",
-		Method:        "POST",
-		Path:          "/api/search",
-		AgentReadable: true,
-	})
-	if err := ValidateService(def, false); err != nil {
-		t.Fatalf("ValidateService() with an agent-readable POST endpoint returned an error, want nil")
+	cases := []struct {
+		name     string
+		endpoint Endpoint
+	}{
+		{
+			name: "agent-readable POST",
+			endpoint: Endpoint{
+				Name:          "search",
+				Method:        "POST",
+				Path:          "/api/search",
+				AgentReadable: true,
+			},
+		},
+		{
+			name: "agent-readable PUT",
+			endpoint: Endpoint{
+				Name:          "confirm",
+				Method:        "PUT",
+				Path:          "/api/confirm",
+				AgentReadable: true,
+			},
+		},
+		{
+			name: "any 2xx body on a named write",
+			endpoint: Endpoint{
+				Name: "save", Method: "POST", Path: "/api/save",
+				StateChanging: true, AgentWriteTool: "writer", AcceptAny2xx: true,
+			},
+		},
 	}
-}
-
-func TestValidateAcceptsAgentReadablePUT(t *testing.T) {
-	def := goodDeclaration()
-	def.endpoints = append(def.endpoints, Endpoint{
-		Name:          "confirm",
-		Method:        "PUT",
-		Path:          "/api/confirm",
-		AgentReadable: true,
-	})
-	if err := ValidateService(def, false); err != nil {
-		t.Fatalf("ValidateService() with an agent-readable PUT endpoint returned an error, want nil")
-	}
-}
-
-func TestValidateRejectsStateChangingAgentReadablePUT(t *testing.T) {
-	def := goodDeclaration()
-	def.endpoints = append(def.endpoints, Endpoint{
-		Name:          "confirm",
-		Method:        "PUT",
-		Path:          "/api/confirm",
-		AgentReadable: true,
-		StateChanging: true,
-	})
-	err := ValidateService(def, false)
-	if err == nil {
-		t.Fatalf("ValidateService() with a state-changing, agent-readable PUT endpoint = nil, want an error")
-	}
-	if got := CodeOf(err); got != CodeBadRequest {
-		t.Fatalf("CodeOf(ValidateService() error) = %q, want %q", got, CodeBadRequest)
-	}
-	want := "bad_request: endpoint \"confirm\": endpoint is both agent-readable and state-changing"
-	if got := err.Error(); got != want {
-		t.Errorf("ValidateService() error = %q, want %q", got, want)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			def := goodDeclaration()
+			def.endpoints = append(def.endpoints, tc.endpoint)
+			if err := ValidateService(def, false); err != nil {
+				t.Fatalf("ValidateService() with %s returned an error, want nil", tc.name)
+			}
+		})
 	}
 }
 
@@ -203,28 +197,46 @@ func TestValidateRejectsOtherMethods(t *testing.T) {
 }
 
 func TestValidateRejectsStateChangingAgentReadablePOST(t *testing.T) {
-	def := goodDeclaration()
-	def.endpoints = append(def.endpoints, Endpoint{
-		Name:          "search",
-		Method:        "POST",
-		Path:          "/api/search",
-		AgentReadable: true,
-	})
-	if err := ValidateService(def, false); err != nil {
-		t.Fatalf("ValidateService() with an agent-readable, read-only POST endpoint returned an error, want nil")
+	cases := []struct {
+		name     string
+		endpoint Endpoint
+	}{
+		{
+			name: "POST",
+			endpoint: Endpoint{
+				Name: "search", Method: "POST", Path: "/api/search",
+				AgentReadable: true,
+			},
+		},
+		{
+			name: "PUT",
+			endpoint: Endpoint{
+				Name: "confirm", Method: "PUT", Path: "/api/confirm",
+				AgentReadable: true,
+			},
+		},
 	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			def := goodDeclaration()
+			def.endpoints = append(def.endpoints, tc.endpoint)
+			if err := ValidateService(def, false); err != nil {
+				t.Fatalf("ValidateService() with an agent-readable, read-only %s endpoint returned an error, want nil", tc.name)
+			}
 
-	def.endpoints[len(def.endpoints)-1].StateChanging = true
-	err := ValidateService(def, false)
-	if err == nil {
-		t.Fatalf("ValidateService() with a state-changing, agent-readable POST endpoint = nil, want an error")
-	}
-	if got := CodeOf(err); got != CodeBadRequest {
-		t.Fatalf("CodeOf(ValidateService() error) = %q, want %q", got, CodeBadRequest)
-	}
-	want := "bad_request: endpoint \"search\": endpoint is both agent-readable and state-changing"
-	if got := err.Error(); got != want {
-		t.Errorf("ValidateService() error = %q, want %q", got, want)
+			def.endpoints[len(def.endpoints)-1].StateChanging = true
+			err := ValidateService(def, false)
+			if err == nil {
+				t.Fatalf("ValidateService() with a state-changing, agent-readable %s endpoint = nil, want an error", tc.name)
+			}
+			if got := CodeOf(err); got != CodeBadRequest {
+				t.Fatalf("CodeOf(ValidateService() error) = %q, want %q", got, CodeBadRequest)
+			}
+			want := "bad_request: endpoint \"" + tc.endpoint.Name + "\": endpoint is both agent-readable and state-changing"
+			if got := err.Error(); got != want {
+				t.Errorf("ValidateService() error = %q, want %q", got, want)
+			}
+		})
 	}
 }
 
@@ -502,17 +514,6 @@ func TestValidateService(t *testing.T) {
 				t.Errorf("ValidateService() returned an error that does not mention %q", c.wantInMsg)
 			}
 		})
-	}
-}
-
-func TestValidateAcceptsAny2xxOnWrite(t *testing.T) {
-	def := goodDeclaration()
-	def.endpoints = append(def.endpoints, Endpoint{
-		Name: "save", Method: "POST", Path: "/api/save",
-		StateChanging: true, AgentWriteTool: "writer", AcceptAny2xx: true,
-	})
-	if err := ValidateService(def, false); err != nil {
-		t.Fatalf("ValidateService() with any 2xx body on a named write returned an error, want nil")
 	}
 }
 

@@ -289,23 +289,6 @@ func TestHeadersSent(t *testing.T) {
 	}
 }
 
-func TestClosedClient(t *testing.T) {
-	p := fakeportal.New(t)
-	cl := newTestClient(t, p, true)
-	cl.closed.Store(true)
-
-	_, err := do(t, cl, dataRequest())
-	if code := CodeOf(err); code != CodeBadRequest {
-		t.Fatalf("code = %q, want %q", code, CodeBadRequest)
-	}
-	if err == nil || err.Error() != "bad_request: operation is over" {
-		t.Fatalf("error = %v, want %q", err, "bad_request: operation is over")
-	}
-	if n := len(p.Requests()); n != 0 {
-		t.Fatalf("the fake received %d requests from a closed client, want none", n)
-	}
-}
-
 func TestResponseTooLarge(t *testing.T) {
 	p := fakeportal.New(t)
 	cl := newTestClient(t, p, true)
@@ -1039,6 +1022,9 @@ func TestClosedClientCannotSend(t *testing.T) {
 		}
 		if err == nil || err.Error() != "bad_request: operation is over" {
 			t.Fatalf("closed client error = %v, want %q", err, "bad_request: operation is over")
+		}
+		if got := CodeOf(err); got != CodeBadRequest {
+			t.Fatalf("closed client code = %q, want %q", got, CodeBadRequest)
 		}
 		if n := len(p.Requests()); n != 0 {
 			t.Fatalf("a closed client sent %d request(s), want none", n)

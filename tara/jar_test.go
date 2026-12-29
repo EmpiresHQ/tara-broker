@@ -255,25 +255,26 @@ func TestMaxAgeBeatsExpires(t *testing.T) {
 }
 
 func TestSecureNeedsHTTPS(t *testing.T) {
-	j, _ := newJar(t, false)
-	j.SetCookies(jarURL(t, "https://portal.test/"), []*http.Cookie{
-		{Name: "plain", Value: "v1"},
-		{Name: "sec", Value: "v1", Secure: true},
-	})
+	cases := []struct {
+		name          string
+		allowInsecure bool
+		wantHTTP      []string
+	}{
+		{"https only", false, []string{"plain"}},
+		{"allowed over http", true, []string{"plain", "sec"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			j, _ := newJar(t, tc.allowInsecure)
+			j.SetCookies(jarURL(t, "https://portal.test/"), []*http.Cookie{
+				{Name: "plain", Value: "v1"},
+				{Name: "sec", Value: "v1", Secure: true},
+			})
 
-	wantNames(t, j.Cookies(jarURL(t, "https://portal.test/")), "plain", "sec")
-	wantNames(t, j.Cookies(jarURL(t, "http://portal.test/")), "plain")
-}
-
-func TestSecureOverHTTPWhenAllowed(t *testing.T) {
-	j, _ := newJar(t, true)
-	j.SetCookies(jarURL(t, "https://portal.test/"), []*http.Cookie{
-		{Name: "plain", Value: "v1"},
-		{Name: "sec", Value: "v1", Secure: true},
-	})
-
-	wantNames(t, j.Cookies(jarURL(t, "http://portal.test/")), "plain", "sec")
-	wantNames(t, j.Cookies(jarURL(t, "https://portal.test/")), "plain", "sec")
+			wantNames(t, j.Cookies(jarURL(t, "https://portal.test/")), "plain", "sec")
+			wantNames(t, j.Cookies(jarURL(t, "http://portal.test/")), tc.wantHTTP...)
+		})
+	}
 }
 
 func TestExpiryAndMaxAge(t *testing.T) {
