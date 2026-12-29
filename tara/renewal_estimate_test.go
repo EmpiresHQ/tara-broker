@@ -152,6 +152,15 @@ func estimateRefreshDue(t *testing.T, c *Core) time.Time {
 	return s.sess.nextRefreshAt
 }
 
+// refreshDueIs reports whether the next renewal is scheduled exactly at want.
+func refreshDueIs(t *testing.T, c *Core, want time.Time) bool {
+	t.Helper()
+	s := testSvc(t, c)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sess != nil && s.sess.nextRefreshSet && s.sess.nextRefreshAt.Equal(want)
+}
+
 func requireNoRefreshBackoff(t *testing.T, what string, c *Core) {
 	t.Helper()
 	s := testSvc(t, c)
@@ -334,7 +343,8 @@ func TestRenewEstimateRepeatedRestarts(t *testing.T) {
 		c, current = openEstimateCoreAt(t, p, def, policy, dir)
 		fakeportal.Eventually(t, func() bool {
 			return stateOf(testSvc(t, c)) == StateConnected &&
-				countFakePath(p, http.MethodGet, "/sso/refresh") == before+1
+				countFakePath(p, http.MethodGet, "/sso/refresh") == before+1 &&
+				refreshDueIs(t, c, start.Add(8*time.Minute))
 		})
 		if got := countFakePath(p, http.MethodGet, "/sso/refresh"); got != before+1 {
 			t.Fatalf("restart %d sent %d immediate renewal(s), want 1", i, got-before)

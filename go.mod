@@ -1,6 +1,6 @@
 module github.com/EmpiresHQ/tara-broker
 
-go 1.26.0
+go 1.27.5
 
 require (
 	github.com/ebfe/scard v0.0.0-20241214075232-7af069cabc25

@@ -63,7 +63,7 @@ brew services start tara-broker
 ./tara-brokerd service install
 ```
 
-It copies the binary to `~/.local/bin/tara-brokerd`, writes and starts the systemd user unit, and prints the dashboard address once the daemon has written it. `tara-brokerd service uninstall` stops and removes the unit but keeps the binary and the state directory. On macOS `service install` points to Homebrew; Windows is not supported yet. To build it yourself instead: `go build ./cmd/tara-brokerd`, with Go 1.26 or newer. To run the daemon in the foreground: `./tara-brokerd run`.
+It copies the binary to `~/.local/bin/tara-brokerd`, writes and starts the systemd user unit, and prints the dashboard address once the daemon has written it. `tara-brokerd service uninstall` stops and removes the unit but keeps the binary and the state directory. On macOS `service install` points to Homebrew; Windows is not supported yet. To build it yourself instead: `go build ./cmd/tara-brokerd`, with Go 1.27.5 or newer. To run the daemon in the foreground: `./tara-brokerd run`.
 
 The daemon writes the addresses it listens on to `~/.local/state/tara-brokerd/addresses.json`; the dashboard is at `http://<dashboard_addr>/` (for example `http://127.0.0.1:8788/`), and `tara-brokerd url` prints both the dashboard and the MCP URL. `tara-brokerd url dashboard` and `tara-brokerd url mcp` print only that one bare URL. On macOS Homebrew starts the daemon in the background and prints no URL, so open the dashboard with:
 

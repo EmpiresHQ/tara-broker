@@ -6,7 +6,7 @@ What the declarations mean for a service plugin — who calls what, when, and wh
 
 ## 1. Module, packages, dependencies
 
-Module `github.com/EmpiresHQ/tara-broker`, Go 1.26.0. Declarations below take effect at the introducing task. Preserve existing behavior until its cutover. No automatic registration, new dependency or change to a shared signature outside the specified rows.
+Module `github.com/EmpiresHQ/tara-broker`, Go 1.27.5. Declarations below take effect at the introducing task. Preserve existing behavior until its cutover. No automatic registration, new dependency or change to a shared signature outside the specified rows.
 
 | Directory | Package | May import, in non-test files (inside this module) |
 | --- | --- | --- |
