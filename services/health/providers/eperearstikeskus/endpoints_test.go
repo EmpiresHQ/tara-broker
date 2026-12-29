@@ -69,9 +69,12 @@ func TestServiceContractAndBinding(t *testing.T) {
 	if sessionPolicy() != wantPolicy {
 		t.Fatal("session policy is not Passive with the local four-minute estimate")
 	}
-	cookies := sessionCookies()
-	if len(cookies) != 1 || cookies[0].Name != jsessionCookie || cookies[0].Path != cookiePath || !cookies[0].Required {
-		t.Fatal("cookie rule is not the measured JSESSIONID on /egp_core")
+	wantCookies := []tara.CookieRule{
+		{Name: jsessionCookie, Path: cookiePath, Required: true, UpgradeSecure: true},
+		{Name: fakeALBCookie, Path: "/", UpgradeSecure: true},
+	}
+	if !reflect.DeepEqual(sessionCookies(), wantCookies) {
+		t.Fatal("cookie rules are not the measured JSESSIONID on /egp_core and optional AWSALB on /")
 	}
 
 	b := svc.loginBinding()

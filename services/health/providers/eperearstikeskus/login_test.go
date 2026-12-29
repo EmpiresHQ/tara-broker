@@ -24,6 +24,7 @@ func newLoginCore(t *testing.T, f *fakePortal) (*tara.Core, *fakeportal.FakeCloc
 func newLoginCoreStore(t *testing.T, f *fakePortal) (*tara.Core, *fakeportal.FakeClock, *store.Store) {
 	t.Helper()
 	clock := fakeportal.NewFakeClock(time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC))
+	f.SetNow(clock.Now)
 	st, err := store.Open(filepath.Join(t.TempDir(), "state"))
 	if err != nil {
 		t.Fatalf("store.Open returned an error: %v", err)
@@ -87,7 +88,11 @@ func waitLoginOver(t *testing.T, c *tara.Core) tara.LoginView {
 	return loginView(c)
 }
 
-func waitFirstFrame(t *testing.T, f *fakePortal, c *tara.Core) {
+type portalCounter interface {
+	Count(kind string) int
+}
+
+func waitFirstFrame(t *testing.T, f portalCounter, c *tara.Core) {
 	t.Helper()
 	fakeportal.Eventually(t, func() bool {
 		v := loginView(c)
@@ -152,6 +157,7 @@ func TestFramesRotate(t *testing.T) {
 	base := clock.Now()
 	beginQRLogin(t, c)
 	waitFirstFrame(t, f, c)
+	initTime := clock.Now()
 	if got := frameGray(t, loginView(c).QRPNG); got != 0 {
 		t.Fatalf("first frame pixel = %d, want 0", got)
 	}
@@ -257,12 +263,21 @@ func TestFramesRotate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stored session could not be loaded: code %q", tara.CodeOf(err))
 	}
-	if row.Binding != bindingKey || len(row.Cookies) != 1 {
-		t.Fatal("stored session did not keep the binding and one session cookie")
+	if row.Binding != bindingKey || len(row.Cookies) != 2 {
+		t.Fatal("stored session did not keep the binding and the two measured session cookies")
 	}
-	ck := row.Cookies[0]
-	if ck.Name != jsessionCookie || ck.Path != cookiePath || !ck.Secure || !ck.HostOnly || ck.Domain != "eperearstikeskus.test" {
+	byName := make(map[string]store.Cookie, len(row.Cookies))
+	for _, cookie := range row.Cookies {
+		byName[cookie.Name] = cookie
+	}
+	ck, ok := byName[jsessionCookie]
+	if !ok || ck.Path != cookiePath || !ck.Secure || !ck.HostOnly || ck.Domain != "eperearstikeskus.test" {
 		t.Fatal("stored session cookie is not the measured JSESSIONID on /egp_core")
+	}
+	alb, ok := byName[fakeALBCookie]
+	if !ok || alb.Path != "/" || !alb.Secure || !alb.HostOnly || alb.Domain != "eperearstikeskus.test" ||
+		alb.Expires != initTime.Add(fakeALBLifetime).Unix() {
+		t.Fatal("stored session cookie is not the measured AWSALB on / with the seven-day expiry")
 	}
 	principal, err := st.LoadPrincipal(portalName)
 	if err != nil || principal.ID != testOwnerCode {
@@ -382,6 +397,7 @@ func TestLoginErrorsNameStep(t *testing.T) {
 			"test-session",
 			"test-jsession",
 			"synthetic-session",
+			"synthetic-alb",
 			"synthetic-qr-session",
 		} {
 			if strings.Contains(text, marker) {
@@ -591,6 +607,7 @@ func TestSecondContextReadErrorsKeepStep(t *testing.T) {
 				"test-session",
 				"test-jsession",
 				"synthetic-session",
+				"synthetic-alb",
 				"synthetic-qr-session",
 			} {
 				if strings.Contains(v.Error, marker) {
@@ -702,7 +719,7 @@ func TestSecondSelfVerificationDiffersKeepsContextStep(t *testing.T) {
 	if v.State != "failed" || !strings.Contains(v.Error, "(context)") {
 		t.Fatalf("different second self state/error = %q/%q, want failed context step", v.State, v.Error)
 	}
-	for _, marker := range []string{testOwnerCode, "00000000002", "Test Patient", "Other Person", "synthetic-session"} {
+	for _, marker := range []string{testOwnerCode, "00000000002", "Test Patient", "Other Person", "synthetic-session", "synthetic-alb"} {
 		if strings.Contains(v.Error, marker) {
 			t.Fatalf("second self failure carried portal value %q", marker)
 		}

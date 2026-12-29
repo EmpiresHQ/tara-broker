@@ -138,6 +138,7 @@ func openCardCore(t *testing.T, f *fakePortal, opt cardCoreOptions) (*tara.Core,
 	if opt.clock == nil {
 		opt.clock = fakeportal.NewFakeClock(time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC))
 	}
+	f.SetNow(opt.clock.Now)
 	st, err := store.Open(opt.dir)
 	if err != nil {
 		t.Fatalf("store.Open returned an error: %v", err)

@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -28,6 +29,11 @@ const (
 	fakePortalOrigin = "https://eperearstikeskus.test"
 	fakeQRBody       = `{"application":"PATIENT","uiModule":"DESKTOP"}`
 	malformedMarker  = "FAKE-PORTAL-SECRET-MARKER"
+
+	fakeALBCookie     = "AWSALB"
+	fakeALBCORSCookie = "AWSALBCORS"
+
+	fakeALBLifetime = 7 * 24 * time.Hour
 )
 
 const (
@@ -112,11 +118,42 @@ type fakeRequest struct {
 type fakeSession struct {
 	number        int
 	cookie        string
+	alb           string
 	authenticated bool
 	activeQR      bool
 	frame         int
 	cardNonce     string
 	principalID   int64
+}
+
+// measuredCookies returns the Set-Cookie shapes measured live on 2026-12-29:
+// JSESSIONID and AWSALB without Secure, and AWSALBCORS with Secure and
+// SameSite=None. Both balancer cookies expire seven days after the response
+// time. All values are synthetic.
+func measuredCookies(session, alb string, now time.Time) []string {
+	return []string{
+		jsessionCookie + "=" + session + "; Path=" + cookiePath + "; HttpOnly",
+		fakeALBCookieHeader(alb, now),
+		fakeALBCORSCookieHeader(alb, now),
+	}
+}
+
+func fakeALBCookieHeader(alb string, now time.Time) string {
+	return fakeALBCookie + "=" + alb + "; Expires=" + fakeALBExpires(now) + "; Path=/"
+}
+
+func fakeALBCORSCookieHeader(alb string, now time.Time) string {
+	return fakeALBCORSCookie + "=" + alb + "-cors; Expires=" + fakeALBExpires(now) + "; Path=/; SameSite=None; Secure"
+}
+
+func fakeALBExpires(now time.Time) string {
+	return now.Add(fakeALBLifetime).UTC().Format(http.TimeFormat)
+}
+
+func addSetCookies(header http.Header, values []string) {
+	for _, value := range values {
+		header.Add("Set-Cookie", value)
+	}
 }
 
 type fakePortal struct {
@@ -131,6 +168,7 @@ type fakePortal struct {
 	order    []*fakeSession
 	last     *fakeSession
 	next     int
+	now      func() time.Time
 
 	contextMode       fakeContextMode
 	contextSequence   []fakeContextMode
@@ -268,6 +306,19 @@ func fakeFrameDataURI(t testing.TB, index int) string {
 func (f *fakePortal) Origin() string               { return f.origin }
 func (f *fakePortal) Transport() http.RoundTripper { return fakeTransport{f: f} }
 
+func (f *fakePortal) SetNow(now func() time.Time) {
+	f.mu.Lock()
+	f.now = now
+	f.mu.Unlock()
+}
+
+func (f *fakePortal) responseTimeLocked() time.Time {
+	if f.now != nil {
+		return f.now()
+	}
+	return time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+}
+
 type fakeTransport struct{ f *fakePortal }
 
 func (tr fakeTransport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -320,6 +371,236 @@ func (tr fakeTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	resp := f.handleLocked(r, body)
 	f.mu.Unlock()
 	return resp, nil
+}
+
+// balancedFake models two portal backends behind the load balancer: a
+// session lives on one backend, and reads answer "not authorised" when the
+// AWSALB cookie is missing or names the other backend. A response can rotate
+// the AWSALB value of its backend.
+type balancedFake struct {
+	origin string
+	host   string
+	a, b   *fakePortal
+
+	mu                sync.Mutex
+	requests          []fakeRequest
+	owner             map[string]string // JSESSIONID value -> backend
+	albA              string
+	albA2             string
+	albB              string
+	currentA          string
+	rotateNextContext bool
+	rotated           bool
+}
+
+func newBalancedFake(t testing.TB) *balancedFake {
+	t.Helper()
+	a := newFakePortal(t)
+	b := newFakePortal(t)
+	return &balancedFake{
+		origin:   a.Origin(),
+		host:     a.host,
+		a:        a,
+		b:        b,
+		owner:    make(map[string]string),
+		albA:     "synthetic-alb-a",
+		albA2:    "synthetic-alb-a2",
+		albB:     "synthetic-alb-b",
+		currentA: "synthetic-alb-a",
+	}
+}
+
+func (p *balancedFake) Origin() string               { return p.origin }
+func (p *balancedFake) Transport() http.RoundTripper { return balancedTransport{p} }
+func (p *balancedFake) SetNow(now func() time.Time)  { p.a.SetNow(now); p.b.SetNow(now) }
+func (p *balancedFake) Approve()                     { p.a.Approve(); p.b.Approve() }
+func (p *balancedFake) Count(kind string) int        { return p.a.Count(kind) + p.b.Count(kind) }
+
+func (p *balancedFake) Requests() []fakeRequest {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]fakeRequest, len(p.requests))
+	for i, rec := range p.requests {
+		out[i] = fakeRequest{
+			Method: rec.Method,
+			Path:   rec.Path,
+			Header: rec.Header.Clone(),
+			Body:   append([]byte(nil), rec.Body...),
+		}
+	}
+	return out
+}
+
+func (p *balancedFake) RotateALBOnNextContext() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.rotateNextContext = true
+}
+
+func (p *balancedFake) CurrentALB() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.currentA
+}
+
+func (p *balancedFake) InitialALB() string      { return p.albA }
+func (p *balancedFake) OtherBackendALB() string { return p.albB }
+
+type balancedTransport struct{ p *balancedFake }
+
+func (tr balancedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	p := tr.p
+	if p == nil || r == nil || r.URL == nil {
+		return nil, errors.New("fake eperearstikeskus: request without a URL")
+	}
+	if r.URL.Scheme != "https" || r.URL.Hostname() != p.host || r.URL.Port() != "" ||
+		r.URL.RawQuery != "" || r.URL.Fragment != "" {
+		return nil, errors.New("fake eperearstikeskus: unexpected origin, query or fragment")
+	}
+	var body []byte
+	if r.Body != nil {
+		var err error
+		body, err = io.ReadAll(r.Body)
+		r.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	header := r.Header.Clone()
+	if header == nil {
+		header = make(http.Header)
+	}
+	p.mu.Lock()
+	p.requests = append(p.requests, fakeRequest{
+		Method: r.Method,
+		Path:   r.URL.Path,
+		Header: header,
+		Body:   append([]byte(nil), body...),
+	})
+	p.mu.Unlock()
+
+	if r.URL.Path == qrInitPath || r.URL.Path == cardChallengePath {
+		p.a.mu.Lock()
+		resp := p.a.handleLocked(r, body)
+		now := p.a.responseTimeLocked()
+		session := ""
+		if p.a.last != nil {
+			session = p.a.last.cookie
+		}
+		p.a.mu.Unlock()
+		if session != "" {
+			p.mu.Lock()
+			p.owner[session] = "a"
+			alb := p.albA
+			if p.rotated {
+				alb = p.albA2
+			}
+			p.mu.Unlock()
+			stripAWSALBHeaders(resp)
+			resp.Header.Add("Set-Cookie", fakeALBCookieHeader(alb, now))
+			resp.Header.Add("Set-Cookie", fakeALBCORSCookieHeader(alb, now))
+		}
+		return resp, nil
+	}
+
+	sessionCookie, sessionErr := r.Cookie(jsessionCookie)
+	albCookie, albErr := r.Cookie(fakeALBCookie)
+	if sessionErr != nil || albErr != nil {
+		return fakeTextResponse(http.StatusForbidden, "not authorised"), nil
+	}
+	p.mu.Lock()
+	owner := p.owner[sessionCookie.Value]
+	expected := ""
+	switch owner {
+	case "a":
+		expected = p.currentA
+	case "b":
+		expected = p.albB
+	}
+	rotate := owner == "a" && p.rotateNextContext && r.URL.Path == contextPath && !p.rotated
+	if expected == "" || albCookie.Value != expected {
+		p.mu.Unlock()
+		return fakeTextResponse(http.StatusForbidden, "not authorised"), nil
+	}
+	backend := p.a
+	if owner == "b" {
+		backend = p.b
+	}
+	p.mu.Unlock()
+
+	backend.mu.Lock()
+	resp := backend.handleLocked(r, body)
+	now := backend.responseTimeLocked()
+	backend.mu.Unlock()
+	if rotate && resp != nil && resp.StatusCode == http.StatusOK {
+		p.mu.Lock()
+		p.currentA = p.albA2
+		p.rotated = true
+		p.rotateNextContext = false
+		alb := p.currentA
+		p.mu.Unlock()
+		resp.Header.Add("Set-Cookie", fakeALBCookieHeader(alb, now))
+		resp.Header.Add("Set-Cookie", fakeALBCORSCookieHeader(alb, now))
+	}
+	return resp, nil
+}
+
+func stripAWSALBHeaders(resp *http.Response) {
+	if resp == nil {
+		return
+	}
+	values := resp.Header.Values("Set-Cookie")
+	resp.Header.Del("Set-Cookie")
+	for _, value := range values {
+		if strings.HasPrefix(value, fakeALBCookie+"=") || strings.HasPrefix(value, fakeALBCORSCookie+"=") {
+			continue
+		}
+		resp.Header.Add("Set-Cookie", value)
+	}
+}
+
+func balancedDo(t *testing.T, p *balancedFake, method, path, cookie string, body []byte) *http.Response {
+	t.Helper()
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequest(method, p.Origin()+path, reader)
+	if err != nil {
+		t.Fatalf("building request: %v", err)
+	}
+	req.Header.Set("Accept", acceptJSON)
+	req.Header.Set("Content-Type", contentTypeJSON)
+	req.Header.Set("Origin", p.Origin())
+	if cookie != "" {
+		req.Header.Set("Cookie", cookie)
+	}
+	resp, err := p.Transport().RoundTrip(req)
+	if err != nil {
+		t.Fatalf("%s %s failed before a response: %v", method, path, err)
+	}
+	return resp
+}
+
+func responseCookieValue(t *testing.T, resp *http.Response, name string) string {
+	t.Helper()
+	for _, ck := range resp.Cookies() {
+		if ck.Name == name {
+			return ck.Value
+		}
+	}
+	t.Fatalf("response has no %s cookie", name)
+	return ""
+}
+
+func readResponseBody(t *testing.T, resp *http.Response) []byte {
+	t.Helper()
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal("reading fake response failed")
+	}
+	return raw
 }
 
 func (f *fakePortal) handleLocked(r *http.Request, body []byte) *http.Response {
@@ -387,6 +668,7 @@ func (f *fakePortal) handleInitLocked(r *http.Request, body []byte) *http.Respon
 	s := &fakeSession{
 		number:      f.next,
 		cookie:      fmt.Sprintf("synthetic-session-%d", f.next),
+		alb:         fmt.Sprintf("synthetic-alb-%d", f.next),
 		activeQR:    true,
 		principalID: testOwnerPersonID,
 	}
@@ -394,7 +676,7 @@ func (f *fakePortal) handleInitLocked(r *http.Request, body []byte) *http.Respon
 	f.order = append(f.order, s)
 	f.last = s
 	header := http.Header{}
-	header.Add("Set-Cookie", jsessionCookie+"="+s.cookie+"; Path="+cookiePath+"; Secure; HttpOnly")
+	addSetCookies(header, measuredCookies(s.cookie, s.alb, f.responseTimeLocked()))
 	if f.qrMode == fakeQRMalformedInit {
 		return fakeJSONResponseWithHeader(http.StatusOK, header, []byte(`{"`+malformedMarker+`":`))
 	}
@@ -563,6 +845,7 @@ func (f *fakePortal) handleCardChallengeLocked(r *http.Request, body []byte) *ht
 	s := &fakeSession{
 		number:      f.next,
 		cookie:      fmt.Sprintf("synthetic-session-%d", f.next),
+		alb:         fmt.Sprintf("synthetic-alb-%d", f.next),
 		cardNonce:   nonce,
 		principalID: testOwnerPersonID,
 	}
@@ -570,7 +853,7 @@ func (f *fakePortal) handleCardChallengeLocked(r *http.Request, body []byte) *ht
 	f.order = append(f.order, s)
 	f.last = s
 	header := http.Header{}
-	header.Add("Set-Cookie", jsessionCookie+"="+s.cookie+"; Path="+cookiePath+"; Secure; HttpOnly")
+	addSetCookies(header, measuredCookies(s.cookie, s.alb, f.responseTimeLocked()))
 	return fakeJSONResponseWithHeader(http.StatusOK, header, marshalJSONNoTest(map[string]any{"nonce": nonce}))
 }
 
@@ -1915,5 +2198,95 @@ func TestFakeFixtureFilesLoad(t *testing.T) {
 	f := newFakePortal(t)
 	if len(f.frames) != 64 || !strings.HasPrefix(f.frames[0], "data:image/png;base64,") {
 		t.Fatal("synthetic frame table is not populated with PNG data URIs")
+	}
+}
+
+func TestFakeSendsMeasuredCookies(t *testing.T) {
+	f := newFakePortal(t)
+	now := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
+	f.SetNow(func() time.Time { return now })
+	resp := fakeDo(t, f, f.newClient(t), http.MethodPost, qrInitPath, []byte(fakeQRBody))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("init status = %d, want 200", resp.StatusCode)
+	}
+	values := resp.Header.Values("Set-Cookie")
+	if len(values) != 3 {
+		t.Fatalf("init sent %d Set-Cookie headers, want 3 measured cookies", len(values))
+	}
+	find := func(name string) string {
+		t.Helper()
+		for _, value := range values {
+			if strings.HasPrefix(value, name+"=") {
+				return value
+			}
+		}
+		t.Fatalf("init did not send %s", name)
+		return ""
+	}
+	jsession := find(jsessionCookie)
+	if !strings.Contains(jsession, "; Path="+cookiePath) || !strings.Contains(jsession, "; HttpOnly") ||
+		strings.Contains(jsession, "; Secure") {
+		t.Fatal("JSESSIONID header is not the measured non-Secure /egp_core HttpOnly shape")
+	}
+	alb := find(fakeALBCookie)
+	if !strings.Contains(alb, "; Expires=") || !strings.Contains(alb, "; Path=/") ||
+		strings.Contains(alb, "; Secure") {
+		t.Fatal("AWSALB header is not the measured non-Secure root path expiring shape")
+	}
+	cors := find(fakeALBCORSCookie)
+	if !strings.Contains(cors, "; Expires=") || !strings.Contains(cors, "; Path=/") ||
+		!strings.Contains(cors, "; Secure") || !strings.Contains(cors, "; SameSite=None") {
+		t.Fatal("AWSALBCORS header is not the measured Secure SameSite=None shape")
+	}
+	wantExpiry := now.Add(fakeALBLifetime)
+	parsed := map[string]*http.Cookie{}
+	for _, ck := range resp.Cookies() {
+		parsed[ck.Name] = ck
+	}
+	for _, name := range []string{fakeALBCookie, fakeALBCORSCookie} {
+		ck := parsed[name]
+		if ck == nil || !ck.Expires.Equal(wantExpiry) {
+			t.Fatalf("%s expiry is not the injected response time plus seven days", name)
+		}
+	}
+	if js := parsed[jsessionCookie]; js == nil || !js.Expires.IsZero() {
+		t.Fatal("JSESSIONID is not a session cookie without expiry")
+	}
+}
+
+func TestFakeTwoBackendsRequireAWSALB(t *testing.T) {
+	p := newBalancedFake(t)
+	initResp := balancedDo(t, p, http.MethodPost, qrInitPath, "", []byte(fakeQRBody))
+	readResponseBody(t, initResp)
+	if initResp.StatusCode != http.StatusOK {
+		t.Fatalf("init status = %d, want 200", initResp.StatusCode)
+	}
+	jsession := responseCookieValue(t, initResp, jsessionCookie)
+	alb := responseCookieValue(t, initResp, fakeALBCookie)
+	if alb != p.InitialALB() {
+		t.Fatal("init did not carry the first backend's AWSALB value")
+	}
+	p.Approve()
+
+	resp := balancedDo(t, p, http.MethodGet, contextPath, jsessionCookie+"="+jsession+"; "+fakeALBCookie+"="+alb, nil)
+	body := readResponseBody(t, resp)
+	if resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte(`"isAuthorizedUser": true`)) {
+		t.Fatalf("context with both cookies status = %d, want the authenticated answer", resp.StatusCode)
+	}
+
+	for _, tc := range []struct {
+		name, cookie string
+	}{
+		{"missing AWSALB", jsessionCookie + "=" + jsession},
+		{"other backend AWSALB", jsessionCookie + "=" + jsession + "; " + fakeALBCookie + "=" + p.OtherBackendALB()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := balancedDo(t, p, http.MethodGet, contextPath, tc.cookie, nil)
+			body := readResponseBody(t, resp)
+			if resp.StatusCode != http.StatusForbidden || string(body) != "not authorised" {
+				t.Fatalf("status/body = %d/%q, want 403 not authorised", resp.StatusCode, body)
+			}
+		})
 	}
 }

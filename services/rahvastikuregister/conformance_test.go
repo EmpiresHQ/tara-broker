@@ -79,7 +79,8 @@ func conformanceCases(t *testing.T) []taratest.ToolCase {
 				"restriction_list": conformanceRestrictionListBody,
 				"restriction_set":  `{}`,
 			},
-			Unknown: tara.PortalUnknownMessage,
+			Unknown:     tara.PortalUnknownMessage,
+			SharedWrite: true,
 		},
 		{
 			Name: "answer_residence_consent",
@@ -91,7 +92,8 @@ func conformanceCases(t *testing.T) []taratest.ToolCase {
 				"residence_detail":       conformanceResidenceDetailBody,
 				"residence_confirm":      `{}`,
 			},
-			Unknown: tara.PortalUnknownMessage,
+			Unknown:     tara.PortalUnknownMessage,
+			SharedWrite: true,
 		},
 	}
 }
