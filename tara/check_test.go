@@ -478,6 +478,13 @@ func TestValidateService(t *testing.T) {
 			},
 			wantInMsg: "both agent-readable",
 		},
+		{
+			name: "any 2xx body without a write tool",
+			mutate: func(s *declService) {
+				s.endpoints[0].AcceptAny2xx = true
+			},
+			wantInMsg: "any 2xx body requires a write tool",
+		},
 	}
 
 	for _, c := range cases {
@@ -495,6 +502,17 @@ func TestValidateService(t *testing.T) {
 				t.Errorf("ValidateService() returned an error that does not mention %q", c.wantInMsg)
 			}
 		})
+	}
+}
+
+func TestValidateAcceptsAny2xxOnWrite(t *testing.T) {
+	def := goodDeclaration()
+	def.endpoints = append(def.endpoints, Endpoint{
+		Name: "save", Method: "POST", Path: "/api/save",
+		StateChanging: true, AgentWriteTool: "writer", AcceptAny2xx: true,
+	})
+	if err := ValidateService(def, false); err != nil {
+		t.Fatalf("ValidateService() with any 2xx body on a named write returned an error, want nil")
 	}
 }
 

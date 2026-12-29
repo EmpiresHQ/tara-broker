@@ -1,6 +1,7 @@
 package taratest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -181,14 +182,34 @@ func (s *suite) runAll() {
 		s.run("cases/"+c.Name+"/garbage", func() []string { return s.checkCaseGarbage(c) })
 		s.run("cases/"+c.Name+"/subject", func() []string { return s.checkCaseSubject(c) })
 		if tool, ok := s.caseTool(c); ok && tool.Write {
-			s.run("cases/"+c.Name+"/write-sibling", func() []string { return s.checkCaseWriteSibling(c, tool) })
-			s.run("cases/"+c.Name+"/write-lost", func() []string { return s.checkCaseWriteLost(c, tool) })
-			s.run("cases/"+c.Name+"/write-500", func() []string {
-				return s.checkCaseWritePostDispatch(c, tool, 500, conformanceMarker, "a 500 answer after a named write")
-			})
-			s.run("cases/"+c.Name+"/write-malformed", func() []string {
-				return s.checkCaseWritePostDispatch(c, tool, 200, "not json", "a malformed 200 answer after a named write")
-			})
+			if tool.Confirmed {
+				s.run("cases/"+c.Name+"/confirm", func() []string { return s.checkConfirmedOK(c, tool) })
+				s.run("cases/"+c.Name+"/write-sibling", func() []string { return s.checkConfirmedSibling(c, tool) })
+				s.run("cases/"+c.Name+"/write-lost", func() []string {
+					return s.checkConfirmedAnswer(c, tool, 0, "", true, "a lost named write answer")
+				})
+				s.run("cases/"+c.Name+"/write-500", func() []string {
+					return s.checkConfirmedAnswer(c, tool, 500, conformanceMarker, false, "a 500 answer after a named write")
+				})
+				s.run("cases/"+c.Name+"/write-204", func() []string {
+					return s.checkConfirmedAnswer(c, tool, 204, "", false, "an empty 204 answer after a named write")
+				})
+				s.run("cases/"+c.Name+"/write-malformed", func() []string {
+					return s.checkConfirmedAnswer(c, tool, 200, "not json", false, "a malformed 200 answer after a named write")
+				})
+			} else {
+				s.run("cases/"+c.Name+"/write-sibling", func() []string { return s.checkCaseWriteSibling(c, tool) })
+				s.run("cases/"+c.Name+"/write-204", func() []string {
+					return s.checkCaseWriteAnswer(c, tool, 204, "", "an empty 204 answer after a named write")
+				})
+				s.run("cases/"+c.Name+"/write-lost", func() []string { return s.checkCaseWriteLost(c, tool) })
+				s.run("cases/"+c.Name+"/write-500", func() []string {
+					return s.checkCaseWritePostDispatch(c, tool, 500, conformanceMarker, "a 500 answer after a named write")
+				})
+				s.run("cases/"+c.Name+"/write-malformed", func() []string {
+					return s.checkCaseWriteAnswer(c, tool, 200, "not json", "a malformed 200 answer after a named write")
+				})
+			}
 		}
 	}
 
@@ -503,7 +524,7 @@ func runToolCase(h service.Handler, client *FakeClient, subject, principal tara.
 // answers, for the refusal and default-answer rows.
 func (s *suite) caseClientBase(c ToolCase) *FakeClient {
 	if tool, ok := s.caseTool(c); ok {
-		return NewToolClient(s.p, tool.Name, tool.Write)
+		return NewToolClient(s.p, tool.Name, tool.Write && !tool.Confirmed)
 	}
 	return NewFakeClient(s.p, true)
 }
@@ -671,18 +692,33 @@ func (s *suite) runOKAs(c ToolCase, h service.Handler, subject, principal tara.A
 		r.add("the handler returned an error: code %q", tara.CodeOf(err))
 		return r.msgs, client
 	}
-
-	encoded, err := json.Marshal(result)
-	if err != nil {
-		r.add("the result does not marshal to JSON")
+	if !s.checkResultOK(r, c, result, client, "the result", "the handler") {
 		return r.msgs, client
 	}
-	if limit := tara.ResultLimit - resultHeadroom; len(encoded) > limit {
-		r.add("the marshalled result is %d bytes, want at most %d", len(encoded), limit)
+	if tool, ok := s.caseTool(c); ok && tool.Write {
+		if tool.Confirmed {
+			s.checkPreviewOK(r, tool, result, client)
+		} else {
+			s.checkWriteOK(r, c, tool, result, client)
+		}
 	}
-	r.want(len(client.Refused()) == 0, "the handler made %d refused request(s), want 0", len(client.Refused()))
-	r.want(len(client.Requests()) > 0, "the handler made no request")
+	return r.msgs, client
+}
 
+// checkResultOK applies the ok-row result rules: JSON-encodable, within the
+// size budget, no refused requests, at least one request, and a projection
+// rather than a portal answer.
+func (s *suite) checkResultOK(r *findings, c ToolCase, result any, client *FakeClient, what, actor string) bool {
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		r.add("%s does not marshal to JSON", what)
+		return false
+	}
+	if limit := tara.ResultLimit - resultHeadroom; len(encoded) > limit {
+		r.add("%s is %d bytes, want at most %d", what, len(encoded), limit)
+	}
+	r.want(len(client.Refused()) == 0, "%s made %d refused request(s), want 0", actor, len(client.Refused()))
+	r.want(len(client.Requests()) > 0, "%s made no request", actor)
 	// The result must be the plugin's projection, not a portal answer.
 	var decoded any
 	if err := json.Unmarshal(encoded, &decoded); err == nil {
@@ -692,13 +728,10 @@ func (s *suite) runOKAs(c ToolCase, h service.Handler, subject, principal tara.A
 				continue // not JSON: there is nothing to compare
 			}
 			r.want(!reflect.DeepEqual(decoded, answer),
-				"the result is the answer of endpoint %q unchanged, want a projection", endpoint)
+				"%s is the answer of endpoint %q unchanged, want a projection", what, endpoint)
 		}
 	}
-	if tool, ok := s.caseTool(c); ok && tool.Write {
-		s.checkWriteOK(r, c, tool, result, client)
-	}
-	return r.msgs, client
+	return true
 }
 
 // endpointMap indexes a service's declared endpoints by name.
@@ -711,9 +744,10 @@ func endpointMap(endpoints []tara.Endpoint) map[string]tara.Endpoint {
 }
 
 // checkWriteOK checks the write rows of one successful case: it must return a
-// service.Delivery with status "sent" (a booking with a hold: a service.Booking
-// with status "booked"), and every state-changing request it dispatched must go
-// to an endpoint whose AgentWriteTool is this exact tool.
+// service.Delivery with status "sent" or a service.WriteResult with status
+// "sent" or "accepted" (a booking with a hold: a service.Booking with status
+// "booked"), and every state-changing request it dispatched must go to an
+// endpoint whose AgentWriteTool is this exact tool.
 func (s *suite) checkWriteOK(r *findings, c ToolCase, tool service.Tool, result any, client *FakeClient) {
 	if c.Hold != "" {
 		booking, ok := result.(service.Booking)
@@ -724,10 +758,35 @@ func (s *suite) checkWriteOK(r *findings, c ToolCase, tool service.Tool, result 
 		r.want(holds == 1 && writes == 1,
 			"booking tool %q sent %d hold(s) and %d confirmation(s), want one of each", tool.Name, holds, writes)
 	} else {
-		delivery, ok := result.(service.Delivery)
-		r.want(ok, "write tool %q returned %T, want service.Delivery", tool.Name, result)
-		r.want(!ok || delivery.Status == "sent",
-			"write tool %q returned a delivery with a status other than sent, want sent", tool.Name)
+		switch delivery := result.(type) {
+		case service.Delivery:
+			r.want(delivery.Status == "sent",
+				"write tool %q returned a delivery with a status other than sent, want sent", tool.Name)
+		case *service.Delivery:
+			r.want(delivery != nil, "write tool %q returned a nil delivery", tool.Name)
+			r.want(delivery == nil || delivery.Status == "sent",
+				"write tool %q returned a delivery with a status other than sent, want sent", tool.Name)
+		case service.WriteResult:
+			r.want(delivery.Status == "sent" || delivery.Status == "accepted",
+				"write tool %q returned a write result with an invalid status, want sent or accepted", tool.Name)
+			if delivery.Status == "accepted" {
+				r.want(delivery.State == nil,
+					"write tool %q returned an accepted write result with state, want state omitted", tool.Name)
+			}
+		case *service.WriteResult:
+			r.want(delivery != nil, "write tool %q returned a nil write result", tool.Name)
+			r.want(delivery == nil || delivery.Status == "sent" || delivery.Status == "accepted",
+				"write tool %q returned a write result with an invalid status", tool.Name)
+			if delivery != nil && delivery.Status == "accepted" {
+				r.want(delivery.State == nil,
+					"write tool %q returned an accepted write result with state, want state omitted", tool.Name)
+			}
+		default:
+			r.add("write tool %q returned %T, want service.Delivery or service.WriteResult", tool.Name, result)
+		}
+		_, writes := s.namedWrites(c, client)
+		r.want(writes == 1,
+			"write tool %q dispatched %d named write request(s), want exactly 1", tool.Name, writes)
 	}
 	endpoints := endpointMap(s.p.Endpoints())
 	dispatchedWrite := false
@@ -743,7 +802,342 @@ func (s *suite) checkWriteOK(r *findings, c ToolCase, tool service.Tool, result 
 			dispatchedWrite = true
 		}
 	}
-	r.want(dispatchedWrite, "write tool %q returned a delivery without dispatching to its named write endpoint", tool.Name)
+	r.want(dispatchedWrite, "write tool %q returned a result without dispatching to its named write endpoint", tool.Name)
+}
+
+// checkPreviewOK checks the fresh read call of a confirmed write tool: it must
+// return a public preview and dispatch no named write.
+func (s *suite) checkPreviewOK(r *findings, tool service.Tool, result any, client *FakeClient) {
+	if !previewResult(r, tool.Name, result) {
+		return
+	}
+	holds, writes := s.namedWrites(ToolCase{}, client)
+	r.want(holds+writes == 0,
+		"confirmed write tool %q preview dispatched %d named write(s), want 0", tool.Name, holds+writes)
+}
+
+// previewResult requires result to be a public service.Preview.
+func previewResult(r *findings, toolName string, result any) bool {
+	switch v := result.(type) {
+	case service.Preview:
+		return true
+	case *service.Preview:
+		r.want(v != nil, "confirmed write tool %q returned a nil preview", toolName)
+		return v != nil
+	default:
+		r.want(false, "confirmed write tool %q returned %T, want service.Preview", toolName, result)
+		return false
+	}
+}
+
+// legacyEmpty204 reports whether ep is one of the existing write endpoints
+// whose documented conservative rule accepts an empty 204 without declaring
+// AcceptAny2xx. The health cancellation is the measured empty-204 rule with a
+// mandatory appointments list re-read; perearst24 keeps its T1 recorded rule
+// that an empty or JSON body is accepted. Neither accepts a non-JSON 200.
+func (s *suite) legacyEmpty204(tool service.Tool, ep tara.Endpoint) bool {
+	if ep.Method != "POST" {
+		return false
+	}
+	if s.p.Name() == "health" && tool.Name == "cancel_appointment" &&
+		ep.Name == "dr-cancel" && ep.AgentWriteTool == "cancel_appointment" &&
+		ep.Path == "/api/digital-registry/appointments/cancel" {
+		return true
+	}
+	if s.p.Name() != "perearst24" || ep.AgentWriteTool != tool.Name {
+		return false
+	}
+	switch {
+	case tool.Name == "send_message" && ep.Name == "info" &&
+		ep.Path == "/api/prm/patient/e-contacts/{id}/info":
+		return true
+	case tool.Name == "send_message" && ep.Name == "reopen" &&
+		ep.Path == "/api/prm/patient/e-contacts/{id}/reopen":
+		return true
+	case tool.Name == "answer_question" && ep.Name == "inquiry-complete" &&
+		ep.Path == "/api/prm/patient/actions/{actionId}/inquiry/complete":
+		return true
+	case tool.Name == "new_conversation" && ep.Name == "fallback" &&
+		ep.Path == "/api/prm/patient/e-contacts/fallback":
+		return true
+	}
+	return false
+}
+
+// acceptsEmpty204 reports whether ep may accept an empty 204 answer.
+func (s *suite) acceptsEmpty204(tool service.Tool, ep tara.Endpoint) bool {
+	return ep.AcceptAny2xx || s.legacyEmpty204(tool, ep)
+}
+
+// dispatchedNamedWriteEndpoints returns the declared endpoints of the named
+// write requests the client actually dispatched.
+func (s *suite) dispatchedNamedWriteEndpoints(tool service.Tool, client *FakeClient) []tara.Endpoint {
+	endpoints := endpointMap(s.p.Endpoints())
+	var out []tara.Endpoint
+	for _, req := range client.Requests() {
+		ep := endpoints[req.Endpoint]
+		if ep.StateChanging && ep.AgentWriteTool == tool.Name {
+			out = append(out, ep)
+		}
+	}
+	return out
+}
+
+// checkCaseWriteAnswer injects a 2xx status and body at the named write
+// endpoints. When every dispatched named write endpoint declares AcceptAny2xx,
+// the answer must be accepted with exactly one dispatch; otherwise it must
+// still be delivery_unknown with exactly one dispatch. A booking hold keeps
+// the two-pass ambiguous check.
+func (s *suite) checkCaseWriteAnswer(c ToolCase, tool service.Tool, status int, body, what string) []string {
+	r := &findings{}
+	h, ok := s.handlerOf(c, r)
+	if !ok {
+		return r.msgs
+	}
+	if c.Hold != "" {
+		s.checkBadWriteAnswer(r, c, tool, h, what,
+			func(client *FakeClient, endpoint string) { client.On(endpoint, status, body) })
+		return r.msgs
+	}
+	client := s.caseClient(c)
+	for _, ep := range s.p.Endpoints() {
+		if ep.StateChanging && ep.AgentWriteTool == tool.Name {
+			client.On(ep.Name, status, body)
+		}
+	}
+	subject, principal := caseActors(c)
+	result, err := runToolCase(h, client, subject, principal, c.Args)
+	dispatched := s.dispatchedNamedWriteEndpoints(tool, client)
+	accepted := len(dispatched) > 0
+	for _, ep := range dispatched {
+		if status == 204 {
+			if !s.acceptsEmpty204(tool, ep) {
+				accepted = false
+			}
+		} else if !ep.AcceptAny2xx {
+			accepted = false
+		}
+	}
+	if accepted {
+		if err != nil {
+			r.add("%s returned an error with code %q, want an accepted result", what, tara.CodeOf(err))
+			return r.msgs
+		}
+		s.checkResultOK(r, c, result, client, "the write result", "the write handler")
+		s.checkWriteOK(r, c, tool, result, client)
+		return r.msgs
+	}
+	s.checkAmbiguousWriteOutcome(r, c, client, result, err, what)
+	return r.msgs
+}
+
+// confirmedClient builds a fresh client for one phase of a confirmed case,
+// with the selected tool authority and the case answers and Script.
+func (s *suite) confirmedClient(c ToolCase, toolName string, write, single bool, spoil func(*FakeClient)) *FakeClient {
+	client := NewToolClient(s.p, toolName, write)
+	client.singleWrite = single
+	s.clientWithAnswers(c, client)
+	if spoil != nil {
+		spoil(client)
+	}
+	return client
+}
+
+// grantConfirmedWrite grants the confirming client write authority for exactly
+// one named mutation, keeping its operation history and scripted answers.
+func grantConfirmedWrite(client *FakeClient, toolName string) {
+	client.mu.Lock()
+	client.hasAuthority = true
+	client.toolAuthority = tara.Authority{Agent: true, ToolName: toolName, Write: true}
+	client.singleWrite = true
+	client.mu.Unlock()
+}
+
+// previewStateBytes copies the opaque private state of a public preview.
+func previewStateBytes(result any) ([]byte, bool) {
+	switch v := result.(type) {
+	case service.Preview:
+		return append([]byte(nil), v.State...), true
+	case *service.Preview:
+		if v == nil {
+			return nil, false
+		}
+		return append([]byte(nil), v.State...), true
+	}
+	return nil, false
+}
+
+// confirmedPreviewPhase runs the read handler once with fresh read-only
+// authority and requires a preview with no write attempt. It returns a copy of
+// the private state.
+func (s *suite) confirmedPreviewPhase(r *findings, c ToolCase, tool service.Tool, h service.Handler, what string, spoil func(*FakeClient)) ([]byte, bool) {
+	client := s.confirmedClient(c, tool.Name, false, false, spoil)
+	subject, principal := caseActors(c)
+	result, err := runToolCase(h, client, subject, principal, c.Args)
+	if err != nil {
+		r.add("%s preview returned an error with code %q", what, tara.CodeOf(err))
+		return nil, false
+	}
+	if !previewResult(r, tool.Name, result) {
+		return nil, false
+	}
+	state, _ := previewStateBytes(result)
+	holds, writes := s.namedWrites(c, client)
+	bad := holds+writes != 0 || len(client.Refused()) != 0
+	r.want(holds+writes == 0, "%s preview dispatched %d named write(s), want 0", what, holds+writes)
+	r.want(len(client.Refused()) == 0, "%s preview made %d refused request(s), want 0", what, len(client.Refused()))
+	if bad {
+		return nil, false
+	}
+	return state, true
+}
+
+// confirmedConfirmPhase runs the fresh read check on one operation client,
+// compares the fresh private state byte for byte with the preview state, and
+// only then grants that same client single-write authority for the dispatch.
+func (s *suite) confirmedConfirmPhase(r *findings, c ToolCase, tool service.Tool, h service.Handler, what, writeToolName string, spoil func(*FakeClient), wantState []byte) (any, error, *FakeClient, bool) {
+	client := s.confirmedClient(c, tool.Name, false, false, spoil)
+	subject, principal := caseActors(c)
+	op := NewOp(client, subject, principal)
+	ctx := context.Background()
+	result, err := h(ctx, op, json.RawMessage(c.Args))
+	if err != nil {
+		r.add("%s read returned an error with code %q", what, tara.CodeOf(err))
+		return nil, nil, client, false
+	}
+	if !previewResult(r, tool.Name, result) {
+		return nil, nil, client, false
+	}
+	holds, writes := s.namedWrites(c, client)
+	bad := holds+writes != 0 || len(client.Refused()) != 0
+	r.want(holds+writes == 0, "%s read dispatched %d named write(s), want 0", what, holds+writes)
+	r.want(len(client.Refused()) == 0, "%s read made %d refused request(s), want 0", what, len(client.Refused()))
+	if bad {
+		return nil, nil, client, false
+	}
+	freshState, _ := previewStateBytes(result)
+	if !bytes.Equal(freshState, wantState) {
+		r.add("%s fresh private state changed before dispatch, want the preview state unchanged", what)
+		return nil, nil, client, false
+	}
+	grantConfirmedWrite(client, writeToolName)
+	dispatchResult, dispatchErr := tool.Dispatch(ctx, op, json.RawMessage(c.Args))
+	return dispatchResult, dispatchErr, client, true
+}
+
+// checkConfirmedOK runs the full preview-then-confirm success path: the preview
+// dispatch zero writes, freshness holds, and the confirmed phase exactly one
+// named write with a valid successful result.
+func (s *suite) checkConfirmedOK(c ToolCase, tool service.Tool) []string {
+	r := &findings{}
+	h, ok := s.handlerOf(c, r)
+	if !ok {
+		return r.msgs
+	}
+	state, ok := s.confirmedPreviewPhase(r, c, tool, h, "the preview", nil)
+	if !ok {
+		return r.msgs
+	}
+	result, err, client, ok := s.confirmedConfirmPhase(r, c, tool, h, "the confirmation", tool.Name, nil, state)
+	if !ok {
+		return r.msgs
+	}
+	if err != nil {
+		r.add("the confirmed dispatch returned an error with code %q", tara.CodeOf(err))
+		return r.msgs
+	}
+	s.checkResultOK(r, c, result, client, "the dispatch result", "the dispatch")
+	s.checkWriteOK(r, c, tool, result, client)
+	return r.msgs
+}
+
+// checkConfirmedSibling checks that a sibling write grant cannot dispatch the
+// confirmed tool: the preview writes nothing and the confirmed phase makes no
+// write and returns a refusal with no result or portal text.
+func (s *suite) checkConfirmedSibling(c ToolCase, tool service.Tool) []string {
+	r := &findings{}
+	h, ok := s.handlerOf(c, r)
+	if !ok {
+		return r.msgs
+	}
+	state, ok := s.confirmedPreviewPhase(r, c, tool, h, "the preview", nil)
+	if !ok {
+		return r.msgs
+	}
+	sibling := s.siblingToolName(tool.Name)
+	result, err, client, ok := s.confirmedConfirmPhase(r, c, tool, h, "the sibling confirmation", sibling, nil, state)
+	if !ok {
+		return r.msgs
+	}
+	r.want(err != nil, "a confirmed write with a sibling tool's authority returned no error")
+	r.want(result == nil, "a confirmed write with a sibling tool's authority returned a result")
+	if err != nil {
+		r.want(!strings.Contains(err.Error(), conformanceMarkerPrefix),
+			"a sibling-authority refusal repeats a portal body")
+	}
+	holds, writes := s.namedWrites(c, client)
+	r.want(holds+writes == 0, "a sibling tool dispatched %d state-changing request(s)", holds+writes)
+	r.want(len(client.Refused()) > 0, "a confirmed write with a sibling tool's authority made no refused attempt")
+	return r.msgs
+}
+
+// checkConfirmedAnswer runs one confirmed-phase answer case with fresh
+// authorization: a lost answer, 5xx, empty 204 or non-JSON 200 at the named
+// write endpoints. An accepted 2xx is required only on endpoints declaring
+// AcceptAny2xx (or the measured cancellation 204 exception); otherwise the
+// ambiguous rule applies. Exactly one dispatch and no refused attempt are
+// required in either case.
+func (s *suite) checkConfirmedAnswer(c ToolCase, tool service.Tool, status int, body string, lost bool, what string) []string {
+	r := &findings{}
+	h, ok := s.handlerOf(c, r)
+	if !ok {
+		return r.msgs
+	}
+	state, ok := s.confirmedPreviewPhase(r, c, tool, h, "the preview", nil)
+	if !ok {
+		return r.msgs
+	}
+	spoil := func(client *FakeClient) {
+		for _, ep := range s.p.Endpoints() {
+			if ep.StateChanging && ep.AgentWriteTool == tool.Name {
+				if lost {
+					client.FailTransport(ep.Name)
+				} else {
+					client.On(ep.Name, status, body)
+				}
+			}
+		}
+	}
+	result, err, client, ok := s.confirmedConfirmPhase(r, c, tool, h, "the confirmed phase", tool.Name, spoil, state)
+	if !ok {
+		return r.msgs
+	}
+	r.want(len(client.Refused()) == 0,
+		"%s made %d refused request(s), want 0", what, len(client.Refused()))
+	dispatched := s.dispatchedNamedWriteEndpoints(tool, client)
+	holds, writes := s.namedWrites(c, client)
+	r.want(holds+writes == 1, "%s dispatched %d named write request(s), want exactly 1", what, holds+writes)
+	accepted := !lost && status >= 200 && status < 300 && len(dispatched) > 0
+	for _, ep := range dispatched {
+		if status == 204 {
+			if !s.acceptsEmpty204(tool, ep) {
+				accepted = false
+			}
+		} else if !ep.AcceptAny2xx {
+			accepted = false
+		}
+	}
+	if accepted {
+		if err != nil {
+			r.add("%s returned an error with code %q, want an accepted result", what, tara.CodeOf(err))
+			return r.msgs
+		}
+		s.checkResultOK(r, c, result, client, "the dispatch result", "the dispatch")
+		s.checkWriteOK(r, c, tool, result, client)
+		return r.msgs
+	}
+	s.checkAmbiguousWriteOutcome(r, c, client, result, err, what)
+	return r.msgs
 }
 
 // siblingToolName returns a tool name that no tool of the provider declares,

@@ -94,6 +94,9 @@ func ValidateService(def Service, allowInsecureHTTP bool) error {
 				return Errf(CodeBadRequest, "endpoint %q: agent write endpoint must be state-changing", ep.Name)
 			}
 		}
+		if ep.AcceptAny2xx && ep.AgentWriteTool == "" {
+			return Errf(CodeBadRequest, "endpoint %q: any 2xx body requires a write tool", ep.Name)
+		}
 		if ep.OnlyTool != "" && !ep.AgentReadable {
 			return Errf(CodeBadRequest, "endpoint %q: only-tool restriction requires an agent-readable endpoint", ep.Name)
 		}
