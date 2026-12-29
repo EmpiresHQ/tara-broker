@@ -178,10 +178,17 @@ func (l *cardLoop) run() {
 		}
 		tickAt := nextTick
 		nextTick = tickAt.Add(cardScanInterval)
-		l.scan(l.clock.Now())
+		scanStart := l.clock.Now()
+		l.scan(scanStart)
 		now = l.clock.Now()
-		for !nextTick.After(now) {
-			nextTick = nextTick.Add(cardScanInterval)
+		if scanStart.Before(nextTick) && !now.Before(nextTick) {
+			// The clock jumped past the next scan while this one ran: take one
+			// immediate catch-up scan instead of skipping the scheduled minute.
+			nextTick = now
+		} else {
+			for !nextTick.After(now) {
+				nextTick = nextTick.Add(cardScanInterval)
+			}
 		}
 	}
 }

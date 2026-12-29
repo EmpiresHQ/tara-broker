@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"sync/atomic"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -287,6 +288,15 @@ func (r *Router) handleCall(ctx context.Context, req *mcp.CallToolRequest) (*mcp
 	if err != nil {
 		// No row is written here: by the contract of RunHooks exactly one of
 		// Reject, a failing Authorize, or Finish has dealt with this operation.
+		if tara.CodeOf(err) == tara.CodeNotConnected && r.cardToolHint(a, in.Service) {
+			msg := "log in through the dashboard"
+			var codeErr *tara.Error
+			if errors.As(err, &codeErr) && codeErr != nil && codeErr.Msg != "" {
+				msg = codeErr.Msg
+			}
+			return errResult(tara.Errf(tara.CodeNotConnected, "%s; use %s for this service",
+				msg, toolLoginWithCard))
+		}
 		return errResult(err)
 	}
 	body, ok := result.(json.RawMessage)

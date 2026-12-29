@@ -96,6 +96,15 @@ func (e *cardHelperFailure) CardResultCode() string {
 	return e.code
 }
 
+// CardStopCode reports the shared terminal stop classification of the helper
+// failure, so the assistant path and the card loop agree.
+func (e *cardHelperFailure) CardStopCode() string {
+	if e == nil {
+		return ""
+	}
+	return cardStopOutcome(classifyCardSignOutcome(e))
+}
+
 // cardResultError adds a fixed result code to an existing sentinel error
 // without changing its message or errors.Is behavior.
 type cardResultError struct {
@@ -122,6 +131,14 @@ func (e *cardResultError) CardResultCode() string {
 		return "failed"
 	}
 	return e.code
+}
+
+// CardStopCode reports the shared terminal stop classification of the error.
+func (e *cardResultError) CardStopCode() string {
+	if e == nil {
+		return ""
+	}
+	return cardStopOutcome(classifyCardSignOutcome(e))
 }
 
 // cardResultCodeFor maps a signer failure to one fixed result word.
@@ -297,6 +314,11 @@ func (s *cardSigner) outcomeFor(service, attemptID string) (string, bool) {
 // dashboard can give the global reason for a portal with no stop of its own.
 func (s *cardSigner) CardLocked() bool {
 	return s.locked()
+}
+
+// CardPINReady reports whether a usable stored PIN1 is available.
+func (s *cardSigner) CardPINReady() (bool, string) {
+	return s.cardPINReady()
 }
 
 // locked reports a durable lock marker or a suspending signer failure.

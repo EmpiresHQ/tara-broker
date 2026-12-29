@@ -260,6 +260,131 @@ func recoveryCause(p *Policy, sess *session) expiryCause {
 	return expiryCauseRecovery
 }
 
+// sessionVerification is the shared result of checking a stored session
+// against the portal, used by startup recovery and the assistant card login's
+// pre-card check.
+type sessionVerification struct {
+	now          time.Time
+	principal    Actor
+	hasPrincipal bool
+	report       selfReport
+	hasReport    bool
+	effective    time.Time
+	basis        string
+	err          error       // unclear failure; the caller decides whether to retry
+	deadCause    expiryCause // non-zero: the session is dead and must be ended
+}
+
+// verifySessionAnswer applies the shared recovery safeguards to one portal
+// session check: stale-estimate guard, self-report validation, self-only
+// VerifySelf, cancellation/deadline recheck and effective expiry. It does not
+// write the store or change service state; the caller acts on deadCause/err or
+// publishes a verified live session.
+func (c *Core) verifySessionAnswer(ctx context.Context, s *svc, sess *session, name string,
+	principal Actor, hasPrincipal bool, report selfReport, hasReport, reportConflict bool,
+	exp time.Time, checkErr error) sessionVerification {
+	vr := sessionVerification{
+		now: c.clock.Now(), principal: principal, hasPrincipal: hasPrincipal,
+		report: report, hasReport: hasReport, err: checkErr,
+	}
+	if _, _, ierr := identityStrategy(s.def); ierr != nil {
+		vr.deadCause = expiryCauseConfirmed
+		return vr
+	}
+	s.mu.Lock()
+	staleEstimate := estimateExhausted(s.policy, sess, vr.now)
+	s.mu.Unlock()
+	if staleEstimate {
+		vr.deadCause = expiryCauseEstimate
+		return vr
+	}
+
+	_, selfVerifier, _ := identityStrategy(s.def)
+	selfOnly := selfVerifier != nil
+	if selfOnly {
+		if reportConflict {
+			vr.deadCause = expiryCauseIdentity
+			return vr
+		}
+		if vr.hasReport && vr.hasPrincipal {
+			if verr := validateSelfReport(name, vr.principal, vr.report); verr != nil {
+				vr.deadCause = expiryCauseIdentity
+				return vr
+			}
+		}
+	}
+	switch {
+	case reportConflict:
+		vr.err = selfConflictError()
+		vr.hasReport = false
+	case vr.err == nil && vr.hasReport && ctx.Err() != nil:
+		vr.err = selfCanceledError()
+		vr.hasReport = false
+	case vr.err == nil && vr.hasReport:
+		if !vr.hasPrincipal {
+			vr.hasReport = false
+		} else if verr := validateSelfReport(name, vr.principal, vr.report); verr != nil {
+			if selfOnly {
+				vr.deadCause = expiryCauseIdentity
+				return vr
+			}
+			// An unexpected principal is an identity failure: the session check
+			// must not be accepted as recovery.
+			vr.err = verr
+			vr.hasReport = false
+		}
+	}
+	// A self-only portal must prove the same canonical owner on recovery
+	// before the stored session may be accepted again. A mismatch quarantines
+	// the session at once and preserves the pinned principal.
+	if vr.err == nil && selfOnly {
+		if !vr.hasPrincipal {
+			vr.deadCause = expiryCauseIdentity
+			return vr
+		}
+		_, mismatch, verr := verifySelfActor(ctx, s.def, sess, vr.principal)
+		if mismatch {
+			vr.deadCause = expiryCauseIdentity
+			return vr
+		}
+		if verr != nil {
+			vr.err = verr
+		}
+	}
+	// VerifySelf may have taken time or ended the operation scope: the current
+	// time, cancellation and the session's expiry bounds are read again before
+	// anything is confirmed or published.
+	if vr.err == nil {
+		if ctx.Err() != nil {
+			vr.err = selfCanceledError()
+		} else {
+			vr.now = c.clock.Now()
+			s.mu.Lock()
+			expiredEstimate := estimateExhausted(s.policy, sess, vr.now)
+			s.mu.Unlock()
+			if expiredEstimate {
+				vr.deadCause = expiryCauseEstimate
+				return vr
+			}
+		}
+	}
+	if vr.err == nil {
+		var expErr error
+		vr.effective, vr.basis, expErr = effectiveExpiryAt(s.policy, sess.binding, exp, sess.authAt, sess.refreshedAt, vr.now)
+		if expErr != nil {
+			vr.err = expErr
+		} else if !vr.effective.After(vr.now) {
+			vr.deadCause = expiryCauseDeadline
+			return vr
+		}
+	}
+	if vr.err != nil && errors.Is(vr.err, ErrExpired) {
+		vr.deadCause = expiryCauseConfirmed
+		vr.err = nil
+	}
+	return vr
+}
+
 // recover is the worker's first look at a session the core did not see the
 // login of: the store handed it over, and only the portal's own session check
 // says whether it is still alive. A dead session is dropped; one the portal
@@ -320,96 +445,15 @@ func (c *Core) recover(s *svc, sess *session, gen uint64) {
 		return sessionCheck(ctx, s.def, cl)
 	}()
 	report, hasReport, reportConflict := cl.takeSelf()
-	now := c.clock.Now()
-	s.mu.Lock()
-	staleEstimate := estimateExhausted(s.policy, sess, now)
-	s.mu.Unlock()
-	if staleEstimate {
-		c.expire(s, gen, expiryCauseEstimate)
+	vr := c.verifySessionAnswer(ctx, s, sess, name, principal, hasPrincipal, report, hasReport, reportConflict, exp, err)
+	if vr.deadCause != 0 {
+		c.expire(s, gen, vr.deadCause)
 		return
 	}
-
-	_, selfVerifier, _ := identityStrategy(s.def)
-	selfOnly := selfVerifier != nil
-	if selfOnly {
-		if reportConflict {
-			c.expire(s, gen, expiryCauseIdentity)
-			return
-		}
-		if hasReport && hasPrincipal {
-			if verr := validateSelfReport(name, principal, report); verr != nil {
-				c.expire(s, gen, expiryCauseIdentity)
-				return
-			}
-		}
-	}
-	switch {
-	case reportConflict:
-		err = selfConflictError()
-		hasReport = false
-	case err == nil && hasReport && ctx.Err() != nil:
-		err = selfCanceledError()
-		hasReport = false
-	case err == nil && hasReport:
-		if !hasPrincipal {
-			hasReport = false
-		} else if verr := validateSelfReport(name, principal, report); verr != nil {
-			if selfOnly {
-				c.expire(s, gen, expiryCauseIdentity)
-				return
-			}
-			// An unexpected principal is an identity failure: the session check
-			// must not be accepted as recovery.
-			err = verr
-			hasReport = false
-		}
-	}
-	// A self-only portal must prove the same canonical owner on recovery
-	// before the stored session may be accepted again. A mismatch quarantines
-	// the session at once and preserves the pinned principal.
-	if err == nil && selfOnly {
-		if !hasPrincipal {
-			c.expire(s, gen, expiryCauseIdentity)
-			return
-		}
-		_, mismatch, verr := verifySelfActor(ctx, s.def, sess, principal)
-		if mismatch {
-			c.expire(s, gen, expiryCauseIdentity)
-			return
-		}
-		if verr != nil {
-			err = verr
-		}
-	}
-	// VerifySelf may have taken time or ended the operation scope: the current
-	// time, cancellation and the session's expiry bounds are read again before
-	// anything is confirmed or published.
-	if err == nil {
-		if ctx.Err() != nil {
-			err = selfCanceledError()
-		} else {
-			now = c.clock.Now()
-			s.mu.Lock()
-			expiredEstimate := estimateExhausted(s.policy, sess, now)
-			s.mu.Unlock()
-			if expiredEstimate {
-				c.expire(s, gen, expiryCauseEstimate)
-				return
-			}
-		}
-	}
-	effective := time.Time{}
-	basis := ""
-	if err == nil {
-		var expErr error
-		effective, basis, expErr = effectiveExpiryAt(s.policy, sess.binding, exp, sess.authAt, sess.refreshedAt, now)
-		if expErr != nil {
-			err = expErr
-		} else if !effective.After(now) {
-			c.expire(s, gen, expiryCauseDeadline)
-			return
-		}
-	}
+	now := vr.now
+	principal, hasPrincipal = vr.principal, vr.hasPrincipal
+	report, hasReport, err = vr.report, vr.hasReport, vr.err
+	effective, basis := vr.effective, vr.basis
 
 	retry := func() {
 		s.mu.Lock()

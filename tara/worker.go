@@ -17,6 +17,10 @@ const actCare action = actJob + 2
 // its declared interval, never a renewal.
 const actProbe action = actJob + 3
 
+// actCardCheck runs one assistant card session check on the worker, serialized
+// with refresh, recovery and queued operations.
+const actCardCheck action = actJob + 4
+
 // setExpiry records a verified expiry with the legacy refresh margin and
 // decides when to refresh next: at exp - RefreshMargin, but never earlier than
 // now + RetryMin, so that a portal with a very short lifetime cannot make the
@@ -111,6 +115,11 @@ func (c *Core) next(s *svc, now time.Time) (a action, j *job, wait time.Duration
 		s.running = j
 		return actJob, j, 0
 	}
+	if s.cardCheckCurrent == nil && len(s.cardChecks) > 0 {
+		s.cardCheckCurrent = s.cardChecks[0]
+		s.cardChecks = s.cardChecks[1:]
+		return actCardCheck, nil, 0
+	}
 	if s.state == StateConnected && s.sess != nil &&
 		c.careSourceFor(s) && s.careDueLocked(now) {
 		return actCare, nil, 0
@@ -180,12 +189,17 @@ type workSnapshot struct {
 	principal Actor
 	waiters   []chan error // Rediscover callers this discovery answers
 	reset     bool         // a caller asked for the refusals to be cleared
+	check     *storedCheckReq
 }
 
 // snapshot collects the work of one pass. Call it with s.mu held, right after
 // next; only a discovery needs more than the session and the generation.
 func (s *svc) snapshot(a action) workSnapshot {
 	snap := workSnapshot{sess: s.sess, gen: s.gen}
+	if a == actCardCheck {
+		snap.check = s.cardCheckCurrent
+		return snap
+	}
 	if a != actDiscover {
 		return snap
 	}
@@ -210,6 +224,10 @@ func (c *Core) worker(s *svc) {
 		if c.workCtx.Err() != nil { // the grace period is over
 			s.mu.Lock()
 			s.failPending(Errf(CodeNotConnected, "shutting down"))
+			s.failStoredChecksLocked(Errf(CodeUpstream, "could not check the session"))
+			if s.cardCheckCurrent != nil {
+				s.cardCheckCurrent.cancel()
+			}
 			s.mu.Unlock()
 			return
 		}
@@ -249,6 +267,14 @@ func (c *Core) worker(s *svc) {
 			s.mu.Lock()
 			s.running = nil
 			s.mu.Unlock()
+		case actCardCheck:
+			res := c.runStoredCheck(s, snap.check)
+			s.mu.Lock()
+			if s.cardCheckCurrent == snap.check {
+				s.cardCheckCurrent = nil
+			}
+			s.mu.Unlock()
+			answerStoredCheck(snap.check, res)
 		case actCare:
 			c.careTurn(s, snap.gen)
 		case actWait:

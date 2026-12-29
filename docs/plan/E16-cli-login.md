@@ -5,7 +5,7 @@
 ## Decisions (owner, 2026-12-16)
 
 - Headless VPS support stays. Terminal QR and JSON still work over SSH. E19 replaces the historical raw Mobile-ID socket/CLI fields with selectors for saved dashboard details. No agent or socket field carries the owner's personal code or phone.
-- A token needs MayLogin and a current grant tied to an already enrolled principal. An agent may start a supported stored classic Smart-ID or Mobile-ID push immediately. Show the comparison code on the live page and agent surface as soon as available. Approval remains on the phone. No agent card use, new enrollment, arbitrary recipient or second approval screen.
+- A token needs MayLogin and a current grant tied to an already enrolled principal. An agent may start a supported stored classic Smart-ID or Mobile-ID push immediately. Show the comparison code on the live page and agent surface as soon as available. Approval remains on the phone. No agent card use through this login pair or the MayLogin flag, new enrollment, arbitrary recipient or second approval screen. The separate E17 `login_with_card` tool (owner, 2026-12-28) needs no MayLogin and never enrols.
 - Charge even a join to the shared service limit. Only matching agent attempts may be joined. One-time links survive neither attempt end nor daemon restart. Browser SDK work follows in E22.
 
 ## Merged record, historical behavior through T2

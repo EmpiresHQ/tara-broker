@@ -60,7 +60,10 @@ type serviceState struct {
 	// empty or fully hidden sets) from an omitted Offers list, which keeps the
 	// legacy test-fixture login methods.
 	offersConfigured bool
-	clock            tara.Clock
+	// cardOffers keeps the declared local-card offers that visibleOffers hides
+	// from the base offer list.
+	cardOffers []authn.Offer
+	clock      tara.Clock
 
 	// loginOffer and agentPrincipal pin the active attempt's selection and
 	// expected principal for matching agent joins.
@@ -130,6 +133,7 @@ func NewFakeBroker(services ...FakeService) *FakeBroker {
 			actors:           append([]tara.KnownActor(nil), s.Actors...),
 			client:           s.Client,
 			offersConfigured: s.Offers != nil,
+			cardOffers:       localCardOffers(s.Offers),
 			clock:            clock,
 		}
 	}
@@ -148,6 +152,7 @@ func (b *FakeBroker) SetStatus(st tara.Status) {
 	defer b.mu.Unlock()
 	svc := b.serviceLocked(st.Service, "SetStatus")
 	svc.offersConfigured = st.Offers != nil
+	svc.cardOffers = localCardOffers(st.Offers)
 	st.Offers = visibleOffers(st.Offers)
 	svc.status = copyStatus(st)
 	if st.State == tara.StateNotConnected {
@@ -209,7 +214,7 @@ func (b *FakeBroker) FailLogin(service, msg string) {
 // a typo cannot leave the injection silently unarmed.
 func (b *FakeBroker) FailNext(method string, err error) {
 	switch method {
-	case "Enable", "Disable", "SetCardEnabled", "BeginLogin", "Run", "Rediscover", "Actors", "Status", "ClaimBrowser", "SubmitBrowser":
+	case "Enable", "Disable", "SetCardEnabled", "BeginLogin", "Run", "Rediscover", "Actors", "Status", "ClaimBrowser", "SubmitBrowser", "CheckStoredSession":
 	default:
 		panic(fmt.Sprintf("taratest.FakeBroker.FailNext: no method named %q can fail", method))
 	}
@@ -353,10 +358,29 @@ func (b *FakeBroker) BeginLogin(service string, opt tara.LoginOptions) (attemptI
 		}
 	case tara.AutomaticCard:
 		return "", tara.Errf(tara.CodeBadRequest, fakeLoginErrSourceUnavailable)
+	case tara.AgentCard:
+		if opt.TokenID <= 0 || opt.ExpectedPrincipal == "" {
+			return "", tara.Errf(tara.CodeBadRequest, fakeLoginErrAgentArgs)
+		}
+		if opt.Phone != "" || opt.IDCode != "" {
+			return "", tara.Errf(tara.CodeBadRequest, fakeLoginErrSourceInputs)
+		}
+		if opt.Method != "" && opt.Method != tara.LoginIDCard {
+			return "", tara.Errf(tara.CodeBadRequest, fakeLoginErrMethodUnsupported)
+		}
+		opt.Method = tara.LoginIDCard
 	default:
 		return "", tara.Errf(tara.CodeBadRequest, fakeLoginErrUnknownSource)
 	}
-	offer, err := selectFakeOffer(svc.status.Offers, svc.offersConfigured, opt)
+	var offer authn.Offer
+	if opt.Source == tara.AgentCard {
+		if len(svc.cardOffers) == 0 {
+			return "", tara.Errf(tara.CodeBadRequest, fakeLoginErrSourceUnavailable)
+		}
+		offer, err = selectFakeOffer(svc.cardOffers, true, opt)
+	} else {
+		offer, err = selectFakeOffer(svc.status.Offers, svc.offersConfigured, opt)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -365,6 +389,10 @@ func (b *FakeBroker) BeginLogin(service string, opt tara.LoginOptions) (attemptI
 	}
 	switch offer.Method {
 	case tara.LoginSmartIDQR:
+	case tara.LoginIDCard:
+		if !offer.LocalCard || (opt.Source != tara.AgentCard && opt.Source != tara.Owner) {
+			return "", tara.Errf(tara.CodeBadRequest, fakeLoginErrMethodUnsupported)
+		}
 	case tara.LoginSmartIDCode:
 		if opt.Source != tara.Agent {
 			return "", tara.Errf(tara.CodeBadRequest, fakeLoginErrMethodUnsupported)
@@ -387,6 +415,20 @@ func (b *FakeBroker) BeginLogin(service string, opt tara.LoginOptions) (attemptI
 		(svc.login.Deadline.IsZero() || svc.now().Before(svc.login.Deadline))
 	if opt.Source == tara.Agent && active {
 		if svc.login.Source == tara.Agent && svc.agentPrincipal == opt.ExpectedPrincipal &&
+			sameFakeLoginOffer(svc.loginOffer, offer) {
+			return svc.login.AttemptID, nil
+		}
+		return "", tara.Errf(tara.CodeBadRequest, fakeLoginErrAttemptConflict)
+	}
+	if opt.Source == tara.AgentCard && opt.JoinAttempt != "" {
+		if active && svc.login.Source == tara.AgentCard && svc.login.AttemptID == opt.JoinAttempt &&
+			svc.agentPrincipal == opt.ExpectedPrincipal && sameFakeLoginOffer(svc.loginOffer, offer) {
+			return svc.login.AttemptID, nil
+		}
+		return "", tara.Errf(tara.CodeDenied, "the login attempt is no longer running")
+	}
+	if opt.Source == tara.AgentCard && active {
+		if svc.login.Source == tara.AgentCard && svc.agentPrincipal == opt.ExpectedPrincipal &&
 			sameFakeLoginOffer(svc.loginOffer, offer) {
 			return svc.login.AttemptID, nil
 		}
@@ -415,7 +457,7 @@ func (b *FakeBroker) BeginLogin(service string, opt tara.LoginOptions) (attemptI
 		Deadline:  svc.now().Add(tara.LoginTimeout),
 		Source:    opt.Source,
 	}
-	if opt.Source == tara.Agent {
+	if opt.Source == tara.Agent || opt.Source == tara.AgentCard {
 		svc.agentPrincipal = opt.ExpectedPrincipal
 		view.StarterID = opt.TokenID
 	}
@@ -882,6 +924,18 @@ func (b *FakeBroker) Actors(service string) ([]tara.KnownActor, error) {
 	return append([]tara.KnownActor(nil), svc.actors...), nil
 }
 
+// CheckStoredSession reports whether a fake service currently presents a live
+// connected session; it records a call and supports FailNext.
+func (b *FakeBroker) CheckStoredSession(ctx context.Context, service string) (bool, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	svc, err := b.beginLocked(Call{Method: "CheckStoredSession", Service: service})
+	if err != nil {
+		return false, err
+	}
+	return svc.status.State == tara.StateConnected, nil
+}
+
 func (b *FakeBroker) Rediscover(ctx context.Context, service string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -997,6 +1051,16 @@ func copyOffers(in []authn.Offer) []authn.Offer {
 	out := make([]authn.Offer, len(in))
 	for i, o := range in {
 		out[i] = copyOffer(o)
+	}
+	return out
+}
+
+func localCardOffers(in []authn.Offer) []authn.Offer {
+	var out []authn.Offer
+	for _, o := range in {
+		if o.LocalCard {
+			out = append(out, copyOffer(o))
+		}
 	}
 	return out
 }
