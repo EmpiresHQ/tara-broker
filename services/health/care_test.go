@@ -1103,8 +1103,9 @@ func TestOnlyPractitionerDenied(t *testing.T) {
 		if page := healthCarePage(t, env.st, env.ownerPerson); page.Current != nil {
 			t.Error("a denied background GET stored a care assignment")
 		}
-		// The row is written after the GET that login waits for.
-		fakeportal.Eventually(t, func() bool { return len(readHealthRefusalRows(t, env)) > 0 })
+		// The refusal is written after the GET that login waits for; wait for the
+		// care pass's audit row before closing the core and reading the store file.
+		waitHealthCareAudits(t, env.st, 1)
 		rows := readHealthRefusalRows(t, env)
 		if len(rows) != 1 {
 			t.Fatalf("the background GET stored %d refusal row(s), want 1", len(rows))
