@@ -390,9 +390,8 @@ func TestNoPasswordOrKeyInLogsAudit(t *testing.T) {
 	}
 	check("broker.db", db)
 	check("daemon logs", logs.Bytes())
-	for i, row := range audit {
+	for _, row := range audit {
 		check("audit row", []byte(row.Agent+row.Service+row.Tool+row.RequestedActor+row.VerifiedActor+row.Outcome))
-		_ = i
 	}
 	if strings.Contains(logs.String(), second) || strings.Contains(logs.String(), first) {
 		t.Fatal("the log contains a password")

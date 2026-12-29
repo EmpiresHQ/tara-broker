@@ -72,40 +72,6 @@ func passwordPageAndCSRF(t *testing.T, fx *authFixture, cookie string) (string, 
 	return html, m[1]
 }
 
-func TestSetupRedirectsWhenNoPassword(t *testing.T) {
-	fx := newSetupFixture(t)
-
-	for _, path := range []string{"/", "/tokens", "/login"} {
-		rec := fx.send(authRequest{method: http.MethodGet, path: path})
-		if rec.Code != http.StatusSeeOther {
-			t.Errorf("GET %s without an admin password: status %d, want 303", path, rec.Code)
-			continue
-		}
-		if loc := rec.Result().Header.Get("Location"); loc != "/setup" {
-			t.Errorf("GET %s without an admin password: Location %q, want /setup", path, loc)
-		}
-	}
-
-	// The stylesheet and the setup page itself reach the mux.
-	if rec := fx.send(authRequest{method: http.MethodGet, path: "/static/style.css"}); rec.Code != http.StatusOK {
-		t.Errorf("GET /static/style.css without an admin password: status %d, want 200", rec.Code)
-	}
-	if rec := fx.send(authRequest{method: http.MethodGet, path: "/setup"}); rec.Code != http.StatusOK {
-		t.Errorf("GET /setup without an admin password: status %d, want 200", rec.Code)
-	}
-
-	// The JSON routes cannot be used before there is a password: they answer
-	// with the one sentence that says what to do instead.
-	const wantText = "No admin password is set. Open the dashboard in a browser to set one."
-	rec := fx.send(authRequest{method: http.MethodGet, path: "/api/grants"})
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("GET /api/grants without an admin password: status %d, want 503", rec.Code)
-	}
-	if got := strings.TrimSpace(body(t, rec)); got != wantText {
-		t.Errorf("GET /api/grants without an admin password: body %q, want %q", got, wantText)
-	}
-}
-
 func TestSetupPageShown(t *testing.T) {
 	fx := newSetupFixture(t)
 

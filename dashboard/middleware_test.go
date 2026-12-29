@@ -174,6 +174,9 @@ func TestNoPasswordSetIs503(t *testing.T) {
 	if rec := do(t, h, "GET", "/static/style.css", testHost, nil); rec.Code != http.StatusOK {
 		t.Fatalf("GET /static/style.css without an admin password: status %d, want 200", rec.Code)
 	}
+	if rec := do(t, h, "GET", "/setup", testHost, nil); rec.Code != http.StatusOK {
+		t.Fatalf("GET /setup without an admin password: status %d, want 200", rec.Code)
+	}
 
 	const wantText = "No admin password is set. Open the dashboard in a browser to set one."
 	rec := do(t, h, "GET", "/api/grants", testHost, nil)

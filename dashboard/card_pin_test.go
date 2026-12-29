@@ -214,7 +214,6 @@ func TestCardPINStoredUseDeleteAndSecurity(t *testing.T) {
 	if len(begins) != 2 || begins[1].CardPIN != newPIN {
 		t.Fatal("replacement login did not carry the new candidate PIN")
 	}
-	before, _, _ := fx.store.CardPIN()
 	assertStoredPINValue(t, fx, pin)
 
 	// Owner session and CSRF are required; errors never echo the PIN.
@@ -245,7 +244,6 @@ func TestCardPINStoredUseDeleteAndSecurity(t *testing.T) {
 	if after := fx.getServicesPage(t); !strings.Contains(after, "PIN stored: no") {
 		t.Error("the services page still shows a stored PIN after delete")
 	}
-	_ = before
 }
 
 func assertStoredPINValue(t *testing.T, fx *servicesFixture, want string) {
