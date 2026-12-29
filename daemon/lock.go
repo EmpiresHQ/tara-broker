@@ -13,10 +13,11 @@ import (
 type Locker struct {
 	keys *store.Keyring
 
-	opMu      sync.Mutex // serializes unlock and recovery operations
-	mu        sync.Mutex // guards steps and published
-	steps     []func() error
-	published bool
+	opMu        sync.Mutex // serializes unlock and recovery operations
+	mu          sync.Mutex // guards steps, afterUnlock and published
+	steps       []func() error
+	afterUnlock []func()
+	published   bool
 }
 
 // NewLocker wraps the daemon's keyring with the unlock steps.
@@ -34,6 +35,16 @@ func (l *Locker) AddUnlockStep(fn func() error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.steps = append(l.steps, fn)
+}
+
+// AddAfterUnlock registers a callback that runs after the public lock opens.
+func (l *Locker) AddAfterUnlock(fn func()) {
+	if l == nil || fn == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.afterUnlock = append(l.afterUnlock, fn)
 }
 
 // Unlock is the one unlock function with fixed results: unlocked, wrong
@@ -60,6 +71,7 @@ func (l *Locker) Unlock(password string) store.UnlockResult {
 			return res
 		}
 		l.setPublished(true)
+		l.runAfterUnlock()
 	}
 	return res
 }
@@ -127,6 +139,7 @@ func (l *Locker) RewrapWithPreviousPassword(previous, current string) error {
 		return err
 	}
 	l.setPublished(true)
+	l.runAfterUnlock()
 	return nil
 }
 
@@ -148,7 +161,17 @@ func (l *Locker) CreateNewKey(current string) error {
 		return err
 	}
 	l.setPublished(true)
+	l.runAfterUnlock()
 	return nil
+}
+
+func (l *Locker) runAfterUnlock() {
+	l.mu.Lock()
+	hooks := append([]func(){}, l.afterUnlock...)
+	l.mu.Unlock()
+	for _, fn := range hooks {
+		fn()
+	}
 }
 
 func (l *Locker) runSteps() error {

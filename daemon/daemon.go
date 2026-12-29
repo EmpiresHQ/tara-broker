@@ -221,6 +221,7 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	}
 	keys := store.NewKeyring(st, d.clock.Now, keyIterations, dashboard.CheckPassword)
 	locker := NewLocker(keys)
+	locker.AddUnlockStep(func() error { return st.TakeoverSessions() })
 	if d.unlockPassword != "" {
 		res := locker.Unlock(d.unlockPassword)
 		if res.Status != store.UnlockUnlocked && res.Status != store.UnlockNoPassword {
@@ -275,7 +276,7 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 	}
 	opts := tara.Options{
 		Store: st, Services: defs, Policies: policies, Clock: d.clock,
-		Card: card, CardServices: cardServices,
+		Card: card, CardServices: cardServices, Locked: locker.Locked,
 	}
 	hook(&opts)
 	if opts.Transport == nil {
@@ -290,6 +291,8 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 		core.Close()
 		return err
 	}
+	locker.AddUnlockStep(core.RestoreSessions)
+	locker.AddAfterUnlock(core.Wake)
 	cleanup = append(cleanup, core.Close)
 	var cards *cardLoop
 	if cardSigner != nil && len(cardCapable) > 0 {

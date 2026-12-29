@@ -22,6 +22,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 	"github.com/EmpiresHQ/tara-broker/testutil/writecheck"
 )
 
@@ -873,10 +874,7 @@ func newClinicCareEnv(t *testing.T, routeHost, routePractice string) *clinicCare
 	t.Helper()
 	f := newFakePortal(t)
 	clock := fakeportal.NewFakeClock(time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC))
-	st, err := store.Open(filepath.Join(t.TempDir(), "state"))
-	if err != nil {
-		t.Fatalf("store.Open returned an error")
-	}
+	st := storetest.Open(t, filepath.Join(t.TempDir(), "state"))
 	t.Cleanup(func() { _ = st.Close() })
 	now := clock.Now().Unix()
 	if routeHost == "" {
@@ -1523,10 +1521,7 @@ func newSendEnv(t *testing.T) *sendEnv {
 	t.Helper()
 	f := newFakePortal(t)
 	clock := fakeportal.NewFakeClock(time.Date(2026, 1, 3, 12, 0, 0, 0, time.UTC))
-	st, err := store.Open(filepath.Join(t.TempDir(), "state"))
-	if err != nil {
-		t.Fatalf("store.Open returned an error")
-	}
+	st := storetest.Open(t, filepath.Join(t.TempDir(), "state"))
 	t.Cleanup(func() { _ = st.Close() })
 	now := clock.Now().Unix()
 	if err := st.SetServiceEnabled("perearst24", true, nil); err != nil {

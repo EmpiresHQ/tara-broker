@@ -17,6 +17,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 // countingPortalIO records whether a binding preparation touched the portal:
@@ -207,10 +208,7 @@ func (tr *finesTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 func TestFinesEstimatedExpiry(t *testing.T) {
 	start := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	clock := fakeportal.NewFakeClock(start)
-	st, err := store.Open(filepath.Join(t.TempDir(), "state"))
-	if err != nil {
-		t.Fatalf("store.Open returned an error: %v", err)
-	}
+	st := storetest.Open(t, filepath.Join(t.TempDir(), "state"))
 	t.Cleanup(func() { st.Close() })
 
 	svc := New(Options{})
@@ -218,7 +216,7 @@ func TestFinesEstimatedExpiry(t *testing.T) {
 	if err := st.SetServiceEnabled(svc.Name(), true, nil); err != nil {
 		t.Fatalf("SetServiceEnabled returned an error: %v", err)
 	}
-	err = st.SaveLogin(store.Principal{ID: testSubjectCode, Name: testSubjectName}, store.Session{
+	err := st.SaveLogin(store.Principal{ID: testSubjectCode, Name: testSubjectName}, store.Session{
 		Service:   svc.Name(),
 		UserAgent: tara.DefaultUserAgent,
 		Cookies: []store.Cookie{{

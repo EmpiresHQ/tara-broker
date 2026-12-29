@@ -278,8 +278,14 @@ func (s *Store) SetCardState(service string, state CardState) error {
 			return err
 		}
 		if state.State == cardStateEligible || state.State == cardStateSuspended {
-			if _, err := tx.Exec(`DELETE FROM sessions WHERE service = ?`, service); err != nil {
-				return err
+			readable, derr := s.sessionSecretsReadableTx(tx, service)
+			if derr != nil {
+				return derr
+			}
+			if readable {
+				if _, err := tx.Exec(`DELETE FROM sessions WHERE service = ?`, service); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -415,8 +421,14 @@ func (s *Store) GuardAgentCardStop(service, owner, stop string, startedAt int64)
 		}
 		if n == 1 {
 			changed = true
-			if _, derr := tx.Exec(`DELETE FROM sessions WHERE service = ?`, service); derr != nil {
+			readable, derr := s.sessionSecretsReadableTx(tx, service)
+			if derr != nil {
 				return derr
+			}
+			if readable {
+				if _, derr := tx.Exec(`DELETE FROM sessions WHERE service = ?`, service); derr != nil {
+					return derr
+				}
 			}
 		}
 		return nil
@@ -543,6 +555,10 @@ func (s *Store) SaveCardLogin(p Principal, sess Session, automatic bool) error {
 	if automatic && sess.ExpectedPersonID <= 0 {
 		return userError(errors.New("automatic card login needs a positive expected person"))
 	}
+	sealed, serr := s.sealLogin(sess.Service, sess)
+	if serr != nil {
+		return serr
+	}
 	return s.writeClearingRoster(sess.Service, func(tx *sql.Tx) error {
 		var enabled int64
 		if automatic {
@@ -559,7 +575,7 @@ func (s *Store) SaveCardLogin(p Principal, sess Session, automatic bool) error {
 			if enabled == 0 || state != cardStateEligible || stop != "" || owner == "" || owner != p.ID {
 				return userError(ErrNotFound)
 			}
-			if err := saveLoginTx(tx, p, sess); err != nil {
+			if err := saveLoginTx(tx, p, sess, sealed); err != nil {
 				return err
 			}
 			res, err := tx.Exec(
@@ -577,7 +593,7 @@ func (s *Store) SaveCardLogin(p Principal, sess Session, automatic bool) error {
 		if err != nil {
 			return err
 		}
-		if err := saveLoginTx(tx, p, sess); err != nil {
+		if err := saveLoginTx(tx, p, sess, sealed); err != nil {
 			return err
 		}
 		return applyOwnerCardTx(tx, p, sess)
@@ -611,6 +627,10 @@ func (s *Store) SaveAgentCardLogin(p Principal, sess Session, tokenID int64) err
 	if sess.PhoneHint != "" && !validPhone(sess.PhoneHint) {
 		return userError(errors.New("card login has an invalid phone suggestion"))
 	}
+	sealed, serr := s.sealLogin(sess.Service, sess)
+	if serr != nil {
+		return serr
+	}
 	return s.writeClearingRoster(sess.Service, func(tx *sql.Tx) error {
 		var enabled int64
 		err := tx.QueryRow(`SELECT enabled FROM services WHERE name = ?`, sess.Service).Scan(&enabled)
@@ -641,7 +661,7 @@ func (s *Store) SaveAgentCardLogin(p Principal, sess Session, tokenID int64) err
 		if !allowed {
 			return userError(ErrNotFound)
 		}
-		if err := saveLoginTx(tx, p, sess); err != nil {
+		if err := saveLoginTx(tx, p, sess, sealed); err != nil {
 			return err
 		}
 		res, err := tx.Exec(
@@ -693,8 +713,14 @@ func (s *Store) DisableService(name string, audit *AuditRow) error {
 		if err := upsertService(tx, name, false); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`DELETE FROM sessions WHERE service = ?`, name); err != nil {
-			return err
+		readable, derr := s.sessionSecretsReadableTx(tx, name)
+		if derr != nil {
+			return derr
+		}
+		if readable {
+			if _, err := tx.Exec(`DELETE FROM sessions WHERE service = ?`, name); err != nil {
+				return err
+			}
 		}
 		return insertAudit(tx, audit)
 	})
@@ -743,6 +769,10 @@ func (s *Store) SaveOwnerLogin(p Principal, sess Session, contactRevision int64)
 	if sess.PhoneHint != "" && !validPhone(sess.PhoneHint) {
 		return userError(errors.New("owner login has an invalid phone suggestion"))
 	}
+	sealed, serr := s.sealLogin(sess.Service, sess)
+	if serr != nil {
+		return serr
+	}
 	return s.writeClearingRoster(sess.Service, func(tx *sql.Tx) error {
 		contact, _, _, err := resolvedContacts(tx)
 		if err != nil {
@@ -755,7 +785,7 @@ func (s *Store) SaveOwnerLogin(p Principal, sess Session, contactRevision int64)
 		if !ok || contact.IDCode == "" || code != contact.IDCode {
 			return userError(errors.New("owner login does not match the owner contact"))
 		}
-		if err := saveLoginTx(tx, p, sess); err != nil {
+		if err := saveLoginTx(tx, p, sess, sealed); err != nil {
 			return err
 		}
 		return applyOwnerCardTx(tx, p, sess)
@@ -787,6 +817,10 @@ func (s *Store) SaveAgentLogin(p Principal, sess Session, tokenID, contactRevisi
 	}
 	if sess.EnrollCard {
 		return userError(errors.New("agent login may not enroll card use"))
+	}
+	sealed, serr := s.sealLogin(sess.Service, sess)
+	if serr != nil {
+		return serr
 	}
 	return s.writeClearingRoster(sess.Service, func(tx *sql.Tx) error {
 		var enabled int64
@@ -823,7 +857,7 @@ func (s *Store) SaveAgentLogin(p Principal, sess Session, tokenID, contactRevisi
 				return userError(ErrNotFound)
 			}
 		}
-		if err := saveLoginTx(tx, p, sess); err != nil {
+		if err := saveLoginTx(tx, p, sess, sealed); err != nil {
 			return err
 		}
 		return consumeStaleEligibilityTx(tx, sess.Service, p)
@@ -833,8 +867,12 @@ func (s *Store) SaveAgentLogin(p Principal, sess Session, tokenID, contactRevisi
 // SaveLogin stores the principal and the session in one transaction. The
 // principal's updated_at is the session's creation time.
 func (s *Store) SaveLogin(p Principal, sess Session) error {
+	sealed, serr := s.sealLogin(sess.Service, sess)
+	if serr != nil {
+		return serr
+	}
 	return s.writeClearingRoster(sess.Service, func(tx *sql.Tx) error {
-		if err := saveLoginTx(tx, p, sess); err != nil {
+		if err := saveLoginTx(tx, p, sess, sealed); err != nil {
 			return err
 		}
 		return applyOwnerCardTx(tx, p, sess)
@@ -883,22 +921,45 @@ func guardLoginPersonTx(tx *sql.Tx, p Principal, sess Session) error {
 	return nil
 }
 
+// sealedLogin holds the encrypted session secrets prepared before the write
+// transaction, so the store never takes the keyring lock while holding its own.
+type sealedLogin struct {
+	cookies string
+	landing any
+}
+
+func (s *Store) sealLogin(service string, sess Session) (sealedLogin, error) {
+	encoded, err := encodeCookies(sess.Cookies)
+	if err != nil {
+		return sealedLogin{}, userError(err)
+	}
+	cookies, err := s.encryptSessionCookies(service, encoded)
+	if err != nil {
+		return sealedLogin{}, err
+	}
+	var landing any
+	if sess.LandingValue != "" {
+		sealed, err := s.encryptSessionLanding(service, sess.LandingValue)
+		if err != nil {
+			return sealedLogin{}, err
+		}
+		landing = sealed
+	}
+	return sealedLogin{cookies: cookies, landing: landing}, nil
+}
+
 // saveLoginTx writes the principal row, the optional verified-person
 // observation and the session row in the caller's transaction. It is the one
 // login save path every guarded save shares: a failed write leaves neither
 // the session nor an identity observation behind. The observation is recorded
 // only when sess.LoginPerson is set and the principal key is a canonical person
 // code for the service; opaque keys and companies are skipped.
-func saveLoginTx(tx *sql.Tx, p Principal, sess Session) error {
+func saveLoginTx(tx *sql.Tx, p Principal, sess Session, sealed sealedLogin) error {
 	if sess.PhoneHint != "" && !validPhone(sess.PhoneHint) {
 		return userError(errors.New("login phone hint is not a valid phone number"))
 	}
 	if err := guardLoginPersonTx(tx, p, sess); err != nil {
 		return err
-	}
-	cookies, err := encodeCookies(sess.Cookies)
-	if err != nil {
-		return userError(err)
 	}
 	if _, err := tx.Exec(
 		`INSERT INTO principals(service, id, name, updated_at) VALUES(?, ?, ?, ?)
@@ -927,7 +988,7 @@ func saveLoginTx(tx *sql.Tx, p Principal, sess Session) error {
 	if err := confirmLoginScopeTx(tx, sess.Service, scopePersonID); err != nil {
 		return err
 	}
-	_, err = tx.Exec(
+	_, err := tx.Exec(
 		`INSERT INTO sessions(service, user_agent, cookies, expires_at, refreshed_at, unsettled_since, created_at, binding, auth_at, landing_value, landing_origin)
 		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(service) DO UPDATE SET user_agent = excluded.user_agent, cookies = excluded.cookies,
@@ -935,9 +996,9 @@ func saveLoginTx(tx *sql.Tx, p Principal, sess Session) error {
 			unsettled_since = excluded.unsettled_since, created_at = excluded.created_at,
 			binding = excluded.binding, auth_at = excluded.auth_at, landing_value = excluded.landing_value,
 			landing_origin = excluded.landing_origin`,
-		sess.Service, sess.UserAgent, cookies, sess.ExpiresAt, sess.RefreshedAt,
+		sess.Service, sess.UserAgent, sealed.cookies, sess.ExpiresAt, sess.RefreshedAt,
 		nullableSeconds(sess.UnsettledSince), sess.CreatedAt,
-		nullableText(sess.Binding), nullableSeconds(sess.AuthAt), nullableText(sess.LandingValue),
+		nullableText(sess.Binding), nullableSeconds(sess.AuthAt), sealed.landing,
 		nullableText(sess.LandingOrigin))
 	return err
 }
@@ -977,13 +1038,27 @@ func (s *Store) LoadSession(service string) (Session, error) {
 		if sess.AuthAt, ok = optionalSeconds(authAt); !ok {
 			return corruptSession(service, "auth_at")
 		}
-		if sess.LandingValue, ok = optionalText(landingValue); !ok {
-			return corruptSession(service, "landing_value")
+		if landingValue == nil {
+			sess.LandingValue = ""
+		} else {
+			rawLanding, isText := landingValue.(string)
+			if !isText {
+				return corruptSession(service, "landing_value")
+			}
+			plain, derr := s.decryptSessionLanding(service, rawLanding)
+			if derr != nil {
+				return sessionSecretError(service, "landing_value", derr)
+			}
+			sess.LandingValue = plain
 		}
 		if sess.LandingOrigin, ok = optionalText(landingOrigin); !ok {
 			return corruptSession(service, "landing_origin")
 		}
-		cookies, err := decodeCookies(rawCookies)
+		plainCookies, derr := s.decryptSessionCookies(service, rawCookies)
+		if derr != nil {
+			return sessionSecretError(service, "cookies", derr)
+		}
+		cookies, err := decodeCookies(plainCookies)
 		if err != nil {
 			return corruptSession(service, "cookies")
 		}
@@ -1026,15 +1101,19 @@ func (s *Store) UpdateSessionState(row Session) error {
 	if row.ExpiresAt < 0 || row.RefreshedAt < 0 || row.UnsettledSince < 0 {
 		return userError(errors.New("session update has a negative time"))
 	}
+	encoded, err := encodeCookies(row.Cookies)
+	if err != nil {
+		return userError(err)
+	}
+	sealed, err := s.encryptSessionCookies(row.Service, encoded)
+	if err != nil {
+		return err
+	}
 	return s.write(func(tx *sql.Tx) error {
-		encoded, err := encodeCookies(row.Cookies)
-		if err != nil {
-			return userError(err)
-		}
 		res, err := tx.Exec(
 			`UPDATE sessions SET cookies = ?, expires_at = ?, refreshed_at = ?, unsettled_since = ?
 			 WHERE service = ?`,
-			encoded, row.ExpiresAt, row.RefreshedAt, nullableSeconds(row.UnsettledSince), row.Service)
+			sealed, row.ExpiresAt, row.RefreshedAt, nullableSeconds(row.UnsettledSince), row.Service)
 		if err != nil {
 			return err
 		}
@@ -1044,12 +1123,16 @@ func (s *Store) UpdateSessionState(row Session) error {
 
 // UpdateCookies replaces the cookies of a stored session.
 func (s *Store) UpdateCookies(service string, cookies []Cookie) error {
+	encoded, err := encodeCookies(cookies)
+	if err != nil {
+		return userError(err)
+	}
+	sealed, err := s.encryptSessionCookies(service, encoded)
+	if err != nil {
+		return err
+	}
 	return s.write(func(tx *sql.Tx) error {
-		encoded, err := encodeCookies(cookies)
-		if err != nil {
-			return userError(err)
-		}
-		res, err := tx.Exec(`UPDATE sessions SET cookies = ? WHERE service = ?`, encoded, service)
+		res, err := tx.Exec(`UPDATE sessions SET cookies = ? WHERE service = ?`, sealed, service)
 		if err != nil {
 			return err
 		}

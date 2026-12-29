@@ -52,6 +52,7 @@ func newContactFixture(t *testing.T, seeds ...contactSeed) *contactFixture {
 	if err := s.SetAdminHash(testAdminHash, testStart.Unix(), nil); err != nil {
 		t.Fatalf("SetAdminHash failed")
 	}
+	unlockTestStore(t, s)
 	for i, seed := range seeds {
 		seedContactLogin(t, s, seed, testStart.Unix()+int64(i))
 	}

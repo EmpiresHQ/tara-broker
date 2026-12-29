@@ -402,7 +402,7 @@ func (c *control) postLogin(w http.ResponseWriter, r *http.Request) {
 	// Only the selector reaches the core: the saved push details are resolved
 	// there and never travel over the socket.
 	opt := tara.LoginOptions{Binding: req.Binding, Method: tara.LoginMethod(req.Method)}
-	if c.locked != nil && c.locked() && controlSelectsCard(status, req.Method, req.Binding) {
+	if c.locked != nil && c.locked() {
 		c.writeError(w, http.StatusConflict, store.LockedMessage)
 		return
 	}

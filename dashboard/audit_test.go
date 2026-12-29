@@ -83,6 +83,7 @@ func newAuditFixtureWithHooks(t *testing.T, people []auditPersonSeed, historic [
 	if err := s.SetAdminHash(testAdminHash, testStart.Unix(), nil); err != nil {
 		t.Fatalf("SetAdminHash: %v", err)
 	}
+	unlockTestStore(t, s)
 	for _, person := range people {
 		sess := store.Session{
 			Service:     "health",

@@ -18,6 +18,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 // TestLegacySingleBinding checks a stored session from before v6, whose
@@ -368,10 +369,7 @@ func TestTimurRotation(t *testing.T) {
 		}
 	}
 	dir := filepath.Join(t.TempDir(), "state")
-	st, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("store.Open returned an error: %v", err)
-	}
+	st := storetest.Open(t, dir)
 	if err := st.SetServiceEnabled(svc.Name(), true, nil); err != nil {
 		st.Close()
 		t.Fatalf("SetServiceEnabled returned an error: %v", err)
@@ -478,10 +476,7 @@ func TestTimurRotation(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("closing the store returned an error: %v", err)
 	}
-	st2, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("reopening the store returned an error: %v", err)
-	}
+	st2 := storetest.Open(t, dir)
 	c2, err := New(newOpts(st2))
 	if err != nil {
 		st2.Close()

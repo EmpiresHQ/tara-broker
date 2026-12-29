@@ -12,6 +12,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 // TestPortalLifecycle runs the SKA portal on the shared offline lifecycle
@@ -188,10 +189,7 @@ func openSkaCoreAt(t *testing.T, f *skaFake, svc *Service, dir string) (*tara.Co
 	if f == nil || svc == nil || dir == "" {
 		t.Fatal("openSkaCoreAt needs a fake, a service and a state directory")
 	}
-	st, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("store.Open returned an error: %v", err)
-	}
+	st := storetest.Open(t, dir)
 	c, err := tara.New(tara.Options{
 		Store:      st,
 		Services:   []tara.Service{svc},

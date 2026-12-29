@@ -166,6 +166,7 @@ func TestLoginWithCardNativeEperBindingFromMCP(t *testing.T) {
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	unlockDaemonStore(t, st)
 	if err := st.SetServiceEnabled("eperearstikeskus", true, nil); err != nil {
 		t.Fatalf("SetServiceEnabled: %v", err)
 	}

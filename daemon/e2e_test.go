@@ -879,6 +879,7 @@ func TestFourthPortalNoWiring(t *testing.T) {
 	if err := st.SetAdminHash(e2eAdminHash, p.Clock.Now().Unix(), nil); err != nil {
 		t.Fatalf("store.SetAdminHash: %v", err)
 	}
+	unlockDaemonStore(t, st)
 	// Only the injected portal is connected: the catalog's own portals stay
 	// disabled, so nothing in this test addresses a host outside the fake.
 	seedLoginFor(t, p, st, "second")
@@ -1636,6 +1637,7 @@ func t3hSeedState(t *testing.T, p *fakeportal.Portal, serviceName string, contac
 	if err := st.SetAdminHash(e2eAdminHash, now, nil); err != nil {
 		t.Fatal("t3h: storing the admin hash failed")
 	}
+	unlockDaemonStore(t, st)
 	if err := st.SetServiceEnabled(serviceName, true, nil); err != nil {
 		t.Fatal("t3h: enabling the seeded service failed")
 	}

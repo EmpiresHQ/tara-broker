@@ -25,6 +25,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 func newPerearstCardIdentity(t *testing.T) (*ecdsa.PrivateKey, []byte) {
@@ -311,10 +312,7 @@ func openPerearstCardCore(t *testing.T, f *fakePortal, d *fakeDokobit, opt perea
 	if opt.clock == nil {
 		opt.clock = fakeportal.NewFakeClock(time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC))
 	}
-	st, err := store.Open(opt.dir)
-	if err != nil {
-		t.Fatalf("store.Open returned an error: %v", err)
-	}
+	st := storetest.Open(t, opt.dir)
 	svc := newService(f.Origin())
 	tr := opt.transport
 	if tr == nil {

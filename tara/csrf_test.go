@@ -16,6 +16,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 const (
@@ -611,10 +612,7 @@ func TestCSRFRecoveryWithoutCookieReadsRenewsAndRefusesWrite(t *testing.T) {
 func TestCSRFValueChangesAfterRenewalAndRestart(t *testing.T) {
 	p := fakeportal.New(t)
 	dir := t.TempDir()
-	st, err := store.Open(dir + "/state")
-	if err != nil {
-		t.Fatalf("store.Open returned an error: %v", err)
-	}
+	st := storetest.Open(t, dir+"/state")
 	def := &csrfService{testService: newTestService(p)}
 	policy := csrfPolicyFor(t, def)
 	c := startCSRFCore(t, st, p, def, policy)
@@ -675,10 +673,7 @@ func TestCSRFValueChangesAfterRenewalAndRestart(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("closing the first store: %v", err)
 	}
-	st2, err := store.Open(dir + "/state")
-	if err != nil {
-		t.Fatalf("reopening the store: %v", err)
-	}
+	st2 := storetest.Open(t, dir+"/state")
 	t.Cleanup(func() { st2.Close() })
 	p.SetCookieNext(http.MethodGet, "/sso/token-info", &http.Cookie{
 		Name: csrfCookieName, Value: csrfRestartValue, Path: "/", Secure: true,

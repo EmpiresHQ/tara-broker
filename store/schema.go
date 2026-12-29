@@ -302,3 +302,12 @@ CREATE TABLE card_pin (
 const schemaV15 = `
 ALTER TABLE audit ADD COLUMN action TEXT NOT NULL DEFAULT '';
 `
+
+// schemaV16 starts the one-time session encryption takeover, as the whole
+// step from version 15 to version 16. The marker starts pending; the first
+// unlock encrypts the legacy plaintext columns and marks it done in one
+// transaction.
+const schemaV16 = `
+INSERT INTO meta(key, value) VALUES('session_encryption', 'pending')
+ON CONFLICT(key) DO NOTHING;
+`

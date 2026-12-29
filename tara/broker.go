@@ -94,6 +94,8 @@ type Options struct {
 	GovSSOHost        string            // "" means "govsso.ria.ee"
 	AllowInsecureHTTP bool              // tests only: accept http origins and send Secure cookies over http
 	Logger            *slog.Logger      // nil means discard
+	// Locked reports whether the owner's data key is closed. Nil means open.
+	Locked func() bool
 }
 
 // State is what a service is doing right now.

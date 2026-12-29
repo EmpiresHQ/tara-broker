@@ -14,6 +14,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 // TestPortalRegistration checks the catalog entry of the portal: one direct
@@ -190,10 +191,7 @@ func openCookieCore(t *testing.T, f *fakePortal, tr http.RoundTripper, dir strin
 
 func openCookieCoreAt(t *testing.T, origin string, tr http.RoundTripper, dir string, clock *fakeportal.FakeClock, enable bool) (*tara.Core, *store.Store) {
 	t.Helper()
-	st, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("store.Open returned an error: %v", err)
-	}
+	st := storetest.Open(t, dir)
 	svc := newService(origin)
 	policy := svc.Manifest().Policy
 	core, err := tara.New(tara.Options{
@@ -585,5 +583,112 @@ func TestBalancedSessionKeepsALBCookie(t *testing.T) {
 	}
 	if result, subject, err, ran := eperRunTool(t, core, svc, "doctor", `{}`); err != nil || !ran || result == nil || subject.ID != testOwnerCode {
 		t.Fatalf("doctor read after restart failed with code %q", tara.CodeOf(err))
+	}
+}
+
+// TestLockedUnlockRecoveryCarriesRotatedALBAndJSESSIONID verifies that after a
+// locked restart the first recovery check after unlocking carries both the
+// saved JSESSIONID and the rotated AWSALB.
+func TestLockedUnlockRecoveryCarriesRotatedALBAndJSESSIONID(t *testing.T) {
+	f := newBalancedFake(t)
+	clock := fakeportal.NewFakeClock(time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC))
+	f.SetNow(clock.Now)
+	dir := filepath.Join(t.TempDir(), "state")
+	var core *tara.Core
+	var st *store.Store
+	closeBoth := func() {
+		if core != nil {
+			core.Close()
+			core = nil
+		}
+		if st != nil {
+			st.Close()
+			st = nil
+		}
+	}
+	defer closeBoth()
+
+	core, st = openCookieCoreAt(t, f.Origin(), f.Transport(), dir, clock, true)
+	if view := loginCookieCore(t, f, clock, core); view.State != "done" {
+		t.Fatalf("login ended in state %q with code %q, want done", view.State, view.Code)
+	}
+	svc := newService(f.Origin())
+	f.RotateALBOnNextContext()
+	if result, subject, err, ran := eperRunTool(t, core, svc, "doctor", `{}`); err != nil || !ran || result == nil || subject.ID != testOwnerCode {
+		t.Fatalf("doctor read failed with code %q", tara.CodeOf(err))
+	}
+	row, err := st.LoadSession(portalName)
+	if err != nil {
+		t.Fatalf("LoadSession after rotation: code %q", tara.CodeOf(err))
+	}
+	var jsessionValue, rotatedALB string
+	for _, ck := range row.Cookies {
+		switch ck.Name {
+		case jsessionCookie:
+			jsessionValue = ck.Value
+		case fakeALBCookie:
+			rotatedALB = ck.Value
+		}
+	}
+	if jsessionValue == "" || rotatedALB == "" || rotatedALB != f.CurrentALB() {
+		t.Fatal("the rotated session cookies were not stored")
+	}
+	closeBoth()
+
+	// Start locked on the same state: no request may leave the core yet.
+	stLocked, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("Open locked: %v", err)
+	}
+	t.Cleanup(func() { _ = stLocked.Close() })
+	var locked atomic.Bool
+	locked.Store(true)
+	core2, err := tara.New(tara.Options{
+		Store:     stLocked,
+		Services:  []tara.Service{svc},
+		Policies:  map[string]tara.Policy{svc.Name(): svc.Manifest().Policy},
+		Clock:     clock,
+		Transport: f.Transport(),
+		Locked:    locked.Load,
+	})
+	if err != nil {
+		t.Fatalf("New locked: %v", err)
+	}
+	if err := core2.Start(); err != nil {
+		t.Fatalf("Start locked: %v", err)
+	}
+	t.Cleanup(core2.Close)
+	mark := len(f.Requests())
+	clock.Advance(time.Minute)
+	if got := len(f.Requests()); got != mark {
+		t.Fatalf("locked core sent %d request(s), want none", got-mark)
+	}
+
+	storetest.Unlock(t, stLocked)
+	if err := core2.RestoreSessions(); err != nil {
+		t.Fatalf("RestoreSessions: %v", err)
+	}
+	locked.Store(false)
+	core2.Wake()
+	fakeportal.Eventually(t, func() bool {
+		status, err := core2.Status(portalName)
+		return err == nil && status.State == tara.StateConnected
+	})
+	sawContext := false
+	for _, rec := range f.Requests()[mark:] {
+		if rec.Path != contextPath {
+			continue
+		}
+		header := rec.Header.Get("Cookie")
+		gotJS, okJS := headerCookie(header, jsessionCookie)
+		gotALB, okALB := headerCookie(header, fakeALBCookie)
+		if !okJS || gotJS != jsessionValue || !okALB || gotALB != rotatedALB {
+			t.Fatal("first recovery check after unlock did not carry JSESSIONID and the rotated AWSALB")
+		}
+		sawContext = true
+		break
+	}
+	if !sawContext {
+		t.Fatal("unlock recovery made no context session check")
 	}
 }

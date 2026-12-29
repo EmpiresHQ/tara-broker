@@ -22,6 +22,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 const cardTestOrigin = "https://tara.ria.ee"
@@ -1322,10 +1323,7 @@ func waitCancelSignerStarted(t *testing.T, s *cancelCardSigner) {
 func TestCardDisableAndShutdownRecordCancelledResult(t *testing.T) {
 	open := func(t *testing.T, p *fakeportal.Portal, dir string, signer CardSigner) (*Core, *store.Store) {
 		t.Helper()
-		st, err := store.Open(dir)
-		if err != nil {
-			t.Fatalf("store.Open: %v", err)
-		}
+		st := storetest.Open(t, dir)
 		def := newTestService(p)
 		opts := testCoreOptions(st, p, def)
 		opts.Policies = testLoginPoliciesFor(def)
@@ -1345,10 +1343,7 @@ func TestCardDisableAndShutdownRecordCancelledResult(t *testing.T) {
 	}
 	reopenResult := func(t *testing.T, dir string) store.CardState {
 		t.Helper()
-		st, err := store.Open(dir)
-		if err != nil {
-			t.Fatalf("reopening store: %v", err)
-		}
+		st := storetest.Open(t, dir)
 		defer st.Close()
 		cs, err := st.CardState(runService)
 		if err != nil {

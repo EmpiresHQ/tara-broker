@@ -74,6 +74,7 @@ var testModuleExceptions = map[string]bool{
 	"tara/taratest":       true,
 	"testutil/fakeportal": true,
 	"testutil/writecheck": true,
+	"testutil/storetest":  true,
 	"store":               true,
 	"service":             true,
 	"authn":               true,

@@ -1,6 +1,10 @@
 package tara
 
-import "time"
+import (
+	"time"
+
+	"github.com/EmpiresHQ/tara-broker/store"
+)
 
 // actExpire ends a connected session whose lifetime has run out. It has no
 // action number of its own in svc.go; its priority is the order of checks in
@@ -60,6 +64,11 @@ func (c *Core) next(s *svc, now time.Time) (a action, j *job, wait time.Duration
 	if s.closing && s.running == nil {
 		s.failPending(Errf(CodeNotConnected, "shutting down"))
 		return actExit, nil, 0
+	}
+	if c.locked() {
+		s.failPending(Errf(CodeNotConnected, "%s", store.LockedMessage))
+		s.failStoredChecksLocked(Errf(CodeNotConnected, "%s", store.LockedMessage))
+		return actWait, nil, 0
 	}
 	// Expiry keeps priority even while a snapshot is unsaved: a session past its
 	// lifetime is dropped rather than kept alive by a persistence retry. A

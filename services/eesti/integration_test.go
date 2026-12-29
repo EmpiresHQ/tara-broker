@@ -11,6 +11,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 // openEestiCoreAt opens the real core on a temporary or reopened state
@@ -23,10 +24,7 @@ func openEestiCoreAt(t *testing.T, f *eestiFake, svc *Service, dir string) (*tar
 	if dir == "" {
 		t.Fatal("openEestiCoreAt needs a state directory")
 	}
-	st, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("store.Open returned an error: %v", err)
-	}
+	st := storetest.Open(t, dir)
 	c, err := tara.New(tara.Options{
 		Store:      st,
 		Services:   []tara.Service{svc},

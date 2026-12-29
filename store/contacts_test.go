@@ -106,8 +106,8 @@ func TestContactMigration(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Open of a version-%d database: %v", version, err)
 			}
-			if v := metaValue(t, s, "schema_version"); v != "15" {
-				t.Fatalf("schema_version is %q after the upgrade, want \"15\"", v)
+			if v := metaValue(t, s, "schema_version"); v != "16" {
+				t.Fatalf("schema_version is %q after the upgrade, want \"16\"", v)
 			}
 			for _, name := range []string{
 				"meta", "services", "principals", "sessions", "actors", "tokens",
@@ -151,6 +151,7 @@ func TestContactMigration(t *testing.T) {
 			}
 
 			if version > 0 {
+				unlockTestStore(t, s)
 				p, err := s.LoadPrincipal("health")
 				if err != nil {
 					t.Fatalf("LoadPrincipal after the upgrade: %v", err)
@@ -210,8 +211,8 @@ func TestContactMigration(t *testing.T) {
 				t.Fatalf("reopen: %v", err)
 			}
 			defer s2.Close()
-			if v := metaValue(t, s2, "schema_version"); v != "15" {
-				t.Errorf("schema_version is %q after a reopen, want \"15\"", v)
+			if v := metaValue(t, s2, "schema_version"); v != "16" {
+				t.Errorf("schema_version is %q after a reopen, want \"16\"", v)
 			}
 			var gotRevision int64
 			if err := queryOne(s2, []any{&gotRevision}, `SELECT revision FROM owner_contact WHERE id = 1`); err != nil {
@@ -240,6 +241,7 @@ func seedAdminSetup(t *testing.T, s *Store) {
 // the registry observation and the session, with an optional phone hint.
 func seedPrincipal(t *testing.T, s *Store, service, id, name string, at int64, hint string) {
 	t.Helper()
+	unlockTestStore(t, s)
 	err := s.SaveLogin(Principal{ID: id, Name: name}, Session{
 		Service:     service,
 		UserAgent:   "test-agent",
@@ -883,8 +885,8 @@ func TestMigrateV8ToV9(t *testing.T) {
 		t.Fatalf("Open of a version-8 database: %v", err)
 	}
 	defer s.Close()
-	if v := metaValue(t, s, "schema_version"); v != "15" {
-		t.Errorf("schema_version is %q after the upgrade, want \"15\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "16" {
+		t.Errorf("schema_version is %q after the upgrade, want \"16\"", v)
 	}
 	var email string
 	if err := queryOne(s, []any{&email}, `SELECT email FROM owner_contact WHERE id = 1`); err != nil {

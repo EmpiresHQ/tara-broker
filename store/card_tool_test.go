@@ -10,7 +10,7 @@ const cardToolTestCode = "60001019906"
 
 func newCardToolStore(t *testing.T) (*Store, Token, int64) {
 	t.Helper()
-	s := openTest(t)
+	s := openUnlockedTest(t)
 	seedAdminSetup(t, s)
 	if err := s.SetServiceEnabled("health", true, nil); err != nil {
 		t.Fatalf("SetServiceEnabled: %v", err)

@@ -18,6 +18,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 const (
@@ -214,10 +215,7 @@ func newWriteEnv(t *testing.T, partial bool) *writeEnv {
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatalf("making the temporary state directory failed")
 	}
-	st, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("opening the temporary store failed")
-	}
+	st := storetest.Open(t, dir)
 	plugin := &writePlugin{clock: clock, partial: partial}
 	plugin.firstSeen.Store(-1)
 	core, err := tara.New(tara.Options{

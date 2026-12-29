@@ -31,7 +31,7 @@ IMPORT_RE='["`]'"$MODULE"'/[^"`[:space:]]*'
 # out of production files. writecheck is the write-checking harness of section 7:
 # a portal test needs it whether the portal sits at the top of services/ or nests
 # under another one, and the same rule cannot name every depth.
-TEST_EXCEPTIONS='tara/taratest testutil/fakeportal testutil/writecheck store service authn authn/authntest'
+TEST_EXCEPTIONS='tara/taratest testutil/fakeportal testutil/writecheck testutil/storetest store service authn authn/authntest'
 
 # The extra imports of section 1 that belong only to *core and edge
 # integration tests* - the existing fixture portals and the one provider the
@@ -140,7 +140,7 @@ row authn/authntest          authn
 # packages included.
 row_re providers             authn
 row tara                     store authn internal/loginqr
-row tara/taratest            tara service authn store testutil/fakeportal
+row tara/taratest            tara service authn store testutil/fakeportal testutil/storetest
 row service                  tara authn
 # services/**: one reviewed Go package per portal, and a portal may nest inside
 # another one (services/health/providers/x). E18-T5 discovers those leaves, so
@@ -162,6 +162,7 @@ row cmd/tara-brokerd         daemon store dashboard tara agents update authn int
 row cmd/tara-cardsign        # may import no package of this module
 row testutil/fakeportal      # may import no package of this module
 row testutil/writecheck        router service tara store   # test harness only
+row testutil/storetest         store
 row skills                   # may import no package of this module
 row agents                   skills
 

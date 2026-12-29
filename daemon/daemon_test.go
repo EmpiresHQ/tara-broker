@@ -17,6 +17,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/EmpiresHQ/tara-broker/catalog"
+	"github.com/EmpiresHQ/tara-broker/dashboard"
 	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/services/health"
 	"github.com/EmpiresHQ/tara-broker/store"
@@ -102,21 +103,53 @@ func freeAddrs(t *testing.T, n int) []string {
 // runs while the store is open; the store is closed before run opens it again.
 func seedDir(t *testing.T, seed func(st *store.Store)) string {
 	t.Helper()
-	dir := filepath.Join(t.TempDir(), "state")
+	return seedDirAt(t, filepath.Join(t.TempDir(), "state"), seed)
+}
+
+func seedDirAt(t *testing.T, dir string, seed func(st *store.Store)) string {
+	t.Helper()
 	st, err := store.Open(dir)
 	if err != nil {
 		t.Fatalf("store.Open on the state directory: %v", err)
 	}
-	seed(st)
 	if _, err := st.AdminHash(); errors.Is(err, store.ErrNotFound) {
 		if err := st.SetAdminHash(e2eAdminHash, time.Now().Unix(), nil); err != nil {
 			t.Fatalf("seeding the test admin password: %v", err)
 		}
 	}
+	keys := store.NewKeyring(st, time.Now, 1000, dashboard.CheckPassword)
+	if res := keys.Unlock(e2eAdminPassword); res.Status != store.UnlockUnlocked {
+		t.Fatalf("unlocking the seeded store = %q", res.Status)
+	}
+	if err := st.TakeoverSessions(); err != nil {
+		t.Fatalf("session takeover while seeding: %v", err)
+	}
+	seed(st)
 	if err := st.Close(); err != nil {
 		t.Fatalf("closing the seeded store: %v", err)
 	}
 	return dir
+}
+
+func unlockDaemonStore(t *testing.T, st *store.Store) *store.Keyring {
+	t.Helper()
+	if _, err := st.AdminHash(); errors.Is(err, store.ErrNotFound) {
+		if err := st.SetAdminHash(e2eAdminHash, time.Now().Unix(), nil); err != nil {
+			t.Fatalf("seeding the test admin password: %v", err)
+		}
+	} else if err != nil {
+		t.Fatalf("reading the test admin password: %v", err)
+	}
+	keys := store.NewKeyring(st, time.Now, 1000, func(_, password string) bool {
+		return password == e2eAdminPassword
+	})
+	if res := keys.Unlock(e2eAdminPassword); res.Status != store.UnlockUnlocked {
+		t.Fatalf("unlocking the test store = %q", res.Status)
+	}
+	if err := st.TakeoverSessions(); err != nil {
+		t.Fatalf("session takeover on the test store: %v", err)
+	}
+	return keys
 }
 
 // seedLogin stores the enabled flag, the principal and a session the fake

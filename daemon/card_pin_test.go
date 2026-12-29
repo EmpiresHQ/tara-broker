@@ -3,6 +3,7 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -46,12 +47,20 @@ func newCardPINFixtureWithConfig(t *testing.T, mode, storedPIN string, seed func
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	at := p.Clock.Now().Unix()
-	if seed != nil {
-		seed(st, p.Clock.Now())
-	} else {
+	if _, err := st.AdminHash(); errors.Is(err, store.ErrNotFound) {
 		if _, err := st.InitAdminHashWithKey(e2eAdminHash, e2eAdminPassword, 1000, at, nil); err != nil {
 			t.Fatalf("InitAdminHashWithKey: %v", err)
 		}
+	}
+	seedKeys := store.NewKeyring(st, p.Clock.Now, 1000, func(_, pw string) bool { return pw == e2eAdminPassword })
+	if res := seedKeys.Unlock(e2eAdminPassword); res.Status != store.UnlockUnlocked {
+		t.Fatalf("unlocking the fixture keyring before seeding = %q", res.Status)
+	}
+	if err := st.TakeoverSessions(); err != nil {
+		t.Fatalf("session takeover before seeding: %v", err)
+	}
+	if seed != nil {
+		seed(st, p.Clock.Now())
 	}
 	keys := store.NewKeyring(st, p.Clock.Now, 1000, func(_, pw string) bool { return pw == e2eAdminPassword })
 	if res := keys.Unlock(e2eAdminPassword); res.Status != store.UnlockUnlocked {

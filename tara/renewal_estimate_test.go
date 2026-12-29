@@ -12,6 +12,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/authn"
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 // estimateRenewService is a test plugin that reports no expiry and renews on
@@ -119,10 +120,7 @@ func countFakePath(p *fakeportal.Portal, method, path string) int {
 
 func openEstimateCoreAt(t *testing.T, p *fakeportal.Portal, def Service, policy Policy, dir string) (*Core, *store.Store) {
 	t.Helper()
-	st, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("store.Open returned an error: %v", err)
-	}
+	st := storetest.Open(t, dir)
 	opts := testCoreOptions(st, p, def)
 	opts.Policies = map[string]Policy{def.Name(): policy}
 	c, err := New(opts)
@@ -310,10 +308,7 @@ func TestRenewEstimateRepeatedRestarts(t *testing.T) {
 	def := &estimateRenewService{}
 	policy := estimateRenewPolicy(t, def)
 	dir := filepath.Join(t.TempDir(), "state")
-	st, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("store.Open returned an error: %v", err)
-	}
+	st := storetest.Open(t, dir)
 	seedEstimateSession(t, st, p, start)
 	if err := st.Close(); err != nil {
 		t.Fatalf("closing the seeded store returned an error: %v", err)

@@ -11,6 +11,7 @@ import (
 
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 // The synthetic practitioner fixture the care sink tests report. None of the
@@ -1065,10 +1066,7 @@ func newRefusalWorkerEnv(t *testing.T) *refusalWorkerEnv {
 	p.SetTTL(48 * time.Hour)
 
 	dir := filepath.Join(t.TempDir(), "state")
-	st, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("store.Open returned an error")
-	}
+	st := storetest.Open(t, dir)
 	t.Cleanup(func() { st.Close() })
 
 	def := &refusalWorkerPlugin{careWorkerPlugin: &careWorkerPlugin{testService: newTestService(p)}}

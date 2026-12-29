@@ -1225,8 +1225,8 @@ func TestMigrateV14ToV15KeepsAudit(t *testing.T) {
 		t.Fatalf("Open of a version-14 database: %v", err)
 	}
 	defer s.Close()
-	if v := metaValue(t, s, "schema_version"); v != "15" {
-		t.Fatalf("schema_version is %q after the upgrade, want \"15\"", v)
+	if v := metaValue(t, s, "schema_version"); v != "16" {
+		t.Fatalf("schema_version is %q after the upgrade, want \"16\"", v)
 	}
 	rows, err := s.AuditList(0, 10)
 	if err != nil {

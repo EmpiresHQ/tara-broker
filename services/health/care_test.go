@@ -16,6 +16,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 // Synthetic practitioner answers and identities for the care observation
@@ -906,10 +907,7 @@ func newRefusalHealthEnv(t *testing.T, withChild bool, uncapped ...bool) *refusa
 	p.SetTTL(48 * time.Hour)
 
 	dir := filepath.Join(t.TempDir(), "state")
-	st, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("store.Open returned an error")
-	}
+	st := storetest.Open(t, dir)
 	t.Cleanup(func() { st.Close() })
 
 	svc := New(Options{Origin: p.URL})

@@ -45,6 +45,7 @@ var encryptedColumns = []struct {
 	table, column string
 }{
 	{"sessions", "cookies"},
+	{"sessions", "landing_value"},
 	{"card_pin", "ciphertext"},
 }
 
@@ -144,6 +145,7 @@ func NewKeyring(st *Store, now func() time.Time, iterations int, check func(hash
 	if check == nil {
 		check = func(string, string) bool { return false }
 	}
+	st.setCipher(nil)
 	return &Keyring{
 		st:           st,
 		now:          now,
@@ -208,7 +210,24 @@ func (k *Keyring) Encrypt(plaintext []byte, aad string) (string, error) {
 	if len(k.key) == 0 {
 		return "", ErrKeyLocked
 	}
-	gcm, err := newGCM(k.key)
+	return encryptWithKey(k.key, plaintext, aad)
+}
+
+// Decrypt opens one value written by Encrypt with the same associated data.
+func (k *Keyring) Decrypt(payload, aad string) ([]byte, error) {
+	if k == nil {
+		return nil, ErrKeyLocked
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if len(k.key) == 0 {
+		return nil, ErrKeyLocked
+	}
+	return decryptWithKey(k.key, payload, aad)
+}
+
+func encryptWithKey(key, plaintext []byte, aad string) (string, error) {
+	gcm, err := newGCM(key)
 	if err != nil {
 		return "", err
 	}
@@ -223,16 +242,7 @@ func (k *Keyring) Encrypt(plaintext []byte, aad string) (string, error) {
 	return encryptedPrefix + base64.RawStdEncoding.EncodeToString(out), nil
 }
 
-// Decrypt opens one value written by Encrypt with the same associated data.
-func (k *Keyring) Decrypt(payload, aad string) ([]byte, error) {
-	if k == nil {
-		return nil, ErrKeyLocked
-	}
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if len(k.key) == 0 {
-		return nil, ErrKeyLocked
-	}
+func decryptWithKey(key []byte, payload, aad string) ([]byte, error) {
 	if !strings.HasPrefix(payload, encryptedPrefix) {
 		return nil, errors.New("value is not encrypted")
 	}
@@ -240,7 +250,7 @@ func (k *Keyring) Decrypt(payload, aad string) ([]byte, error) {
 	if err != nil || len(raw) < keyNonceLen+16 {
 		return nil, errors.New("encrypted value is malformed")
 	}
-	gcm, err := newGCM(k.key)
+	gcm, err := newGCM(key)
 	if err != nil {
 		return nil, err
 	}
@@ -458,8 +468,13 @@ func (k *Keyring) CreateNewKey(current string) error {
 }
 
 func (k *Keyring) setKeyLocked(key []byte) {
-	k.clearKeyLocked()
+	for i := range k.key {
+		k.key[i] = 0
+	}
 	k.key = append([]byte(nil), key...)
+	if k.st != nil {
+		k.st.setCipher(k.key)
+	}
 }
 
 func (k *Keyring) clearKeyLocked() {
@@ -467,6 +482,9 @@ func (k *Keyring) clearKeyLocked() {
 		k.key[i] = 0
 	}
 	k.key = nil
+	if k.st != nil {
+		k.st.setCipher(nil)
+	}
 }
 
 func (k *Keyring) pruneLocked(now time.Time) {

@@ -11,6 +11,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 func openRRCoreAt(t *testing.T, f *rrFake, svc *Service, dir string) (*tara.Core, *store.Store) {
@@ -18,10 +19,7 @@ func openRRCoreAt(t *testing.T, f *rrFake, svc *Service, dir string) (*tara.Core
 	if f == nil || svc == nil || dir == "" {
 		t.Fatal("openRRCoreAt needs a fake, the service and a state directory")
 	}
-	st, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("store.Open returned an error: %v", err)
-	}
+	st := storetest.Open(t, dir)
 	c, err := tara.New(tara.Options{
 		Store:      st,
 		Services:   []tara.Service{svc},

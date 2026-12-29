@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	sqlite "modernc.org/sqlite" // SQLite driver, registered as "sqlite"; isBusy needs its error type
 )
@@ -30,6 +31,7 @@ type Store struct {
 	db       *sql.DB
 	conn     *sql.Conn
 	stateDir string
+	cipher   atomic.Pointer[storeCipher]
 
 	mu      sync.Mutex
 	healthy bool
@@ -39,6 +41,13 @@ type Store struct {
 	// suppressed holds services whose represented grants are suppressed while
 	// a failed time-jump readiness reset is retried. Guarded by mu.
 	suppressed map[string]bool
+}
+
+// storeCipher is one immutable copy of the open data key for store writes
+// and reads. Keyring publishes it so the store never takes the keyring mutex
+// while holding its own lock.
+type storeCipher struct {
+	key []byte
 }
 
 // AuditRow is one row of the audit table. Methods the owner triggers take an
@@ -130,6 +139,7 @@ func (s *Store) prepare() error {
 		`PRAGMA locking_mode = EXCLUSIVE`,
 		`PRAGMA temp_store = MEMORY`,
 		`PRAGMA secure_delete = ON`,
+		`PRAGMA journal_size_limit = 0`,
 		`PRAGMA foreign_keys = ON`,
 	} {
 		if _, err := s.conn.ExecContext(context.Background(), pragma); err != nil {
@@ -240,6 +250,8 @@ func (s *Store) checkPragmas() error {
 	for _, want := range []struct{ pragma, value string }{
 		{`PRAGMA journal_mode`, "delete"},
 		{`PRAGMA locking_mode`, "exclusive"},
+		{`PRAGMA secure_delete`, "1"},
+		{`PRAGMA journal_size_limit`, "0"},
 	} {
 		var got string
 		if err := s.conn.QueryRowContext(ctx, want.pragma).Scan(&got); err != nil {
@@ -296,6 +308,7 @@ func (s *Store) migrate() error {
 		{from: 12, to: 13, sql: schemaV13},
 		{from: 13, to: 14, sql: schemaV14},
 		{from: 14, to: 15, sql: schemaV15},
+		{from: 15, to: 16, sql: schemaV16},
 	}
 	latest := steps[len(steps)-1].to
 	if version > latest {
