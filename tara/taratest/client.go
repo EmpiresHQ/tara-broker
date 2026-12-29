@@ -74,6 +74,8 @@ type FakeClient struct {
 	practiceEvidence []tara.PracticeEvidence // practice evidence reported in this operation
 	contact          tara.OwnerContact       // owner booking contact NewOp puts in an Op
 	closed           bool                    // Close was called: the operation is over
+	singleWrite      bool                    // a confirmed dispatch may send one named write
+	namedWrites      int                     // named writes dispatched by this operation
 	parent           *FakeClient             // original client when this is an operation clone
 }
 
@@ -271,6 +273,14 @@ func (c *FakeClient) Do(ctx context.Context, req tara.Request) (*tara.Response, 
 		c.mu.Unlock()
 		c.reject(req)
 		return nil, tara.Errf(tara.CodeBadRequest, "too many requests for this operation")
+	}
+	if ep.AgentWriteTool != "" && c.singleWrite {
+		if c.namedWrites >= 1 {
+			c.mu.Unlock()
+			c.reject(req)
+			return nil, tara.Errf(tara.CodeBadRequest, "only one write is allowed")
+		}
+		c.namedWrites++
 	}
 	c.requestCount++
 	c.requests = append(c.requests, copyRequest(sent))

@@ -121,6 +121,16 @@ func checkTools(service string, tools []Tool, careSource bool) error {
 		if err := checkStoredRead(service, tl, careSource); err != nil {
 			return err
 		}
+		if tl.Confirmed {
+			if !tl.Write {
+				return tara.Errf(tara.CodeBadRequest, "service %s: tool %q: a confirmed tool must write", service, tl.Name)
+			}
+			if tl.Dispatch == nil {
+				return tara.Errf(tara.CodeBadRequest, "service %s: tool %q: a confirmed tool has no dispatch", service, tl.Name)
+			}
+		} else if tl.Dispatch != nil {
+			return tara.Errf(tara.CodeBadRequest, "service %s: tool %q: a dispatch requires a confirmed tool", service, tl.Name)
+		}
 	}
 	return nil
 }

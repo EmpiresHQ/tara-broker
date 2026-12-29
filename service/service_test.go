@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 
 	"github.com/EmpiresHQ/tara-broker/tara"
@@ -290,5 +291,15 @@ func TestDecodeArgsNestedKeys(t *testing.T) {
 	}
 	if ok.Inner.Mode != "FETCH" || len(ok.Items) != 1 || ok.Items[0].Mode != "SAVE" {
 		t.Fatalf("DecodeArgs(valid nested arguments) decoded wrong values")
+	}
+}
+
+func TestPreviewStateIsOpaqueBytes(t *testing.T) {
+	field, ok := reflect.TypeOf(Preview{}).FieldByName("State")
+	if !ok {
+		t.Fatal("Preview has no State field")
+	}
+	if field.Type != reflect.TypeOf([]byte(nil)) {
+		t.Fatalf("Preview.State has type %s, want []byte opaque state", field.Type)
 	}
 }

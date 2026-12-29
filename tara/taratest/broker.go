@@ -185,6 +185,7 @@ func (b *FakeBroker) FinishLogin(service string, principal tara.Actor) {
 	svc.status.State = tara.StateConnected
 	svc.status.Reason = ""
 	svc.status.Principal = copyActor(&principal)
+	svc.status.SessionGen++
 	resetFakeBrowser(svc)
 	advanceLoginView(&svc.login, "done", "")
 }
@@ -785,32 +786,67 @@ func (b *FakeBroker) Run(ctx context.Context, service, actorID string, hooks tar
 		}
 	}
 
-	subject, ok = resolveActor(actorID, principal, actors)
-	if !ok {
+	if hooks.Confirmed && !hooks.Write {
+		err = tara.Errf(tara.CodeBadRequest, "confirmed operation requires write authority")
+	} else if subject, ok = resolveActor(actorID, principal, actors); !ok {
 		err = tara.Errf(tara.CodeActorRefused, "the portal does not let this session act as that identity")
 		subject = tara.Actor{}
 	} else {
-		opClient := client
 		var contact tara.OwnerContact
-		var closeClient func()
 		if fc, ok := client.(*FakeClient); ok && fc != nil {
-			authority := tara.Authority{Agent: true, ToolName: hooks.ToolName, Write: hooks.Write}
-			fc = fc.forkWithAuthority(&authority)
 			fc.mu.Lock()
 			contact = fc.contact
 			fc.mu.Unlock()
-			opClient = fc
-			closeClient = fc.Close
 		}
 		opCtx, cancel := context.WithTimeout(context.Background(), opTimeout)
 		defer cancel()
-		op := &tara.Op{Client: opClient, Subject: subject, Principal: principal, Now: fakeNow, Contact: contact}
-		func() {
-			if closeClient != nil {
-				defer closeClient()
+		op := &tara.Op{Subject: subject, Principal: principal, Now: fakeNow, Contact: contact, SessionGen: status.SessionGen}
+		newClient := func(write, single bool) (tara.Client, func()) {
+			if fc, ok := client.(*FakeClient); ok && fc != nil {
+				authority := tara.Authority{Agent: true, ToolName: hooks.ToolName, Write: write}
+				fork := fc.forkWithAuthority(&authority)
+				fork.singleWrite = single
+				return fork, fork.Close
 			}
-			result, err = callHandler(fn, opCtx, op)
-		}()
+			return client, nil
+		}
+		runStep := func(step func(context.Context, *tara.Op) (any, error), c tara.Client, closeClient func()) (any, error) {
+			op.Client = c
+			if closeClient == nil {
+				return callHandler(step, opCtx, op)
+			}
+			defer closeClient()
+			return callHandler(step, opCtx, op)
+		}
+		if !hooks.Confirmed {
+			c, closeClient := newClient(hooks.Write, false)
+			result, err = runStep(fn, c, closeClient)
+		} else {
+			c, closeClient := newClient(false, false)
+			result, err = runStep(fn, c, closeClient)
+			if err == nil {
+				if hooks.Confirm == nil || hooks.Dispatch == nil {
+					result, err = nil, tara.Errf(tara.CodeUpstream, "invalid preview")
+				} else {
+					dispatch, cerr := hooks.Confirm(subject, principal, result)
+					if cerr != nil {
+						result, err = nil, cerr
+					} else if dispatch {
+						b.mu.Lock()
+						cur := b.state[service]
+						same := cur != nil && cur.status.State == tara.StateConnected &&
+							cur.status.SessionGen == status.SessionGen
+						b.mu.Unlock()
+						if !same {
+							result, err = nil, tara.Errf(tara.CodeNotConnected, "session changed")
+						} else {
+							wc, closeWrite := newClient(true, true)
+							result, err = runStep(hooks.Dispatch, wc, closeWrite)
+						}
+					}
+				}
+			}
+		}
 	}
 
 	if hooks.Finish != nil {

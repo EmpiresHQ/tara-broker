@@ -619,9 +619,23 @@ type Tool struct {
 	StoredRead string // empty, or "care_team" only for the registered CareSource
 	Write bool
 	Effect string // empty except "acknowledges receipt" on fines.fine
+	Confirmed bool   // previewed write: Handler returns Preview or Choices; Dispatch changes the portal
+	Dispatch  Handler // required when Confirmed, nil otherwise
 }
 
 type Handler func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error)
+
+// A confirmed tool's Handler never changes the portal. It returns either a
+// public preview with opaque private relevant state bytes, or public choices.
+// State is copied verbatim and compared exactly in broker memory only, never
+// JSON-encoded or serialized; the plugin must include every relevant field.
+type Preview struct {
+	Preview any    `json:"preview"` // public, shown to the agent
+	State   []byte `json:"-"`       // opaque private relevant state, broker memory only
+}
+type Choices struct {
+	Choices any `json:"choices"` // public choices, no id, no state, cannot dispatch
+}
 
 type Provider interface {
 	tara.Service
@@ -655,11 +669,12 @@ const NoArguments = `{
 ```go
 // package tara
 type Op struct {
-	Client    Client // agent mode
-	Subject   Actor  // verified: the portal resolves the session to this identity
-	Principal Actor
-	Now       time.Time
-	Contact   OwnerContact // the stored booking phone and e-mail when the operation started; each empty when unset or unreadable
+	Client     Client // agent mode
+	Subject    Actor  // verified: the portal resolves the session to this identity
+	Principal  Actor
+	Now        time.Time
+	Contact    OwnerContact // the stored booking phone and e-mail when the operation started; each empty when unset or unreadable
+	SessionGen uint64       // active session generation of this operation
 }
 type OwnerContact struct{ Phone, Email string }
 func (op *Op) Refusal(ctx context.Context, err error) error // classify a mid-handler refusal; the session check runs at most once per operation
@@ -692,6 +707,14 @@ type Delivery struct {
 A booking returns `service.Booking` instead (E24-T5): status `booked`, the appointment id, time, practitioner, place, the clinic's `terms`, `payment`, and `incomplete` when details could not be read after the confirmation. A booking takes two named writes, a hold that lapses by itself and one confirmation. A failed hold is `upstream_failure`: nothing was booked. A failed or unreadable confirmation is `delivery_unknown` with `tara.BookingUnknownMessage`. The conformance case names the hold in `ToolCase.Hold`.
 
 A confirmed write returns a Delivery value. Partial means an accepted first send with a failed or uncertain second step. Preserve the receipt and audit partial. A known refusal yields a safe fixed error. A lost or ambiguous first result yields CodeDeliveryUnknown with “delivery unknown, check the conversation before sending again”. New portal write tools use `tara.PortalUnknownMessage` (“delivery unknown, check on the portal before sending again”), registered as a safe message; clinical conversation tools keep the conversation advice. No portal, transport, core, agent guidance or test may prescribe automatic resend. Finish audits the outcome before releasing results. Requests never include actor overrides, attachments or user-controlled routes. No message subject, text, receipt or response payload enters audit. CheckProvider exercises each write with a named fake client, denied sibling, exact route and secret markers.
+
+### Confirmed writes (task 044)
+
+A write tool with `Write:true` may set `Confirmed:true` and a `Dispatch` handler; a confirmed tool must write and a non-confirmed tool has no Dispatch. Its `Handler` reads the current state with read-only authority and returns `service.Preview{Preview,State}` or `service.Choices{Choices}`; it never mutates. Choices are a distinct public result with no confirmation id, no private state and no authorization: they cannot dispatch and nothing can confirm them. Naming the target again yields the normal preview.
+
+A call without a confirmation id returns the public preview plus a one-time `confirmation_id`; it changes nothing on the portal. The id is held in broker memory only, valid for 10 minutes on the injected clock, and bound to the token, service and tool, canonical arguments without the two confirmation fields, actor selection (`as`), active session generation, principal and the private relevant state. State is opaque `[]byte` copied verbatim by the broker (never JSON-encoded, so fields cannot be silently dropped); the plugin chooses exactly what bytes represent all relevant state and excludes volatile values. If the whole preview answer (subject, preview, id) exceeds `tara.ResultLimit`, the broker returns the fixed `result too large` error, stores no usable confirmation and sends nothing; the preview is never shortened.
+
+Sending needs both `confirm:true` and a valid `confirmation_id` with matching normalized arguments. A confirming call runs the read handler again with read-only authority and compares its fresh private state; any binding difference refuses and sends nothing. The broker validates and consumes the id atomically before dispatch, using the active operation's session generation; a replay, another token or session, changed arguments or changed state is refused. The id is consumed before dispatch even when the result is unknown, and a daemon restart drops all ids. The dispatch handler then gets write authority for exactly one named mutation; a second named write in the same operation is refused. Existing write tools with `Confirmed:false` keep their previous behavior. The id never appears in logs, audit or error texts; private State is never serialized to MCP, logs, audit or errors.
 
 ```go
 // testutil/writecheck, E20-T9b
@@ -788,6 +811,12 @@ type RunHooks struct {
 	// handed to the caller — also when the caller has stopped waiting. What it
 	// returns replaces the result and the error.
 	Finish func(subject Actor, result any, err error) (any, error)
+	// Confirmed runs fn with read-only authority, hands its result to Confirm
+	// on the worker, and only when Confirm asks for dispatch runs Dispatch with
+	// write authority for exactly one named mutation.
+	Confirmed bool
+	Confirm   func(subject, principal Actor, result any) (dispatch bool, err error)
+	Dispatch  func(ctx context.Context, op *Op) (any, error)
 }
 ```
 
@@ -848,6 +877,7 @@ type Status struct {
 	Principal   *Actor // nil when unknown
 	ExpiresAt   time.Time
 	RefreshedAt time.Time
+	SessionGen  uint64 // active session generation; zero when none
 	LastError   Code   // "" when the last refresh or recovery step succeeded
 	Unsettled   bool
 }
@@ -1349,6 +1379,8 @@ One stateless endpoint `/mcp`. The three base tools remain. Add both login tools
 | `call` | `service` (string, required), `tool` (string, required), `args` (object, optional), `as` (string, optional: an actor id) | `{"subject":{"id","name"},"data":<tool result>}` |
 | `login` | service required, binding and method optional | state, surface, optional url, qr_text, control_code, note and next |
 | `login_status` | service required | state, optional fresh qr_text, control_code or fixed error |
+
+A confirmed tool's published `input_schema` carries the shared closed argument pair `confirm` (boolean) and `confirmation_id` (string). A preview call returns `{"subject":{"id","name"},"data":{"preview":<public preview>,"confirmation_id":"<id>"}}`; choices return `{"subject":{"id","name"},"data":{"choices":<list>}}` with no id. A confirming call with `confirm:true` and the matching id returns the dispatch receipt in `data`.
 
 Use two immutable MCP server variants, selected in the request factory. Add permitted offers to list_services for eligible callers and write and optional effect to describe_service. Preserve E13 visibility. Strictly reject all caller-supplied login inputs, unknown/duplicate keys, card, ungranted, disabled, missing principal and unsupported selection. Default QR only. Already connected yields no URL. Use CanLogin for starter and viewer on access, require the stored personal code to match the pinned person for a direct push. Agent login may itself send a supported stored push. No extra owner action before the phone prompt. A 4-digit control_code is a comparison value distinct from contact fields.
 
