@@ -273,56 +273,76 @@ func TestDirectCardFailures(t *testing.T) {
 		}
 	})
 
-	t.Run("submit failure does not replay", func(t *testing.T) {
-		cfg := directCardConfig(func([]byte) (string, error) { return directCardNonce, nil },
-			func(authn.WebEIDToken) (any, error) { return map[string]string{"authToken": "SYNTH"}, nil },
-			func([]byte) error {
-				t.Error("a failed submit reached completion")
-				return nil
+	t.Run("no replay on submit failure or rejected completion", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			submitErr  error
+			completion int
+		}{
+			{"submit failure does not replay", errors.New("submit failed"), 0},
+			{"completion error returns no proof", nil, 1},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				completed := 0
+				cfg := directCardConfig(func([]byte) (string, error) { return directCardNonce, nil },
+					func(authn.WebEIDToken) (any, error) { return map[string]string{"authToken": "SYNTH"}, nil },
+					func([]byte) error {
+						completed++
+						if tc.submitErr != nil {
+							t.Error("a failed submit reached completion")
+							return nil
+						}
+						return errors.New("not ACC")
+					})
+				b := bindOrFail(t, "native", cfg)
+				rt := &authntest.Runtime{At: testBase(t)}
+				challenges, submits, proofs := 0, 0, 0
+				var order []string
+				rt.OnJSON = func(key string, in any, out any) error {
+					order = append(order, key)
+					switch key {
+					case "card-challenge":
+						challenges++
+						return cardAnswer(out, []byte(`{"nonce":"`+directCardNonce+`"}`))
+					case "card-submit":
+						submits++
+						if tc.submitErr != nil {
+							return tc.submitErr
+						}
+						return cardAnswer(out, []byte(`{"acknowledgment":{"responseCode":"REJ"}}`))
+					default:
+						return errors.New("unexpected")
+					}
+				}
+				rt.OnCard = func(nonce string) (authn.WebEIDToken, error) {
+					proofs++
+					order = append(order, "proof")
+					if nonce != directCardNonce {
+						t.Fatal("provider did not use the challenge nonce")
+					}
+					return directCardToken(), nil
+				}
+				proof, err := runAttempt(t, b, authn.MethodIDCard, rt)
+				if err == nil || proof != (authn.Proof{}) {
+					t.Fatal("a failed card attempt returned a proof or no error")
+				}
+				if challenges != 1 || proofs != 1 || submits != 1 {
+					t.Fatalf("failed card counts = challenge %d proof %d submit %d, want 1 each", challenges, proofs, submits)
+				}
+				want := []string{"card-challenge", "proof", "card-submit"}
+				if len(order) != len(want) {
+					t.Fatalf("nonce attempt order = %v, want %v", order, want)
+				}
+				for i := range want {
+					if order[i] != want[i] {
+						t.Fatalf("nonce attempt order = %v, want %v", order, want)
+					}
+				}
+				if completed != tc.completion {
+					t.Fatalf("completion calls = %d, want %d", completed, tc.completion)
+				}
 			})
-		b := bindOrFail(t, "native", cfg)
-		rt := &authntest.Runtime{At: testBase(t)}
-		challenges, submits, proofs := 0, 0, 0
-		rt.OnJSON = func(key string, in any, out any) error {
-			switch key {
-			case "card-challenge":
-				challenges++
-				return cardAnswer(out, []byte(`{"nonce":"`+directCardNonce+`"}`))
-			case "card-submit":
-				submits++
-				return errors.New("submit failed")
-			default:
-				return errors.New("unexpected")
-			}
-		}
-		rt.OnCard = func(string) (authn.WebEIDToken, error) {
-			proofs++
-			return directCardToken(), nil
-		}
-		if _, err := runAttempt(t, b, authn.MethodIDCard, rt); err == nil {
-			t.Fatal("a failed submit was accepted")
-		}
-		if challenges != 1 || proofs != 1 || submits != 1 {
-			t.Fatalf("failed submit counts = challenge %d proof %d submit %d, want 1 each", challenges, proofs, submits)
-		}
-	})
-
-	t.Run("completion error returns no proof", func(t *testing.T) {
-		cfg := directCardConfig(func([]byte) (string, error) { return directCardNonce, nil },
-			func(authn.WebEIDToken) (any, error) { return map[string]string{"authToken": "SYNTH"}, nil },
-			func([]byte) error { return errors.New("not ACC") })
-		b := bindOrFail(t, "native", cfg)
-		rt := &authntest.Runtime{At: testBase(t)}
-		rt.OnJSON = func(key string, in any, out any) error {
-			if key == "card-challenge" {
-				return cardAnswer(out, []byte(`{"nonce":"`+directCardNonce+`"}`))
-			}
-			return cardAnswer(out, []byte(`{"acknowledgment":{"responseCode":"REJ"}}`))
-		}
-		rt.OnCard = func(string) (authn.WebEIDToken, error) { return directCardToken(), nil }
-		proof, err := runAttempt(t, b, authn.MethodIDCard, rt)
-		if err == nil || proof != (authn.Proof{}) {
-			t.Fatal("a refused completion returned a proof or no error")
 		}
 	})
 }
@@ -373,41 +393,4 @@ func TestDirectCardCancellation(t *testing.T) {
 			t.Fatalf("a cancelled card attempt called the signer %d time(s), want 0", cardCalls)
 		}
 	})
-}
-
-// TestNativeNonceSingleUse checks that one native attempt asks for its proof
-// once and never replays a failed submit with the same challenge nonce.
-func TestNativeNonceSingleUse(t *testing.T) {
-	cfg := directCardConfig(func([]byte) (string, error) { return directCardNonce, nil },
-		func(authn.WebEIDToken) (any, error) { return map[string]string{"authToken": "SYNTH"}, nil },
-		func([]byte) error { return errors.New("refused") })
-	b := bindOrFail(t, "native", cfg)
-	rt := &authntest.Runtime{At: testBase(t)}
-	var order []string
-	rt.OnJSON = func(key string, in any, out any) error {
-		order = append(order, key)
-		if key == "card-challenge" {
-			return cardAnswer(out, []byte(`{"nonce":"`+directCardNonce+`"}`))
-		}
-		return cardAnswer(out, []byte(`{"acknowledgment":{"responseCode":"REJ"}}`))
-	}
-	rt.OnCard = func(nonce string) (authn.WebEIDToken, error) {
-		order = append(order, "proof")
-		if nonce != directCardNonce {
-			t.Fatal("provider did not use the challenge nonce")
-		}
-		return directCardToken(), nil
-	}
-	if _, err := runAttempt(t, b, authn.MethodIDCard, rt); err == nil {
-		t.Fatal("replayed nonce attempt succeeded")
-	}
-	want := []string{"card-challenge", "proof", "card-submit"}
-	if len(order) != len(want) {
-		t.Fatalf("nonce attempt order = %v, want %v", order, want)
-	}
-	for i := range want {
-		if order[i] != want[i] {
-			t.Fatalf("nonce attempt order = %v, want %v", order, want)
-		}
-	}
 }

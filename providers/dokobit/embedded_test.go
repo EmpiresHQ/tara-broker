@@ -23,7 +23,6 @@ const (
 	testPortalOrigin  = "https://www.perearst24.ee"
 	testPortalOriginB = "https://portal-b.example"
 	testFrameOrigin   = "https://widget.example"
-	testFrameOriginA  = "https://widget-a.example"
 	testFrameOriginB  = "https://widget-b.example"
 	testFramePath     = "/dokobit/index.html"
 	testFramePathB    = "/widget-b/index.html"

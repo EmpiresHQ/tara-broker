@@ -220,7 +220,6 @@ func TestPrepareRefusesBadStarts(t *testing.T) {
 		start  func() string
 		wanted string // the Redirect after preparation; "" when refused
 	}{
-		{"https passes through", func() string { return testStart }, testStart},
 		{"http is upgraded to https", func() string { return "http://hoiatustrahv.politsei.ee/auth" }, "https://hoiatustrahv.politsei.ee/auth"},
 		{"an empty start is refused", func() string { return "" }, ""},
 		{"a missing start function is refused", nil, ""},

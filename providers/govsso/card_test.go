@@ -209,28 +209,6 @@ func TestIDCardDigest(t *testing.T) {
 	}
 }
 
-func TestIDCardNoFormNoSign(t *testing.T) {
-	s := newCardScript(t)
-	s.landing = authn.Reply{
-		Status: 200,
-		URL:    cardTestOrigin + taraInitPath + "?login_challenge=CHAL-SYNTH",
-		Body:   loginPageHTML(testCSRF),
-	}
-	proof, err := runCardTest(t, s)
-	if !errors.Is(err, errCardPage) {
-		t.Fatal("a page without form#idCardForm was not refused with the fixed card-page error")
-	}
-	if proof != (authn.Proof{}) {
-		t.Fatal("a page without form#idCardForm still returned a proof")
-	}
-	if s.proofCalls != 0 {
-		t.Fatalf("a page without form#idCardForm asked for %d card proof(s), want 0", s.proofCalls)
-	}
-	if len(s.rt.Requests) != 1 {
-		t.Fatalf("a page without form#idCardForm sent %d request(s), want only the landing", len(s.rt.Requests))
-	}
-}
-
 func TestIDCardHeaders(t *testing.T) {
 	key, certDER := cardTestKey(t)
 	s := newCardScript(t)
@@ -343,6 +321,28 @@ func TestIDCardHeaders(t *testing.T) {
 }
 
 func TestIDCardLandingRequirements(t *testing.T) {
+	t.Run("no card form", func(t *testing.T) {
+		s := newCardScript(t)
+		s.landing = authn.Reply{
+			Status: 200,
+			URL:    cardTestOrigin + taraInitPath + "?login_challenge=CHAL-SYNTH",
+			Body:   loginPageHTML(testCSRF),
+		}
+		proof, err := runCardTest(t, s)
+		if !errors.Is(err, errCardPage) {
+			t.Fatal("a page without form#idCardForm was not refused with the fixed card-page error")
+		}
+		if proof != (authn.Proof{}) {
+			t.Fatal("a page without form#idCardForm still returned a proof")
+		}
+		if s.proofCalls != 0 {
+			t.Fatalf("a page without form#idCardForm asked for %d card proof(s), want 0", s.proofCalls)
+		}
+		if len(s.rt.Requests) != 1 {
+			t.Fatalf("a page without form#idCardForm sent %d request(s), want only the landing", len(s.rt.Requests))
+		}
+	})
+
 	t.Run("missing login_challenge", func(t *testing.T) {
 		s := newCardScript(t)
 		s.landing = authn.Reply{
