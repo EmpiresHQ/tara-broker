@@ -44,6 +44,9 @@ type Endpoint struct {
 	AgentWriteTool string   // the one declared write tool allowed to call this endpoint
 	OnlyTool       string   // narrows an AgentReadable endpoint to this one tool
 	SendOrigin     bool     // synthesize Origin from the declared portal origin
+	// AcceptAny2xx lets a named write accept any 2xx answer, including an
+	// empty or non-JSON body; only declared endpoints may accept those.
+	AcceptAny2xx bool
 	// MultipartJSONPart, when non-empty, sends Body as the only
 	// application/json part of a multipart/form-data request.
 	MultipartJSONPart string

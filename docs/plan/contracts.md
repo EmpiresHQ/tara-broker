@@ -193,6 +193,7 @@ type Endpoint struct {
 	OnlyTool string
 	ValidateBody func([]byte) error
 	SendOrigin bool
+	AcceptAny2xx bool // a named write accepts an empty or non-JSON 2xx body only when true
 	MultipartJSONPart string // part name for a single application/json part; empty sends Body as is
 	MaxBody int // zero means 64 KiB
 }
@@ -224,7 +225,7 @@ func ValidateService(def Service, allowInsecureHTTP bool) error
 func CheckRequest(endpoints []Endpoint, agentMode bool, req Request) (ep Endpoint, path string, err error)
 ```
 
-**Declaration rules** (`ValidateService`): the origin parses and has no path, query or fragment; its scheme is `https` (or `http` when `allowInsecureHTTP`, tests only); endpoint names are unique and non-empty; methods are `GET`, `PUT`, `POST` or `DELETE`; a `DELETE` endpoint is a named write: it requires `StateChanging` and `AgentWriteTool` and declares no body validator; a non-empty `MultipartJSONPart` is allowed only on a `POST` or `PUT` endpoint with `AgentWriteTool` and must be a valid header token; every path starts with `/`; every `{name}` is a whole segment and names are unique within a path; an endpoint is never both `AgentReadable` and `StateChanging`.
+**Declaration rules** (`ValidateService`): the origin parses and has no path, query or fragment; its scheme is `https` (or `http` when `allowInsecureHTTP`, tests only); endpoint names are unique and non-empty; methods are `GET`, `PUT`, `POST` or `DELETE`; a `DELETE` endpoint is a named write: it requires `StateChanging` and `AgentWriteTool` and declares no body validator; a non-empty `MultipartJSONPart` is allowed only on a `POST` or `PUT` endpoint with `AgentWriteTool` and must be a valid header token; `AcceptAny2xx` is allowed only on an endpoint with `AgentWriteTool`; every path starts with `/`; every `{name}` is a whole segment and names are unique within a path; an endpoint is never both `AgentReadable` and `StateChanging`.
 
 ```go
 // tara
@@ -709,6 +710,22 @@ type Delivery struct {
 A booking returns `service.Booking` instead (E24-T5): status `booked`, the appointment id, time, practitioner, place, the clinic's `terms`, `payment`, and `incomplete` when details could not be read after the confirmation. A booking takes two named writes, a hold that lapses by itself and one confirmation. A failed hold is `upstream_failure`: nothing was booked. A failed or unreadable confirmation is `delivery_unknown` with `tara.BookingUnknownMessage`. The conformance case names the hold in `ToolCase.Hold`.
 
 A confirmed write returns a Delivery value. Partial means an accepted first send with a failed or uncertain second step. Preserve the receipt and audit partial. A known refusal yields a safe fixed error. A lost or ambiguous first result yields CodeDeliveryUnknown with “delivery unknown, check the conversation before sending again”. New portal write tools use `tara.PortalUnknownMessage` (“delivery unknown, check on the portal before sending again”), registered as a safe message; clinical conversation tools keep the conversation advice. No portal, transport, core, agent guidance or test may prescribe automatic resend. Finish audits the outcome before releasing results. Requests never include actor overrides, attachments or user-controlled routes. No message subject, text, receipt or response payload enters audit. CheckProvider exercises each write with a named fake client, denied sibling, exact route and secret markers.
+
+```go
+// service, shared result of a new portal write
+type WriteResult struct {
+    Status string `json:"status"` // "sent" or "accepted"
+    State  any    `json:"state,omitempty"` // optional plain observed state
+}
+```
+
+New portal writes may return `service.WriteResult` instead of `service.Delivery`. Its status is `"sent"` when the write was accepted, with the optional plain `State` observed afterwards. When the write was accepted but the read of the state afterwards failed, its status is `"accepted"` ("accepted, but the state could not be read again") and `State` is omitted; an accepted write is never turned into a failure or `delivery_unknown` by that later read. Existing clinical `Delivery` and booking `Booking` results are unchanged.
+
+A 2xx with a non-JSON or empty body is accepted only for endpoints that declare `AcceptAny2xx`. Undeclared endpoints keep requiring the response handling of their existing tools (clinical, booking and others are unchanged): a non-JSON 200 is `delivery_unknown`, and an empty 204 is `delivery_unknown` unless it is one of the two narrow existing rules. The health `cancel_appointment` endpoint `dr-cancel` has the measured empty-204 rule and must still re-read the appointments list; perearst24 keeps its recorded conservative rule that an empty or JSON body is accepted. Both still reject a non-JSON 200. A lost response or 5xx after a named write is still `delivery_unknown` with exactly one dispatch.
+
+An accepted `WriteResult` must omit `State`: status `"accepted"` with any non-nil state is invalid. A successful write followed by a state read returns status `"sent"` with the observed plain state, or status `"accepted"` with no state and no error when that read fails; the write is dispatched once in both cases.
+
+CheckProvider covers accept-any-2xx writes: for a named write whose dispatched endpoint declares `AcceptAny2xx`, an empty 204 and a non-JSON 200 are accepted with exactly one dispatch; a lost response and a 5xx are `delivery_unknown` with exactly one dispatch; every ordinary write exercises the empty-204 row and an undeclared endpoint without an existing rule must reject it, and an undeclared endpoint still rejects a non-JSON 200. For a confirmed tool the suite runs a fresh preview phase with read-only authority and asserts zero writes, then on one fresh operation client runs the confirmation read, compares its private state byte for byte with the preview state (a mismatch fails without dispatch), and grants that same client single-write authority for the dispatch so scripted history is preserved. Its rows cover a successful dispatch, sibling write-grant denial, empty 204, non-JSON 200, a lost response and a 5xx, asserting exactly one named write and no refused attempt outside the intentional sibling denial. Successful dispatch results get the same JSON, size, projection and refusal checks as normal ok results. Diagnostics never repeat a plugin's arbitrary status value. All existing conformance rows stay.
 
 ### Confirmed writes (task 044)
 

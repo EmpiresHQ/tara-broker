@@ -59,6 +59,16 @@ type Delivery struct {
 	Completion     string `json:"completion,omitempty"` // "completed", "rejected", "unknown"
 }
 
+// WriteResult is the shared result of a new portal write (contracts section
+// 7). Status is "sent" when the write was accepted, carrying the optional
+// plain observed State. When the write was accepted but the state could not be
+// read again afterwards, Status is "accepted" (accepted, but the state could
+// not be read again) and State is omitted; that failed read is never an error.
+type WriteResult struct {
+	Status string `json:"status"` // "sent" or "accepted"
+	State  any    `json:"state,omitempty"`
+}
+
 // Booking is the receipt of a confirmed appointment (contracts section 7).
 // Status is always "booked". Terms are the clinic's own conditions by language
 // (arrival, cancellation deadline, fee for a missed visit); Payment is what the
