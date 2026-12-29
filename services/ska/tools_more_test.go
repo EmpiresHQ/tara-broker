@@ -588,12 +588,15 @@ func TestNewToolsNeverRequestBodyOrFileEndpoints(t *testing.T) {
 		}
 	}
 	for _, ep := range svc.Endpoints() {
+		if ep.AgentWriteTool != "" {
+			continue
+		}
 		if ep.Method != http.MethodGet {
-			t.Errorf("endpoint %s declares method %s, want GET", ep.Name, ep.Method)
+			t.Errorf("read endpoint %s declares method %s, want GET", ep.Name, ep.Method)
 		}
 		for _, part := range forbidden {
 			if strings.Contains(ep.Path, part) {
-				t.Errorf("endpoint %s declares a forbidden body or file route", ep.Name)
+				t.Errorf("read endpoint %s declares a forbidden body or file route", ep.Name)
 			}
 		}
 	}

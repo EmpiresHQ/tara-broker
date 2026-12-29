@@ -23,8 +23,8 @@ func (io *countingPortalIO) JSON(context.Context, string, any, any) error {
 // TestSkaManifest checks the catalog entry of Sotsiaalkindlustusamet:
 // category state at order 40, the GovSSO binding whose start is the service's
 // own LoginStart with the twelve-hour route cap, Renew maintenance on the
-// core's refresh margin, and the single required host-only SESSION cookie on
-// the strict Secure policy.
+// core's refresh margin, the required SESSION cookie and the optional
+// XSRF-TOKEN cookie on the strict Secure policy, and the CSRF header pair.
 func TestSkaManifest(t *testing.T) {
 	plug := Plugin()
 	if plug == nil {
@@ -68,12 +68,19 @@ func TestSkaManifest(t *testing.T) {
 	}
 
 	cookies := m.Policy.Cookies
-	if len(cookies) != 1 {
-		t.Fatalf("Cookies has %d rules, want exactly 1", len(cookies))
+	if len(cookies) != 2 {
+		t.Fatalf("Cookies has %d rules, want exactly 2", len(cookies))
 	}
-	wantCookie := tara.CookieRule{Name: "SESSION", Path: "/", Required: true}
-	if !reflect.DeepEqual(cookies[0], wantCookie) {
-		t.Errorf("cookie rule = %+v, want %+v", cookies[0], wantCookie)
+	wantCookies := []tara.CookieRule{
+		{Name: "SESSION", Path: "/", Required: true},
+		{Name: "XSRF-TOKEN", Path: "/", Required: false},
+	}
+	if !reflect.DeepEqual(cookies, wantCookies) {
+		t.Errorf("cookie rules = %+v, want %+v", cookies, wantCookies)
+	}
+	wantCSRF := tara.CSRFPolicy{Cookie: "XSRF-TOKEN", Header: "X-XSRF-TOKEN"}
+	if m.Policy.CSRF != wantCSRF {
+		t.Errorf("CSRF = %+v, want %+v", m.Policy.CSRF, wantCSRF)
 	}
 
 	bindings := m.Policy.Login.Bindings
@@ -127,26 +134,30 @@ func TestSkaManifest(t *testing.T) {
 	}
 }
 
-// TestSkaCookieEvidence checks the declared cookie against the sanitized
-// measured cookie shape: SESSION on the portal host only, path /, Secure under
-// the strict policy (no UpgradeSecure). XSRF-TOKEN is not persisted.
+// TestSkaCookieEvidence checks the declared cookies against the sanitized
+// measured cookie shape: SESSION required and XSRF-TOKEN optional, both on the
+// portal host only, path /, Secure under the strict policy (no UpgradeSecure).
 func TestSkaCookieEvidence(t *testing.T) {
 	svc := New(Options{})
-	cookies := svc.Manifest().Policy.Cookies
-	if len(cookies) != 1 {
-		t.Fatalf("Cookies has %d rules, want exactly the one SESSION rule", len(cookies))
+	policy := svc.Manifest().Policy
+	cookies := policy.Cookies
+	if len(cookies) != 2 {
+		t.Fatalf("Cookies has %d rules, want exactly the SESSION and XSRF-TOKEN rules", len(cookies))
 	}
-	got := cookies[0]
-	if got.Name != "SESSION" || got.Path != "/" || got.Domain != "" ||
-		!got.Required || got.UpgradeSecure {
-		t.Errorf("cookie rule = %+v, want required host-only strict Secure SESSION on /", got)
+	session := cookies[0]
+	if session.Name != "SESSION" || session.Path != "/" || session.Domain != "" ||
+		!session.Required || session.UpgradeSecure {
+		t.Errorf("SESSION rule = %+v, want required host-only strict Secure on /", session)
+	}
+	csrf := cookies[1]
+	if csrf.Name != "XSRF-TOKEN" || csrf.Path != "/" || csrf.Domain != "" ||
+		csrf.Required || csrf.UpgradeSecure {
+		t.Errorf("XSRF-TOKEN rule = %+v, want optional host-only strict Secure on /", csrf)
+	}
+	if policy.CSRF.Cookie != "XSRF-TOKEN" || policy.CSRF.Header != "X-XSRF-TOKEN" {
+		t.Errorf("CSRF pair = %+v, want XSRF-TOKEN and X-XSRF-TOKEN", policy.CSRF)
 	}
 	if svc.Origin() != "https://iseteenindus.sotsiaalkindlustusamet.ee" {
 		t.Error("service origin is not the measured portal origin")
-	}
-	for _, rule := range cookies {
-		if rule.Name == "XSRF-TOKEN" {
-			t.Error("XSRF-TOKEN is declared, want it not persisted")
-		}
 	}
 }

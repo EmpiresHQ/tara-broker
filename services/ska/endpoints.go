@@ -128,6 +128,41 @@ var endpoints = []tara.Endpoint{
 		OnlyTool:      "inbox",
 	},
 	{
+		Name:          "inquiry_inbox",
+		Method:        "GET",
+		Path:          "/auth/gateway/client-inquiry/portal/api/inbox",
+		Query:         []string{"page", "size"},
+		AgentReadable: true,
+		OnlyTool:      "send_inquiry",
+	},
+	{
+		Name:          "message_subjects",
+		Method:        "GET",
+		Path:          "/auth/gateway/client-inquiry/portal/api/message-subjects",
+		AgentReadable: true,
+		OnlyTool:      "send_inquiry",
+	},
+	{
+		Name:              "inquiry_new",
+		Method:            "POST",
+		Path:              "/auth/gateway/client-inquiry/portal/api/inbox/new",
+		StateChanging:     true,
+		AgentWriteTool:    "send_inquiry",
+		AcceptAny2xx:      true,
+		MultipartJSONPart: "message",
+		ValidateBody:      validateNewInquiryBody,
+	},
+	{
+		Name:              "inquiry_reply",
+		Method:            "POST",
+		Path:              "/auth/gateway/client-inquiry/portal/api/inbox/{id}/reply",
+		StateChanging:     true,
+		AgentWriteTool:    "send_inquiry",
+		AcceptAny2xx:      true,
+		MultipartJSONPart: "reply",
+		ValidateBody:      validateReplyInquiryBody,
+	},
+	{
 		Name:          "documents_incoming",
 		Method:        "GET",
 		Path:          "/auth/gateway/document-management/portal/api/documents/incoming",
@@ -148,5 +183,11 @@ var endpoints = []tara.Endpoint{
 // acceptJSON is the Accept header every request of this plugin sends.
 const acceptJSON = "application/json"
 
-// sessionCookie is the one persisted portal cookie.
+// sessionCookie is the required portal session cookie.
 const sessionCookie = "SESSION"
+
+// csrfCookie is the optional portal CSRF cookie; only named writes use it.
+const csrfCookie = "XSRF-TOKEN"
+
+// csrfHeader is the core-filled header of a named write.
+const csrfHeader = "X-XSRF-TOKEN"

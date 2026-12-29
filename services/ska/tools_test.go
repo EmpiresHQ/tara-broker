@@ -169,7 +169,7 @@ func TestWhoamiBadArgs(t *testing.T) {
 func TestToolsClosedAndReadOnly(t *testing.T) {
 	svc := newTestService()
 	tools := svc.Tools()
-	want := []string{"whoami", "benefits", "payments", "leave_days", "pension", "applications", "inbox"}
+	want := []string{"whoami", "benefits", "payments", "leave_days", "pension", "applications", "inbox", "send_inquiry"}
 	if len(tools) != len(want) {
 		t.Fatalf("Tools() has %d tool(s), want %d", len(tools), len(want))
 	}
@@ -177,8 +177,20 @@ func TestToolsClosedAndReadOnly(t *testing.T) {
 		if tool.Name != want[i] {
 			t.Fatalf("Tools()[%d].Name = %q, want %q", i, tool.Name, want[i])
 		}
-		if tool.Write {
-			t.Errorf("%s declares Write, want read-only", tool.Name)
+		if tool.Name == "send_inquiry" {
+			if !tool.Write || !tool.Confirmed || tool.Dispatch == nil {
+				t.Errorf("send_inquiry is not the declared confirmed write tool")
+			}
+			if len(tool.Actions) != 3 {
+				t.Errorf("send_inquiry Actions = %v, want preview, inquiry and reply", tool.Actions)
+			}
+		} else {
+			if tool.Write {
+				t.Errorf("%s declares Write, want read-only", tool.Name)
+			}
+			if tool.Confirmed || tool.Dispatch != nil {
+				t.Errorf("%s declares confirmation, want read-only", tool.Name)
+			}
 		}
 		if tool.Effect != "" {
 			t.Errorf("%s Effect = %q, want empty", tool.Name, tool.Effect)
@@ -190,9 +202,29 @@ func TestToolsClosedAndReadOnly(t *testing.T) {
 			t.Errorf("%s input schema is not closed", tool.Name)
 		}
 	}
+	writes := map[string]bool{}
 	for _, ep := range svc.Endpoints() {
-		if ep.AgentWriteTool != "" {
-			t.Errorf("endpoint %q declares a write tool, want read-only", ep.Name)
+		if ep.AgentWriteTool == "" {
+			continue
+		}
+		if ep.AgentWriteTool != "send_inquiry" {
+			t.Errorf("endpoint %q names write tool %q, want send_inquiry", ep.Name, ep.AgentWriteTool)
+		}
+		if !ep.StateChanging || ep.AgentReadable {
+			t.Errorf("write endpoint %q is not a state-changing named write", ep.Name)
+		}
+		writes[ep.Method+" "+ep.Path] = true
+	}
+	wantWrites := map[string]bool{
+		"POST /auth/gateway/client-inquiry/portal/api/inbox/new":        true,
+		"POST /auth/gateway/client-inquiry/portal/api/inbox/{id}/reply": true,
+	}
+	if len(writes) != len(wantWrites) {
+		t.Fatalf("write endpoints = %v, want exactly %v", writes, wantWrites)
+	}
+	for key := range wantWrites {
+		if !writes[key] {
+			t.Errorf("missing write endpoint %s", key)
 		}
 	}
 }
