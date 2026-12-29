@@ -783,9 +783,25 @@ func TestCardLoopSkipsAutomaticLoginWithoutUsablePIN(t *testing.T) {
 			p.Clock.AdvanceUntil(t, cardLoopScanStep, func() bool {
 				return fakeCardHelperCallCount(callsPath) == 1
 			})
-			p.Clock.AdvanceUntil(t, tara.LoginPoll, func() bool {
-				return len(cardLoopAuditRows(t, liveStore)) == 1
+			waitCardCondition(t, func() bool {
+				cs, err := liveStore.CardState("health")
+				return err == nil && cs.State == "enrolled" && cs.Owner == cardLoopPersonCode
 			})
+			deadline := time.Now().Add(1500 * time.Millisecond)
+			for {
+				rows := cardLoopAuditRows(t, liveStore)
+				if len(rows) == 1 {
+					break
+				}
+				if len(rows) > 1 {
+					t.Fatalf("the card loop wrote %d audit rows after the PIN replacement, want 1", len(rows))
+				}
+				advanceWhenWaiting(p.Clock)
+				if !time.Now().Before(deadline) {
+					t.Fatal("the card loop did not audit the reconnection after the PIN replacement")
+				}
+				time.Sleep(time.Millisecond)
+			}
 			if _, err := liveStore.LoadSession("health"); err != nil {
 				t.Fatalf("the loop did not reconnect after the PIN replacement: %v", err)
 			}

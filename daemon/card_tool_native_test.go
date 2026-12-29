@@ -230,34 +230,19 @@ func TestLoginWithCardNativeEperBindingFromMCP(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	sess := connectMCP(t, srv.URL+"/mcp", token)
-	type reply struct {
-		res *mcp.CallToolResult
-		err error
-	}
-	ch := make(chan reply, 1)
+	before := finishedCardLogins(t, st)
+	ch := make(chan cardToolReply, 1)
 	go func() {
 		res, err := sess.CallTool(context.Background(), &mcp.CallToolParams{
 			Name: "login_with_card", Arguments: map[string]any{"service": "eperearstikeskus"},
 		})
-		ch <- reply{res, err}
+		ch <- cardToolReply{res, err}
 	}()
-	var res *mcp.CallToolResult
-	deadline := time.Now().Add(1500 * time.Millisecond)
-	for res == nil {
-		select {
-		case r := <-ch:
-			if r.err != nil {
-				t.Fatalf("login_with_card call failed: %v", r.err)
-			}
-			res = r.res
-		default:
-			if !time.Now().Before(deadline) {
-				t.Fatal("login_with_card did not answer within 1.5s")
-			}
-			clock.Advance(tara.LoginPoll)
-			time.Sleep(time.Millisecond)
-		}
+	got := awaitCardToolReply(t, clock, st, before, ch)
+	if got.err != nil {
+		t.Fatalf("login_with_card call failed: %v", got.err)
 	}
+	res := got.res
 	if res.IsError {
 		t.Fatalf("login_with_card failed: %s", cardMCPText(t, res))
 	}
