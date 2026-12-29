@@ -40,7 +40,6 @@ const wantBenefitsListJSON = `{
       "type_group": "FAMILY",
       "domain": "PARENTAL",
       "status": "LOPETATUD",
-      "status_from": "2025-01-01",
       "start_on": "2025-01-01",
       "end_on": "2025-12-31",
       "amount": "80.00",
@@ -100,7 +99,7 @@ const wantBenefitDetailJSON = `{
 }`
 
 const wantPaymentItem1001 = `{
-  "id": 1001,
+  "id": "22222222-3333-4444-8555-666666666661",
   "payout_date": "2026-02-15",
   "payout_amount": 120.5,
   "confirmation_date": "2026-02-10",
@@ -110,7 +109,7 @@ const wantPaymentItem1001 = `{
 }`
 
 const wantPaymentItem1002 = `{
-  "id": 1002,
+  "id": "22222222-3333-4444-8555-666666666662",
   "payout_date": "2026-02-01",
   "payout_amount": 85,
   "confirmation_date": "2026-01-25",
@@ -120,7 +119,7 @@ const wantPaymentItem1002 = `{
 }`
 
 const wantPaymentItem1003 = `{
-  "id": 1003,
+  "id": "22222222-3333-4444-8555-666666666663",
   "payout_date": "2026-01-15",
   "payout_amount": 40.25,
   "confirmation_date": "2026-01-10",
@@ -130,7 +129,7 @@ const wantPaymentItem1003 = `{
 }`
 
 const wantPaymentDetailJSON = `{
-  "id": 1001,
+  "id": "22222222-3333-4444-8555-666666666661",
   "payout_date": "2026-02-15",
   "total_payable_amount": 120.5,
   "canceled": false,
@@ -341,7 +340,7 @@ func TestPaymentsPagingAndDetailAgainstFakePortal(t *testing.T) {
 		t.Errorf("offset past the end did not return the fixed out-of-range refusal")
 	}
 
-	unknown := "9999"
+	unknown := "99999999-9999-4999-8999-999999999999"
 	got, _, err, _ = skaRunTool(t, c, svc, "payments", `{"id":"`+unknown+`"}`)
 	if got != nil || err == nil || tara.CodeOf(err) != tara.CodeResourceDenied ||
 		err.Error() != "resource_denied: not found" {
@@ -400,15 +399,17 @@ func TestDataToolsValidateIDsAndPagingBeforeRequest(t *testing.T) {
 		{name: "benefit empty id", tool: "benefits", args: `{"id":""}`, want: "bad_request: invalid arguments"},
 		{name: "benefit negative offset", tool: "benefits", args: `{"offset":-1}`, want: "bad_request: offset out of range"},
 		{name: "benefit id with offset", tool: "benefits", args: `{"id":"` + fakeSKABenefitID + `","offset":1}`, want: "bad_request: invalid arguments"},
-		{name: "payment traversal id", tool: "payments", args: `{"id":"../1001"}`, want: "bad_request: invalid arguments"},
-		{name: "payment nonnumeric id", tool: "payments", args: `{"id":"1001a"}`, want: "bad_request: invalid arguments"},
+		{name: "payment traversal id", tool: "payments", args: `{"id":"../` + fakeSKAPaymentID + `"}`, want: "bad_request: invalid arguments"},
+		{name: "payment numeric id", tool: "payments", args: `{"id":"1001"}`, want: "bad_request: invalid arguments"},
 		{name: "payment zero id", tool: "payments", args: `{"id":"0"}`, want: "bad_request: invalid arguments"},
+		{name: "payment malformed uuid", tool: "payments", args: `{"id":"22222222333344448555666666666661"}`, want: "bad_request: invalid arguments"},
+		{name: "payment nonnumeric suffix uuid", tool: "payments", args: `{"id":"22222222-3333-4444-8555-66666666666z"}`, want: "bad_request: invalid arguments"},
 		{name: "payment empty id", tool: "payments", args: `{"id":""}`, want: "bad_request: invalid arguments"},
 		{name: "payment zero limit", tool: "payments", args: `{"limit":0}`, want: "bad_request: invalid arguments"},
 		{name: "payment big limit", tool: "payments", args: `{"limit":26}`, want: "bad_request: invalid arguments"},
 		{name: "payment negative offset", tool: "payments", args: `{"offset":-1}`, want: "bad_request: offset out of range"},
-		{name: "payment id with offset", tool: "payments", args: `{"id":"1001","offset":1}`, want: "bad_request: invalid arguments"},
-		{name: "payment id with limit", tool: "payments", args: `{"id":"1001","limit":1}`, want: "bad_request: invalid arguments"},
+		{name: "payment id with offset", tool: "payments", args: `{"id":"` + fakeSKAPaymentID + `","offset":1}`, want: "bad_request: invalid arguments"},
+		{name: "payment id with limit", tool: "payments", args: `{"id":"` + fakeSKAPaymentID + `","limit":1}`, want: "bad_request: invalid arguments"},
 		{name: "unknown argument", tool: "payments", args: `{"zz_unknown":1}`, want: "bad_request: invalid arguments"},
 	}
 	for _, tc := range cases {
@@ -550,9 +551,10 @@ func TestDataToolsRejectUnrecognizedShapes(t *testing.T) {
 	benefitArgs := `{"id":"` + fakeSKABenefitID + `"}`
 	paymentArgs := `{"id":"` + fakeSKAPaymentID + `"}`
 	invalidPaymentIDPage := `{"content":[` +
-		strings.Replace(fakeSKAPaymentItems[0], `"id":1001`, `"id":"../x"`, 1) +
+		strings.Replace(fakeSKAPaymentItems[0],
+			`"id":"22222222-3333-4444-8555-666666666661"`, `"id":"../x"`, 1) +
 		`],"totalElements":1,"totalPages":1}`
-	missingPaymentDetails := `{"id":1001,"payoutDate":"2026-02-15","totalPayableAmount":1,` +
+	missingPaymentDetails := `{"id":"22222222-3333-4444-8555-666666666661","payoutDate":"2026-02-15","totalPayableAmount":1,` +
 		`"canceled":false,"closingInfo":{"closed":false,"closingTime":null},` +
 		`"confirmedDate":null,"personName":"MARI MAASIKAS","receiverId":123456}`
 	cases := []struct {
@@ -584,7 +586,7 @@ func TestDataToolsRejectUnrecognizedShapes(t *testing.T) {
 		},
 		{
 			name: "payment detail only id", tool: "payments", args: paymentArgs,
-			endpoint: "payment", body: `{"id":1001}`,
+			endpoint: "payment", body: `{"id":"22222222-3333-4444-8555-666666666661"}`,
 		},
 		{
 			name: "payment detail missing calculation", tool: "payments", args: paymentArgs,

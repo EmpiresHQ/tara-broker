@@ -30,10 +30,11 @@ const (
 		},
 		"required": ["failed_sections"]
 	}`
-	leaveDaysDescription = "Combines Sotsiaalkindlustusamet allowance planning (days left and the last date " +
-		"to plan) with paternity leave (planned and unplanned days). Type words stay unchanged: CHILD_LEAVE " +
-		"is child leave, CHILD_ALLOWANCE is child allowance and PATERNITY_LEAVE is paternity leave. " +
-		"Subjects are omitted because their shape has not been seen. failed_sections names a part that did not answer."
+	leaveDaysDescription = "Combines Sotsiaalkindlustusamet allowance planning with paternity leave " +
+		"(planned and unplanned days). Plan fields depend on type: CHILD_LEAVE has child, unused_days and " +
+		"last_plannable_date; CHILD_ALLOWANCE and family allowance have monthly_amount, monthly_rate and " +
+		"period. Type words stay unchanged; birth dates return as YYYY-MM-DD. failed_sections names a " +
+		"part that did not answer."
 )
 
 type leaveDaysResult struct {
@@ -131,36 +132,58 @@ func projectAllowancePlan(obj map[string]json.RawMessage) (map[string]any, error
 	out := make(map[string]any)
 	if err := copyLeafFields(out, obj,
 		leafField{from: "type", to: "type", kind: leafFilteredNonEmptyString},
-		leafField{from: "unusedDays", to: "unused_days", kind: leafNumber},
-		leafField{from: "lastPlannableDate", to: "last_plannable_date", kind: leafDate},
-		leafField{from: "monthlyAmount", to: "monthly_amount", kind: leafAmount},
-		leafField{from: "monthlyRate", to: "monthly_rate", kind: leafAmount},
 	); err != nil {
 		return nil, err
 	}
-	if err := projectObjectField(out, obj, "child", "child", false,
-		func(child map[string]json.RawMessage) (map[string]any, error) {
-			item := make(map[string]any)
-			err := copyLeafFields(item, child,
-				leafField{from: "id", to: "id", kind: leafFilteredID},
-				leafField{from: "name", to: "name", kind: leafFilteredNonEmptyString},
-			)
-			return item, err
-		}); err != nil {
+	if err := copyLeafFields(out, obj,
+		leafField{from: "unusedDays", to: "unused_days", kind: leafNumber, optional: true},
+		leafField{from: "lastPlannableDate", to: "last_plannable_date", kind: leafDate, optional: true},
+		leafField{from: "monthlyAmount", to: "monthly_amount", kind: leafAmount, optional: true},
+		leafField{from: "monthlyRate", to: "monthly_rate", kind: leafAmount, optional: true},
+	); err != nil {
 		return nil, err
 	}
-	if err := projectObjectField(out, obj, "period", "period", false,
-		func(period map[string]json.RawMessage) (map[string]any, error) {
-			item := make(map[string]any)
-			err := copyLeafFields(item, period,
-				leafField{from: "startOn", to: "start_on", kind: leafDate},
-				leafField{from: "endOn", to: "end_on", kind: leafDate},
-			)
-			return item, err
-		}); err != nil {
+	if err := projectOptionalObjectField(out, obj, "child", "child", false, projectAllowanceChild); err != nil {
 		return nil, err
+	}
+	if err := projectOptionalObjectField(out, obj, "period", "period", false, projectAllowancePeriod); err != nil {
+		return nil, err
+	}
+	planType, _ := out["type"].(string)
+	switch planType {
+	case "CHILD_LEAVE":
+		if !hasPlanField(obj, "child") || !hasPlanField(obj, "unusedDays") || !hasPlanField(obj, "lastPlannableDate") {
+			return nil, errUnreadableAnswer
+		}
+	case "CHILD_ALLOWANCE", "ALLOWANCE_FOR_FAMILIES_WITH_MANY_CHILDREN":
+		if !hasPlanField(obj, "monthlyAmount") || !hasPlanField(obj, "monthlyRate") || !hasPlanField(obj, "period") {
+			return nil, errUnreadableAnswer
+		}
 	}
 	return out, nil
+}
+
+func hasPlanField(obj map[string]json.RawMessage, name string) bool {
+	_, ok := obj[name]
+	return ok
+}
+
+func projectAllowanceChild(child map[string]json.RawMessage) (map[string]any, error) {
+	item := make(map[string]any)
+	err := copyLeafFields(item, child,
+		leafField{from: "id", to: "id", kind: leafFilteredID},
+		leafField{from: "name", to: "name", kind: leafFilteredNonEmptyString},
+	)
+	return item, err
+}
+
+func projectAllowancePeriod(period map[string]json.RawMessage) (map[string]any, error) {
+	item := make(map[string]any)
+	err := copyLeafFields(item, period,
+		leafField{from: "startOn", to: "start_on", kind: leafDate},
+		leafField{from: "endOn", to: "end_on", kind: leafDate},
+	)
+	return item, err
 }
 
 func fetchPaternityLeave(ctx context.Context, c tara.Client) (map[string]any, error) {
@@ -178,7 +201,7 @@ func fetchPaternityLeave(ctx context.Context, c tara.Client) (map[string]any, er
 			if err := copyLeafFields(item, obj,
 				leafField{from: "id", to: "id", kind: leafFilteredID},
 				leafField{from: "allowanceType", to: "allowance_type", kind: leafFilteredNonEmptyString},
-				leafField{from: "dateOfBirth", to: "date_of_birth", kind: leafDate},
+				leafField{from: "dateOfBirth", to: "date_of_birth", kind: leafDayFirstDate},
 				leafField{from: "plannedDays", to: "planned_days", kind: leafNumber},
 				leafField{from: "unplannedDays", to: "unplanned_days", kind: leafNumber},
 				leafField{from: "planningAllowed", to: "planning_allowed", kind: leafBool},

@@ -51,13 +51,16 @@ func TestRegressionFilteringExamples(t *testing.T) {
 	t.Run("nested text and fields", func(t *testing.T) {
 		planning := `{` +
 			`"customerPlanningAllowed":true,` +
-			`"allowancePlans":[{"type":"CHILD_LEAVE",` +
+			`"allowancePlans":[` +
+			`{"type":"CHILD_LEAVE",` +
 			`"child":{"id":"50001010002","name":"JURI ` + accountLike + ` /relative/document",` +
 			`"iBAN":123456789,"hRef":"/relative/document","safe_field":"SAFE"},` +
 			`"unusedDays":120,"lastPlannableDate":"2026-12-31",` +
+			`"hidden_key":"key leak"},` +
+			`{"type":"CHILD_ALLOWANCE",` +
 			`"monthlyAmount":"1000.50","monthlyRate":1.5,` +
-			`"period":{"startOn":"2026-01-01","endOn":"2026-12-31"},` +
-			`"hidden_key":"key leak"}]}`
+			`"period":{"startOn":"2026-01-01","endOn":"2026-12-31"}}` +
+			`]}`
 		births := `{"births":[]}`
 		got, err := callFakeTool(t, "leave_days", `{}`, map[string]string{
 			"allowance_planning": planning,
@@ -72,8 +75,8 @@ func TestRegressionFilteringExamples(t *testing.T) {
 			t.Fatal("allowance_planning section is missing")
 		}
 		plans, ok := section["allowance_plans"].([]any)
-		if !ok || len(plans) != 1 {
-			t.Fatalf("allowance_plans has %d item(s), want 1", len(plans))
+		if !ok || len(plans) != 2 {
+			t.Fatalf("allowance_plans has %d item(s), want 2", len(plans))
 		}
 		plan, ok := plans[0].(map[string]any)
 		if !ok {
@@ -92,7 +95,8 @@ func TestRegressionFilteringExamples(t *testing.T) {
 				t.Errorf("nested child kept unlisted field %q", key)
 			}
 		}
-		if plan["monthly_amount"] != "1000.50" {
+		allowance, ok := plans[1].(map[string]any)
+		if !ok || allowance["monthly_amount"] != "1000.50" {
 			t.Errorf("typed decimal amount was changed by the text filter")
 		}
 		text := taratestJSONText(t, got)
@@ -150,6 +154,9 @@ func TestRegressionFilteringExamples(t *testing.T) {
 func TestTypedFieldsRejectBadShapes(t *testing.T) {
 	validPlan := `{"customerPlanningAllowed":true,"allowancePlans":[{"type":"CHILD_LEAVE",` +
 		`"child":{"id":"50001010002","name":"JURI MAASIKAS"},` +
+		`"unusedDays":120,"lastPlannableDate":"2026-12-31"}]}`
+	validChildLeaveAmounts := `{"customerPlanningAllowed":true,"allowancePlans":[{"type":"CHILD_LEAVE",` +
+		`"child":{"id":"50001010002","name":"JURI MAASIKAS"},` +
 		`"unusedDays":120,"lastPlannableDate":"2026-12-31",` +
 		`"monthlyAmount":1000.5,"monthlyRate":1.5,` +
 		`"period":{"startOn":"2026-01-01","endOn":"2026-12-31"}}]}`
@@ -158,9 +165,9 @@ func TestTypedFieldsRejectBadShapes(t *testing.T) {
 		body string
 	}{
 		{name: "bad date", body: replaceOnce(t, validPlan, `"lastPlannableDate":"2026-12-31"`, `"lastPlannableDate":"31.12.2026"`)},
-		{name: "bad amount", body: replaceOnce(t, validPlan, `1000.5`, `"1e3"`)},
+		{name: "bad amount", body: replaceOnce(t, validChildLeaveAmounts, `1000.5`, `"1e3"`)},
 		{name: "null date", body: replaceOnce(t, validPlan, `"lastPlannableDate":"2026-12-31"`, `"lastPlannableDate":null`)},
-		{name: "null amount", body: replaceOnce(t, validPlan, `1000.5`, `null`)},
+		{name: "null amount", body: replaceOnce(t, validChildLeaveAmounts, `1000.5`, `null`)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

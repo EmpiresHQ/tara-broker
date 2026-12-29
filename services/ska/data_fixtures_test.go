@@ -11,9 +11,9 @@ const (
 	fakeSKAAccount     = "EE001234567890123456"
 	fakeSKABenefitID   = "11111111-2222-4333-8444-555555555555"
 	fakeSKABenefitID2  = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
-	fakeSKAPaymentID   = "1001"
-	fakeSKAPaymentID2  = "1002"
-	fakeSKAPaymentID3  = "1003"
+	fakeSKAPaymentID   = "22222222-3333-4444-8555-666666666661"
+	fakeSKAPaymentID2  = "22222222-3333-4444-8555-666666666662"
+	fakeSKAPaymentID3  = "22222222-3333-4444-8555-666666666663"
 	fakeSKAMaskedValue = "****3456"
 )
 
@@ -45,7 +45,6 @@ const fakeSKABenefitsListJSON = `[
     "typeGroup": "FAMILY",
     "domain": "PARENTAL",
     "status": "LOPETATUD",
-    "statusFrom": "2025-01-01",
     "startOn": "2025-01-01",
     "endOn": "2025-12-31",
     "amount": "80.00",
@@ -118,7 +117,7 @@ const fakeSKABenefitDetailJSON = `{
 }`
 
 const fakeSKAPaymentDetailJSON = `{
-  "id": 1001,
+  "id": "22222222-3333-4444-8555-666666666661",
   "payoutDate": "2026-02-15",
   "totalPayableAmount": 120.5,
   "canceled": false,
@@ -180,9 +179,9 @@ const fakeSKAPaymentDetailJSON = `{
 }`
 
 var fakeSKAPaymentItems = []string{
-	`{"id":1001,"payoutDate":"2026-02-15","payoutAmount":120.5,"confirmationDate":"2026-02-10","canceled":false,"closingInfo":{"closed":false,"closingTime":null},"receiverId":123456,"accountNumber":"EE001234567890123456"}`,
-	`{"id":1002,"payoutDate":"2026-02-01","payoutAmount":85,"confirmationDate":"2026-01-25","canceled":false,"closingInfo":{"closed":false,"closingTime":null},"receiverId":123456,"unlistedAccount":"EE001234567890123456"}`,
-	`{"id":1003,"payoutDate":"2026-01-15","payoutAmount":40.25,"confirmationDate":"2026-01-10","canceled":true,"closingInfo":{"closed":true,"closingTime":"2026-01-20T12:00:00"},"receiverId":123456}`,
+	`{"id":"22222222-3333-4444-8555-666666666661","payoutDate":"2026-02-15","payoutAmount":120.5,"confirmationDate":"2026-02-10","canceled":false,"closingInfo":{"closed":false,"closingTime":null},"receiverId":123456,"accountNumber":"EE001234567890123456"}`,
+	`{"id":"22222222-3333-4444-8555-666666666662","payoutDate":"2026-02-01","payoutAmount":85,"confirmationDate":"2026-01-25","canceled":false,"closingInfo":{"closed":false,"closingTime":null},"receiverId":123456,"unlistedAccount":"EE001234567890123456"}`,
+	`{"id":"22222222-3333-4444-8555-666666666663","payoutDate":"2026-01-15","payoutAmount":40.25,"confirmationDate":"2026-01-10","canceled":true,"closingInfo":{"closed":true,"closingTime":"2026-01-20T12:00:00"},"receiverId":123456}`,
 }
 
 func fakeSKAPaymentsPageJSON(page, size int) string {
