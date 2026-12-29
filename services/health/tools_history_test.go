@@ -374,7 +374,7 @@ func TestHistoryUnknownArgument(t *testing.T) {
 // requireHistoryExpected runs the history tool on its fixture and compares the
 // envelope with the expected file of E4-S1. Neither side is printed on a
 // mismatch: the fixture is a portal answer and never belongs in test output.
-func requireHistoryExpected(t *testing.T, args string) {
+func requireHistoryExpected(t *testing.T, args string) any {
 	t.Helper()
 	expected := taratest.Testdata(t, "expected/history.json")
 
@@ -404,48 +404,21 @@ func requireHistoryExpected(t *testing.T, args string) {
 	}
 	taratest.RequireAccept(t, "history", req, acceptAny)
 	requirePersonalCode(t, "history", req, testSubject)
+	return got
 }
 
 // TestHistoryMatchesExpected checks the projection of E4-S1 against the
-// fixture, and that the tool declares the list output schema.
+// fixture for default and explicit arguments, and that the tool declares the
+// list output schema.
 func TestHistoryMatchesExpected(t *testing.T) {
-	requireHistoryExpected(t, `{"months":60,"offset":0}`)
-	taratest.RequireJSON(t, "the output schema of history", taratest.ToolNamed(t, newTestService(), "history").OutputSchema, wantListSchema)
-}
-
-// TestHistoryNotTheAnswer checks that the result is the projection and not the
-// portal's answer: the fields E4-S1 leaves out are gone, and the projected
-// list still has one item per answer item.
-func TestHistoryNotTheAnswer(t *testing.T) {
-	fc := newToolClient(t)
-	fc.On("health-history", 200, taratest.Testdata(t, "health-history.json"))
-
-	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-	op.Now = historyNow
-	got, err := callTool(t, op, "history", "")
-	if err != nil {
-		t.Fatalf("history returned an error (code %q)", tara.CodeOf(err))
-	}
+	got := requireHistoryExpected(t, "")
 	envelope, ok := got.(map[string]any)
 	if !ok {
-		t.Fatalf("history did not return an envelope")
+		t.Fatal("history did not return an envelope")
 	}
-	if total, want := envelope["total"], 3; total != want {
-		t.Errorf("history total = %v, want %d", total, want)
+	if total, ok := envelope["total"].(int); !ok || total != 3 {
+		t.Errorf("history total = %v, want 3", envelope["total"])
 	}
-	items, ok := envelope["items"].([]any)
-	if !ok || len(items) != 3 {
-		t.Fatalf("history returned %d items, want 3", len(items))
-	}
-	for i, item := range items {
-		object, ok := item.(map[string]any)
-		if !ok {
-			t.Fatalf("item %d is not an object", i)
-		}
-		for _, dropped := range []string{"id", "organizationCode", "source", "permedServiceType"} {
-			if _, present := object[dropped]; present {
-				t.Errorf("item %d keeps %q, which E4-S1 leaves out", i, dropped)
-			}
-		}
-	}
+	requireHistoryExpected(t, `{"months":60,"offset":0}`)
+	taratest.RequireJSON(t, "the output schema of history", taratest.ToolNamed(t, newTestService(), "history").OutputSchema, wantListSchema)
 }

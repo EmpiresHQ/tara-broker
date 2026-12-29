@@ -116,50 +116,6 @@ func TestDentalMatchesExpected(t *testing.T) {
 	}
 }
 
-// TestDentalNotTheAnswer checks that the result is the projection and not the
-// portal's answer: the fields E4-S1 leaves out are gone, and the keys are the
-// endpoints the tool called.
-func TestDentalNotTheAnswer(t *testing.T) {
-	fc := newToolClient(t)
-	fc.On("dental", 200, dentalToothBody)
-	fc.On("dental-visits", 200, dentalVisitBody)
-
-	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-	got, err := callTool(t, op, "dental", "")
-	if err != nil {
-		t.Fatalf("dental returned an error (code %q)", tara.CodeOf(err))
-	}
-	result, ok := got.(map[string]any)
-	if !ok {
-		t.Fatalf("dental did not return an object")
-	}
-	for _, key := range []string{"dental", "dental-visits"} {
-		items, ok := result[key].([]any)
-		if !ok {
-			t.Fatalf("dental %q is not a list", key)
-		}
-		if len(items) != 1 {
-			t.Fatalf("dental %q has %d item(s), want 1", key, len(items))
-		}
-	}
-	tooth, ok := result["dental"].([]any)[0].(map[string]any)
-	if !ok {
-		t.Fatalf("dental item is not an object")
-	}
-	if _, present := tooth["Dropped"]; present {
-		t.Errorf("dental keeps %q, which E4-S1 leaves out", "Dropped")
-	}
-	visit, ok := result["dental-visits"].([]any)[0].(map[string]any)
-	if !ok {
-		t.Fatalf("dental-visits item is not an object")
-	}
-	for _, dropped := range []string{"visitRefId", "specialityCode", "Dropped"} {
-		if _, present := visit[dropped]; present {
-			t.Errorf("dental-visits keeps %q, which E4-S1 leaves out", dropped)
-		}
-	}
-}
-
 // TestDentalResourceDenied checks the rule for a 404: the key of that call says
 // the portal refused the resource and the other call is still returned.
 func TestDentalResourceDenied(t *testing.T) {

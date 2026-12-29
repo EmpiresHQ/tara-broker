@@ -753,6 +753,14 @@ func TestCompleteLogin(t *testing.T) {
 	if want := time.Unix(1766000000, 0); !expiresAt.Equal(want) {
 		t.Errorf("CompleteLogin() expiry = %v, want %v", expiresAt.UTC(), want.UTC())
 	}
+	reqs := fc.Requests()
+	if len(reqs) != 2 {
+		t.Fatalf("CompleteLogin() made %d request(s), want 2", len(reqs))
+	}
+	if reqs[0].Endpoint != "current-user" || reqs[1].Endpoint != "token-info" {
+		t.Errorf("CompleteLogin() asked for %q then %q, want current-user then token-info",
+			reqs[0].Endpoint, reqs[1].Endpoint)
+	}
 
 	fc.On("token-info", 401, "")
 	if _, _, err := newTestService().CompleteLogin(context.Background(), fc); !errors.Is(err, tara.ErrExpired) {

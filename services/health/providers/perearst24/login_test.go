@@ -1247,63 +1247,36 @@ func TestDifferentBrandNoCookies(t *testing.T) {
 		})
 	}
 
-	t.Run("local loopback IP fake portal still mints", func(t *testing.T) {
-		local := newFakePortalAt(t, "https://127.0.0.1")
-		localSvc := newService(local.Origin())
-		localBinding := localSvc.loginBinding()
-		if err := authn.ValidateBinding(localBinding, localSvc.Origin()); err != nil {
-			t.Fatalf("the local loopback binding did not validate: %v", err)
-		}
-		offers := localBinding.Provider.Offers()
-		if len(offers) != 2 {
-			t.Fatalf("local binding offers %d method(s), want classic Smart-ID and the local ID card", len(offers))
-		}
-		client := local.NewClient()
-		io := &testPortalIO{t: t, f: local, c: client}
-		start, err := localBinding.Prepare(context.Background(), io, offers[0])
-		if err != nil {
-			t.Fatalf("Prepare failed on a loopback fake origin: %v", err)
-		}
-		if start.SessionToken == "" {
-			t.Error("loopback fake Prepare returned no session token")
-		}
-		lu, err := url.Parse(local.Origin() + "/api/")
-		if err != nil {
-			t.Fatal("fake origin does not parse")
-		}
-		if c := cookieByName(client.Jar.Cookies(lu), "CERTIFIC_SESSION_ID"); c == nil || c.Value != "synthetic-preauth-1" {
-			t.Error("loopback fake Prepare did not receive the pre-auth cookie")
-		}
-	})
-
-	t.Run("local fake portal still mints", func(t *testing.T) {
-		local := newFakePortalAt(t, "https://perearst24.test")
-		localSvc := newService(local.Origin())
-		localBinding := localSvc.loginBinding()
-		if err := authn.ValidateBinding(localBinding, localSvc.Origin()); err != nil {
-			t.Fatalf("the local binding did not validate: %v", err)
-		}
-		offers := localBinding.Provider.Offers()
-		if len(offers) != 2 {
-			t.Fatalf("local binding offers %d method(s), want classic Smart-ID and the local ID card", len(offers))
-		}
-		client := local.NewClient()
-		io := &testPortalIO{t: t, f: local, c: client}
-		start, err := localBinding.Prepare(context.Background(), io, offers[0])
-		if err != nil {
-			t.Fatalf("Prepare failed on a local fake origin: %v", err)
-		}
-		if start.SessionToken == "" {
-			t.Error("local fake Prepare returned no session token")
-		}
-		lu, err := url.Parse(local.Origin() + "/api/")
-		if err != nil {
-			t.Fatal("fake origin does not parse")
-		}
-		if c := cookieByName(client.Jar.Cookies(lu), "CERTIFIC_SESSION_ID"); c == nil || c.Value != "synthetic-preauth-1" {
-			t.Error("local fake Prepare did not receive the pre-auth cookie")
-		}
-	})
+	for _, origin := range []string{"https://127.0.0.1", "https://perearst24.test"} {
+		t.Run("local fake portal "+origin, func(t *testing.T) {
+			local := newFakePortalAt(t, origin)
+			localSvc := newService(local.Origin())
+			localBinding := localSvc.loginBinding()
+			if err := authn.ValidateBinding(localBinding, localSvc.Origin()); err != nil {
+				t.Fatalf("the local binding did not validate: %v", err)
+			}
+			offers := localBinding.Provider.Offers()
+			if len(offers) != 2 {
+				t.Fatalf("local binding offers %d method(s), want classic Smart-ID and the local ID card", len(offers))
+			}
+			client := local.NewClient()
+			io := &testPortalIO{t: t, f: local, c: client}
+			start, err := localBinding.Prepare(context.Background(), io, offers[0])
+			if err != nil {
+				t.Fatalf("Prepare failed on a local fake origin: %v", err)
+			}
+			if start.SessionToken == "" {
+				t.Error("local fake Prepare returned no session token")
+			}
+			lu, err := url.Parse(local.Origin() + "/api/")
+			if err != nil {
+				t.Fatal("fake origin does not parse")
+			}
+			if c := cookieByName(client.Jar.Cookies(lu), "CERTIFIC_SESSION_ID"); c == nil || c.Value != "synthetic-preauth-1" {
+				t.Error("local fake Prepare did not receive the pre-auth cookie")
+			}
+		})
+	}
 }
 
 // TestSameJarFinalize checks the measured mint and finish shapes on the same

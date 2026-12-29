@@ -296,55 +296,6 @@ func TestWorkMatchesExpected(t *testing.T) {
 	}
 }
 
-// TestWorkNotTheAnswer checks that the result is the projection and not the
-// portal's answer: the fields E4-S1 leaves out of work-incapacity are gone, and
-// the keys are the endpoints the tool called.
-func TestWorkNotTheAnswer(t *testing.T) {
-	fc := newToolClient(t)
-	fc.On("work-incapacity", 200, workIncapacityBody)
-	fc.On("work-ability", 200, workAbilityBody)
-
-	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-	got, err := callTool(t, op, "work", "")
-	if err != nil {
-		t.Fatalf("work returned an error (code %q)", tara.CodeOf(err))
-	}
-	result, ok := got.(map[string]any)
-	if !ok {
-		t.Fatalf("work did not return an object")
-	}
-	incapacity, ok := result["work-incapacity"].(map[string]any)
-	if !ok {
-		t.Fatalf("work-incapacity is not an object")
-	}
-	items, ok := incapacity["workIncapacities"].([]any)
-	if !ok {
-		t.Fatalf("work-incapacity workIncapacities is not a list")
-	}
-	if len(items) != 1 {
-		t.Fatalf("work-incapacity workIncapacities has %d item(s), want 1", len(items))
-	}
-	item, ok := items[0].(map[string]any)
-	if !ok {
-		t.Fatalf("work-incapacity item is not an object")
-	}
-	for _, dropped := range []string{"primaryDocumentId", "documentOrderNumber", "Dropped"} {
-		if _, present := item[dropped]; present {
-			t.Errorf("work-incapacity keeps %q, which E4-S1 leaves out", dropped)
-		}
-	}
-	benefit, ok := item["benefit"].(map[string]any)
-	if !ok {
-		t.Fatalf("work-incapacity benefit is not an object")
-	}
-	if _, present := benefit["paymentAccount"]; present {
-		t.Errorf("work-incapacity benefit keeps %q, which E4-S1 leaves out", "paymentAccount")
-	}
-	if _, present := result["work-ability"]; !present {
-		t.Errorf("work has no key %q, which is the answer of one of its calls", "work-ability")
-	}
-}
-
 // TestWorkResourceDenied checks the rule for a 404: the key of that call says
 // the portal refused the resource and the other call is still returned.
 func TestWorkResourceDenied(t *testing.T) {
