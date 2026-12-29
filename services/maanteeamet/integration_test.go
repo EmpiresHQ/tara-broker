@@ -18,7 +18,7 @@ import (
 
 // TestPortalLifecycle runs the Maanteeamet portal on the shared offline
 // lifecycle harness: the GovSSO/TARA chain, the four exact session cookies,
-// Passive maintenance with no keepalive, restart recovery, passive expiry and
+// Probe maintenance and the four-hour cap, restart recovery, expiry and
 // disable.
 func TestPortalLifecycle(t *testing.T) {
 	taratest.CheckPortal(t, mntPortalCase)
@@ -31,6 +31,7 @@ func mntPortalCase(t *testing.T) taratest.PortalCase {
 
 	var (
 		loginStatus       tara.Status
+		loginStart        time.Time
 		initialCookies    mntCookieValues
 		requestsAtCallEnd int
 	)
@@ -45,6 +46,7 @@ func mntPortalCase(t *testing.T) taratest.PortalCase {
 		},
 		Login: func(t *testing.T, broker tara.Broker, offer authn.Offer) {
 			t.Helper()
+			loginStart = f.clock.Now()
 			mntLogin(t, f, broker, offer)
 			initialCookies = f.latestCookies()
 			if initialCookies.JSessionID == "" || initialCookies.ClientID == "" ||
@@ -70,11 +72,11 @@ func mntPortalCase(t *testing.T) taratest.PortalCase {
 			case "login":
 				st := mntStatusNow(t, broker, label)
 				requireMntIdentity(t, label, st, "SELF")
-				if st.ExpiryBasis != "estimated" {
-					t.Fatalf("the login expiry basis is %q, want estimated", st.ExpiryBasis)
+				if st.ExpiryBasis != "capped" {
+					t.Fatalf("the login expiry basis is %q, want capped", st.ExpiryBasis)
 				}
-				if !st.ExpiresAt.Equal(st.RefreshedAt.Add(sessionEstimate)) {
-					t.Fatal("the login expiry is not the 15-minute Passive estimate")
+				if !st.ExpiresAt.Equal(loginStart.Add(sessionMaxAge)) {
+					t.Fatal("the login expiry is not four hours from authentication")
 				}
 				loginStatus = st
 				proof := f.requestsTo(f.origin, http.MethodGet, fakeMntPagePath)
@@ -107,7 +109,7 @@ func mntPortalCase(t *testing.T) taratest.PortalCase {
 				st := mntStatusNow(t, broker, label)
 				requireMntIdentity(t, label, st, "SELF")
 				if !st.ExpiresAt.Equal(loginStatus.ExpiresAt) || !st.RefreshedAt.Equal(loginStatus.RefreshedAt) {
-					t.Fatal("a verified call changed the Passive expiry or refresh time")
+					t.Fatal("a verified call changed the session expiry or refresh time")
 				}
 				before := len(f.requestsTo(f.origin, http.MethodGet, fakeMntPagePath))
 				result, subject, err, ran := mntRunTool(t, broker, svc, "whoami", `{}`)
@@ -131,8 +133,8 @@ func mntPortalCase(t *testing.T) taratest.PortalCase {
 			case "recovery":
 				st := mntStatusNow(t, broker, label)
 				requireMntIdentity(t, label, st, "")
-				if st.ExpiryBasis != "estimated" || !st.ExpiresAt.Equal(loginStatus.ExpiresAt) {
-					t.Fatal("Passive recovery changed the bounded expiry")
+				if st.ExpiryBasis != "capped" || !st.ExpiresAt.Equal(loginStatus.ExpiresAt) {
+					t.Fatal("recovery changed the original session limit")
 				}
 				if st.LastError != "" {
 					t.Fatalf("recovery left error %q, want none", st.LastError)
@@ -146,7 +148,7 @@ func mntPortalCase(t *testing.T) taratest.PortalCase {
 				}
 				for _, rec := range post {
 					if rec.Origin != f.origin || rec.Method != http.MethodGet || rec.Path != fakeMntPagePath {
-						t.Fatalf("recovery sent an undeclared request %s %s", rec.Method, rec.Path)
+						t.Fatalf("a probe or recovery sent an undeclared request %s %s", rec.Method, rec.Path)
 					}
 					requireMntOnlySessionCookies(t, "a recovery request", rec, initialCookies)
 				}
@@ -157,7 +159,7 @@ func mntPortalCase(t *testing.T) taratest.PortalCase {
 					t.Fatalf("state after the estimate = %q with reason %q, want not_connected/expired", st.State, st.Reason)
 				}
 				if !st.ExpiresAt.IsZero() {
-					t.Fatal("an expired Passive session still reports an expiry")
+					t.Fatal("an expired session still reports an expiry")
 				}
 
 			case "disable":
@@ -301,8 +303,8 @@ func TestRestartRecoveryUsesStoredCookies(t *testing.T) {
 	})
 	after := mntStatusNow(t, c, "after restart")
 	requireMntIdentity(t, "after restart", after, "")
-	if !after.ExpiresAt.Equal(before.ExpiresAt) || after.ExpiryBasis != "estimated" {
-		t.Fatal("restart recovery changed the Passive estimate")
+	if !after.ExpiresAt.Equal(before.ExpiresAt) || after.ExpiryBasis != "capped" {
+		t.Fatal("restart recovery changed the original session limit")
 	}
 	post := f.Requests()[mark:]
 	if len(post) == 0 {
@@ -316,6 +318,326 @@ func TestRestartRecoveryUsesStoredCookies(t *testing.T) {
 	}
 	if got := f.countOriginMethodPath(f.origin, http.MethodGet, fakeMntLoginStartPath); got != 1 {
 		t.Fatalf("restart started a new login (%d starts)", got)
+	}
+}
+
+func requireMntPending(t *testing.T, clock *fakeportal.FakeClock, due time.Time) {
+	t.Helper()
+	fakeportal.Eventually(t, func() bool {
+		for _, at := range clock.PendingDeadlines() {
+			if at.Equal(due) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func TestProbeChecksEveryFourMinutesAndEndsAtLimit(t *testing.T) {
+	f := newMntFake(t)
+	svc := New(Options{Origin: f.origin})
+	loginStart := f.clock.Now()
+	c, st := openMntCoreAt(t, f, svc, filepath.Join(t.TempDir(), "state"))
+	defer func() { c.Close(); _ = st.Close() }()
+	mntLogin(t, f, c, mntOffer(t, c, tara.LoginSmartIDQR))
+
+	login := mntStatusNow(t, c, "after login")
+	limit := loginStart.Add(sessionMaxAge)
+	if login.ExpiryBasis != "capped" || !login.ExpiresAt.Equal(limit) {
+		t.Fatalf("login expiry basis %q at %v, want capped at the original limit %v",
+			login.ExpiryBasis, login.ExpiresAt.Sub(loginStart), limit.Sub(loginStart))
+	}
+	pageCount := func() int {
+		return len(f.requestsTo(f.origin, http.MethodGet, fakeMntPagePath))
+	}
+	before := pageCount()
+	if before != 2 {
+		t.Fatalf("login made %d page request(s), want CompleteLogin and VerifySelf", before)
+	}
+	probeAt := login.RefreshedAt.Add(sessionEvery)
+	requireMntPending(t, f.clock, probeAt)
+	f.clock.Advance(sessionEvery - time.Second)
+	if got := pageCount(); got != before {
+		t.Fatalf("the session was checked early: %d page request(s), want %d", got, before)
+	}
+	f.clock.Advance(time.Second)
+	fakeportal.Eventually(t, func() bool { return pageCount() == before+1 })
+
+	// Checks run every four minutes until the original four-hour limit.
+	const checksBeforeLimit = 59 // 4, 8, ..., 236 minutes
+	for i := 2; i <= checksBeforeLimit; i++ {
+		next := login.RefreshedAt.Add(time.Duration(i) * sessionEvery)
+		requireMntPending(t, f.clock, next)
+		stNow := mntStatusNow(t, c, "during probe checks")
+		if stNow.State != tara.StateConnected || !stNow.ExpiresAt.Equal(limit) || stNow.Reason != "" || stNow.LastError != "" {
+			t.Fatalf("probe check %d left state %q reason %q last error %q expiry %v, want connected at the original limit",
+				i, stNow.State, stNow.Reason, stNow.LastError, stNow.ExpiresAt.Sub(loginStart))
+		}
+		f.clock.Advance(next.Sub(f.clock.Now()))
+		fakeportal.Eventually(t, func() bool { return pageCount() == before+i })
+	}
+	afterChecks := mntStatusNow(t, c, "after the last probe before the limit")
+	if afterChecks.State != tara.StateConnected || !afterChecks.ExpiresAt.Equal(limit) || afterChecks.LastError != "" {
+		t.Fatal("a successful Probe check changed the four-hour limit or left an error")
+	}
+
+	requireMntPending(t, f.clock, limit)
+	f.clock.Advance(limit.Sub(f.clock.Now()))
+	fakeportal.Eventually(t, func() bool {
+		s, err := c.Status("maanteeamet")
+		return err == nil && s.State == tara.StateNotConnected
+	})
+	end := mntStatusNow(t, c, "at the limit")
+	if end.Reason != "expired" || !end.ExpiresAt.IsZero() || !end.RefreshedAt.IsZero() {
+		t.Fatalf("at the limit state reason=%q expiry=%v refresh=%v, want expired without bounds",
+			end.Reason, end.ExpiresAt, end.RefreshedAt)
+	}
+	if got := pageCount(); got != before+checksBeforeLimit {
+		t.Fatalf("successful checks made %d page request(s), want %d", got, before+checksBeforeLimit)
+	}
+	if _, err := st.LoadSession("maanteeamet"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatal("the limit expiry left a session row")
+	}
+}
+
+func TestLoggedOutPageEndsSessionAtProbe(t *testing.T) {
+	f := newMntFake(t)
+	svc := New(Options{Origin: f.origin})
+	loginStart := f.clock.Now()
+	c, st := openMntCoreAt(t, f, svc, filepath.Join(t.TempDir(), "state"))
+	defer func() { c.Close(); _ = st.Close() }()
+	mntLogin(t, f, c, mntOffer(t, c, tara.LoginSmartIDQR))
+	login := mntStatusNow(t, c, "after login")
+	limit := loginStart.Add(sessionMaxAge)
+
+	f.SetPageMode(t, "logged_out")
+	before := len(f.requestsTo(f.origin, http.MethodGet, fakeMntPagePath))
+	probeAt := login.RefreshedAt.Add(sessionEvery)
+	requireMntPending(t, f.clock, probeAt)
+	f.clock.Advance(probeAt.Sub(f.clock.Now()))
+	fakeportal.Eventually(t, func() bool {
+		s, err := c.Status("maanteeamet")
+		return err == nil && s.State == tara.StateNotConnected
+	})
+	stNow := mntStatusNow(t, c, "after logged-out probe")
+	if stNow.Reason != "expired" || !stNow.ExpiresAt.IsZero() {
+		t.Fatalf("logged-out probe left reason %q expiry %v, want expired", stNow.Reason, stNow.ExpiresAt)
+	}
+	if now := f.clock.Now(); !now.Before(limit) {
+		t.Fatal("the logged-out page did not end the session before the four-hour limit")
+	}
+	if got := len(f.requestsTo(f.origin, http.MethodGet, fakeMntPagePath)); got != before+1 {
+		t.Fatalf("logged-out probe made %d page request(s), want %d", got, before+1)
+	}
+	if _, err := st.LoadSession("maanteeamet"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatal("a confirmed logout left a session row")
+	}
+}
+
+func TestUnreadablePageKeepsSessionOnProbe(t *testing.T) {
+	f := newMntFake(t)
+	svc := New(Options{Origin: f.origin})
+	loginStart := f.clock.Now()
+	c, st := openMntCoreAt(t, f, svc, filepath.Join(t.TempDir(), "state"))
+	defer func() { c.Close(); _ = st.Close() }()
+	mntLogin(t, f, c, mntOffer(t, c, tara.LoginSmartIDQR))
+	login := mntStatusNow(t, c, "after login")
+	limit := loginStart.Add(sessionMaxAge)
+
+	f.SetPageMode(t, "missing_role")
+	before := len(f.requestsTo(f.origin, http.MethodGet, fakeMntPagePath))
+	probeAt := login.RefreshedAt.Add(sessionEvery)
+	requireMntPending(t, f.clock, probeAt)
+	f.clock.Advance(probeAt.Sub(f.clock.Now()))
+	fakeportal.Eventually(t, func() bool {
+		return len(f.requestsTo(f.origin, http.MethodGet, fakeMntPagePath)) == before+1
+	})
+	retryAt := probeAt.Add(tara.RetryMin)
+	requireMntPending(t, f.clock, retryAt)
+	stNow := mntStatusNow(t, c, "after unreadable probe")
+	if stNow.State != tara.StateConnected || stNow.Reason != "" ||
+		stNow.LastError != tara.CodeUpstream || !stNow.ExpiresAt.Equal(limit) ||
+		stNow.ExpiryBasis != "capped" {
+		t.Fatalf("unreadable probe left state %q reason %q last error %q basis %q expiry %v, want connected at the original limit",
+			stNow.State, stNow.Reason, stNow.LastError, stNow.ExpiryBasis, stNow.ExpiresAt.Sub(loginStart))
+	}
+	if _, err := st.LoadSession("maanteeamet"); err != nil {
+		t.Fatalf("an unreadable probe removed the stored session: %v", err)
+	}
+
+	f.SetPageMode(t, "person")
+	f.clock.Advance(retryAt.Sub(f.clock.Now()))
+	fakeportal.Eventually(t, func() bool {
+		return len(f.requestsTo(f.origin, http.MethodGet, fakeMntPagePath)) == before+2
+	})
+	nextProbeAt := retryAt.Add(sessionEvery)
+	requireMntPending(t, f.clock, nextProbeAt)
+	after := mntStatusNow(t, c, "after the retry probe")
+	if after.State != tara.StateConnected || after.Reason != "" ||
+		after.LastError != "" || !after.ExpiresAt.Equal(limit) {
+		t.Fatalf("the retry probe left state %q reason %q last error %q expiry %v, want connected at the original limit",
+			after.State, after.Reason, after.LastError, after.ExpiresAt.Sub(loginStart))
+	}
+	if _, err := st.LoadSession("maanteeamet"); err != nil {
+		t.Fatalf("the retry probe removed the stored session: %v", err)
+	}
+}
+
+func TestRestartKeepsOriginalSessionLimit(t *testing.T) {
+	f := newMntFake(t)
+	svc := New(Options{Origin: f.origin})
+	dir := filepath.Join(t.TempDir(), "state")
+	loginStart := f.clock.Now()
+	c, st := openMntCoreAt(t, f, svc, dir)
+	mntLogin(t, f, c, mntOffer(t, c, tara.LoginSmartIDQR))
+	before := mntStatusNow(t, c, "after login")
+	limit := loginStart.Add(sessionMaxAge)
+	if before.ExpiryBasis != "capped" || !before.ExpiresAt.Equal(limit) {
+		t.Fatal("the login expiry is not the four-hour limit from authentication")
+	}
+	row, err := st.LoadSession("maanteeamet")
+	if err != nil {
+		t.Fatalf("LoadSession: %v", err)
+	}
+	if row.AuthAt != loginStart.Unix() || row.ExpiresAt != limit.Unix() {
+		t.Fatal("the stored session does not hold the original authentication anchor and limit")
+	}
+	c.Close()
+	_ = st.Close()
+	f.clock.ClearWaiters()
+
+	f.clock.Advance(2 * time.Hour)
+	c, st = openMntCoreAt(t, f, svc, dir)
+	defer func() { c.Close(); _ = st.Close() }()
+	fakeportal.Eventually(t, func() bool {
+		s, err := c.Status("maanteeamet")
+		return err == nil && s.State == tara.StateConnected
+	})
+	after := mntStatusNow(t, c, "after restart")
+	requireMntIdentity(t, "after restart", after, "")
+	if after.ExpiryBasis != "capped" || !after.ExpiresAt.Equal(limit) {
+		t.Fatalf("restart expiry basis %q at %v, want the original limit %v",
+			after.ExpiryBasis, after.ExpiresAt.Sub(loginStart), limit.Sub(loginStart))
+	}
+	row, err = st.LoadSession("maanteeamet")
+	if err != nil {
+		t.Fatalf("LoadSession after restart: %v", err)
+	}
+	if row.AuthAt != loginStart.Unix() || row.ExpiresAt != limit.Unix() {
+		t.Fatal("restart moved the original authentication anchor or limit")
+	}
+
+	now := f.clock.Now()
+	requireMntPending(t, f.clock, now.Add(sessionEvery))
+	f.clock.Advance(limit.Sub(f.clock.Now()))
+	fakeportal.Eventually(t, func() bool {
+		s, err := c.Status("maanteeamet")
+		return err == nil && s.State == tara.StateNotConnected
+	})
+	end := mntStatusNow(t, c, "at the limit after restart")
+	if end.Reason != "expired" || !end.ExpiresAt.IsZero() {
+		t.Fatalf("after restart the limit left reason %q expiry %v, want expired", end.Reason, end.ExpiresAt)
+	}
+}
+
+func TestCapMakesEnrolledCardEligible(t *testing.T) {
+	f := newMntFake(t)
+	svc := New(Options{Origin: f.origin})
+	signer := &mntCardSigner{}
+	c, st := openMntCoreWith(t, f, svc, filepath.Join(t.TempDir(), "state"), func(o *tara.Options) {
+		o.Card = signer
+		o.CardServices = []string{"maanteeamet"}
+	})
+	defer func() { c.Close(); _ = st.Close() }()
+	loginStart := f.clock.Now()
+	mntLogin(t, f, c, mntOffer(t, c, tara.LoginSmartIDQR))
+	card, err := st.CardState("maanteeamet")
+	if err != nil {
+		t.Fatalf("CardState: %v", err)
+	}
+	if card.Owner != testSubjectCode || card.State != "enrolled" || card.Stop != "" {
+		t.Fatalf("card state after owner login = owner %q state %q stop %q, want enrolled", card.Owner, card.State, card.Stop)
+	}
+	login := mntStatusNow(t, c, "after login")
+	limit := loginStart.Add(sessionMaxAge)
+	const checksBeforeLimit = 59
+	for i := 1; i <= checksBeforeLimit; i++ {
+		due := login.RefreshedAt.Add(time.Duration(i) * sessionEvery)
+		requireMntPending(t, f.clock, due)
+		f.clock.Advance(due.Sub(f.clock.Now()))
+	}
+	requireMntPending(t, f.clock, limit)
+	f.clock.Advance(limit.Sub(f.clock.Now()))
+	fakeportal.Eventually(t, func() bool {
+		s, err := c.Status("maanteeamet")
+		return err == nil && s.State == tara.StateNotConnected
+	})
+	status := mntStatusNow(t, c, "after the cap")
+	if status.Reason != "expired" || !status.CardEligible || status.CardStop != "" {
+		t.Fatalf("after the cap reason=%q eligible=%v stop=%q, want expired and card eligible",
+			status.Reason, status.CardEligible, status.CardStop)
+	}
+	card, err = st.CardState("maanteeamet")
+	if err != nil {
+		t.Fatalf("CardState after the cap: %v", err)
+	}
+	if card.Owner != testSubjectCode || card.State != "eligible" || card.Stop != "" {
+		t.Fatalf("cap expiry changed card state to %q/%q/%q, want eligible", card.Owner, card.State, card.Stop)
+	}
+	if _, err := st.LoadSession("maanteeamet"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatal("the cap expiry left a session row")
+	}
+}
+
+func TestClockJumpPastCapMakesEnrolledCardEligible(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		pageMode string
+	}{
+		{"readable recovery page", ""},
+		{"unreadable recovery page", "missing_role"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMntFake(t)
+			svc := New(Options{Origin: f.origin})
+			signer := &mntCardSigner{}
+			c, st := openMntCoreWith(t, f, svc, filepath.Join(t.TempDir(), "state"), func(o *tara.Options) {
+				o.Card = signer
+				o.CardServices = []string{"maanteeamet"}
+			})
+			defer func() { c.Close(); _ = st.Close() }()
+			loginStart := f.clock.Now()
+			mntLogin(t, f, c, mntOffer(t, c, tara.LoginSmartIDQR))
+			login := mntStatusNow(t, c, "after login")
+			limit := loginStart.Add(sessionMaxAge)
+			requireMntPending(t, f.clock, login.RefreshedAt.Add(sessionEvery))
+			if tc.pageMode != "" {
+				f.SetPageMode(t, tc.pageMode)
+			}
+
+			// A clock jump past the cap is like waking from machine sleep.
+			f.clock.Advance(limit.Sub(f.clock.Now()) + time.Second)
+			fakeportal.Eventually(t, func() bool {
+				s, err := c.Status("maanteeamet")
+				return err == nil && s.State == tara.StateNotConnected
+			})
+			status := mntStatusNow(t, c, "after a clock jump past the cap")
+			if status.Reason != "expired" || !status.CardEligible || status.CardStop != "" {
+				t.Fatalf("after the clock jump reason=%q eligible=%v stop=%q, want expired and card eligible",
+					status.Reason, status.CardEligible, status.CardStop)
+			}
+			card, err := st.CardState("maanteeamet")
+			if err != nil {
+				t.Fatalf("CardState: %v", err)
+			}
+			if card.Owner != testSubjectCode || card.State != "eligible" || card.Stop != "" {
+				t.Fatalf("clock jump changed card state to %q/%q/%q, want eligible",
+					card.Owner, card.State, card.Stop)
+			}
+			if _, err := st.LoadSession("maanteeamet"); !errors.Is(err, store.ErrNotFound) {
+				t.Fatal("the clock jump past the cap left a session row")
+			}
+		})
 	}
 }
 
@@ -515,9 +837,15 @@ func TestEstimateExpiryNeverStartsAutomaticCard(t *testing.T) {
 	f := newMntFake(t)
 	svc := New(Options{Origin: f.origin})
 	signer := &mntCardSigner{}
+	const uncappedEstimate = 8 * time.Minute
 	c, st := openMntCoreWith(t, f, svc, filepath.Join(t.TempDir(), "state"), func(o *tara.Options) {
 		o.Card = signer
 		o.CardServices = []string{"maanteeamet"}
+		policy := o.Policies["maanteeamet"]
+		policy.Session = tara.SessionPolicy{
+			Mode: tara.Probe, Every: sessionEvery, Estimate: uncappedEstimate,
+		}
+		o.Policies["maanteeamet"] = policy
 	})
 	defer func() { c.Close(); _ = st.Close() }()
 
@@ -529,8 +857,15 @@ func TestEstimateExpiryNeverStartsAutomaticCard(t *testing.T) {
 	if card.Owner != testSubjectCode || card.State != "enrolled" || card.Stop != "" {
 		t.Fatalf("card state after owner login = owner %q state %q stop %q, want enrolled", card.Owner, card.State, card.Stop)
 	}
+	login := mntStatusNow(t, c, "after uncapped login")
+	if login.ExpiryBasis != "estimated" {
+		t.Fatalf("uncapped Probe expiry basis = %q, want estimated", login.ExpiryBasis)
+	}
+	if !login.ExpiresAt.Equal(login.RefreshedAt.Add(uncappedEstimate)) {
+		t.Fatal("the uncapped Probe expiry is not the estimate from login")
+	}
 	requestsAtExpiry := len(f.Requests())
-	f.clock.Advance(sessionEstimate + time.Second)
+	f.clock.Advance(uncappedEstimate + time.Second)
 	fakeportal.Eventually(t, func() bool {
 		s, err := c.Status("maanteeamet")
 		return err == nil && s.State == tara.StateNotConnected

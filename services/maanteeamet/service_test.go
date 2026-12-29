@@ -51,7 +51,10 @@ func TestManifestAndCookies(t *testing.T) {
 	if m.Category != "state" || m.Order != 60 || m.Icon != "car" {
 		t.Fatalf("manifest = category %q order %d icon %q", m.Category, m.Order, m.Icon)
 	}
-	wantSession := tara.SessionPolicy{Mode: tara.Passive, Estimate: 15 * time.Minute}
+	wantSession := tara.SessionPolicy{
+		Mode: tara.Probe, Every: 4 * time.Minute,
+		Estimate: 4 * time.Hour, MaxAge: 4 * time.Hour,
+	}
 	if !reflect.DeepEqual(m.Policy.Session, wantSession) {
 		t.Fatalf("session policy = %+v, want %+v", m.Policy.Session, wantSession)
 	}

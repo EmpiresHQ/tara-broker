@@ -31,17 +31,25 @@ const (
 	cookiePath       = "/"
 )
 
-// sessionEstimate is a local guess: the portal shows no expiry and its
-// lifetime was not measured. Fifteen minutes is a Passive bound with no
-// keepalive, not a claimed server lifetime.
-const sessionEstimate = 15 * time.Minute
+// The session lifetime measured live on 2026-12-28/29: checks every four
+// minutes stopped being good after just under four hours. Activity did not
+// extend the limit and shorter gaps made no difference, so the plugin probes
+// every four minutes and caps the session at four hours from authentication.
+// The portal reports no expiry, so the policy also needs a fallback Estimate
+// longer than Every; the measured four hours is that fallback, not a claimed
+// idle lifetime.
+const (
+	sessionEvery    = 4 * time.Minute
+	sessionMaxAge   = 4 * time.Hour
+	sessionEstimate = sessionMaxAge
+)
 
 // Plugin builds the Maanteeamet portal as a catalog plugin.
 func Plugin() service.Plugin { return New(Options{}) }
 
 // Manifest is the catalog entry: the GovSSO binding whose start is the
-// service's own LoginStart, Passive maintenance on the local 15-minute guess,
-// and the four measured cookie rules.
+// service's own LoginStart, Probe maintenance on the measured four-minute
+// interval and four-hour limit, and the four measured cookie rules.
 func (s *Service) Manifest() service.Manifest {
 	return service.Manifest{
 		Category: manifestCategory,
@@ -56,8 +64,10 @@ func (s *Service) Manifest() service.Manifest {
 				}),
 			}},
 			Session: tara.SessionPolicy{
-				Mode:     tara.Passive,
+				Mode:     tara.Probe,
+				Every:    sessionEvery,
 				Estimate: sessionEstimate,
+				MaxAge:   sessionMaxAge,
 			},
 			Cookies: s.cookies(),
 		},

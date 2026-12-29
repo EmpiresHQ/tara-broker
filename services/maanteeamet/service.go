@@ -74,8 +74,8 @@ const (
 )
 
 // CompleteLogin proves the session through the main page and reports who
-// logged in. The portal reports no expiry, so the core applies the Passive
-// local estimate.
+// logged in. The portal reports no expiry, so the core applies the policy's
+// fallback estimate, capped by the measured session limit.
 func (s *Service) CompleteLogin(ctx context.Context, c tara.Client) (tara.Actor, time.Time, error) {
 	page, err := s.readPage(ctx, c, readLogin)
 	if err != nil {
@@ -88,8 +88,8 @@ func (s *Service) CompleteLogin(ctx context.Context, c tara.Client) (tara.Actor,
 }
 
 // Liveness reports the current expiry by reading the main page. A live
-// logged-in page reports zero time and the core keeps the estimate; a clearly
-// logged-out page ends the session. A 404 or unreadable page does not.
+// logged-in page reports zero time and the core keeps the bounded estimate; a
+// clearly logged-out page ends the session. A 404 or unreadable page does not.
 func (s *Service) Liveness(ctx context.Context, c tara.Client) (time.Time, error) {
 	page, err := s.readPage(ctx, c, readLiveness)
 	if err != nil {
