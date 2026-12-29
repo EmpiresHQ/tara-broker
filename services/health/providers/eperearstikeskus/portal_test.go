@@ -17,9 +17,10 @@ import (
 )
 
 // TestPortalRegistration checks the catalog entry of the portal: one direct
-// Smart-ID QR binding, the passive four-minute session estimate, the single
-// required host-only JSESSIONID cookie on /egp_core and the exact platform
-// host. No unverified method or attribute is advertised.
+// Smart-ID QR binding, the passive four-minute session estimate, the two
+// measured host-only session cookies (required JSESSIONID on /egp_core and
+// optional AWSALB on /) and the exact platform host. No unverified method or
+// attribute is advertised.
 func TestPortalRegistration(t *testing.T) {
 	plug := Plugin()
 	if plug == nil {
@@ -52,9 +53,12 @@ func TestPortalRegistration(t *testing.T) {
 	if m.Policy.Session != sessionPolicy() {
 		t.Error("the manifest session policy differs from the passive four-minute policy")
 	}
-	wantCookies := []tara.CookieRule{{Name: "JSESSIONID", Path: "/egp_core", Required: true}}
+	wantCookies := []tara.CookieRule{
+		{Name: "JSESSIONID", Path: "/egp_core", Required: true, UpgradeSecure: true},
+		{Name: "AWSALB", Path: "/", UpgradeSecure: true},
+	}
 	if !reflect.DeepEqual(m.Policy.Cookies, wantCookies) {
-		t.Error("cookie rules are not the one required host-only strict Secure JSESSIONID rule on /egp_core")
+		t.Error("cookie rules are not the measured JSESSIONID on /egp_core and optional AWSALB on /")
 	}
 	wantPlatforms := tara.PlatformClaims{Hosts: []string{"eperearstikeskus.ee"}}
 	if !reflect.DeepEqual(m.Policy.Platforms, wantPlatforms) {
@@ -180,11 +184,17 @@ func rewriteSetCookie(resp *http.Response, fn func(string) (string, bool)) bool 
 
 func openCookieCore(t *testing.T, f *fakePortal, tr http.RoundTripper, dir string, clock *fakeportal.FakeClock, enable bool) (*tara.Core, *store.Store) {
 	t.Helper()
+	f.SetNow(clock.Now)
+	return openCookieCoreAt(t, f.Origin(), tr, dir, clock, enable)
+}
+
+func openCookieCoreAt(t *testing.T, origin string, tr http.RoundTripper, dir string, clock *fakeportal.FakeClock, enable bool) (*tara.Core, *store.Store) {
+	t.Helper()
 	st, err := store.Open(dir)
 	if err != nil {
 		t.Fatalf("store.Open returned an error: %v", err)
 	}
-	svc := newService(f.Origin())
+	svc := newService(origin)
 	policy := svc.Manifest().Policy
 	core, err := tara.New(tara.Options{
 		Store:     st,
@@ -212,7 +222,12 @@ func openCookieCore(t *testing.T, f *fakePortal, tr http.RoundTripper, dir strin
 	return core, st
 }
 
-func loginCookieCore(t *testing.T, f *fakePortal, clock *fakeportal.FakeClock, core *tara.Core) tara.LoginView {
+type cookieLoginFake interface {
+	Approve()
+	Count(kind string) int
+}
+
+func loginCookieCore(t *testing.T, f cookieLoginFake, clock *fakeportal.FakeClock, core *tara.Core) tara.LoginView {
 	t.Helper()
 	beginQRLogin(t, core)
 	waitFirstFrame(t, f, core)
@@ -246,30 +261,16 @@ func headerCookieNames(header string) []string {
 	return names
 }
 
-// TestCookiePolicy checks that only the required host-only JSESSIONID on
-// /egp_core is promoted and restored across a restart, and that wrong path,
-// wrong host, non-host-only and missing Secure cookies are refused.
+// TestCookiePolicy checks that the measured host-only JSESSIONID on
+// /egp_core and optional AWSALB on / are promoted without Secure and restored
+// across a restart, that undeclared AWSALBCORS is dropped, and that wrong
+// path, wrong host and non-host-only cookies are refused.
 func TestCookiePolicy(t *testing.T) {
 	t.Run("promotion and restart", func(t *testing.T) {
 		f := newFakePortal(t)
 		clock := fakeportal.NewFakeClock(time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC))
-		var added atomic.Bool
-		tr := &cookieRewriteTransport{
-			base: f.Transport(),
-			rewrite: func(path string, resp *http.Response) bool {
-				if path != qrInitPath || resp.StatusCode != http.StatusOK {
-					return false
-				}
-				if len(resp.Header.Values("Set-Cookie")) == 0 {
-					return false
-				}
-				resp.Header.Add("Set-Cookie", "AWSALB=synthetic-aws-alb; Path=/; Secure")
-				resp.Header.Add("Set-Cookie", "AWSALBCORS=synthetic-aws-cors; Path=/; Secure")
-				added.Store(true)
-				return false
-			},
-		}
 		dir := filepath.Join(t.TempDir(), "state")
+		wantALBExpiry := clock.Now().Add(fakeALBLifetime).Unix()
 		var core *tara.Core
 		var st *store.Store
 		closeBoth := func() {
@@ -284,30 +285,41 @@ func TestCookiePolicy(t *testing.T) {
 		}
 		defer closeBoth()
 
-		core, st = openCookieCore(t, f, tr, dir, clock, true)
+		core, st = openCookieCore(t, f, f.Transport(), dir, clock, true)
 		if view := loginCookieCore(t, f, clock, core); view.State != "done" {
 			t.Fatalf("login ended in state %q with code %q, want done", view.State, view.Code)
-		}
-		if !added.Load() {
-			t.Fatal("the fake did not add the optional AWS cookies")
 		}
 		row, err := st.LoadSession(portalName)
 		if err != nil {
 			t.Fatalf("stored session could not be loaded: code %q", tara.CodeOf(err))
 		}
-		if len(row.Cookies) != 1 {
-			t.Fatalf("stored session holds %d cookie(s), want only JSESSIONID", len(row.Cookies))
+		if len(row.Cookies) != 2 {
+			t.Fatalf("stored session holds %d cookie(s), want JSESSIONID and AWSALB", len(row.Cookies))
 		}
-		ck := row.Cookies[0]
-		if ck.Name != jsessionCookie || ck.Value == "" ||
+		byName := make(map[string]store.Cookie, len(row.Cookies))
+		for _, ck := range row.Cookies {
+			byName[ck.Name] = ck
+		}
+		ck, ok := byName[jsessionCookie]
+		if !ok || ck.Value == "" ||
 			ck.Domain != f.host || !ck.HostOnly || ck.Path != cookiePath ||
 			!ck.Secure || !ck.HTTPOnly || ck.Expires != 0 || ck.Issuer != f.Origin() {
-			t.Fatal("stored cookie is not the required host-only strict Secure JSESSIONID on /egp_core")
+			t.Fatal("stored cookie is not the required host-only JSESSIONID on /egp_core stored Secure")
 		}
-		value := ck.Value
+		alb, ok := byName[fakeALBCookie]
+		if !ok || alb.Value == "" ||
+			alb.Domain != f.host || !alb.HostOnly || alb.Path != "/" ||
+			!alb.Secure || alb.HTTPOnly || alb.Expires != wantALBExpiry || alb.Issuer != f.Origin() {
+			t.Fatal("stored cookie is not the optional host-only AWSALB on / stored Secure with seven-day expiry")
+		}
+		if _, ok := byName[fakeALBCORSCookie]; ok {
+			t.Fatal("undeclared AWSALBCORS cookie was promoted")
+		}
+		jsessionValue := ck.Value
+		albValue := alb.Value
 		closeBoth()
 
-		// Reopen the same state and check that recovery carries the saved cookie.
+		// Reopen the same state and check that recovery carries both saved cookies.
 		mark := len(f.Requests())
 		core, st = openCookieCore(t, f, f.Transport(), dir, clock, false)
 		fakeportal.Eventually(t, func() bool {
@@ -325,17 +337,18 @@ func TestCookiePolicy(t *testing.T) {
 		sawContext := false
 		for _, rec := range recs[mark:] {
 			header := rec.Header.Get("Cookie")
-			got, ok := headerCookie(header, jsessionCookie)
-			if rec.Path == contextPath {
-				if !ok || got != value {
-					t.Fatal("recovery context check did not carry the saved JSESSIONID")
-				}
-				sawContext = true
-			}
 			for _, name := range headerCookieNames(header) {
-				if name != jsessionCookie {
+				if name != jsessionCookie && name != fakeALBCookie {
 					t.Fatalf("a request after restart carried undeclared cookie %q", name)
 				}
+			}
+			if rec.Path == contextPath {
+				gotJS, okJS := headerCookie(header, jsessionCookie)
+				gotALB, okALB := headerCookie(header, fakeALBCookie)
+				if !okJS || gotJS != jsessionValue || !okALB || gotALB != albValue {
+					t.Fatal("recovery context check did not carry the saved JSESSIONID and AWSALB")
+				}
+				sawContext = true
 			}
 		}
 		if !sawContext {
@@ -366,15 +379,6 @@ func TestCookiePolicy(t *testing.T) {
 			name: "non-host-only",
 			rewrite: func(host, value string) (string, bool) {
 				return value + "; Domain=" + host, true
-			},
-		},
-		{
-			name: "missing Secure",
-			rewrite: func(_, value string) (string, bool) {
-				if strings.Contains(value, "; Secure") {
-					return strings.Replace(value, "; Secure", "", 1), true
-				}
-				return value, false
 			},
 		},
 	}
@@ -421,5 +425,165 @@ func TestCookiePolicy(t *testing.T) {
 				t.Fatal("login with a refused cookie reached the session context or data")
 			}
 		})
+	}
+
+	t.Run("optional AWSALB wrong path is not stored", func(t *testing.T) {
+		f := newFakePortal(t)
+		clock := fakeportal.NewFakeClock(time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC))
+		tr := &cookieRewriteTransport{
+			base: f.Transport(),
+			rewrite: func(path string, resp *http.Response) bool {
+				if path != qrInitPath || resp.StatusCode != http.StatusOK {
+					return false
+				}
+				return rewriteSetCookie(resp, func(value string) (string, bool) {
+					if strings.HasPrefix(value, fakeALBCookie+"=") {
+						return strings.Replace(value, "; Path=/", "; Path=/other", 1), true
+					}
+					return value, false
+				})
+			},
+		}
+		core, st := openCookieCore(t, f, tr, filepath.Join(t.TempDir(), "state"), clock, true)
+		defer func() {
+			core.Close()
+			st.Close()
+		}()
+		if view := loginCookieCore(t, f, clock, core); view.State != "done" {
+			t.Fatalf("login without optional AWSALB ended in state %q with code %q, want done", view.State, view.Code)
+		}
+		row, err := st.LoadSession(portalName)
+		if err != nil {
+			t.Fatalf("stored session could not be loaded: code %q", tara.CodeOf(err))
+		}
+		if len(row.Cookies) != 1 || row.Cookies[0].Name != jsessionCookie {
+			t.Fatal("optional AWSALB on a wrong path was stored")
+		}
+	})
+}
+
+// TestBalancedSessionKeepsALBCookie runs the core against the two-backend
+// fake: login and reads need AWSALB, an answer rotates it, and a restart
+// carries the rotated cookie so the session stays on its backend.
+func TestBalancedSessionKeepsALBCookie(t *testing.T) {
+	f := newBalancedFake(t)
+	clock := fakeportal.NewFakeClock(time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC))
+	f.SetNow(clock.Now)
+	dir := filepath.Join(t.TempDir(), "state")
+	var core *tara.Core
+	var st *store.Store
+	closeBoth := func() {
+		if core != nil {
+			core.Close()
+			core = nil
+		}
+		if st != nil {
+			st.Close()
+			st = nil
+		}
+	}
+	defer closeBoth()
+
+	initialExpiry := clock.Now().Add(fakeALBLifetime).Unix()
+	core, st = openCookieCoreAt(t, f.Origin(), f.Transport(), dir, clock, true)
+	if view := loginCookieCore(t, f, clock, core); view.State != "done" {
+		t.Fatalf("login ended in state %q with code %q, want done", view.State, view.Code)
+	}
+	row, err := st.LoadSession(portalName)
+	if err != nil {
+		t.Fatalf("stored session could not be loaded: code %q", tara.CodeOf(err))
+	}
+	if len(row.Cookies) != 2 {
+		t.Fatalf("stored session holds %d cookie(s), want JSESSIONID and AWSALB", len(row.Cookies))
+	}
+	byName := make(map[string]store.Cookie, len(row.Cookies))
+	for _, ck := range row.Cookies {
+		byName[ck.Name] = ck
+	}
+	jsession, ok := byName[jsessionCookie]
+	if !ok || jsession.Value == "" {
+		t.Fatal("stored session has no JSESSIONID")
+	}
+	alb, ok := byName[fakeALBCookie]
+	if !ok || alb.Value != f.InitialALB() || alb.Expires != initialExpiry {
+		t.Fatal("stored session did not keep the first backend AWSALB and its seven-day expiry")
+	}
+	initialALB := alb.Value
+	svc := newService(f.Origin())
+
+	f.RotateALBOnNextContext()
+	rotationTime := clock.Now()
+	result, subject, err, ran := eperRunTool(t, core, svc, "doctor", `{}`)
+	if err != nil || !ran || result == nil || subject.ID != testOwnerCode {
+		t.Fatalf("doctor read failed with code %q", tara.CodeOf(err))
+	}
+	row, err = st.LoadSession(portalName)
+	if err != nil {
+		t.Fatalf("stored session could not be loaded after rotation: code %q", tara.CodeOf(err))
+	}
+	byName = make(map[string]store.Cookie, len(row.Cookies))
+	for _, ck := range row.Cookies {
+		byName[ck.Name] = ck
+	}
+	alb, ok = byName[fakeALBCookie]
+	if !ok || alb.Value == initialALB || alb.Value != f.CurrentALB() ||
+		alb.Expires != rotationTime.Add(fakeALBLifetime).Unix() {
+		t.Fatal("the rotated AWSALB and its response-time seven-day expiry were not stored")
+	}
+	rotatedALB := alb.Value
+
+	// A later read must send both saved cookies with the rotated AWSALB.
+	mark := len(f.Requests())
+	result, subject, err, ran = eperRunTool(t, core, svc, "doctor", `{}`)
+	if err != nil || !ran || result == nil || subject.ID != testOwnerCode {
+		t.Fatalf("second doctor read failed with code %q", tara.CodeOf(err))
+	}
+	sawContext := false
+	for _, rec := range f.Requests()[mark:] {
+		if rec.Path != contextPath {
+			continue
+		}
+		header := rec.Header.Get("Cookie")
+		gotJS, okJS := headerCookie(header, jsessionCookie)
+		gotALB, okALB := headerCookie(header, fakeALBCookie)
+		if !okJS || gotJS != jsession.Value || !okALB || gotALB != rotatedALB {
+			t.Fatal("read after rotation did not send JSESSIONID and the rotated AWSALB")
+		}
+		sawContext = true
+	}
+	if !sawContext {
+		t.Fatal("the second doctor read made no context request")
+	}
+	closeBoth()
+
+	// Recovery must use the rotated cookie; any other AWSALB is refused.
+	mark = len(f.Requests())
+	core, st = openCookieCoreAt(t, f.Origin(), f.Transport(), dir, clock, false)
+	fakeportal.Eventually(t, func() bool {
+		status, serr := core.Status(portalName)
+		return serr == nil && status.State == tara.StateConnected
+	})
+	status, err := core.Status(portalName)
+	if err != nil || status.Principal == nil || status.Principal.ID != testOwnerCode {
+		t.Fatal("restarted service did not recover as the verified owner")
+	}
+	sawContext = false
+	for _, rec := range f.Requests()[mark:] {
+		if rec.Path != contextPath {
+			continue
+		}
+		header := rec.Header.Get("Cookie")
+		gotJS, okJS := headerCookie(header, jsessionCookie)
+		gotALB, okALB := headerCookie(header, fakeALBCookie)
+		if !okJS || gotJS != jsession.Value || !okALB || gotALB != rotatedALB {
+			t.Fatal("recovery context check did not carry JSESSIONID and the rotated AWSALB")
+		}
+		sawContext = true
+	}
+	if !sawContext {
+		t.Fatal("recovery made no session context check")
+	}
+	if result, subject, err, ran := eperRunTool(t, core, svc, "doctor", `{}`); err != nil || !ran || result == nil || subject.ID != testOwnerCode {
+		t.Fatalf("doctor read after restart failed with code %q", tara.CodeOf(err))
 	}
 }

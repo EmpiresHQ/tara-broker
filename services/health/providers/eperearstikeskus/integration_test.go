@@ -43,9 +43,30 @@ func eperRunTool(t *testing.T, broker tara.Broker, svc *Service, tool, args stri
 	return result, subject, err, ran
 }
 
-func requireEperOnlyRequests(t *testing.T, f *fakePortal) {
+func eperLoginAttemptEnd(recs []fakeRequest, start int) int {
+	end := start
+	for end < len(recs) {
+		switch recs[end].Path {
+		case qrInitPath, qrRefreshPath, qrStatusPath:
+			end++
+		default:
+			return end
+		}
+	}
+	return end
+}
+
+func requireEperOnlyRequests(t *testing.T, f *fakePortal, loginAttempts [][2]int) {
 	t.Helper()
-	for _, rec := range f.Requests() {
+	inLoginAttempt := func(index int) bool {
+		for _, span := range loginAttempts {
+			if index >= span[0] && index < span[1] {
+				return true
+			}
+		}
+		return false
+	}
+	for index, rec := range f.Requests() {
 		switch rec.Path {
 		case qrInitPath, qrRefreshPath, qrStatusPath:
 			if rec.Method != http.MethodPost {
@@ -62,9 +83,13 @@ func requireEperOnlyRequests(t *testing.T, f *fakePortal) {
 			t.Fatalf("the lifecycle sent an undeclared portal request %s %s", rec.Method, rec.Path)
 		}
 		for _, name := range headerCookieNames(rec.Header.Get("Cookie")) {
-			if name != jsessionCookie {
-				t.Fatalf("the lifecycle carried an undeclared cookie %q", name)
+			if name == jsessionCookie || name == fakeALBCookie {
+				continue
 			}
+			if name == fakeALBCORSCookie && inLoginAttempt(index) {
+				continue
+			}
+			t.Fatalf("the lifecycle carried an undeclared cookie %q", name)
 		}
 	}
 }
@@ -85,11 +110,13 @@ func eperPortalCase(t *testing.T) taratest.PortalCase {
 	t.Helper()
 	f := newFakePortal(t)
 	clock := fakeportal.NewFakeClock(time.Date(2026, 6, 1, 9, 0, 0, 0, time.UTC))
+	f.SetNow(clock.Now)
 	svc := newService(f.Origin())
 
 	var (
 		loginCookie           string
 		loginExpiry           time.Time
+		loginAttempts         [][2]int
 		requestsBeforeRestart int
 		requestsAfterRecovery int
 	)
@@ -111,6 +138,7 @@ func eperPortalCase(t *testing.T) taratest.PortalCase {
 		},
 		Login: func(t *testing.T, broker tara.Broker, offer authn.Offer) {
 			t.Helper()
+			loginStart := len(f.Requests())
 			if offer.Binding != bindingKey || offer.Provider != "direct" ||
 				offer.Method != authn.MethodSmartIDQR || offer.Input != authn.InputNone ||
 				offer.Surface != authn.SurfaceQRPNG {
@@ -143,6 +171,11 @@ func eperPortalCase(t *testing.T) taratest.PortalCase {
 				return serr == nil && st.State == tara.StateConnected &&
 					st.Principal != nil && st.Principal.ID == testOwnerCode && !st.ExpiresAt.IsZero()
 			})
+			end := eperLoginAttemptEnd(f.Requests(), loginStart)
+			if end == loginStart {
+				t.Fatal("the login made no unscoped QR attempt requests")
+			}
+			loginAttempts = append(loginAttempts, [2]int{loginStart, end})
 		},
 		Call: func(t *testing.T, broker tara.Broker) {
 			t.Helper()
@@ -161,7 +194,7 @@ func eperPortalCase(t *testing.T) taratest.PortalCase {
 		},
 		Check: func(t *testing.T, label string, broker tara.Broker) {
 			t.Helper()
-			requireEperOnlyRequests(t, f)
+			requireEperOnlyRequests(t, f, loginAttempts)
 			switch label {
 			case "login":
 				st := statusNow(t, broker, label)
@@ -400,6 +433,7 @@ func newQuestionEnv(t *testing.T) *questionEnv {
 	t.Helper()
 	f := newFakePortal(t)
 	clock := fakeportal.NewFakeClock(time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC))
+	f.SetNow(clock.Now)
 	st, err := store.Open(filepath.Join(t.TempDir(), "state"))
 	if err != nil {
 		t.Fatalf("store.Open returned an error: %v", err)
