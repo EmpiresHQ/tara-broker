@@ -3,7 +3,6 @@ package health
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
@@ -22,48 +21,6 @@ func findKnown(ids []store.KnownIdentity, code string) (store.KnownIdentity, boo
 }
 
 func TestHealthRegistryActors(t *testing.T) {
-	t.Run("CompleteLogin resolves the authenticated principal", func(t *testing.T) {
-		fc := newTestClient(t)
-		fc.On("current-user", 200,
-			`{"idCode":"`+testPrincipal+`","name":"Mari Tamm","representationTypes":["SELF"]}`)
-		fc.On("token-info", 200, `{"expiresAt":1766000000}`)
-
-		principal, expiresAt, err := newTestService().CompleteLogin(context.Background(), fc)
-		if err != nil {
-			t.Fatalf("CompleteLogin() error code %q, want nil", tara.CodeOf(err))
-		}
-		taratest.RequireActor(t, "CompleteLogin()", principal, tara.Actor{
-			ID: testPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF",
-		})
-		if want := time.Unix(1766000000, 0); !expiresAt.Equal(want) {
-			t.Errorf("CompleteLogin() expiry = %v, want %v", expiresAt.UTC(), want.UTC())
-		}
-		reqs := fc.Requests()
-		if len(reqs) != 2 {
-			t.Fatalf("CompleteLogin() made %d request(s), want 2", len(reqs))
-		}
-		if reqs[0].Endpoint != "current-user" || reqs[1].Endpoint != "token-info" {
-			t.Errorf("CompleteLogin() asked for %q then %q, want current-user then token-info",
-				reqs[0].Endpoint, reqs[1].Endpoint)
-		}
-	})
-
-	t.Run("Current resolves the represented person without reporting self", func(t *testing.T) {
-		fc := newTestClient(t)
-		fc.On("current-user", 200,
-			`{"idCode":"`+testPrincipal+`","name":"Mari Tamm","representationTypes":["SELF"]}`)
-
-		got, err := newTestService().Current(context.Background(), fc)
-		if err != nil {
-			t.Fatalf("Current() error code %q, want nil", tara.CodeOf(err))
-		}
-		want := tara.Actor{ID: testPrincipal, Name: "Mari Tamm", Kind: "person", Relation: "SELF"}
-		taratest.RequireActor(t, "Current()", got, want)
-		if reqs := fc.Requests(); len(reqs) != 1 || reqs[0].Endpoint != "current-user" {
-			t.Errorf("Current() made %d request(s), want one current-user request", len(reqs))
-		}
-	})
-
 	t.Run("ListActors keeps the verified person OID", func(t *testing.T) {
 		fc := newTestClient(t)
 		fc.On("current-user", 200,

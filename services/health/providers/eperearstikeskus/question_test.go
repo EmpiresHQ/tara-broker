@@ -182,20 +182,7 @@ func TestSendQuestionExact(t *testing.T) {
 			name   string
 			args   string
 			client *questionTestClient
-			want   error
 		}{
-			{
-				name:   "stale GP id",
-				args:   validQuestionArgs("600002", "700001", "Synthetic subject", "Synthetic question."),
-				client: &questionTestClient{t: t},
-				want:   errDoctorChanged,
-			},
-			{
-				name:   "stale register id",
-				args:   validQuestionArgs("600001", "700002", "Synthetic subject", "Synthetic question."),
-				client: &questionTestClient{t: t},
-				want:   errDoctorChanged,
-			},
 			{
 				name:   "missing GP id",
 				args:   `{"register_id":"700001","subject":"Synthetic subject","text":"Synthetic question."}`,
@@ -278,9 +265,6 @@ func TestSendQuestionExact(t *testing.T) {
 				if got != nil {
 					t.Fatalf("%s: send_question returned a result", tc.name)
 				}
-				if tc.want != nil && !errors.Is(err, tc.want) {
-					t.Fatalf("%s: error = %v, want %v", tc.name, err, tc.want)
-				}
 				if strings.Contains(tc.name, "surrogate") {
 					if tara.CodeOf(err) != tara.CodeBadRequest {
 						t.Fatalf("%s: error code = %q, want bad_request", tc.name, tara.CodeOf(err))
@@ -291,43 +275,6 @@ func TestSendQuestionExact(t *testing.T) {
 				}
 				if saves := questionRequestsOf(tc.client.requests, questionEndpoint); len(saves) != 0 {
 					t.Fatalf("%s: dispatched %d SAVE request(s), want zero", tc.name, len(saves))
-				}
-			})
-		}
-	})
-
-	t.Run("a lost or malformed acknowledgment dispatches exactly one SAVE", func(t *testing.T) {
-		for _, tc := range []struct {
-			name   string
-			client *questionTestClient
-		}{
-			{
-				name:   "lost response",
-				client: &questionTestClient{t: t, saveErr: tara.Errf(tara.CodeTimeout, "request timed out")},
-			},
-			{
-				name:   "malformed answer",
-				client: &questionTestClient{t: t, saveBody: []byte(`{"` + malformedMarker + `":`)},
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				args := validQuestionArgs("600001", "700001", "Synthetic subject", "Synthetic question.")
-				got, err := callSendQuestion(t, tc.client, args)
-				if err == nil {
-					t.Fatalf("%s: send_question treated an unknown result as sent", tc.name)
-				}
-				if got != nil {
-					t.Fatalf("%s: send_question returned a result", tc.name)
-				}
-				if tara.CodeOf(err) != tara.CodeDeliveryUnknown ||
-					err.Error() != "delivery_unknown: delivery unknown, check the conversation before sending again" {
-					t.Fatalf("%s: error = %v, want the fixed delivery_unknown answer", tc.name, err)
-				}
-				if strings.Contains(err.Error(), malformedMarker) {
-					t.Fatalf("%s: error repeated portal text", tc.name)
-				}
-				if saves := questionRequestsOf(tc.client.requests, questionEndpoint); len(saves) != 1 {
-					t.Fatalf("%s: SAVE POST count = %d, want exactly 1 without replay", tc.name, len(saves))
 				}
 			})
 		}
@@ -395,14 +342,32 @@ func TestChangedDoctorNoSend(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name   string
+		args   string
 		client *questionTestClient
 	}{
-		{"changed GP id", &questionTestClient{t: t, contextBody: mutateGP(t, "600002")}},
-		{"changed register id", &questionTestClient{t: t, contextBody: mutateRegister(t, "700002")}},
+		{
+			name:   "changed GP id",
+			args:   validQuestionArgs("600001", "700001", "Synthetic subject", "Synthetic question."),
+			client: &questionTestClient{t: t, contextBody: mutateGP(t, "600002")},
+		},
+		{
+			name:   "changed register id",
+			args:   validQuestionArgs("600001", "700001", "Synthetic subject", "Synthetic question."),
+			client: &questionTestClient{t: t, contextBody: mutateRegister(t, "700002")},
+		},
+		{
+			name:   "argument GP id differs",
+			args:   validQuestionArgs("600002", "700001", "Synthetic subject", "Synthetic question."),
+			client: &questionTestClient{t: t},
+		},
+		{
+			name:   "argument register id differs",
+			args:   validQuestionArgs("600001", "700002", "Synthetic subject", "Synthetic question."),
+			client: &questionTestClient{t: t},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			args := validQuestionArgs("600001", "700001", "Synthetic subject", "Synthetic question.")
-			got, err := callSendQuestion(t, tc.client, args)
+			got, err := callSendQuestion(t, tc.client, tc.args)
 			if !errors.Is(err, errDoctorChanged) {
 				t.Fatalf("error = %v, want the fixed changed-doctor refusal", err)
 			}

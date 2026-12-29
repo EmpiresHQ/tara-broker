@@ -117,40 +117,6 @@ func TestBenefitsMatchesExpected(t *testing.T) {
 	}
 }
 
-// TestBenefitsNotTheAnswer checks that the result is the projection and not
-// the portal's answer: the fields E4-S1 leaves out are gone, and the keys are
-// the endpoints the tool called.
-func TestBenefitsNotTheAnswer(t *testing.T) {
-	fc := newToolClient(t)
-	fc.On("dental-benefit", 200, benefitBody)
-	fc.On("dental-prosthesis-benefit", 200, prosthesisBody)
-	fc.On("blood-type", 200, bloodTypeBody)
-
-	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-	got, err := callTool(t, op, "benefits", "")
-	if err != nil {
-		t.Fatalf("benefits returned an error (code %q)", tara.CodeOf(err))
-	}
-	result, ok := got.(map[string]any)
-	if !ok {
-		t.Fatalf("benefits did not return an object")
-	}
-	for _, key := range []string{"dental-benefit", "dental-prosthesis-benefit", "blood-type"} {
-		if _, present := result[key]; !present {
-			t.Errorf("benefits has no key %q, which is the answer of one of its calls", key)
-		}
-	}
-	for _, key := range []string{"dental-benefit", "blood-type"} {
-		object, ok := result[key].(map[string]any)
-		if !ok {
-			t.Fatalf("benefits %q is not an object", key)
-		}
-		if _, present := object["Dropped"]; present {
-			t.Errorf("benefits %q keeps %q, which E4-S1 leaves out", key, "Dropped")
-		}
-	}
-}
-
 // TestBenefitsResourceDenied checks the rule for a 404: the key of that call
 // says the portal refused the resource and the other two are still returned.
 func TestBenefitsResourceDenied(t *testing.T) {

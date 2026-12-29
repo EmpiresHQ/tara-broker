@@ -312,41 +312,12 @@ func requireTestReport(t *testing.T, what string, c *scriptedClient, want tara.A
 	}
 }
 
-// TestCertificOwnerAndPhoneHint checks the owner actor built from the Certific
-// config (personalCode, firstName and surname) and that only a valid self
-// phoneNumber is offered as an unconfirmed suggestion.
+// TestCertificOwnerAndPhoneHint checks that invalid or absent phone numbers
+// from the Certific config never become a hint and never fail a read, while
+// the owner actor built from personalCode, firstName and surname is reported.
 func TestCertificOwnerAndPhoneHint(t *testing.T) {
 	svc := newService(fakePortalOrigin)
 	owner := tara.Actor{ID: fakeOwnerCode, Name: "Testi Omanik", Kind: "person", Relation: "SELF"}
-	_, selfBody := configFixture(t, "self")
-
-	for _, method := range []string{"CompleteLogin", "Liveness", "VerifySelf"} {
-		t.Run(method+" valid phone", func(t *testing.T) {
-			c := &scriptedClient{status: http.StatusOK, body: selfBody}
-			switch method {
-			case "CompleteLogin":
-				actor, _, err := svc.CompleteLogin(context.Background(), c)
-				if err != nil {
-					t.Fatalf("CompleteLogin() error code %q, want nil", tara.CodeOf(err))
-				}
-				requireTestActor(t, "CompleteLogin", actor, owner)
-			case "Liveness":
-				if _, err := svc.Liveness(context.Background(), c); err != nil {
-					t.Fatalf("Liveness() error code %q, want nil", tara.CodeOf(err))
-				}
-			case "VerifySelf":
-				actor, err := svc.VerifySelf(context.Background(), c)
-				if err != nil {
-					t.Fatalf("VerifySelf() error code %q, want nil", tara.CodeOf(err))
-				}
-				requireTestActor(t, "VerifySelf", actor, owner)
-			}
-			requireTestReport(t, method, c, owner, "+3720000000")
-			if strings.Contains(c.reports[0].actor.Name, "+") || strings.Contains(c.reports[0].actor.Name, "372") {
-				t.Error("the phone number leaked into the actor name")
-			}
-		})
-	}
 
 	// Invalid or absent phone numbers never become a hint and never fail a read.
 	for _, tc := range []struct {

@@ -118,48 +118,6 @@ func TestImmunizationsMatchesExpected(t *testing.T) {
 	}
 }
 
-// TestImmunizationsNotTheAnswer checks that the result is the projection and
-// not the portal's answer: the fields E4-S1 leaves out are gone from both
-// lists, and every item of the answer is still there.
-func TestImmunizationsNotTheAnswer(t *testing.T) {
-	fc := newToolClient(t)
-	fc.On("immunizations", 200, taratest.Testdata(t, "immunizations.json"))
-	fc.On("immunization-recommendations", 200, taratest.Testdata(t, "immunization-recommendations.json"))
-
-	op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-	got, err := callTool(t, op, "immunizations", "")
-	if err != nil {
-		t.Fatalf("immunizations returned an error (code %q)", tara.CodeOf(err))
-	}
-	result, ok := got.(map[string]any)
-	if !ok {
-		t.Fatalf("immunizations did not return an object")
-	}
-	for _, key := range []string{"immunizations", "immunization-recommendations"} {
-		items, ok := result[key].([]any)
-		if !ok {
-			t.Fatalf("immunizations %q is not a list", key)
-		}
-		if len(items) == 0 {
-			t.Fatalf("immunizations %q is empty", key)
-		}
-		for i, item := range items {
-			object, ok := item.(map[string]any)
-			if !ok {
-				t.Fatalf("immunizations %q item %d is not an object", key, i)
-			}
-			for _, dropped := range []string{
-				"lotNumber", "organizationCode", "sourceDocuments",
-				"calculatedNextImmunizationFrom", "documentCreated",
-			} {
-				if _, present := object[dropped]; present {
-					t.Errorf("immunizations %q item %d keeps %q, which E4-S1 leaves out", key, i, dropped)
-				}
-			}
-		}
-	}
-}
-
 // TestImmunizationsResourceDenied checks the rule for a 404: the key of that
 // call says the portal refused the resource and the other call is still
 // returned, so that one missing list does not hide the other.

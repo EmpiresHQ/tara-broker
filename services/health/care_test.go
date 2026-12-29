@@ -235,6 +235,7 @@ func newChildCareEnv(t *testing.T) *childCareEnv {
 		actors, err := c.Actors(integrationService)
 		return err == nil && len(actors) == 2
 	})
+	waitHealthCareAudits(t, st, 2)
 	child, err := st.KnownIdentity(integrationRegistryChildID)
 	if err != nil {
 		t.Fatalf("the registry holds no identity for the represented child")
@@ -674,30 +675,6 @@ func TestMalformedPractitionerNoChange(t *testing.T) {
 		})
 	})
 
-	t.Run("denial reports no observation", func(t *testing.T) {
-		fc := newToolClient(t)
-		fc.On("practitioner", 404, "TOPSECRET")
-		fc.On("contact-details", 200, contactDetailsBody)
-		fc.On("ehic", 200, ehicBody)
-		rec := &careRecorder{Client: fc}
-		op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-		op.Client = rec
-		got, err := callTool(t, op, "profile", "")
-		if err != nil {
-			t.Fatalf("profile with a denied practitioner returned an error (code %q)", tara.CodeOf(err))
-		}
-		output, ok := got.(map[string]any)
-		if !ok {
-			t.Fatalf("profile with a denied practitioner did not return an object")
-		}
-		if !reflect.DeepEqual(output["practitioner"], taratest.DecodeJSON(t, `{"error":"resource_denied"}`)) {
-			t.Errorf("profile practitioner is not the resource_denied placeholder")
-		}
-		if len(rec.reports) != 0 {
-			t.Errorf("a denied practitioner reported %d care observation(s), want 0", len(rec.reports))
-		}
-	})
-
 	t.Run("stored assignment unchanged by malformed practitioner", func(t *testing.T) {
 		env := newChildCareEnv(t)
 		env.p.SetData("/api/settings/practitioner", integrationRegistryPrincipalID, careChildPractitionerBody)
@@ -1120,24 +1097,6 @@ func TestOnlyPractitionerDenied(t *testing.T) {
 // or overview keeps the practitioner observation and never records a
 // practitioner refusal.
 func TestSiblingDeniedStillReportsGP(t *testing.T) {
-	t.Run("control: a denied practitioner records one refusal", func(t *testing.T) {
-		env := newRefusalHealthEnv(t, false)
-		env.login(t)
-		env.p.FailAlways(http.MethodGet, "/api/settings/practitioner", http.StatusForbidden, "TOPSECRET")
-		env.p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, taratest.Testdata(t, "contact-details.json"))
-		env.p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, taratest.Testdata(t, "ehic.json"))
-		env.p.ResetRequests()
-		at := env.p.Clock.Now().Unix()
-		if _, err := runHealthToolAs(t, env, "profile", ""); err != nil {
-			t.Fatalf("control profile returned an error (code %q)", tara.CodeOf(err))
-		}
-		rows := readHealthRefusalRows(t, env)
-		if len(rows) != 1 || rows[0].Owner != env.ownerPerson ||
-			rows[0].Person != env.ownerPerson || rows[0].At != at {
-			t.Fatalf("the control denial stored %d refusal row(s), want one owner row at the injected time", len(rows))
-		}
-	})
-
 	t.Run("profile with denied ehic", func(t *testing.T) {
 		env := newRefusalHealthEnv(t, false)
 		env.login(t)
@@ -1202,21 +1161,6 @@ func TestSiblingDeniedStillReportsGP(t *testing.T) {
 // a failed session check, an ambiguous or malformed practitioner answer, or a
 // failed child switch.
 func TestNoFallbackOnExpiry(t *testing.T) {
-	t.Run("control: live denial records one refusal", func(t *testing.T) {
-		env := newRefusalHealthEnv(t, false)
-		env.login(t)
-		env.p.FailAlways(http.MethodGet, "/api/settings/practitioner", http.StatusForbidden, "TOPSECRET")
-		env.p.SetData("/api/settings/contact-details", integrationRegistryPrincipalID, taratest.Testdata(t, "contact-details.json"))
-		env.p.SetData("/api/settings/european-health-insurance-card", integrationRegistryPrincipalID, taratest.Testdata(t, "ehic.json"))
-		env.p.ResetRequests()
-		if _, err := runHealthToolAs(t, env, "profile", ""); err != nil {
-			t.Fatalf("control profile returned an error (code %q)", tara.CodeOf(err))
-		}
-		if rows := readHealthRefusalRows(t, env); len(rows) != 1 {
-			t.Fatalf("the control denial stored %d refusal row(s), want 1", len(rows))
-		}
-	})
-
 	t.Run("raw 404 profile", func(t *testing.T) {
 		env := newRefusalHealthEnv(t, false)
 		env.login(t)

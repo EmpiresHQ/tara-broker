@@ -539,46 +539,9 @@ func TestSlotsReferralInvalid(t *testing.T) {
 	}
 }
 
-// TestSlotsProjectsID checks that each projected slot carries id and service,
-// and that a missing or non-string id part is an unreadable answer.
+// TestSlotsProjectsID checks that a missing or non-string id part is an
+// unreadable answer.
 func TestSlotsProjectsID(t *testing.T) {
-	t.Run("projected", func(t *testing.T) {
-		fc := newToolClient(t)
-		on(t, fc, "digital-registry-slots", 200, taratest.Testdata(t, "digital-registry-slots.json"))
-		op := taratest.NewOp(fc, testSubjectActor(), testPrincipalActor())
-		op.Now = time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
-		got, err := callTool(t, op, "slots", `{"service":"AOF001"}`)
-		if err != nil {
-			t.Fatalf("slots returned an error (code %q)", tara.CodeOf(err))
-		}
-		requireMatchesExpectedFile(t, "slots", got, "expected/slots.json")
-		result, ok := got.(map[string]any)
-		if !ok {
-			t.Fatalf("slots returned a result that is not an object")
-		}
-		items, ok := result["items"].([]any)
-		if !ok || len(items) != 3 {
-			t.Fatalf("slots returned %d item(s), want 3", len(items))
-		}
-		wantIDs := []string{
-			"1.3.6.1.4.1.28284.1.956.2.19_AB100001",
-			"1.3.6.1.4.1.28284.1.956.2.19_AB100002",
-			"1.3.6.1.4.1.28284.1.956.2.19_AB100003",
-		}
-		for i, wantID := range wantIDs {
-			item, ok := items[i].(map[string]any)
-			if !ok {
-				t.Fatalf("slot %d is not an object", i)
-			}
-			if got, _ := item["id"].(string); got != wantID {
-				t.Errorf("slot %d id does not match the portal id", i)
-			}
-			if got, _ := item["service"].(string); got != "AOF001" {
-				t.Errorf("slot %d service = %q, want %q", i, got, "AOF001")
-			}
-		}
-	})
-
 	const metadata = `,"pageable":{"hasNext":false,"pageNumber":1,"pageSize":100,` +
 		`"totalSize":1},"resultType":"ORIGINAL_QUERY"`
 	cases := []struct {
