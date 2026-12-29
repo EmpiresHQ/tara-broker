@@ -4,7 +4,7 @@ This page is for the next lead agent. It covers where the work stands, what to d
 
 ## Where things stand
 
-- The last release is **v0.4.0**: e-Perearstikeskus, Sotsiaalkindlustusamet, Rahvastikuregister and Maanteeamet; previewed and confirmed writes; ID card login on every portal (Linux); PIN1 and portal sessions encrypted, the broker locked after each start until the owner enters the password. Request maps: `docs/portals/`.
+- The last release is **v0.4.1** (fixes the Sotsiaalkindlustusamet inbox and the Rahvastikuregister notices). v0.4.0 brought: e-Perearstikeskus, Sotsiaalkindlustusamet, Rahvastikuregister and Maanteeamet; previewed and confirmed writes; ID card login on every portal (Linux); PIN1 and portal sessions encrypted, the broker locked after each start until the owner enters the password. Request maps: `docs/portals/`.
 - First live writes happen only together with the owner, and an unclear result is never repeated. Done live: the advertising ban in Rahvastikuregister. Not sent live yet: lifting a ban, the research ban, a residence consent, the SKA inquiry and child leave, a question to the family doctor.
 - Tara (`macos/`, `docs/mac-app.md`) came with v0.3.13. ID card login on a Mac is not built yet.
 - Not yet checked by the owner in Tara: a Smart-ID login to the end, and start at login after a real log out and log in. The steps are in `docs/mac-app.md`.
