@@ -48,6 +48,10 @@ type Case struct {
 	// Between, when non-null for a confirmed write, runs after the preview
 	// and before the confirmation call.
 	Between func()
+	// ConfirmArgs, when non-empty for a confirmed write, replaces Args as the
+	// clean confirmation arguments. The shared confirm and confirmation_id
+	// fields are added to it. It lets a test confirm with changed arguments.
+	ConfirmArgs string
 }
 
 // Check validates one write case: an unrestricted read grant, a restricted
@@ -554,7 +558,11 @@ func checkConfirmedAuthorized(c Case, handler http.Handler, grant store.Grant, e
 	if c.Between != nil {
 		c.Between()
 	}
-	confirmArgs, ok := withConfirmationArgs(c.Args, id)
+	baseArgs := c.Args
+	if c.ConfirmArgs != "" {
+		baseArgs = c.ConfirmArgs
+	}
+	confirmArgs, ok := withConfirmationArgs(baseArgs, id)
 	if !ok {
 		add("the confirmation arguments could not be built")
 		return failures

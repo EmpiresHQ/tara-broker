@@ -571,3 +571,28 @@ func TestWriteCheckConfirmedTool(t *testing.T) {
 		t.Errorf("preview audit row = outcome %q action %q, want ok/preview", rows[1].Outcome, rows[1].Action)
 	}
 }
+
+// TestWriteCheckConfirmArgsChangeRefused checks that a confirmed call with
+// changed arguments is refused without a mutation.
+func TestWriteCheckConfirmArgsChangeRefused(t *testing.T) {
+	e := newWriteEnv(t, false)
+	c := e.writeCase(string(tara.CodeBadRequest), 0)
+	c.Plugin = &confirmedWritePlugin{writePlugin: e.plugin}
+	c.ConfirmArgs = `{"note":"changed synthetic note"}`
+	if failures := check(c); len(failures) != 0 {
+		t.Errorf("writecheck reported %d failure(s) for a changed-argument confirmation", len(failures))
+	}
+	if got := int(e.plugin.mutations.Load()); got != 0 {
+		t.Errorf("mutation attempts = %d, want 0 for a changed-argument confirmation", got)
+	}
+	rows := e.auditRows()
+	if len(rows) != 4 {
+		t.Fatalf("audit rows = %d, want 2 denied, preview and refused confirmation", len(rows))
+	}
+	if rows[0].Outcome != string(tara.CodeBadRequest) || rows[0].Action != "" {
+		t.Errorf("newest audit row = outcome %q action %q, want bad_request with no action", rows[0].Outcome, rows[0].Action)
+	}
+	if rows[1].Outcome != "ok" || rows[1].Action != "preview" {
+		t.Errorf("preview audit row = outcome %q action %q, want ok/preview", rows[1].Outcome, rows[1].Action)
+	}
+}

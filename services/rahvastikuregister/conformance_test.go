@@ -81,6 +81,18 @@ func conformanceCases(t *testing.T) []taratest.ToolCase {
 			},
 			Unknown: tara.PortalUnknownMessage,
 		},
+		{
+			Name: "answer_residence_consent",
+			Tool: "answer_residence_consent",
+			Args: `{"application_id":201,"action":"agree"}`,
+			Responses: map[string]string{
+				"account":                taratest.Testdata(t, "account.json"),
+				"residence_applications": conformanceResidenceWaitingBody,
+				"residence_detail":       conformanceResidenceDetailBody,
+				"residence_confirm":      `{}`,
+			},
+			Unknown: tara.PortalUnknownMessage,
+		},
 	}
 }
 
@@ -112,3 +124,25 @@ func conformanceIdentity(t *testing.T) taratest.IdentityCase {
 		},
 	}
 }
+
+const conformanceResidenceWaitingBody = `{
+	"applications": [],
+	"applicationsWaitingForApproval": [
+		{"applicationId": 201, "applicationType": "A01"}
+	],
+	"documentApplications": []
+}`
+
+const conformanceResidenceDetailBody = `{
+	"applicationId": 201,
+	"applicationStatus": "6",
+	"address": "Synthetic Street 1, Tallinn",
+	"applicant": {"code":"50001010002","firstName":"JUKU","lastName":"MAASIKAS","valid":true},
+	"authority": "Synthetic Authority",
+	"cancelDate": null,
+	"deletable": false,
+	"hasSigned": false,
+	"peopleRequiringApproval": [
+		{"code":"50001010002","firstName":"JUKU","lastName":"MAASIKAS","valid":true,"files":[]}
+	]
+}`
