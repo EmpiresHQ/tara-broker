@@ -46,6 +46,13 @@ var allowedStdlibImports = map[string]bool{
 	"unicode/utf8":    true,
 }
 
+// allowedPortalThirdPartyImports is the one reviewed third-party package a
+// portal production file may import: strict HTML parsing with golang.org/x/net/html.
+// No other x/net package or third-party import is admitted, and providers get none.
+var allowedPortalThirdPartyImports = map[string]bool{
+	"golang.org/x/net/html": true,
+}
+
 // allowedProviderModules and allowedPortalModules are the module-internal
 // rows of contracts section 1 for providers/** and services/**.
 var (
@@ -388,7 +395,9 @@ func lintFile(pf parsedFile, kind string, allowedModules map[string]bool) ([]fin
 			if !allowedModules[modRel] {
 				at(imp.Pos(), fmt.Sprintf("import %q is not allowed in %s source", path, kind))
 			}
-		case !allowedStdlibImports[path]:
+		case allowedStdlibImports[path]:
+		case kind == "portal" && allowedPortalThirdPartyImports[path]:
+		default:
 			at(imp.Pos(), fmt.Sprintf("import %q is not allowed: %s", path, importReason(path)))
 		}
 	}

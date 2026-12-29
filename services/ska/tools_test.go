@@ -169,7 +169,7 @@ func TestWhoamiBadArgs(t *testing.T) {
 func TestToolsClosedAndReadOnly(t *testing.T) {
 	svc := newTestService()
 	tools := svc.Tools()
-	want := []string{"whoami", "benefits", "payments", "leave_days", "pension", "applications", "inbox"}
+	want := []string{"whoami", "benefits", "payments", "leave_days", "pension", "applications", "inbox", "send_inquiry", "plan_child_leave"}
 	if len(tools) != len(want) {
 		t.Fatalf("Tools() has %d tool(s), want %d", len(tools), len(want))
 	}
@@ -177,8 +177,30 @@ func TestToolsClosedAndReadOnly(t *testing.T) {
 		if tool.Name != want[i] {
 			t.Fatalf("Tools()[%d].Name = %q, want %q", i, tool.Name, want[i])
 		}
-		if tool.Write {
-			t.Errorf("%s declares Write, want read-only", tool.Name)
+		if tool.Name == "send_inquiry" {
+			if !tool.Write || !tool.Confirmed || tool.Dispatch == nil {
+				t.Errorf("send_inquiry is not the declared confirmed write tool")
+			}
+			if len(tool.Actions) != 3 {
+				t.Errorf("send_inquiry Actions = %v, want preview, inquiry and reply", tool.Actions)
+			}
+		} else if tool.Name == "plan_child_leave" {
+			if !tool.Write || !tool.Confirmed || tool.Dispatch == nil {
+				t.Errorf("plan_child_leave is not the declared confirmed write tool")
+			}
+			if len(tool.Actions) != 2 || tool.Actions[0] != "preview" || tool.Actions[1] != "plan" {
+				t.Errorf("plan_child_leave Actions = %v, want preview and plan", tool.Actions)
+			}
+			if !strings.Contains(tool.Description, "owner") {
+				t.Errorf("plan_child_leave description does not say the address must come from the owner")
+			}
+		} else {
+			if tool.Write {
+				t.Errorf("%s declares Write, want read-only", tool.Name)
+			}
+			if tool.Confirmed || tool.Dispatch != nil {
+				t.Errorf("%s declares confirmation, want read-only", tool.Name)
+			}
 		}
 		if tool.Effect != "" {
 			t.Errorf("%s Effect = %q, want empty", tool.Name, tool.Effect)
@@ -190,9 +212,38 @@ func TestToolsClosedAndReadOnly(t *testing.T) {
 			t.Errorf("%s input schema is not closed", tool.Name)
 		}
 	}
+	writes := map[string]string{}
 	for _, ep := range svc.Endpoints() {
-		if ep.AgentWriteTool != "" {
-			t.Errorf("endpoint %q declares a write tool, want read-only", ep.Name)
+		if ep.AgentWriteTool == "" {
+			continue
+		}
+		if ep.AgentWriteTool != "send_inquiry" && ep.AgentWriteTool != "plan_child_leave" {
+			t.Errorf("endpoint %q names unknown write tool %q", ep.Name, ep.AgentWriteTool)
+		}
+		if !ep.StateChanging || ep.AgentReadable {
+			t.Errorf("write endpoint %q is not a state-changing named write", ep.Name)
+		}
+		writes[ep.Method+" "+ep.Path] = ep.AgentWriteTool
+	}
+	wantWrites := map[string]string{
+		"POST /auth/gateway/client-inquiry/portal/api/inbox/new":        "send_inquiry",
+		"POST /auth/gateway/client-inquiry/portal/api/inbox/{id}/reply": "send_inquiry",
+		"POST /auth/gateway/parental-benefit/portal/api/allowances":     "plan_child_leave",
+	}
+	if len(writes) != len(wantWrites) {
+		t.Fatalf("write endpoints = %v, want exactly %v", writes, wantWrites)
+	}
+	for key, tool := range wantWrites {
+		if got, ok := writes[key]; !ok || got != tool {
+			t.Errorf("write endpoint %s = %q, want %q", key, got, tool)
+		}
+	}
+	for _, ep := range svc.Endpoints() {
+		if ep.Name == "userinfo" || ep.Name == "extend" {
+			continue
+		}
+		if ep.Method == "GET" && (!ep.AgentReadable || ep.OnlyTool == "") {
+			t.Errorf("read endpoint %q is not scoped to a tool", ep.Name)
 		}
 	}
 }

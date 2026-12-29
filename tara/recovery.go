@@ -66,7 +66,7 @@ func readStoredSession(st *store.Store, name string, havePrincipal bool, policy 
 			provenHardCap: storedHardCapDue(name, row, policy, now),
 		}, nil
 	}
-	if policy != nil && len(policy.Cookies) > 0 {
+	if policy != nil && len(cookieRulesOf(policy)) > 0 {
 		accepted, ok := validateStoredShape(policy, row.Cookies, now, false)
 		if !ok {
 			return storedSession{reason: "unreadable", drop: true}, nil
@@ -247,9 +247,13 @@ func (c *Core) reconcileStartCardState(service string, card store.CardState, car
 }
 
 // recoveryCause names why a failing recovery gave the session up at its bound:
-// an estimated or estimate-capable bound is estimate exhaustion, any other
-// bound is a recovery failure.
+// a capped session ended at its recorded real limit, an estimated or
+// estimate-capable bound is estimate exhaustion, any other bound is a recovery
+// failure.
 func recoveryCause(p *Policy, sess *session) expiryCause {
+	if sess != nil && sess.expiryBasis == expiryBasisCapped {
+		return expiryCauseDeadline
+	}
 	if sess != nil && (sess.expiryBasis == expiryBasisEstimated || (p != nil && p.Session.Estimate > 0)) {
 		return expiryCauseEstimate
 	}

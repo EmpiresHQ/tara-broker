@@ -625,6 +625,7 @@ func (c *Core) status(s *svc) Status {
 		status.Principal = &principal
 	}
 	if s.sess != nil {
+		status.SessionGen = s.sess.gen
 		status.ExpiresAt = s.sess.expiresAt
 		status.RefreshedAt = s.sess.refreshedAt
 		status.ExpiryBasis = s.sess.expiryBasis

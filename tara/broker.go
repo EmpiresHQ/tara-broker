@@ -65,6 +65,13 @@ type RunHooks struct {
 	// handed to the caller — also when the caller has stopped waiting. What it
 	// returns replaces the result and the error.
 	Finish func(subject Actor, result any, err error) (any, error)
+	// Confirmed marks a confirmed write tool. The operation first runs fn with
+	// read-only authority and hands its result to Confirm on the worker. When
+	// Confirm asks for dispatch, the id has been validated and consumed and
+	// Dispatch runs with write authority for exactly one named mutation.
+	Confirmed bool
+	Confirm   func(subject, principal Actor, result any) (dispatch bool, err error)
+	Dispatch  func(ctx context.Context, op *Op) (any, error)
 }
 
 // Options configures a Core.
@@ -111,7 +118,8 @@ type Status struct {
 	Principal   *Actor // nil when unknown
 	ExpiresAt   time.Time
 	RefreshedAt time.Time
-	LastError   Code // "" when the last refresh or recovery step succeeded
+	SessionGen  uint64 // generation of the active session; zero when none
+	LastError   Code   // "" when the last refresh or recovery step succeeded
 	Unsettled   bool
 	// CardAvailable is true when the portal has a local-card binding and a
 	// compatible helper is present. CardOn is the effective switch, including

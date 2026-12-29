@@ -200,9 +200,9 @@ func auditTable(t *testing.T, page string) string {
 // auditCell matches one cell of an audit row, contents and all.
 var auditCell = regexp.MustCompile(`(?s)<td>(.*?)</td>`)
 
-// auditPageRows reads the body of the audit table as rows of eight cell texts in
-// the order the table shows them: time, kind, agent, service, tool, requested
-// actor, verified actor, outcome.
+// auditPageRows reads the body of the audit table as rows of nine cell texts in
+// the order the table shows them: time, kind, agent, service, tool, action,
+// requested actor, verified actor, outcome.
 func auditPageRows(t *testing.T, page string) [][]string {
 	t.Helper()
 	table := auditTable(t, page)
@@ -282,6 +282,7 @@ func TestAuditPageLists(t *testing.T) {
 		"<th>Agent</th>",
 		"<th>Service</th>",
 		"<th>Tool</th>",
+		"<th>Action</th>",
 		"<th>Requested actor</th>",
 		"<th>Verified actor</th>",
 		"<th>Outcome</th>",
@@ -295,9 +296,9 @@ func TestAuditPageLists(t *testing.T) {
 	// synthetic person; the empty verified actor and the login row stay empty.
 	actorCell := "Jaan Tamm (" + auditActorCode + ")"
 	checkAuditPageRows(t, page, [][]string{
-		{localTimeText(second), "denied", "phone", "health", "referrals", actorCell, "", "denied"},
-		{localTimeText(first), "call", "laptop", "health", "prescriptions", actorCell, actorCell, "ok"},
-		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "ok"},
+		{localTimeText(second), "denied", "phone", "health", "referrals", "", actorCell, "", "denied"},
+		{localTimeText(first), "call", "laptop", "health", "prescriptions", "", actorCell, actorCell, "ok"},
+		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "", "ok"},
 	})
 
 	// A page that is not full has nothing older behind it.
@@ -341,12 +342,12 @@ func TestAuditShowsActorNames(t *testing.T) {
 	// shown as it was written.
 	currentCell := "Mari Tamm (" + auditActorCode + ")"
 	checkAuditPageRows(t, page, [][]string{
-		{localTimeText(testStart.Add(time.Hour)), "call", "laptop", "health", "prescriptions",
+		{localTimeText(testStart.Add(time.Hour)), "call", "laptop", "health", "prescriptions", "",
 			currentCell, currentCell, "ok"},
-		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "ok"},
-		{localTimeText(testStart.Add(-2 * time.Hour)), "call", "laptop", "health", "historic",
+		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "", "ok"},
+		{localTimeText(testStart.Add(-2 * time.Hour)), "call", "laptop", "health", "historic", "",
 			"Jaan Tamm (actor-jaan)", "Mari Tamm (actor-mari)", "ok"},
-		{localTimeText(testStart.Add(-3 * time.Hour)), "call", "laptop", "health", "referrals",
+		{localTimeText(testStart.Add(-3 * time.Hour)), "call", "laptop", "health", "referrals", "",
 			"actor-gone", "actor-gone", "ok"},
 	})
 }
@@ -386,10 +387,10 @@ func TestAuditEscapes(t *testing.T) {
 		{localTimeText(testStart.Add(time.Hour)), "call",
 			`&lt;script&gt;alert(&#34;agent&#34;)&lt;/script&gt;`,
 			"health",
-			`&lt;img src=x onerror=&#34;alert(1)&#34;&gt;`,
+			`&lt;img src=x onerror=&#34;alert(1)&#34;&gt;`, "",
 			escapedName, escapedName, "ok"},
-		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "ok"},
-		{localTimeText(testStart.Add(-1 * time.Hour)), "call", "phone", "health", "old",
+		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "", "ok"},
+		{localTimeText(testStart.Add(-1 * time.Hour)), "call", "phone", "health", "old", "",
 			`Mari &lt;b&gt;Legacy&lt;/b&gt; (actor-legacy)`,
 			`Mari &lt;b&gt;Legacy&lt;/b&gt; (actor-legacy)`, "ok"},
 	})
@@ -418,7 +419,7 @@ func TestAuditPaging(t *testing.T) {
 		t.Fatalf("the first page holds %d rows, want 100", n)
 	}
 
-	// Every row of the page is complete: eight cells, no blank kind, agent or
+	// Every row of the page is complete: nine cells, no blank kind, agent or
 	// outcome, and the tool of row i is the i-th newest row and no other. The
 	// last check is what makes a page a run of rows: a row of the next page,
 	// or one row repeated in place of another, is a row out of place.
@@ -427,13 +428,13 @@ func TestAuditPaging(t *testing.T) {
 		t.Fatalf("the first page shows %d rows, want 100", len(shown))
 	}
 	for i, row := range shown {
-		if len(row) != 8 {
-			t.Fatalf("row %d has %d cells, want 8", i, len(row))
+		if len(row) != 9 {
+			t.Fatalf("row %d has %d cells, want 9", i, len(row))
 		}
 		if want := fmt.Sprintf("tool-%03d", rows-i); row[4] != want {
 			t.Errorf("row %d holds %q, want %q: the page is not one unbroken run of rows", i, row[4], want)
 		}
-		for _, column := range []int{0, 1, 2, 7} {
+		for _, column := range []int{0, 1, 2, 8} {
 			if row[column] == "" {
 				t.Errorf("row %d (%q) has an empty cell in column %d", i, row[4], column)
 			}
@@ -444,11 +445,11 @@ func TestAuditPaging(t *testing.T) {
 	// whole rows, not just a tool name somewhere in the page.
 	checkAuditPageRow(t, shown, 0, []string{
 		localTimeText(testStart.Add(time.Duration(rows) * time.Minute)),
-		"call", "laptop", "health", fmt.Sprintf("tool-%03d", rows), "", "", "ok",
+		"call", "laptop", "health", fmt.Sprintf("tool-%03d", rows), "", "", "", "ok",
 	})
 	checkAuditPageRow(t, shown, 99, []string{
 		localTimeText(testStart.Add(2 * time.Minute)),
-		"call", "laptop", "health", "tool-002", "", "", "ok",
+		"call", "laptop", "health", "tool-002", "", "", "", "ok",
 	})
 
 	all, err := fx.store.AuditList(0, 200)
@@ -473,8 +474,8 @@ func TestAuditPaging(t *testing.T) {
 	}
 	// The second page holds the row below the link and the login row, whole.
 	checkAuditPageRows(t, older, [][]string{
-		{localTimeText(testStart.Add(time.Minute)), "call", "laptop", "health", "tool-001", "", "", "ok"},
-		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "ok"},
+		{localTimeText(testStart.Add(time.Minute)), "call", "laptop", "health", "tool-001", "", "", "", "ok"},
+		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "", "ok"},
 	})
 
 	// A before that is not a row id is refused, never read as the newest page.
@@ -507,11 +508,11 @@ func TestAuditAdminActorBoundary(t *testing.T) {
 
 	actorCell := "Mari Tamm (" + auditActorCode + ")"
 	checkAuditPageRows(t, page, [][]string{
-		{localTimeText(testStart.Add(2 * time.Minute)), "admin", "admin", "", "login-details-save",
+		{localTimeText(testStart.Add(2 * time.Minute)), "admin", "admin", "", "login-details-save", "",
 			actorCell, actorCell, "ok"},
-		{localTimeText(testStart.Add(time.Minute)), "admin", "admin", "", "token-create",
+		{localTimeText(testStart.Add(time.Minute)), "admin", "admin", "", "token-create", "",
 			ref, actorCell, "ok"},
-		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "ok"},
+		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "", "ok"},
 	})
 }
 
@@ -529,8 +530,8 @@ func TestAuditHistoricalForgedRefLiteral(t *testing.T) {
 	page := fx.getAuditPage(t, "/audit")
 
 	checkAuditPageRows(t, page, [][]string{
-		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "ok"},
-		{localTimeText(testStart.Add(-1 * time.Hour)), "denied", "phone", "health", "documents",
+		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "", "ok"},
+		{localTimeText(testStart.Add(-1 * time.Hour)), "denied", "phone", "health", "documents", "",
 			"person:1", "person:1", "denied"},
 	})
 }
@@ -650,18 +651,18 @@ func TestAuditKnownReference(t *testing.T) {
 	actorOne := oldName + " (" + auditActorCode + ")"
 	actorTwo := oldName + " (" + auditChildCode + ")"
 	checkAuditPageRows(t, page, [][]string{
-		{localTimeText(testStart.Add(4 * time.Minute)), "denied", "phone", "health", "documents",
+		{localTimeText(testStart.Add(4 * time.Minute)), "denied", "phone", "health", "documents", "",
 			actorUnavailableText, "", "denied"},
-		{localTimeText(testStart.Add(3 * time.Minute)), "call", "laptop", "health", "prescriptions",
+		{localTimeText(testStart.Add(3 * time.Minute)), "call", "laptop", "health", "prescriptions", "",
 			actorOne, actorOne, "ok"},
-		{localTimeText(testStart.Add(2 * time.Minute)), "admin", "admin", "health", "token-create",
+		{localTimeText(testStart.Add(2 * time.Minute)), "admin", "admin", "health", "token-create", "",
 			"Legacy Actor (actor-legacy)", actorTwo, "ok"},
-		{localTimeText(testStart.Add(time.Minute)), "call", "laptop", "health", "referrals",
+		{localTimeText(testStart.Add(time.Minute)), "call", "laptop", "health", "referrals", "",
 			actorTwo, actorTwo, "ok"},
-		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "ok"},
-		{localTimeText(testStart.Add(-3 * time.Hour)), "call", "laptop", "health", "forged",
+		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "", "ok"},
+		{localTimeText(testStart.Add(-3 * time.Hour)), "call", "laptop", "health", "forged", "",
 			actorUnavailableText, actorUnavailableText, "ok"},
-		{localTimeText(testStart.Add(-4 * time.Hour)), "call", "laptop", "health", "anchor",
+		{localTimeText(testStart.Add(-4 * time.Hour)), "call", "laptop", "health", "anchor", "",
 			"", "", "ok"},
 	})
 }
@@ -729,20 +730,20 @@ func TestAuditLegacyRowsStillReadable(t *testing.T) {
 	mari := "Mari Tamm (" + auditActorCode + ")"
 	jaan := "Jaan Tamm (" + auditChildCode + ")"
 	checkAuditPageRows(t, page, [][]string{
-		{localTimeText(testStart.Add(4 * time.Minute)), "admin", "admin", "", "login-details-save",
+		{localTimeText(testStart.Add(4 * time.Minute)), "admin", "admin", "", "login-details-save", "",
 			mari, jaan, "ok"},
-		{localTimeText(testStart.Add(3 * time.Minute)), "admin", "admin", "", "edit-token",
+		{localTimeText(testStart.Add(3 * time.Minute)), "admin", "admin", "", "edit-token", "",
 			"work-laptop", mari, "ok"},
-		{localTimeText(testStart.Add(2 * time.Minute)), "admin", "admin", "", "token-revoke",
+		{localTimeText(testStart.Add(2 * time.Minute)), "admin", "admin", "", "token-revoke", "",
 			"tablet", jaan, "ok"},
-		{localTimeText(testStart.Add(time.Minute)), "admin", "admin", "", "token-create",
+		{localTimeText(testStart.Add(time.Minute)), "admin", "admin", "", "token-create", "",
 			"claude", mari, "ok"},
-		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "ok"},
-		{localTimeText(testStart.Add(-1 * time.Hour)), "denied", "phone", "health", "documents",
+		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "", "ok"},
+		{localTimeText(testStart.Add(-1 * time.Hour)), "denied", "phone", "health", "documents", "",
 			"actor-ghost", "", "denied"},
-		{localTimeText(testStart.Add(-2 * time.Hour)), "admin", "admin", "", "token-create",
+		{localTimeText(testStart.Add(-2 * time.Hour)), "admin", "admin", "", "token-create", "",
 			"laptop", "", "ok"},
-		{localTimeText(testStart.Add(-3 * time.Hour)), "call", "laptop", "health", "old-call",
+		{localTimeText(testStart.Add(-3 * time.Hour)), "call", "laptop", "health", "old-call", "",
 			auditActorCode, "Legacy Actor (actor-legacy)", "ok"},
 	})
 }
@@ -788,10 +789,10 @@ func TestAuditLookupFailureSafe(t *testing.T) {
 	page := fx.getAuditPage(t, "/audit")
 
 	checkAuditPageRows(t, page, [][]string{
-		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "ok"},
-		{localTimeText(testStart.Add(2 * time.Minute)), "call", "laptop", "health", "second",
+		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "", "ok"},
+		{localTimeText(testStart.Add(2 * time.Minute)), "call", "laptop", "health", "second", "",
 			actorUnavailableText, actorUnavailableText, "ok"},
-		{localTimeText(testStart.Add(time.Minute)), "call", "laptop", "health", "first",
+		{localTimeText(testStart.Add(time.Minute)), "call", "laptop", "health", "first", "",
 			actorUnavailableText, actorUnavailableText, "ok"},
 	})
 
@@ -814,4 +815,30 @@ func TestAuditLookupFailureSafe(t *testing.T) {
 	if n := strings.Count(logs.String(), failureText); n != 2 {
 		t.Errorf("two pages logged the registry read failure %d times, want two", n)
 	}
+}
+
+func TestAuditShowsAction(t *testing.T) {
+	fx, _ := newAuditSeededFixture(t, nil, nil)
+	at := testStart.Add(time.Minute).Unix()
+	id, err := fx.store.AuditBegin(store.AuditRow{
+		At: at, Agent: "laptop", Service: "health", Tool: "restrictions",
+	})
+	if err != nil {
+		t.Fatalf("AuditBegin: %v", err)
+	}
+	if err := fx.store.AuditAction(id, "ban"); err != nil {
+		t.Fatalf("AuditAction: %v", err)
+	}
+	if err := fx.store.AuditFinish(id, "ok", "", at); err != nil {
+		t.Fatalf("AuditFinish: %v", err)
+	}
+
+	page := fx.getAuditPage(t, "/audit")
+	if !strings.Contains(page, "<th>Action</th>") {
+		t.Error("the page has no Action column header")
+	}
+	checkAuditPageRows(t, page, [][]string{
+		{localTimeText(testStart.Add(time.Minute)), "call", "laptop", "health", "restrictions", "ban", "", "", "ok"},
+		{localTimeText(testStart), "admin", "admin", "", "login", "", "", "", "ok"},
+	})
 }

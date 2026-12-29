@@ -28,10 +28,10 @@ func Plugin() service.Plugin { return newService("") }
 
 // Manifest is the catalog entry of the e-Perearstikeskus portal: one verified
 // direct Smart-ID QR binding (key native), the passive four-minute session
-// estimate, the single required host-only JSESSIONID cookie on /egp_core under
-// the strict Secure rule, and the one exact platform host with no unmeasured
-// codes or practice registrations. The optional AWSALB and AWSALBCORS cookies
-// stay out of persistence until their path and expiry are measured.
+// estimate, the measured host-only JSESSIONID cookie on /egp_core (required)
+// and host-only AWSALB cookie on / (optional), both stored as Secure, and the
+// one exact platform host with no unmeasured codes or practice registrations.
+// AWSALBCORS is not declared.
 func (s *Service) Manifest() service.Manifest {
 	// Only an approved portal origin gets a login binding. A foreign origin
 	// exposes no offer at all.

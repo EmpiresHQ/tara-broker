@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1568,6 +1569,12 @@ func namedWriteCases() []ToolCase {
 	})
 }
 
+func sharedWriteCases() []ToolCase {
+	cases := namedWriteCases()
+	cases[len(cases)-1].SharedWrite = true
+	return cases
+}
+
 // badNamedWriteProvider marks the writer tool as read-only, so its named write
 // endpoint is denied when the suite uses the declared tool authority.
 type badNamedWriteProvider struct{ namedWriteProvider }
@@ -2219,5 +2226,759 @@ func TestBookingConformance(t *testing.T) {
 				t.Errorf("the broken booking did not fail %s", wantSubtest)
 			}
 		})
+	}
+}
+
+// --- shared write result and accepted 2xx bodies ---
+
+// any2xxWriteProvider is namedWriteProvider with the save endpoint declaring
+// that any 2xx answer is accepted, and a handler returning service.WriteResult.
+type any2xxWriteProvider struct {
+	namedWriteProvider
+	accept  bool
+	status  string
+	handler func(context.Context, *tara.Op, json.RawMessage) (any, error)
+}
+
+func (p any2xxWriteProvider) Endpoints() []tara.Endpoint {
+	eps := namedWriteProvider{}.Endpoints()
+	for i := range eps {
+		if eps[i].Name == "save" {
+			eps[i].AcceptAny2xx = p.accept
+		}
+	}
+	return eps
+}
+
+func (p any2xxWriteProvider) Tools() []service.Tool {
+	handler := p.handler
+	if handler == nil {
+		status := p.status
+		if status == "" {
+			status = "sent"
+		}
+		handler = func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+			var in struct{}
+			if err := service.DecodeArgs(args, &in); err != nil {
+				return nil, err
+			}
+			if _, err := namedWriteStep(ctx, op.Client, "context", nil); err != nil {
+				return nil, err
+			}
+			if _, err := namedWriteStep(ctx, op.Client, "fetch", []byte(`{"mode":"fetch"}`)); err != nil {
+				return nil, err
+			}
+			resp, err := op.Client.Do(ctx, tara.Request{Endpoint: "save", Body: []byte(`{"mode":"save"}`)})
+			if err != nil {
+				if tara.CodeOf(err) == tara.CodeDeliveryUnknown {
+					return nil, tara.Errf(tara.CodeDeliveryUnknown, "delivery unknown, check the conversation before sending again")
+				}
+				return nil, err
+			}
+			switch {
+			case resp.Status == 401 || resp.Status == 403:
+				return nil, tara.ErrMaybeExpired
+			case resp.Status >= 500:
+				return nil, tara.Errf(tara.CodeDeliveryUnknown, "delivery unknown, check the conversation before sending again")
+			case resp.Status >= 400:
+				return nil, tara.Errf(tara.CodeResourceDenied, "the portal refused this request")
+			case resp.Status < 200 || resp.Status >= 300:
+				return nil, tara.Errf(tara.CodeDeliveryUnknown, "delivery unknown, check the conversation before sending again")
+			}
+			if status == "accepted" {
+				return service.WriteResult{Status: "accepted"}, nil
+			}
+			return service.WriteResult{
+				Status: "sent",
+				State:  map[string]string{"saved": "SYN-1"},
+			}, nil
+		}
+	}
+	return []service.Tool{recordTool(), namedWriterToolWith(handler)}
+}
+
+func TestWriteAny2xxConformance(t *testing.T) {
+	t.Run("declared endpoint accepts empty 204 and non-JSON 200", func(t *testing.T) {
+		failures, ran := runChecks(any2xxWriteProvider{namedWriteProvider: namedWriteProvider{}, accept: true},
+			sharedWriteCases(), goodIdentity())
+		for _, f := range failures {
+			t.Errorf("check() failed %q: %s", f.Subtest, f.Msg)
+		}
+		if len(failures) != 0 {
+			t.Fatalf("check() reported %d failure(s) for a declared any-2xx write, want 0", len(failures))
+		}
+		for _, want := range []string{
+			"cases/writer/write-204", "cases/writer/write-malformed",
+			"cases/writer/write-lost", "cases/writer/write-500",
+		} {
+			found := false
+			for _, name := range ran {
+				if name == want {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("the suite ran no %s row", want)
+			}
+		}
+	})
+
+	t.Run("accepted write result passes", func(t *testing.T) {
+		failures := check(any2xxWriteProvider{
+			namedWriteProvider: namedWriteProvider{}, accept: true, status: "accepted",
+		}, sharedWriteCases(), goodIdentity())
+		for _, f := range failures {
+			t.Errorf("check() failed %q: %s", f.Subtest, f.Msg)
+		}
+		if len(failures) != 0 {
+			t.Fatalf("check() rejected WriteResult status accepted with %d failure(s)", len(failures))
+		}
+	})
+
+	t.Run("undeclared endpoint rejects non-JSON 200", func(t *testing.T) {
+		failures, _ := runChecks(any2xxWriteProvider{
+			namedWriteProvider: namedWriteProvider{}, accept: false,
+		}, sharedWriteCases(), goodIdentity())
+		// The handler accepts non-JSON despite the endpoint not declaring it.
+		found := false
+		for _, f := range failures {
+			found = found || f.Subtest == "cases/writer/write-malformed"
+		}
+		if !found {
+			t.Fatal("an undeclared endpoint accepting non-JSON 200 did not fail write-malformed")
+		}
+	})
+
+	t.Run("declared endpoint that rejects empty 204 fails", func(t *testing.T) {
+		provider := any2xxWriteProvider{
+			namedWriteProvider: namedWriteProvider{}, accept: true,
+			handler: func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+				var in struct{}
+				if err := service.DecodeArgs(args, &in); err != nil {
+					return nil, err
+				}
+				if _, err := namedWriteStep(ctx, op.Client, "context", nil); err != nil {
+					return nil, err
+				}
+				if _, err := namedWriteStep(ctx, op.Client, "fetch", []byte(`{"mode":"fetch"}`)); err != nil {
+					return nil, err
+				}
+				_, err := op.Client.Do(ctx, tara.Request{Endpoint: "save", Body: []byte(`{"mode":"save"}`)})
+				if err != nil {
+					return nil, tara.Errf(tara.CodeDeliveryUnknown, "delivery unknown, check the conversation before sending again")
+				}
+				return service.WriteResult{Status: "sent"}, nil
+			},
+		}
+		// This handler accepts everything, including 204; make it reject only
+		// the empty body to prove the row catches the missing acceptance.
+		provider.handler = func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+			var in struct{}
+			if err := service.DecodeArgs(args, &in); err != nil {
+				return nil, err
+			}
+			if _, err := namedWriteStep(ctx, op.Client, "context", nil); err != nil {
+				return nil, err
+			}
+			if _, err := namedWriteStep(ctx, op.Client, "fetch", []byte(`{"mode":"fetch"}`)); err != nil {
+				return nil, err
+			}
+			resp, err := op.Client.Do(ctx, tara.Request{Endpoint: "save", Body: []byte(`{"mode":"save"}`)})
+			if err != nil || resp == nil || resp.Status == 204 {
+				return nil, tara.Errf(tara.CodeDeliveryUnknown, "delivery unknown, check the conversation before sending again")
+			}
+			return service.WriteResult{Status: "sent"}, nil
+		}
+		failures, _ := runChecks(provider, sharedWriteCases(), goodIdentity())
+		found := false
+		for _, f := range failures {
+			found = found || f.Subtest == "cases/writer/write-204"
+		}
+		if !found {
+			t.Fatal("a declared endpoint rejecting empty 204 did not fail write-204")
+		}
+	})
+
+	t.Run("older receipt tool returning shared write result fails", func(t *testing.T) {
+		provider := any2xxWriteProvider{
+			namedWriteProvider: namedWriteProvider{}, accept: true, status: "sent",
+		}
+		failures, _ := runChecks(provider, namedWriteCases(), goodIdentity())
+		found := false
+		for _, f := range failures {
+			found = found || f.Subtest == "cases/writer/ok"
+		}
+		if !found {
+			t.Fatal("an older Delivery tool returning WriteResult did not fail the ok row")
+		}
+	})
+
+	t.Run("older receipt tool returning accepted write result fails", func(t *testing.T) {
+		provider := any2xxWriteProvider{
+			namedWriteProvider: namedWriteProvider{}, accept: true, status: "accepted",
+		}
+		failures, _ := runChecks(provider, namedWriteCases(), goodIdentity())
+		found := false
+		for _, f := range failures {
+			found = found || f.Subtest == "cases/writer/ok"
+		}
+		if !found {
+			t.Fatal("an older Delivery tool returning accepted WriteResult did not fail the ok row")
+		}
+	})
+
+	t.Run("invalid write result status fails", func(t *testing.T) {
+		provider := any2xxWriteProvider{
+			namedWriteProvider: namedWriteProvider{}, accept: true,
+			handler: func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+				var in struct{}
+				if err := service.DecodeArgs(args, &in); err != nil {
+					return nil, err
+				}
+				if _, err := namedWriteStep(ctx, op.Client, "context", nil); err != nil {
+					return nil, err
+				}
+				if _, err := namedWriteStep(ctx, op.Client, "fetch", []byte(`{"mode":"fetch"}`)); err != nil {
+					return nil, err
+				}
+				if _, err := namedWriteStep(ctx, op.Client, "save", []byte(`{"mode":"save"}`)); err != nil {
+					return nil, err
+				}
+				return service.WriteResult{Status: "done"}, nil
+			},
+		}
+		failures, _ := runChecks(provider, sharedWriteCases(), goodIdentity())
+		found := false
+		for _, f := range failures {
+			found = found || f.Subtest == "cases/writer/ok"
+		}
+		if !found {
+			t.Fatal("an invalid WriteResult status did not fail the ok row")
+		}
+	})
+}
+
+// confirmedWriteProvider is a tiny provider with one confirmed write tool that
+// previews from the data endpoint and dispatches one named write.
+type confirmedWriteProvider struct {
+	tinyProvider
+	accept         bool
+	broken         string
+	previewState   func() string
+	dispatchCount  *int
+	readAfterWrite bool
+	oversizedState bool
+}
+
+func (p confirmedWriteProvider) Endpoints() []tara.Endpoint {
+	return append(tinyProvider{}.Endpoints(), tara.Endpoint{
+		Name: "save", Method: "POST", Path: "/api/save",
+		StateChanging: true, AgentWriteTool: "confirm_writer", AcceptAny2xx: p.accept,
+	})
+}
+
+func (p confirmedWriteProvider) Tools() []service.Tool {
+	preview := func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		var in struct {
+			ID string `json:"id"`
+		}
+		if err := service.DecodeArgs(args, &in); err != nil {
+			return nil, err
+		}
+		if in.ID == "" {
+			return nil, tara.Errf(tara.CodeBadRequest, "id is required")
+		}
+		doc, err := requestDoc(ctx, op.Client, nil)
+		if err != nil {
+			return nil, err
+		}
+		if p.broken == "writes in preview" {
+			if _, err := op.Client.Do(ctx, tara.Request{Endpoint: "save", Body: []byte(`{}`)}); err != nil {
+				return nil, err
+			}
+		}
+		state := "state-" + doc.ID
+		if p.previewState != nil {
+			state = p.previewState()
+		}
+		return service.Preview{
+			Preview: map[string]string{"id": doc.ID},
+			State:   []byte(state),
+		}, nil
+	}
+	dispatch := func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		if p.dispatchCount != nil {
+			*p.dispatchCount++
+		}
+		var in struct {
+			ID string `json:"id"`
+		}
+		if err := service.DecodeArgs(args, &in); err != nil {
+			return nil, err
+		}
+		resp, err := op.Client.Do(ctx, tara.Request{Endpoint: "save", Body: []byte(`{}`)})
+		if err != nil {
+			if tara.CodeOf(err) == tara.CodeDeliveryUnknown {
+				return nil, tara.Errf(tara.CodeDeliveryUnknown, "%s", tara.PortalUnknownMessage)
+			}
+			return nil, err
+		}
+		switch {
+		case resp.Status == 401 || resp.Status == 403:
+			return nil, tara.ErrMaybeExpired
+		case resp.Status >= 500:
+			return nil, tara.Errf(tara.CodeDeliveryUnknown, "%s", tara.PortalUnknownMessage)
+		case resp.Status >= 400:
+			return nil, tara.Errf(tara.CodeResourceDenied, "the portal refused this request")
+		case resp.Status < 200 || resp.Status >= 300:
+			return nil, tara.Errf(tara.CodeDeliveryUnknown, "%s", tara.PortalUnknownMessage)
+		}
+		if p.broken == "rejects empty" && resp.Status == 204 {
+			return nil, tara.Errf(tara.CodeDeliveryUnknown, "%s", tara.PortalUnknownMessage)
+		}
+		if p.broken == "rejects raw" && len(resp.Body) > 0 && !json.Valid(resp.Body) {
+			return nil, tara.Errf(tara.CodeDeliveryUnknown, "%s", tara.PortalUnknownMessage)
+		}
+		if p.broken == "retries silently" {
+			_, _ = op.Client.Do(ctx, tara.Request{Endpoint: "save", Body: []byte(`{}`)})
+		}
+		if p.readAfterWrite {
+			doc, err := requestDoc(ctx, op.Client, nil)
+			if err != nil {
+				return nil, err
+			}
+			if doc.ID != "R-2" {
+				return nil, tara.Errf(tara.CodeUpstream, "unexpected data order")
+			}
+			return service.WriteResult{
+				Status: "sent",
+				State:  map[string]string{"saved": in.ID, "observed": doc.ID},
+			}, nil
+		}
+		if p.oversizedState {
+			return service.WriteResult{Status: "sent", State: strings.Repeat("x", tara.ResultLimit)}, nil
+		}
+		return service.WriteResult{
+			Status: "sent",
+			State:  map[string]string{"saved": in.ID},
+		}, nil
+	}
+	tool := service.Tool{
+		Name:         "confirm_writer",
+		Description:  "Previews and then saves one record.",
+		InputSchema:  json.RawMessage(`{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","description":"Identifier"}}}`),
+		OutputSchema: json.RawMessage(`{"type":"object"}`),
+		Write:        true,
+		Confirmed:    true,
+		Handler:      preview,
+		Dispatch:     dispatch,
+	}
+	return []service.Tool{recordTool(), tool}
+}
+
+func confirmedCases() []ToolCase {
+	return append(goodCases(), ToolCase{
+		Name: "confirm writer",
+		Tool: "confirm_writer",
+		Args: `{"id":"SYN-1"}`,
+		Responses: map[string]string{
+			"data": tinyData,
+			"save": `{"saved":true}`,
+		},
+		Unknown:     tara.PortalUnknownMessage,
+		SharedWrite: true,
+	})
+}
+
+func TestConfirmedWriteConformance(t *testing.T) {
+	t.Run("compliant confirmed tool passes both phases", func(t *testing.T) {
+		failures, ran := runChecks(confirmedWriteProvider{accept: true}, confirmedCases(), goodIdentity())
+		for _, f := range failures {
+			t.Errorf("check() failed %q: %s", f.Subtest, f.Msg)
+		}
+		if len(failures) != 0 {
+			t.Fatalf("check() reported %d failure(s) for a compliant confirmed tool, want 0", len(failures))
+		}
+		for _, want := range []string{
+			"cases/confirm writer/confirm",
+			"cases/confirm writer/write-sibling",
+			"cases/confirm writer/write-204",
+			"cases/confirm writer/write-malformed",
+			"cases/confirm writer/write-lost",
+			"cases/confirm writer/write-500",
+		} {
+			found := false
+			for _, name := range ran {
+				if name == want {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("the suite ran no %s row", want)
+			}
+		}
+	})
+
+	t.Run("preview that writes fails the preview", func(t *testing.T) {
+		failures, _ := runChecks(confirmedWriteProvider{accept: true, broken: "writes in preview"}, confirmedCases(), goodIdentity())
+		found := false
+		for _, f := range failures {
+			found = found || f.Subtest == "cases/confirm writer/confirm"
+		}
+		if !found {
+			t.Fatal("a confirmed preview that writes did not fail the confirm row")
+		}
+	})
+
+	t.Run("declared endpoint rejecting empty 204 fails", func(t *testing.T) {
+		failures, _ := runChecks(confirmedWriteProvider{accept: true, broken: "rejects empty"}, confirmedCases(), goodIdentity())
+		found := false
+		for _, f := range failures {
+			found = found || f.Subtest == "cases/confirm writer/write-204"
+		}
+		if !found {
+			t.Fatal("a declared confirmed endpoint rejecting empty 204 did not fail write-204")
+		}
+	})
+
+	t.Run("undeclared endpoint accepting raw 200 fails", func(t *testing.T) {
+		failures, _ := runChecks(confirmedWriteProvider{accept: false}, confirmedCases(), goodIdentity())
+		found := false
+		for _, f := range failures {
+			found = found || f.Subtest == "cases/confirm writer/write-malformed"
+		}
+		if !found {
+			t.Fatal("an undeclared confirmed endpoint accepting non-JSON 200 did not fail write-malformed")
+		}
+	})
+
+	t.Run("changing private state fails before dispatch", func(t *testing.T) {
+		calls := 0
+		dispatches := 0
+		provider := confirmedWriteProvider{
+			accept:        true,
+			dispatchCount: &dispatches,
+			previewState: func() string {
+				calls++
+				return "state-" + strconv.Itoa(calls)
+			},
+		}
+		failures, _ := runChecks(provider, confirmedCases(), goodIdentity())
+		found := false
+		for _, f := range failures {
+			found = found || f.Subtest == "cases/confirm writer/confirm"
+		}
+		if !found {
+			t.Fatal("a changing private state did not fail the confirm row")
+		}
+		if dispatches != 0 {
+			t.Fatalf("a changed preview state still dispatched %d time(s), want 0", dispatches)
+		}
+	})
+
+	t.Run("confirmation read and dispatch keep scripted history", func(t *testing.T) {
+		secondData := strings.Replace(tinyData, `"R-1"`, `"R-2"`, 1)
+		cases := confirmedCases()
+		last := len(cases) - 1
+		cases[last].Script = func(c *FakeClient) {
+			calls := 0
+			c.OnFunc("data", func(tara.Request) (*tara.Response, error) {
+				calls++
+				body := tinyData
+				if calls > 1 {
+					body = secondData
+				}
+				return &tara.Response{Status: http.StatusOK, Body: []byte(body)}, nil
+			})
+		}
+		provider := confirmedWriteProvider{accept: true, readAfterWrite: true}
+		failures := check(provider, cases, goodIdentity())
+		for _, f := range failures {
+			t.Errorf("check() failed %q: %s", f.Subtest, f.Msg)
+		}
+		if len(failures) != 0 {
+			t.Fatalf("check() reported %d failure(s) when scripted history should carry into dispatch", len(failures))
+		}
+	})
+
+	t.Run("oversized dispatch state fails", func(t *testing.T) {
+		provider := confirmedWriteProvider{accept: true, oversizedState: true}
+		failures, _ := runChecks(provider, confirmedCases(), goodIdentity())
+		found := false
+		for _, f := range failures {
+			found = found || f.Subtest == "cases/confirm writer/confirm"
+		}
+		if !found {
+			t.Fatal("an oversized dispatch WriteResult.State did not fail the confirm row")
+		}
+	})
+
+	t.Run("silently retried write fails", func(t *testing.T) {
+		provider := confirmedWriteProvider{accept: true, broken: "retries silently"}
+		failures, _ := runChecks(provider, confirmedCases(), goodIdentity())
+		found := false
+		for _, f := range failures {
+			found = found || f.Subtest == "cases/confirm writer/confirm"
+		}
+		if !found {
+			t.Fatal("a silently retried confirmed write did not fail the confirm row")
+		}
+	})
+}
+
+// undeclaredEmptyProvider accepts an empty 204 but rejects a malformed 200 on
+// an endpoint that does not declare AcceptAny2xx.
+type undeclaredEmptyProvider struct{ any2xxWriteProvider }
+
+func (p undeclaredEmptyProvider) Tools() []service.Tool {
+	tool := namedWriterToolWith(func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		var in struct{}
+		if err := service.DecodeArgs(args, &in); err != nil {
+			return nil, err
+		}
+		if _, err := namedWriteStep(ctx, op.Client, "context", nil); err != nil {
+			return nil, err
+		}
+		if _, err := namedWriteStep(ctx, op.Client, "fetch", []byte(`{"mode":"fetch"}`)); err != nil {
+			return nil, err
+		}
+		resp, err := op.Client.Do(ctx, tara.Request{Endpoint: "save", Body: []byte(`{"mode":"save"}`)})
+		if err != nil {
+			return nil, err
+		}
+		if resp.Status == 204 && len(resp.Body) == 0 {
+			return service.WriteResult{Status: "sent"}, nil
+		}
+		if resp.Status == 200 && !json.Valid(resp.Body) {
+			return nil, tara.Errf(tara.CodeDeliveryUnknown, "delivery unknown, check the conversation before sending again")
+		}
+		return service.WriteResult{Status: "sent"}, nil
+	})
+	return []service.Tool{recordTool(), tool}
+}
+
+func TestWrite204Policy(t *testing.T) {
+	t.Run("undeclared empty 204 acceptance fails write-204", func(t *testing.T) {
+		provider := undeclaredEmptyProvider{any2xxWriteProvider{namedWriteProvider: namedWriteProvider{}, accept: false}}
+		failures, ran := runChecks(provider, sharedWriteCases(), goodIdentity())
+		found := false
+		for _, f := range failures {
+			found = found || f.Subtest == "cases/writer/write-204"
+		}
+		if !found {
+			t.Fatal("an undeclared endpoint accepting only empty 204 did not fail write-204")
+		}
+		saw204 := false
+		for _, name := range ran {
+			saw204 = saw204 || name == "cases/writer/write-204"
+		}
+		if !saw204 {
+			t.Fatal("the suite ran no write-204 row for an ordinary write")
+		}
+	})
+
+	t.Run("accepted result carrying state fails", func(t *testing.T) {
+		provider := any2xxWriteProvider{
+			namedWriteProvider: namedWriteProvider{}, accept: true,
+			handler: func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+				var in struct{}
+				if err := service.DecodeArgs(args, &in); err != nil {
+					return nil, err
+				}
+				if _, err := namedWriteStep(ctx, op.Client, "context", nil); err != nil {
+					return nil, err
+				}
+				if _, err := namedWriteStep(ctx, op.Client, "fetch", []byte(`{"mode":"fetch"}`)); err != nil {
+					return nil, err
+				}
+				if _, err := namedWriteStep(ctx, op.Client, "save", []byte(`{"mode":"save"}`)); err != nil {
+					return nil, err
+				}
+				return service.WriteResult{Status: "accepted", State: map[string]string{"note": "kept"}}, nil
+			},
+		}
+		failures, _ := runChecks(provider, sharedWriteCases(), goodIdentity())
+		found := false
+		for _, f := range failures {
+			found = found || f.Subtest == "cases/writer/ok"
+		}
+		if !found {
+			t.Fatal("an accepted WriteResult with state did not fail the ok row")
+		}
+	})
+
+	t.Run("invalid status diagnostic hides arbitrary text", func(t *testing.T) {
+		const marker = "PORTAL-SECRET-MARKER-13c7"
+		provider := any2xxWriteProvider{
+			namedWriteProvider: namedWriteProvider{}, accept: true,
+			handler: func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+				var in struct{}
+				if err := service.DecodeArgs(args, &in); err != nil {
+					return nil, err
+				}
+				if _, err := namedWriteStep(ctx, op.Client, "context", nil); err != nil {
+					return nil, err
+				}
+				if _, err := namedWriteStep(ctx, op.Client, "fetch", []byte(`{"mode":"fetch"}`)); err != nil {
+					return nil, err
+				}
+				if _, err := namedWriteStep(ctx, op.Client, "save", []byte(`{"mode":"save"}`)); err != nil {
+					return nil, err
+				}
+				return service.WriteResult{Status: marker}, nil
+			},
+		}
+		failures, _ := runChecks(provider, sharedWriteCases(), goodIdentity())
+		found := false
+		for _, f := range failures {
+			found = found || f.Subtest == "cases/writer/ok"
+			if strings.Contains(f.Msg, marker) {
+				t.Errorf("failure in %q repeated a plugin status marker", f.Subtest)
+			}
+		}
+		if !found {
+			t.Fatal("an invalid WriteResult status did not fail the ok row")
+		}
+	})
+}
+
+// readAfterWriteProvider writes one record and then reads the state back from
+// an agent-readable endpoint, returning WriteResult sent with state or
+// accepted when that later read fails.
+type readAfterWriteProvider struct{ namedWriteProvider }
+
+func (readAfterWriteProvider) Endpoints() []tara.Endpoint {
+	eps := namedWriteProvider{}.Endpoints()
+	for i := range eps {
+		if eps[i].Name == "save" {
+			eps[i].AcceptAny2xx = true
+		}
+	}
+	return append(eps, tara.Endpoint{
+		Name: "state", Method: "GET", Path: "/api/state",
+		AgentReadable: true, OnlyTool: "writer",
+	})
+}
+
+func (readAfterWriteProvider) Tools() []service.Tool {
+	tool := namedWriterToolWith(func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error) {
+		var in struct{}
+		if err := service.DecodeArgs(args, &in); err != nil {
+			return nil, err
+		}
+		if _, err := namedWriteStep(ctx, op.Client, "context", nil); err != nil {
+			return nil, err
+		}
+		if _, err := namedWriteStep(ctx, op.Client, "fetch", []byte(`{"mode":"fetch"}`)); err != nil {
+			return nil, err
+		}
+		resp, err := op.Client.Do(ctx, tara.Request{Endpoint: "save", Body: []byte(`{"mode":"save"}`)})
+		if err != nil {
+			return nil, tara.Errf(tara.CodeDeliveryUnknown, "delivery unknown, check the conversation before sending again")
+		}
+		if resp.Status == 401 || resp.Status == 403 {
+			return nil, tara.ErrMaybeExpired
+		}
+		if resp.Status < 200 || resp.Status >= 300 {
+			return nil, tara.Errf(tara.CodeDeliveryUnknown, "delivery unknown, check the conversation before sending again")
+		}
+		stateResp, stateErr := op.Client.Do(ctx, tara.Request{Endpoint: "state"})
+		if stateErr != nil || stateResp == nil || stateResp.Status < 200 || stateResp.Status >= 300 {
+			return service.WriteResult{Status: "accepted"}, nil
+		}
+		var state map[string]any
+		if err := json.Unmarshal(stateResp.Body, &state); err != nil || state == nil {
+			return service.WriteResult{Status: "accepted"}, nil
+		}
+		return service.WriteResult{Status: "sent", State: state}, nil
+	})
+	return []service.Tool{recordTool(), tool}
+}
+
+func TestWriteResultFollowupRead(t *testing.T) {
+	provider := readAfterWriteProvider{namedWriteProvider: namedWriteProvider{}}
+	tool, ok := service.FindTool(provider.Tools(), "writer")
+	if !ok {
+		t.Fatal("the read-after-write provider offers no writer tool")
+	}
+	subject, principal := suiteActors()
+	run := func(stateStatus int, stateBody string) (any, error, int) {
+		t.Helper()
+		client := NewToolClient(provider, "writer", true)
+		client.On("context", 200, `{"context":true}`)
+		client.On("fetch", 200, `{"fetch":true}`)
+		client.On("save", 200, `{"save":true}`)
+		client.On("state", stateStatus, stateBody)
+		result, err := runToolCase(tool.Handler, client, subject, principal, `{}`)
+		writes := 0
+		for _, req := range client.Requests() {
+			if req.Endpoint == "save" {
+				writes++
+			}
+		}
+		return result, err, writes
+	}
+
+	success, err, writes := run(200, `{"observed":"SYN-OBS-1"}`)
+	if err != nil {
+		t.Fatalf("successful follow-up read returned an error with code %q", tara.CodeOf(err))
+	}
+	got, ok := success.(service.WriteResult)
+	if !ok || got.Status != "sent" {
+		t.Fatalf("successful follow-up read returned %T %+v, want WriteResult sent", success, success)
+	}
+	state, ok := got.State.(map[string]any)
+	if !ok || state["observed"] != "SYN-OBS-1" {
+		t.Fatalf("successful follow-up read state = %#v, want observed state", got.State)
+	}
+	if writes != 1 {
+		t.Fatalf("successful follow-up read dispatched %d write(s), want 1", writes)
+	}
+
+	failed, err, writes := run(500, "not json")
+	if err != nil {
+		t.Fatalf("failed follow-up read returned an error with code %q, want none", tara.CodeOf(err))
+	}
+	got, ok = failed.(service.WriteResult)
+	if !ok || got.Status != "accepted" || got.State != nil {
+		t.Fatalf("failed follow-up read returned %T %+v, want WriteResult accepted without state", failed, failed)
+	}
+	if writes != 1 {
+		t.Fatalf("failed follow-up read dispatched %d write(s), want 1", writes)
+	}
+
+	cases := sharedWriteCases()
+	providerCases := cases
+	last := len(providerCases) - 1
+	providerCases[last].Responses = map[string]string{
+		"context": `{"context":true}`,
+		"fetch":   `{"fetch":true}`,
+		"save":    `{"save":true}`,
+		"state":   `{"observed":"SYN-OBS-1"}`,
+	}
+	failures := check(provider, providerCases, goodIdentity())
+	for _, f := range failures {
+		t.Errorf("check() failed %q: %s", f.Subtest, f.Msg)
+	}
+	if len(failures) != 0 {
+		t.Fatalf("check() reported %d failure(s) for the read-after-write provider", len(failures))
+	}
+
+	failedCases := sharedWriteCases()
+	failedLast := len(failedCases) - 1
+	failedCases[failedLast].Responses = map[string]string{
+		"context": `{"context":true}`,
+		"fetch":   `{"fetch":true}`,
+		"save":    `{"save":true}`,
+		"state":   `{"broken":`,
+	}
+	failures = check(provider, failedCases, goodIdentity())
+	for _, f := range failures {
+		t.Errorf("check() failed %q for a failed follow-up read: %s", f.Subtest, f.Msg)
+	}
+	if len(failures) != 0 {
+		t.Fatalf("check() reported %d failure(s) for a failed follow-up read", len(failures))
 	}
 }

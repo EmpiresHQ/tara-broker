@@ -1114,6 +1114,290 @@ func TestNamedWriteOnly(t *testing.T) {
 	})
 }
 
+// writeBrokerService is the test service with named write endpoints, so that
+// the broker's shared transport classification can be exercised on DELETE and
+// PUT writes.
+type writeBrokerService struct {
+	*testService
+}
+
+func (s *writeBrokerService) Endpoints() []Endpoint {
+	endpoints := s.testService.Endpoints()
+	return append(endpoints,
+		Endpoint{Name: "remove", Method: "DELETE", Path: "/api/remove/{id}", StateChanging: true, AgentWriteTool: "remover"},
+		Endpoint{Name: "save", Method: "PUT", Path: "/api/save", StateChanging: true, AgentWriteTool: "writer"},
+	)
+}
+
+// editResponseTransport lets a test change response headers after the fake
+// portal answered, without adding a network listener.
+type editResponseTransport struct {
+	base http.RoundTripper
+	edit func(*http.Request, *http.Response)
+}
+
+func (t editResponseTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(r)
+	if err == nil && resp != nil && t.edit != nil {
+		t.edit(r, resp)
+	}
+	return resp, err
+}
+
+// newWriteBrokerExecTest builds a connected core whose service declares the
+// named DELETE and PUT writes, optionally editing responses and requiring the
+// session cookie.
+func newWriteBrokerExecTest(t *testing.T, edit func(*http.Request, *http.Response), requiredCookie bool) *execTest {
+	t.Helper()
+	p := fakeportal.New(t)
+	st := testStore(t)
+	def := &writeBrokerService{testService: newTestService(p)}
+	opts := testCoreOptions(st, p, def)
+	if edit != nil {
+		opts.Transport = editResponseTransport{base: opts.Transport, edit: edit}
+	}
+	if policies := testLoginPoliciesFor(def); policies != nil {
+		if requiredCookie {
+			policy := policies[def.Name()]
+			policy.Session = SessionPolicy{Mode: Passive}
+			policy.Cookies = []CookieRule{{Name: "__Host-SESSION", Path: "/", Required: true}}
+			policies[def.Name()] = policy
+		}
+		opts.Policies = policies
+	}
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New returned an error: %v", err)
+	}
+	if err := c.Start(); err != nil {
+		t.Fatalf("Start returned an error: %v", err)
+	}
+	t.Cleanup(c.Close)
+	connectSession(t, c, p)
+	p.ResetRequests()
+	return &execTest{c: c, p: p, st: st, s: testSvc(t, c), now: p.Clock.Now()}
+}
+
+func writeRequests(p *fakeportal.Portal, method, path string) int {
+	n := 0
+	for _, rec := range p.Requests() {
+		if rec.Method == method && rec.Path == path {
+			n++
+		}
+	}
+	return n
+}
+
+// TestNamedDeleteThroughBroker covers an allowed bodyless DELETE and the
+// refusals before dispatch: missing write authority and a body.
+func TestNamedDeleteThroughBroker(t *testing.T) {
+	t.Run("allowed", func(t *testing.T) {
+		f := newWriteBrokerExecTest(t, nil, false)
+		f.p.FailNext("DELETE", "/api/remove/42", http.StatusOK, `{"removed":true}`)
+		var body string
+		result, subject, err := f.c.Run(context.Background(), runService, "",
+			RunHooks{ToolName: "remover", Write: true},
+			func(ctx context.Context, op *Op) (any, error) {
+				resp, err := op.Client.Do(ctx, Request{Endpoint: "remove", PathArgs: map[string]string{"id": "42"}})
+				if err != nil {
+					return nil, err
+				}
+				body = string(resp.Body)
+				return resp.Status, nil
+			})
+		if err != nil {
+			t.Fatalf("allowed DELETE returned an error: %v", err)
+		}
+		if result != http.StatusOK {
+			t.Fatalf("allowed DELETE result = %v, want %d", result, http.StatusOK)
+		}
+		if body != `{"removed":true}` {
+			t.Fatalf("allowed DELETE body = %q, want %q", body, `{"removed":true}`)
+		}
+		if subject != wantPrincipal {
+			t.Fatalf("allowed DELETE returned a different subject")
+		}
+		if got := writeRequests(f.p, "DELETE", "/api/remove/42"); got != 1 {
+			t.Fatalf("allowed DELETE was dispatched %d time(s), want 1", got)
+		}
+	})
+
+	t.Run("without write permission", func(t *testing.T) {
+		f := newWriteBrokerExecTest(t, nil, false)
+		_, _, err := f.c.Run(context.Background(), runService, "",
+			RunHooks{ToolName: "remover"},
+			func(ctx context.Context, op *Op) (any, error) {
+				resp, err := op.Client.Do(ctx, Request{Endpoint: "remove", PathArgs: map[string]string{"id": "42"}})
+				if err != nil {
+					return nil, err
+				}
+				return resp.Status, nil
+			})
+		if err == nil || err.Error() != "bad_request: endpoint not available to tools" {
+			t.Fatalf("DELETE without write permission gave %v, want %q", err, "bad_request: endpoint not available to tools")
+		}
+		if got := writeRequests(f.p, "DELETE", "/api/remove/42"); got != 0 {
+			t.Fatalf("a refused DELETE was dispatched %d time(s), want 0", got)
+		}
+	})
+
+	t.Run("with a refused body", func(t *testing.T) {
+		f := newWriteBrokerExecTest(t, nil, false)
+		_, _, err := f.c.Run(context.Background(), runService, "",
+			RunHooks{ToolName: "remover", Write: true},
+			func(ctx context.Context, op *Op) (any, error) {
+				resp, err := op.Client.Do(ctx, Request{
+					Endpoint: "remove",
+					PathArgs: map[string]string{"id": "42"},
+					Body:     []byte(`{"body":true}`),
+				})
+				if err != nil {
+					return nil, err
+				}
+				return resp.Status, nil
+			})
+		if err == nil || err.Error() != "bad_request: DELETE endpoint takes no body" {
+			t.Fatalf("DELETE with a body gave %v, want %q", err, "bad_request: DELETE endpoint takes no body")
+		}
+		if got := writeRequests(f.p, "DELETE", "/api/remove/42"); got != 0 {
+			t.Fatalf("a DELETE with a body was dispatched %d time(s), want 0", got)
+		}
+	})
+}
+
+// TestNamedWriteDeliveryUnknownThroughBroker checks that after a named write
+// has left the process, a 5xx with a block marker, a block page, a timeout, a
+// lost connection and a lost required cookie all become the fixed
+// delivery_unknown error with exactly one dispatch. The session cleanup of a
+// lost required cookie still runs.
+func TestNamedWriteDeliveryUnknownThroughBroker(t *testing.T) {
+	const want = "delivery_unknown: delivery unknown, check the conversation before sending again"
+	invoke := func(ctx context.Context, op *Op) (any, error) {
+		resp, err := op.Client.Do(ctx, Request{Endpoint: "remove", PathArgs: map[string]string{"id": "42"}})
+		if err != nil {
+			return nil, err
+		}
+		return resp.Status, nil
+	}
+	check := func(t *testing.T, f *execTest, err error) {
+		t.Helper()
+		if CodeOf(err) != CodeDeliveryUnknown {
+			t.Fatalf("CodeOf(err) = %q, want %q", CodeOf(err), CodeDeliveryUnknown)
+		}
+		if err == nil || err.Error() != want {
+			t.Fatalf("error = %v, want %q", err, want)
+		}
+		if got := writeRequests(f.p, "DELETE", "/api/remove/42"); got != 1 {
+			t.Fatalf("the named write was dispatched %d time(s), want exactly 1", got)
+		}
+	}
+
+	t.Run("5xx with a block marker", func(t *testing.T) {
+		f := newWriteBrokerExecTest(t, func(r *http.Request, resp *http.Response) {
+			if r.Method == "DELETE" && r.URL.Path == "/api/remove/42" {
+				if resp.Header == nil {
+					resp.Header = make(http.Header)
+				}
+				resp.Header.Set("Content-Type", "text/html")
+				resp.Header.Set("Cf-Mitigated", "challenge")
+			}
+		}, false)
+		f.p.FailNext("DELETE", "/api/remove/42", http.StatusServiceUnavailable, `<html>cf-error-details</html>`)
+		_, _, err := f.c.Run(context.Background(), runService, "",
+			RunHooks{ToolName: "remover", Write: true}, invoke)
+		check(t, f, err)
+	})
+
+	t.Run("block page", func(t *testing.T) {
+		f := newWriteBrokerExecTest(t, func(r *http.Request, resp *http.Response) {
+			if r.Method == "DELETE" && r.URL.Path == "/api/remove/42" {
+				if resp.Header == nil {
+					resp.Header = make(http.Header)
+				}
+				resp.Header.Set("Content-Type", "text/html")
+			}
+		}, false)
+		f.p.FailNext("DELETE", "/api/remove/42", http.StatusForbidden, `<html>cf-error-details</html>`)
+		_, _, err := f.c.Run(context.Background(), runService, "",
+			RunHooks{ToolName: "remover", Write: true}, invoke)
+		check(t, f, err)
+	})
+
+	t.Run("timeout after dispatch", func(t *testing.T) {
+		f := newWriteBrokerExecTest(t, nil, false)
+		release := f.p.Hold("DELETE", "/api/remove/42")
+		defer release()
+		_, _, err := f.c.Run(context.Background(), runService, "",
+			RunHooks{ToolName: "remover", Write: true},
+			func(ctx context.Context, op *Op) (any, error) {
+				short, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+				defer cancel()
+				return invoke(short, op)
+			})
+		check(t, f, err)
+	})
+
+	t.Run("lost connection", func(t *testing.T) {
+		f := newWriteBrokerExecTest(t, nil, false)
+		f.p.TransportErrorNext("DELETE", "/api/remove/42")
+		_, _, err := f.c.Run(context.Background(), runService, "",
+			RunHooks{ToolName: "remover", Write: true}, invoke)
+		check(t, f, err)
+	})
+
+	t.Run("lost required cookie", func(t *testing.T) {
+		f := newWriteBrokerExecTest(t, nil, true)
+		f.p.FailNext("DELETE", "/api/remove/42", http.StatusOK, `{"removed":true}`)
+		f.p.SetCookieNext("DELETE", "/api/remove/42", &http.Cookie{
+			Name: "__Host-SESSION", Path: "/", Secure: true, MaxAge: -1,
+		})
+		_, _, err := f.c.Run(context.Background(), runService, "",
+			RunHooks{ToolName: "remover", Write: true}, invoke)
+		check(t, f, err)
+		if _, err := f.st.LoadSession(runService); !errors.Is(err, store.ErrNotFound) {
+			t.Fatal("the stored session survived the required cookie deletion")
+		}
+	})
+
+	t.Run("a PUT named write 5xx is also unknown", func(t *testing.T) {
+		f := newWriteBrokerExecTest(t, nil, false)
+		f.p.FailNext("PUT", "/api/save", http.StatusInternalServerError, `{"error":"boom"}`)
+		_, _, err := f.c.Run(context.Background(), runService, "",
+			RunHooks{ToolName: "writer", Write: true},
+			func(ctx context.Context, op *Op) (any, error) {
+				resp, err := op.Client.Do(ctx, Request{Endpoint: "save", Body: []byte(`{"value":true}`)})
+				if err != nil {
+					return nil, err
+				}
+				return resp.Status, nil
+			})
+		if CodeOf(err) != CodeDeliveryUnknown || err == nil || err.Error() != want {
+			t.Fatalf("PUT named write 5xx gave %v, want %q", err, want)
+		}
+		if got := writeRequests(f.p, "PUT", "/api/save"); got != 1 {
+			t.Fatalf("the PUT named write was dispatched %d time(s), want exactly 1", got)
+		}
+	})
+}
+
+// TestPortalWriteAdviceThroughBroker checks that the portal write advice is a
+// registered safe message and keeps its text through the broker.
+func TestPortalWriteAdviceThroughBroker(t *testing.T) {
+	f := newWriteBrokerExecTest(t, nil, false)
+	_, _, err := f.c.Run(context.Background(), runService, "",
+		RunHooks{ToolName: "remover", Write: true},
+		func(context.Context, *Op) (any, error) {
+			return nil, Errf(CodeDeliveryUnknown, "%s", PortalUnknownMessage)
+		})
+	if CodeOf(err) != CodeDeliveryUnknown {
+		t.Fatalf("CodeOf(err) = %q, want %q", CodeOf(err), CodeDeliveryUnknown)
+	}
+	want := "delivery_unknown: " + PortalUnknownMessage
+	if err == nil || err.Error() != want {
+		t.Fatalf("error = %v, want %q", err, want)
+	}
+}
+
 // TestDeliveryUnknownIsFixed: an ambiguous write error reaches the caller and
 // Finish as the fixed delivery_unknown error with our own message, never with a
 // portal's or plugin's text — also when the caller stopped waiting while the

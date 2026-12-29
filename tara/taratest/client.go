@@ -44,6 +44,7 @@ type FakeClient struct {
 	agent           bool                  // agent mode: only agent-readable endpoints
 	landingQuery    string                // declared landing query parameter
 	secretHeader    string                // declared landing secret header, never plugin-settable
+	csrfHeader      string                // declared CSRF header, never plugin-settable
 	constantHeaders []tara.ConstantHeader // declared constant portal headers
 	toolAuthority   tara.Authority        // selected tool authority when hasAuthority is true
 	hasAuthority    bool                  // explicit tool authority overrides the agent flag
@@ -73,6 +74,8 @@ type FakeClient struct {
 	practiceEvidence []tara.PracticeEvidence // practice evidence reported in this operation
 	contact          tara.OwnerContact       // owner booking contact NewOp puts in an Op
 	closed           bool                    // Close was called: the operation is over
+	singleWrite      bool                    // a confirmed dispatch may send one named write
+	namedWrites      int                     // named writes dispatched by this operation
 	parent           *FakeClient             // original client when this is an operation clone
 }
 
@@ -98,13 +101,14 @@ func NewFakeClient(def tara.Service, agentMode bool) *FakeClient {
 		panic("taratest: NewFakeClient needs a service")
 	}
 	_, careSource := def.(tara.CareSource)
-	landingQuery, secretHeader, constantHeaders := fakePolicyHeaders(def)
+	landingQuery, secretHeader, csrfHeader, constantHeaders := fakePolicyHeaders(def)
 	return &FakeClient{
 		endpoints:       append([]tara.Endpoint(nil), def.Endpoints()...),
 		origin:          def.Origin(),
 		agent:           agentMode,
 		landingQuery:    landingQuery,
 		secretHeader:    secretHeader,
+		csrfHeader:      csrfHeader,
 		constantHeaders: constantHeaders,
 		answers:         make(map[string]answerFunc),
 		careAllowed:     careSource,
@@ -113,13 +117,13 @@ func NewFakeClient(def tara.Service, agentMode bool) *FakeClient {
 
 // fakePolicyHeaders copies the new declarations from a plugin's manifest when
 // the service has one. A service without a manifest declares none.
-func fakePolicyHeaders(def tara.Service) (string, string, []tara.ConstantHeader) {
+func fakePolicyHeaders(def tara.Service) (string, string, string, []tara.ConstantHeader) {
 	plugin, ok := def.(interface{ Manifest() service.Manifest })
 	if !ok {
-		return "", "", nil
+		return "", "", "", nil
 	}
 	policy := plugin.Manifest().Policy
-	return policy.Landing.Query, policy.Landing.Header, append([]tara.ConstantHeader(nil), policy.ConstantHeaders...)
+	return policy.Landing.Query, policy.Landing.Header, policy.CSRF.Header, append([]tara.ConstantHeader(nil), policy.ConstantHeaders...)
 }
 
 // authority returns the fake's derived request authority.
@@ -219,6 +223,7 @@ func (c *FakeClient) Refused() []tara.Request {
 func (c *FakeClient) Do(ctx context.Context, req tara.Request) (*tara.Response, error) {
 	c.mu.Lock()
 	closed := c.closed
+	authority := c.authority()
 	c.mu.Unlock()
 	if closed {
 		return nil, tara.Errf(tara.CodeBadRequest, "operation is over")
@@ -234,8 +239,9 @@ func (c *FakeClient) Do(ctx context.Context, req tara.Request) (*tara.Response, 
 	policy := tara.Policy{
 		Landing:         tara.LandingRule{Header: c.secretHeader},
 		ConstantHeaders: c.constantHeaders,
+		CSRF:            tara.CSRFPolicy{Header: c.csrfHeader},
 	}
-	ep, path, err := tara.CheckAuthorizedForPolicy(c.endpoints, c.authority(), req, policy)
+	ep, path, err := tara.CheckAuthorizedForPolicy(c.endpoints, authority, req, policy)
 	if err != nil {
 		c.reject(req)
 		return nil, err
@@ -268,6 +274,14 @@ func (c *FakeClient) Do(ctx context.Context, req tara.Request) (*tara.Response, 
 		c.mu.Unlock()
 		c.reject(req)
 		return nil, tara.Errf(tara.CodeBadRequest, "too many requests for this operation")
+	}
+	if ep.AgentWriteTool != "" && c.singleWrite {
+		if c.namedWrites >= 1 {
+			c.mu.Unlock()
+			c.reject(req)
+			return nil, tara.Errf(tara.CodeBadRequest, "only one write is allowed")
+		}
+		c.namedWrites++
 	}
 	c.requestCount++
 	c.requests = append(c.requests, copyRequest(sent))
@@ -308,7 +322,7 @@ func (c *FakeClient) Do(ctx context.Context, req tara.Request) (*tara.Response, 
 		}
 		return nil, tara.Errf(tara.CodeUpstream, "no response")
 	}
-	return applyResponseRules(resp, ep.AgentWriteTool != "", c.landingQuery, c.secretHeader)
+	return applyResponseRules(resp, ep.AgentWriteTool != "", c.landingQuery, c.secretHeader, c.csrfHeader)
 }
 
 // reject records one refused request on this client and its parent log.
@@ -347,6 +361,7 @@ func (c *FakeClient) forkWithAuthority(a *tara.Authority) *FakeClient {
 		agent:            c.agent,
 		landingQuery:     c.landingQuery,
 		secretHeader:     c.secretHeader,
+		csrfHeader:       c.csrfHeader,
 		constantHeaders:  append([]tara.ConstantHeader(nil), c.constantHeaders...),
 		toolAuthority:    c.toolAuthority,
 		hasAuthority:     c.hasAuthority,
@@ -433,7 +448,7 @@ func answerError(err error) error {
 // every other status is an answer. A named clinical write whose receipt cannot
 // be decoded, exceeds the header or body limit has lost its outcome, so it
 // answers the fixed delivery_unknown error like the real client.
-func applyResponseRules(resp *tara.Response, namedWrite bool, landingQuery, secretHeader string) (*tara.Response, error) {
+func applyResponseRules(resp *tara.Response, namedWrite bool, landingQuery, secretHeader, csrfHeader string) (*tara.Response, error) {
 	if headerSize(resp.Header) > maxHeaderBytes {
 		if namedWrite {
 			return nil, deliveryUnknownFailure()
@@ -463,7 +478,7 @@ func applyResponseRules(resp *tara.Response, namedWrite bool, landingQuery, secr
 		}
 		return nil, tara.Errf(tara.CodeUpstream, "response carried a protected value")
 	}
-	header := tara.ScrubLandingResponseHeader(resp.Header, secretHeader, landingQuery, nil)
+	header := tara.ScrubLandingResponseHeader(resp.Header, secretHeader, landingQuery, nil, csrfHeader)
 	if decodedGzip {
 		deleteHeader(header, "Content-Encoding")
 		deleteHeader(header, "Content-Length")

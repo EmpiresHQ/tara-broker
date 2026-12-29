@@ -140,6 +140,11 @@ var (
 // doJSON sends one request with the portal's JSON Accept header and returns
 // the response whatever its status. A transport error is passed on unchanged.
 func doJSON(ctx context.Context, c tara.Client, endpoint string, pathArgs map[string]string, body []byte) (*tara.Response, error) {
+	return doJSONQuery(ctx, c, endpoint, pathArgs, nil, body)
+}
+
+// doJSONQuery is doJSON with declared query parameters.
+func doJSONQuery(ctx context.Context, c tara.Client, endpoint string, pathArgs map[string]string, query map[string][]string, body []byte) (*tara.Response, error) {
 	if c == nil {
 		return nil, errNoClient
 	}
@@ -150,6 +155,7 @@ func doJSON(ctx context.Context, c tara.Client, endpoint string, pathArgs map[st
 	resp, err := c.Do(ctx, tara.Request{
 		Endpoint: endpoint,
 		PathArgs: pathArgs,
+		Query:    query,
 		Header:   header,
 		Body:     body,
 	})

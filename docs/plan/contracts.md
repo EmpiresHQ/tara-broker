@@ -17,7 +17,7 @@ Module `github.com/EmpiresHQ/tara-broker`, Go 1.26.0. Declarations below take ef
 | `tara/` | `tara` | `store`, `authn`, `internal/loginqr` |
 | `tara/taratest/` | `taratest` | `tara`, `service`, `authn`, `store`, `testutil/fakeportal` |
 | `service/` | `service` | `tara`, `authn` |
-| `services/**` | portal | `tara`, `service`, `authn`, reviewed `providers/{govsso,direct,dokobit}` |
+| `services/**` | portal | `tara`, `service`, `authn`, reviewed `providers/{govsso,direct,dokobit}`, and exact `golang.org/x/net/html` for strict HTML parsing |
 | `catalog/` | `catalog` | `service`, generated file alone imports portal leaves |
 | `internal/portalgen/` | `main` | none |
 | `internal/loginqr/` | `loginqr` | none |
@@ -35,7 +35,7 @@ Module `github.com/EmpiresHQ/tara-broker`, Go 1.26.0. Declarations below take ef
 
 Until E18-T8 keep the three existing daemon imports. Test files may additionally use `testutil/writecheck`, `tara/taratest`, `testutil/fakeportal`, `authn/authntest`, `authn`, `store`, `service` and the MCP SDK. Core and edge integration tests may import existing fixture portals and `providers/govsso`. Portal tests never import sibling portals. Allow tara/taratest to use testutil/fakeportal. No production dependencies on test helpers. No MVP imports.
 
-Review all in-process Go. Provider and portal production files may use pure data, encoding, URL, text, validation, context and time types. For `net/http` allow Header, Status* and Method* selectors only. Reject dot/blank imports, disguised selectors, raw networking, filesystem, environment, unsafe, cgo, exec, logging, escape directives, goroutines, init, mutable caches and real-time waits, including build-tagged files. Allow existing immutable declaration tables and compiled regexes. Only the helper uses scard.
+Review all in-process Go. Provider and portal production files may use pure data, encoding, URL, text, validation, context and time types. Portal production files may also import the exact package `golang.org/x/net/html` for strict HTML parsing; no subpackage, no other x/net package and no third-party import in provider source. For `net/http` allow Header, Status* and Method* selectors only. Reject dot/blank imports, disguised selectors, raw networking, filesystem, environment, unsafe, cgo, exec, logging, escape directives, goroutines, init, mutable caches and real-time waits, including build-tagged files. Allow existing immutable declaration tables and compiled regexes. Only the helper uses scard.
 
 `scripts/check-imports.sh` enforces this table.
 
@@ -48,7 +48,7 @@ Third-party modules, exact versions:
 | `github.com/skip2/go-qrcode` | v0.0.0-20200617195104-da1b6568686e | `internal/loginqr`, legacy `dashboard` and `cmd/tara-brokerd` during migration |
 | `github.com/ebfe/scard` | v0.0.0-20241214075232-7af069cabc25 | `cmd/tara-cardsign` (E17) |
 | `golang.org/x/term` | v0.49.0 | `cmd/tara-brokerd` (reading a password without echo) |
-| `golang.org/x/net` | v0.57.0 | `dashboard` (E22-T2b public suffix validation) |
+| `golang.org/x/net` | v0.57.0 | `dashboard` (E22-T2b public suffix validation), `services/maanteeamet` (exact `golang.org/x/net/html` parsing) |
 
 ## 2. Time
 
@@ -127,7 +127,7 @@ func CodeOf(err error) Code           // errors.As to *Error; any other non-nil 
 
 Rule: `Msg` is written by us. It never includes a response body, a cookie, a token or a personal code. Log lines follow the same rule: they contain codes, service names, endpoint names and task names only.
 
-A response is a Cloudflare block when its status is 403, 429 or 503 and it either carries the header `cf-mitigated`, or its `Content-Type` is `text/html` and the first 64 KiB of the body contain `cf-error-details` (not `challenge-platform`, which Cloudflare also injects into a site's own pages); nothing else counts, so a portal's own 403 behind Cloudflare stays the portal's. A block never reaches a plugin as a response: the core client returns `Errf(CodeBlocked, "the portal's firewall refused the request; retry later")`, which is neither `ErrExpired` nor `ErrMaybeExpired`, starts no session check and counts as no unsettled check. In the login runtime a block on any hop fails the attempt with the owner-facing message "the portal's firewall refused the login; try again in a minute", after HF9-T2's single first-hop retry has applied. Every block logs one WARN line `portal firewall blocked a request service=<name> host=<host> path=<path as HF9-T2 logs it> status=<code> cf_ray=<cf-ray header or empty>`, never a body, cookie, query or token, and the agent is told to wait a little and retry once.
+A response is a Cloudflare block when its status is 403, 429 or 503 and it either carries the header `cf-mitigated`, or its `Content-Type` is `text/html` and the first 64 KiB of the body contain `cf-error-details` (not `challenge-platform`, which Cloudflare also injects into a site's own pages); nothing else counts, so a portal's own 403 behind Cloudflare stays the portal's. A block never reaches a plugin as a response: for ordinary reads and service operations the core client returns `Errf(CodeBlocked, "the portal's firewall refused the request; retry later")`, which is neither `ErrExpired` nor `ErrMaybeExpired`, starts no session check and counts as no unsettled check. For an endpoint with `AgentWriteTool`, a block after dispatch is `CodeDeliveryUnknown` with no retry advice and still logs the same warning. In the login runtime a block on any hop fails the attempt with the owner-facing message "the portal's firewall refused the login; try again in a minute", after HF9-T2's single first-hop retry has applied. Every block logs one WARN line `portal firewall blocked a request service=<name> host=<host> path=<path as HF9-T2 logs it> status=<code> cf_ray=<cf-ray header or empty>`, never a body, cookie, query or token, and for ordinary reads and service operations the agent is told to wait a little and retry once; a named write gets no retry advice.
 
 ## 4. Identities
 
@@ -184,7 +184,7 @@ A service declares every endpoint it will ever call.
 // package tara
 type Endpoint struct {
 	Name          string   // unique within the service, e.g. "prescriptions"
-	Method        string   // "GET", "PUT" or "POST"
+	Method        string   // "GET", "PUT", "POST" or "DELETE"
 	Path          string   // "/api/health-history/{id}": {name} is one path segment
 	Query         []string // names of the query parameters that may be sent
 	AgentReadable bool     // may be requested from inside a tool handler
@@ -193,6 +193,8 @@ type Endpoint struct {
 	OnlyTool string
 	ValidateBody func([]byte) error
 	SendOrigin bool
+	AcceptAny2xx bool // a named write accepts an empty or non-JSON 2xx body only when true
+	MultipartJSONPart string // part name for a single application/json part; empty sends Body as is
 	MaxBody int // zero means 64 KiB
 }
 
@@ -223,7 +225,7 @@ func ValidateService(def Service, allowInsecureHTTP bool) error
 func CheckRequest(endpoints []Endpoint, agentMode bool, req Request) (ep Endpoint, path string, err error)
 ```
 
-**Declaration rules** (`ValidateService`): the origin parses and has no path, query or fragment; its scheme is `https` (or `http` when `allowInsecureHTTP`, tests only); endpoint names are unique and non-empty; methods are `GET`, `PUT` or `POST`; every path starts with `/`; every `{name}` is a whole segment and names are unique within a path; an endpoint is never both `AgentReadable` and `StateChanging`.
+**Declaration rules** (`ValidateService`): the origin parses and has no path, query or fragment; its scheme is `https` (or `http` when `allowInsecureHTTP`, tests only); endpoint names are unique and non-empty; methods are `GET`, `PUT`, `POST` or `DELETE`; a `DELETE` endpoint is a named write: it requires `StateChanging` and `AgentWriteTool` and declares no body validator; a non-empty `MultipartJSONPart` is allowed only on a `POST` or `PUT` endpoint with `AgentWriteTool` and must be a valid header token; `AcceptAny2xx` is allowed only on an endpoint with `AgentWriteTool`; every path starts with `/`; every `{name}` is a whole segment and names are unique within a path; an endpoint is never both `AgentReadable` and `StateChanging`.
 
 ```go
 // tara
@@ -234,9 +236,9 @@ func CheckAuthorizedForPolicy(endpoints []Endpoint, a Authority, req Request, p 
 func NewToolClient(def tara.Service, name string, write bool) *FakeClient
 ```
 
-Preserve CheckRequest and NewFakeClient as unnamed compatibility calls. Derive Authority only from the actual selected tool after Authorize. AgentWriteTool requires StateChanging, forbids AgentReadable and names one declared write tool. OnlyTool narrows AgentReadable to one declared tool. The labelled E11 fine effect is the sole read-grant acknowledgement. Service-mode clients cannot call named mutations. No implicit access to refresh, switch or authentication endpoints. Shared POST paths require separate operation names and exact typed validators on every variant. Validate a frozen body before sending. A validator error maps to bad_request with a fixed message.
+Preserve CheckRequest and NewFakeClient as unnamed compatibility calls. Derive Authority only from the actual selected tool after Authorize. AgentWriteTool requires StateChanging, forbids AgentReadable and names one declared write tool. OnlyTool narrows AgentReadable to one declared tool. The labelled E11 fine effect is the sole read-grant acknowledgement. Service-mode clients cannot call named mutations. No implicit access to refresh, switch or authentication endpoints. Shared POST paths require separate operation names and exact typed validators on every variant. Validate a frozen body before sending. A validator error maps to bad_request with a fixed message. An endpoint with `MultipartJSONPart` checks the raw body against `MaxBody`, `ValidateBody`, UTF-8 validity and JSON syntax before wrapping. The core then sends exactly one `multipart/form-data` part named `MultipartJSONPart`, of type `application/json`, containing the exact JSON body: no files and no other parts. The core generates the boundary and sets the request `Content-Type`; a plugin-supplied `Content-Type` on such an endpoint is `bad_request: header not allowed`. Endpoints without the declaration send `Body` unchanged as before. A multipart write after dispatch follows the same `delivery_unknown` rule and is never repeated.
 
-Permit Accept, Content-Type and the verified health subject header only, plus the E12 exception X-Correlation-Id on the two Andmejalgija endpoints `data_systems` (`GET /andmejalgija/api/v1/data-systems`) and `usages` (`GET /andmejalgija/api/v1/usages`) only. A portal may also declare the constant header `currentLanguage: et` in its Policy; only that exact declared name and value are allowed, and only on that portal. The landing secret header (`tabId` for the population register) is never accepted from a plugin: the core adds it itself. Reject credentials, hop-by-hop fields, case aliases, duplicates, unsafe encodings, traversal and user-selected Origin. SendOrigin derives Origin from the exact declared portal. Cap request and response headers at 32 KiB each, 64 requests per operation and 8 MiB per decoded data response including errors. Strip Set-Cookie, token headers and the declared landing header (matched without case) from responses after jar processing. Before a plugin sees a response, decode JSON first and compare decoded strings and keys, scrub echoed landing URLs by dropping the whole query, and fail closed with a fixed error on an unremovable raw, percent-encoded or escaped echo. Block warning logs never include a raw response header value: Cf-Ray is logged only when it matches its strict known form and holds no protected value, otherwise as the fixed word `present`. Test fakes reuse the same body and header scrubbing (`ScrubLandingResponseBytes`, `ScrubLandingResponseHeader`) so they match the real client. No redirect, implicit mutation retry or reuse beyond the operation.
+Permit Accept, Content-Type (except on an endpoint declaring `MultipartJSONPart`, where the core owns it) and the verified health subject header only, plus the E12 exception X-Correlation-Id on the two Andmejalgija endpoints `data_systems` (`GET /andmejalgija/api/v1/data-systems`) and `usages` (`GET /andmejalgija/api/v1/usages`) only. A portal may also declare the constant header `currentLanguage: et` in its Policy; only that exact declared name and value are allowed, and only on that portal. The landing secret header (`tabId` for the population register) and the declared CSRF header are never accepted from a plugin: the core adds them itself. Reject credentials, hop-by-hop fields, case aliases, duplicates, unsafe encodings, traversal and user-selected Origin. SendOrigin derives Origin from the exact declared portal. Cap request and response headers at 32 KiB each, 64 requests per operation and 8 MiB per decoded data response including errors. Strip Set-Cookie, token headers, the declared landing header and the declared CSRF header (matched without case) from responses after jar processing, and drop any other response header value containing the declared CSRF cookie value. Before a plugin sees a response, decode JSON first and compare decoded strings and keys, scrub echoed landing URLs by dropping the whole query, and fail closed with a fixed error on an unremovable raw, percent-encoded or escaped echo. Block warning logs never include a raw response header value: Cf-Ray is logged only when it matches its strict known form and holds no protected value, otherwise as the fixed word `present`. Test fakes reuse the same body and header scrubbing (`ScrubLandingResponseBytes`, `ScrubLandingResponseHeader`) so they match the real client. No redirect, implicit mutation retry or reuse beyond the operation; a named `DELETE` is bodyless and is never repeated.
 
 **Request rules** (`CheckRequest`), checked in this order; each violation is `Errf(CodeBadRequest, <message>)` and nothing is sent:
 
@@ -247,10 +249,13 @@ Permit Accept, Content-Type and the verified health subject header only, plus th
 | 3 | `PathArgs` has exactly the keys named in `Path`; each value is non-empty and is not `.` or `..` | `path arguments do not match` |
 | 4 | every key of `Query` is listed in `Endpoint.Query` | `query parameter not declared` |
 | 5 | no key of `Query` has more than one value | `query parameter repeated` |
+| 6 | a `DELETE` request has no body | `DELETE endpoint takes no body` |
 
 The URL is `service.Origin()` + path, where each `{name}` is replaced by `url.PathEscape(value)`.
 
 **What `Client.Do` returns.** Redirects are never followed: a 3xx is `Errf(CodeUpstream, "unexpected redirect")`. A network error is an error for which both `CodeOf(err) == CodeUpstream` and `errors.Is(err, ErrTransport)` hold. A body larger than 8 MiB is `Errf(CodeUpstream, "response too large")`. Any other HTTP status, including 4xx and 5xx, is **not** an error: the caller reads `Response.Status`.
+
+For an endpoint with `AgentWriteTool`, once the request has left the process, a timeout, a broken connection, a 5xx status, a firewall block, a lost required cookie, an oversized or undecodable answer or an unremovable protected echo is `CodeDeliveryUnknown` with no response; the request is dispatched once and never retried. Session cleanup still runs when a response deletes a required cookie. A named write handler that already holds an accepted first receipt may turn a later `CodeDeliveryUnknown` into a partial receipt. A 4xx from a named write is still an answer the handler maps, and reads and service operations keep the status rule above. A `DELETE` request sends no body.
 
 ```go
 var ErrTransport = errors.New("transport")
@@ -345,6 +350,10 @@ type Policy struct {
     Cookies []CookieRule
     Landing LandingRule
     ConstantHeaders []ConstantHeader
+    CSRF CSRFPolicy
+}
+type CSRFPolicy struct {
+    Cookie, Header string // exact cookie name and the header filled on named writes; both empty means none
 }
 type CookieRule struct {
     Name, Path string                // exact name, permitted cookie path
@@ -377,6 +386,8 @@ func Providers() []service.Provider
 Compile validates each Plugin, unique service and tool names, closed schemas, category path, local icon key, nonnegative order, real origin, policy, offers and referenced endpoints. Preserve concrete values. Freeze slices and maps. Generated constructors sort by import path. Display positive order then name, zero last. The production factory always supplies manifests. Preserve injected test providers without manifests only as explicit test fixtures. A non-nil Options.Policies exactly covers Services. Only bare test fixtures may omit policies, with login disabled and legacy maintenance defaults. Keep existing concrete LoginStart and LoginHosts for GovSSO bindings. Remove them from required Service in E19-T4. Move Refresh into Refresher in E20-T2a. A self-only portal with SelfVerifier must prove a nonempty matching principal before publication, on recovery and before every operation. Never combine with IdentityService.
 
 Renew requires Refresher and positive Margin, or Estimate with zero Margin when the portal reports no expiry. Schedule at max(now+RetryMin, expiry−Margin), bounded by the effective limit. A Renew-by-estimate session counts Estimate from login or the last successful renewal: login and a successful renewal reset that baseline, an account or liveness probe keeps it, and a restart renews at once; a successful renewal whose estimated deadline equals the previous one on a frozen clock is progress, not a failure. Probe uses positive Every with Liveness only. Passive has no maintenance. Never advance success time on no progress. Clamp to earliest reported time (or positive Estimate for zero), binding and portal caps measured from the original auth anchor. Preserve deadlines and back off on failure. Expiry has priority. No estimate exhaustion or transient error authorizes automatic card use. Health and eesti use Renew with 5 min margin and GovSSO 12 h cap. SMIT fines probes every 9 min with a 14 min estimate. Native portals need separate evidence. Require exact issuer and cookie scope throughout receipt, promotion, rotation and restart. Limit jars to 64 cookies of 4096 bytes each. Preserve mandatory paths, Secure and prefix rules.
+
+A portal may declare one CSRF pair (`CSRF`): an exact cookie name and the header the core fills from that cookie on an endpoint with `AgentWriteTool` only. Both fields are set or both are empty. The cookie name must be a valid cookie token, the header name must be a valid non-reserved header name that does not collide with the landing header or a constant header, and if `Cookies` names the cookie it must be exactly one rule and not `Required`. With no rule naming it the core accepts it as an optional host-only cookie at `/` from the portal origin (upgrading it to Secure like `UpgradeSecure`). The cookie stays optional for login, reads and renewal: a session without it keeps logging in, reading and renewing, and only a named write is refused before anything is sent with the fixed error `not_connected: log in again through the dashboard` (`CSRFMissingMessage`), leaving the session connected. On a write the core copies the cookie's value from the same cookie snapshot used to build the outgoing `Cookie` header into `CSRF.Header` and sends it only to the exact bound portal origin; a changed origin or redirect target never receives it, and the write is refused if the target is not that origin. It is never sent on reads, service operations or renewals (including state-changing GET renewals). A plugin cannot set or override the header; a request carrying it is `bad_request: header not allowed`. The value never reaches the plugin, logs, audit rows, status, views or errors during login attempts or session use; the declared header name is stripped from response headers in any casing, any other response header value containing the cookie value is dropped, and an echo in a login or session response body, redirect or block log fails closed or is scrubbed under the protected-value rules. The login attempt reserves the declared CSRF header from provider-supplied headers without ever adding it to login requests. Portals declaring no CSRF pair behave as before.
 
 A portal may declare the one supported landing rule (`Landing`): path `/auth`, query `TabId` and header `tabId`. The landing is the first successful (2xx) final response on the exact portal origin with exactly that path; it binds the value once from that request URL. Missing, repeated, empty, malformed or invalid values there fail the login with the fixed message `the portal did not return the required login landing value` before Finalize and CompleteLogin. Earlier pages and redirect targets never bind: their values only join the per-attempt filtering set, and later answers never change or clear the bound value. Values are 1–256 URL-safe unreserved ASCII bytes (`A-Z a-z 0-9 . _ ~ -`). The core reads the portal origin once per attempt and uses that value for capture, cookie promotion, the secret and the session; it stores the value and canonical origin together in the session row, survives restart, cookie rotation and database upgrade, goes away with the session, and is never shown to a plugin, a log, an audit row or an error. A changed origin or port at completion or recovery means a new login, and the secret is not sent. The core sends it itself only to that bound portal origin, never to an issuer or another origin, including across redirects; foreign redirect targets drop the declared query and are refused if any protected value remains. A callback URL or log query is dropped as a whole, not one parameter. Response headers matched to the declared landing header in any casing, callback reply URLs and Locations, and echoed URLs or secrets in headers, bodies and JSON are filtered with every value seen in the attempt, including the one sent on that request; JSON is decoded before comparison so escaped strings and keys cannot pass, and an unremovable raw, percent-encoded or escaped echo fails closed with a fixed error. A plugin cannot set or override the secret header, and caller-supplied declared headers are removed before any header is set. A portal may also declare the one supported constant header `ConstantHeaders: [{Name: "currentLanguage", Value: "et"}]`; the core sends it on the declaring portal's origin only, and the request allowlist accepts it with that exact declared name and value from a plugin as well. A different origin or port receives neither declared header even when a plugin supplied the constant header itself. Portals declaring neither see no change.
 
@@ -609,9 +620,24 @@ type Tool struct {
 	StoredRead string // empty, or "care_team" only for the registered CareSource
 	Write bool
 	Effect string // empty except "acknowledges receipt" on fines.fine
+	Actions []string // optional fixed audit action words this tool may record
+	Confirmed bool   // previewed write: Handler returns Preview or Choices; Dispatch changes the portal
+	Dispatch  Handler // required when Confirmed, nil otherwise
 }
 
 type Handler func(ctx context.Context, op *tara.Op, args json.RawMessage) (any, error)
+
+// A confirmed tool's Handler never changes the portal. It returns either a
+// public preview with opaque private relevant state bytes, or public choices.
+// State is copied verbatim and compared exactly in broker memory only, never
+// JSON-encoded or serialized; the plugin must include every relevant field.
+type Preview struct {
+	Preview any    `json:"preview"` // public, shown to the agent
+	State   []byte `json:"-"`       // opaque private relevant state, broker memory only
+}
+type Choices struct {
+	Choices any `json:"choices"` // public choices, no id, no state, cannot dispatch
+}
 
 type Provider interface {
 	tara.Service
@@ -645,11 +671,13 @@ const NoArguments = `{
 ```go
 // package tara
 type Op struct {
-	Client    Client // agent mode
-	Subject   Actor  // verified: the portal resolves the session to this identity
-	Principal Actor
-	Now       time.Time
-	Contact   OwnerContact // the stored booking phone and e-mail when the operation started; each empty when unset or unreadable
+	Client     Client // agent mode
+	Subject    Actor  // verified: the portal resolves the session to this identity
+	Principal  Actor
+	Now        time.Time
+	Contact    OwnerContact // the stored booking phone and e-mail when the operation started; each empty when unset or unreadable
+	SessionGen uint64       // active session generation of this operation
+	Action     string       // optional fixed audit action word chosen by the tool
 }
 type OwnerContact struct{ Phone, Email string }
 func (op *Op) Refusal(ctx context.Context, err error) error // classify a mid-handler refusal; the session check runs at most once per operation
@@ -681,7 +709,31 @@ type Delivery struct {
 
 A booking returns `service.Booking` instead (E24-T5): status `booked`, the appointment id, time, practitioner, place, the clinic's `terms`, `payment`, and `incomplete` when details could not be read after the confirmation. A booking takes two named writes, a hold that lapses by itself and one confirmation. A failed hold is `upstream_failure`: nothing was booked. A failed or unreadable confirmation is `delivery_unknown` with `tara.BookingUnknownMessage`. The conformance case names the hold in `ToolCase.Hold`.
 
-A confirmed write returns a Delivery value. Partial means an accepted first send with a failed or uncertain second step. Preserve the receipt and audit partial. A known refusal yields a safe fixed error. A lost or ambiguous first result yields CodeDeliveryUnknown with “delivery unknown, check the conversation before sending again”. No portal, transport, core, agent guidance or test may prescribe automatic resend. Finish audits the outcome before releasing results. Requests never include actor overrides, attachments or user-controlled routes. No message subject, text, receipt or response payload enters audit. CheckProvider exercises each write with a named fake client, denied sibling, exact route and secret markers.
+A confirmed write returns a Delivery value. Partial means an accepted first send with a failed or uncertain second step. Preserve the receipt and audit partial. A known refusal yields a safe fixed error. A lost or ambiguous first result yields CodeDeliveryUnknown with “delivery unknown, check the conversation before sending again”. New portal write tools use `tara.PortalUnknownMessage` (“delivery unknown, check on the portal before sending again”), registered as a safe message; clinical conversation tools keep the conversation advice. No portal, transport, core, agent guidance or test may prescribe automatic resend. Finish audits the outcome before releasing results. Requests never include actor overrides, attachments or user-controlled routes. No message subject, text, receipt or response payload enters audit. CheckProvider exercises each write with a named fake client, denied sibling, exact route and secret markers.
+
+```go
+// service, shared result of a new portal write
+type WriteResult struct {
+    Status string `json:"status"` // "sent" or "accepted"
+    State  any    `json:"state,omitempty"` // optional plain observed state
+}
+```
+
+New portal writes may return `service.WriteResult` instead of `service.Delivery`. Its status is `"sent"` when the write was accepted, with the optional plain `State` observed afterwards. When the write was accepted but the read of the state afterwards failed, its status is `"accepted"` ("accepted, but the state could not be read again") and `State` is omitted; an accepted write is never turned into a failure or `delivery_unknown` by that later read. Existing clinical `Delivery` and booking `Booking` results are unchanged.
+
+A 2xx with a non-JSON or empty body is accepted only for endpoints that declare `AcceptAny2xx`. Undeclared endpoints keep requiring the response handling of their existing tools (clinical, booking and others are unchanged): a non-JSON 200 is `delivery_unknown`, and an empty 204 is `delivery_unknown` unless it is one of the two narrow existing rules. The health `cancel_appointment` endpoint `dr-cancel` has the measured empty-204 rule and must still re-read the appointments list; perearst24 keeps its recorded conservative rule that an empty or JSON body is accepted. Both still reject a non-JSON 200. A lost response or 5xx after a named write is still `delivery_unknown` with exactly one dispatch.
+
+An accepted `WriteResult` must omit `State`: status `"accepted"` with any non-nil state is invalid. A successful write followed by a state read returns status `"sent"` with the observed plain state, or status `"accepted"` with no state and no error when that read fails; the write is dispatched once in both cases.
+
+CheckProvider covers accept-any-2xx writes: for a named write whose dispatched endpoint declares `AcceptAny2xx`, an empty 204 and a non-JSON 200 are accepted with exactly one dispatch; a lost response and a 5xx are `delivery_unknown` with exactly one dispatch; every ordinary write exercises the empty-204 row and an undeclared endpoint without an existing rule must reject it, and an undeclared endpoint still rejects a non-JSON 200. For a confirmed tool the suite runs a fresh preview phase with read-only authority and asserts zero writes, then on one fresh operation client runs the confirmation read, compares its private state byte for byte with the preview state (a mismatch fails without dispatch), and grants that same client single-write authority for the dispatch so scripted history is preserved. Its rows cover a successful dispatch, sibling write-grant denial, empty 204, non-JSON 200, a lost response and a 5xx, asserting exactly one named write and no refused attempt outside the intentional sibling denial. Successful dispatch results get the same JSON, size, projection and refusal checks as normal ok results. Diagnostics never repeat a plugin's arbitrary status value. All existing conformance rows stay.
+
+### Confirmed writes (task 044)
+
+A write tool with `Write:true` may set `Confirmed:true` and a `Dispatch` handler; a confirmed tool must write and a non-confirmed tool has no Dispatch. Its `Handler` reads the current state with read-only authority and returns `service.Preview{Preview,State}` or `service.Choices{Choices}`; it never mutates. Choices are a distinct public result with no confirmation id, no private state and no authorization: they cannot dispatch and nothing can confirm them. Naming the target again yields the normal preview.
+
+A call without a confirmation id returns the public preview plus a one-time `confirmation_id`; it changes nothing on the portal. The id is held in broker memory only, valid for 10 minutes on the injected clock, and bound to the token, service and tool, canonical arguments without the two confirmation fields, actor selection (`as`), active session generation, principal and the private relevant state. State is opaque `[]byte` copied verbatim by the broker (never JSON-encoded, so fields cannot be silently dropped); the plugin chooses exactly what bytes represent all relevant state and excludes volatile values. If the whole preview answer (subject, preview, id) exceeds `tara.ResultLimit`, the broker returns the fixed `result too large` error, stores no usable confirmation and sends nothing; the preview is never shortened.
+
+Sending needs both `confirm:true` and a valid `confirmation_id` with matching normalized arguments. A confirming call runs the read handler again with read-only authority and compares its fresh private state; any binding difference refuses and sends nothing. The broker validates and consumes the id atomically before dispatch, using the active operation's session generation; a replay, another token or session, changed arguments or changed state is refused. The id is consumed before dispatch even when the result is unknown, and a daemon restart drops all ids. The dispatch handler then gets write authority for exactly one named mutation; a second named write in the same operation is refused. Existing write tools with `Confirmed:false` keep their previous behavior. The id never appears in logs, audit or error texts; private State is never serialized to MCP, logs, audit or errors.
 
 ```go
 // testutil/writecheck, E20-T9b
@@ -778,6 +830,12 @@ type RunHooks struct {
 	// handed to the caller — also when the caller has stopped waiting. What it
 	// returns replaces the result and the error.
 	Finish func(subject Actor, result any, err error) (any, error)
+	// Confirmed runs fn with read-only authority, hands its result to Confirm
+	// on the worker, and only when Confirm asks for dispatch runs Dispatch with
+	// write authority for exactly one named mutation.
+	Confirmed bool
+	Confirm   func(subject, principal Actor, result any) (dispatch bool, err error)
+	Dispatch  func(ctx context.Context, op *Op) (any, error)
 }
 ```
 
@@ -838,6 +896,7 @@ type Status struct {
 	Principal   *Actor // nil when unknown
 	ExpiresAt   time.Time
 	RefreshedAt time.Time
+	SessionGen  uint64 // active session generation; zero when none
 	LastError   Code   // "" when the last refresh or recovery step succeeded
 	Unsettled   bool
 }
@@ -1142,6 +1201,8 @@ CREATE TABLE card_pin (
 	ciphertext TEXT NOT NULL,
 	updated_at INTEGER NOT NULL
 );
+-- v15, task 046: the fixed audit action word
+ALTER TABLE audit ADD COLUMN action TEXT NOT NULL DEFAULT '';
 ```
 
 Version 13 also writes the durable marker `meta.data_key_initialized = '1'` in the same transaction as the first `data_key` row. A missing marker with existing encrypted rows still counts as initialized. Encrypted values carry the prefix `tbenc:v1:` and every table and column that holds one is registered in `store.encryptedColumns` (`sessions.cookies` and `card_pin.ciphertext`); a test scans the schema and fails on an unregistered encrypted value. The card PIN ciphertext uses associated data naming the purpose and format version (`tara-broker:card-pin:v1`). The open 32-byte data key lives only in daemon memory through `store.Keyring` (`Encrypt(plaintext, aad)`, `Decrypt(payload, aad)`, `Locked()`); associated data names the purpose and row. No OS secret store is used. The daemon's one unlock function returns only these fixed results: unlocked, wrong password, wait N seconds, no password set, recovery needed; "unlocked" is reported only after every registered unlock step succeeded, and a failing step leaves the broker locked without counting as a wrong password try.
@@ -1346,6 +1407,8 @@ One stateless endpoint `/mcp`. The three base tools remain. Add both login tools
 | `login_status` | service required | state, optional fresh qr_text, control_code or fixed error |
 | `login_with_card` | service required, closed schema | `{"state":"connected"}` or `{"state":"in_progress"}`, otherwise a fixed reason error and no personal or card data |
 
+A confirmed tool's published `input_schema` carries the shared closed argument pair `confirm` (boolean) and `confirmation_id` (string). A preview call returns `{"subject":{"id","name"},"data":{"preview":<public preview>,"confirmation_id":"<id>"}}`; choices return `{"subject":{"id","name"},"data":{"choices":<list>}}` with no id. A confirming call with `confirm:true` and the matching id returns the dispatch receipt in `data`.
+
 Use two immutable MCP server variants, selected in the request factory. Add permitted offers to list_services for eligible callers and write and optional effect to describe_service. Preserve E13 visibility. Strictly reject all caller-supplied login inputs, unknown/duplicate keys, card, ungranted, disabled, missing principal and unsupported selection. Default QR only. Already connected yields no URL. Use CanLogin for starter and viewer on access, require the stored personal code to match the pinned person for a direct push. Agent login may itself send a supported stored push. No extra owner action before the phone prompt. A 4-digit control_code is a comparison value distinct from contact fields.
 
 `login_with_card` admits only a token with a normal grant on the enrolled person for an enabled, card-capable service whose owner switch is on and whose stored card state is enrolled or eligible, never off or suspended. It refuses while the broker is locked, the card lock or suspension is present, no usable stored PIN1 exists, another attempt is busy or less than ten minutes have passed after a failure on that portal across tokens. It never unlocks, changes the PIN or switch, chooses another method or enrols. If a stored session exists, it checks it with the portal first; a live session answers connected without using the card, and an unclear check signs nothing and gives a fixed reason. Otherwise it starts or joins the broker's own AgentCard attempt, waits up to 50 seconds and then answers in progress; a later authorized call joins the running attempt. The router audits which token asked, the service and the result, and the core records a fixed completion row; login_status and viewer links never show this attempt. A portal tool answering not_connected mentions `login_with_card` only when this token could use the tool right now. A terminal card failure stores the durable stop through the guarded assistant stop path, using the shared signer terminal classification separate from the display result; a different authenticated person suspends through the same attempt-bound guarded stop, so a newer owner session wins. The tool never appears without a compatible helper. One shared broker reservation makes automatic and assistant starts atomic across services; an authorized join is bound to the exact running attempt id, and every terminal or replacement path releases the reservation. A join never falls back to a fresh start, and a new start rechecks the failure window and stored PIN readiness under the admission lock. Connected status never bypasses the portal session check: the active session is verified first, and live answers connected even without a stored PIN. The stored-session check for a connected, recovering or disconnected service runs inside the service worker, serialized with refresh, recovery and queued operations, keeping the generation guard, persistence and scheduling; if it cannot finish safely it gives a fixed refusal. An inconclusive check, including the third within ten minutes, never counts as an expired session for this tool: it returns the fixed check failure and starts no card attempt even when normal session upkeep ends the session as unsettled, while other operations keep their expiry rules. Only a clear logged-out answer lets the card login continue. The stored session is checked before asking for a PIN, a recovering one too; grant and broker-lock checks come first. The call audit opens before any session check, uses one deadline from admission through polling, cancels a queued or running session check when that deadline passes, refuses with the fixed check failure instead of starting a card attempt, finishes the same row on every exit, and records distinct fixed outcomes `connected` and `in_progress` for starter and joiner. Before any connected answer, including after a completed card attempt, it reloads the token and rechecks CanCardLogin against the current connected principal.
@@ -1456,3 +1519,11 @@ A listen address must be a loopback IP address or a Tailscale address (`100.64.0
 Flags of `tara-brokerd run`: `--state-dir`, `--mcp-addr`, `--dashboard-addr`, `--extra-host` (repeatable), `--log-level`. Environment variables with the same meaning: `TARA_BROKERD_STATE_DIR`, `TARA_BROKERD_MCP_ADDR`, `TARA_BROKERD_DASHBOARD_ADDR`, `TARA_BROKERD_EXTRA_HOSTS` (comma-separated). A flag overrides the variable.
 
 E17 adds -card-helper (default sibling tara-cardsign) and -card-services (comma separated, TARA_BROKERD_CARD_SERVICES). Missing helper or unapproved method hides card. The helper protocol is version 1. See E17 for command, timeout, lock, release and recovery requirements.
+
+## 13. Audit action words (task 046)
+
+The audit row has an `action` column, added by schema v15 as `action TEXT NOT NULL DEFAULT ''`. `store.AuditRow` carries `Action string` when read. `AuditBegin` always opens a row with an empty action, `AuditFinish` never changes it, and `AuditEvent` leaves it empty; existing rows and actor references keep their values and read with an empty action. The separate optional step is `func (s *Store) AuditAction(id int64, action string) error`: it stores one fixed word on a row that is still pending, rejects a missing, overlong or malformed word and returns `ErrNotFound` for a finished or unknown row. A word is 1 to 32 lower-case ASCII letters, with single underscores between parts. The store checks only that syntax; it cannot tell a fixed word from lower-case free text such as `hello`. The router must pass only a word from the tool's fixed declaration or its own `preview` constant, never arguments, texts, codes, ids or confirmation ids.
+
+A tool declares the small fixed set of action words it may record in `service.Tool.Actions`. The words for the new writes are `preview`, `ban`, `lift`, `agree`, `refuse`, `inquiry`, `reply`, `plan` and `withdraw`; the Rahvastikuregister `person` tool declares the fixed marker `child` for a successful child read. Declarations are lower-case fixed words without duplicates. A non-confirmed write tool cannot declare actions, because its word could not be made durable before the mutation. A handler chooses one declared word by setting `tara.Op.Action`; the router checks the exact word against the declaration and records only that word.
+
+A refused request, invalid arguments, a denied grant, a failed handler check or a rejected confirmation records no action. For a confirmed tool, the audit row is opened without an action. A successful preview or choices call records `preview`. When dispatch is allowed, after the confirmation and every router and handler check have passed and before the first `Dispatch`, the router validates the chosen write word and calls `AuditAction` on the pending row. A missing or undeclared word, or a failure to store it, prevents the dispatch and nothing is sent. Thus an interrupted or unknown delivery already shows the chosen word, while a refused confirmation claims no action. For a non-confirmed read such as `person`, a declared marker is stored only when the handler returns success and the answer passes encoding; a refused child lookup claims no read, and reading the owner's own record carries no marker. The audit shows the action beside the tool; the word is the only thing recorded from the action mechanism.

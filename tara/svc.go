@@ -97,17 +97,19 @@ type session struct {
 	// checks that gave no verdict; a zero time means there is no such check.
 	unsettledCheckPrev time.Time
 	unsettledCheckLast time.Time
-	// landingHeader, landingQuery, landingValue and constantHeaders are the
-	// portal's declared landing secret and constant headers. landingValue is a
-	// secret with the same protection as a cookie: never logged, shown to the
-	// plugin or put into an error. portalOrigin binds them to the origin they
-	// were captured from.
+	// landingHeader, landingQuery, landingValue, constantHeaders and the CSRF
+	// pair are the portal's declared headers and secrets. landingValue and the
+	// CSRF cookie value are secrets with the same protection as a cookie: never
+	// logged, shown to the plugin or put into an error. portalOrigin binds them
+	// to the origin they were captured from.
 	landingHeader   string
 	landingQuery    string
 	landingValue    string
 	filterValues    []string
 	portalOrigin    string
 	constantHeaders []ConstantHeader
+	csrfCookie      string
+	csrfHeader      string
 }
 
 // job is one agent operation on its way to the worker.
@@ -322,11 +324,19 @@ type localCardAdapter interface {
 	LocalCardRoutes() []authn.Route
 }
 
+// localCardRouteOriginAdapter is the optional provider capability that names
+// a provider-route origin other than the signing origin of the local card.
+type localCardRouteOriginAdapter interface {
+	LocalCardRouteOrigin() string
+}
+
 // cardRouteSnapshot is the immutable card origin and routes captured with the
-// offer snapshot in Core.New.
+// offer snapshot in Core.New. origin binds the proof; routeOrigin names the
+// origin of the declared card routes, defaulting to origin when absent.
 type cardRouteSnapshot struct {
-	origin string
-	routes []authn.Route
+	origin      string
+	routeOrigin string
+	routes      []authn.Route
 }
 
 // offerSnapshot is the immutable per-service offer and card-route snapshot
@@ -393,6 +403,13 @@ func (s *svc) offerSnapshot(allowCard bool) offerSnapshot {
 		if origin == "" || len(routes) == 0 {
 			continue
 		}
+		routeOrigin := origin
+		if adapterRoute, ok := b.Provider.(localCardRouteOriginAdapter); ok {
+			routeOrigin = adapterRoute.LocalCardRouteOrigin()
+			if routeOrigin == "" {
+				continue
+			}
+		}
 		duplicate := false
 		for _, existing := range out {
 			if existing.Binding == offer.Binding && existing.Method == offer.Method {
@@ -409,7 +426,7 @@ func (s *svc) offerSnapshot(allowCard bool) offerSnapshot {
 		}
 		copiedRoutes := make([]authn.Route, len(routes))
 		copy(copiedRoutes, routes)
-		cardRoutes[b.Key] = cardRouteSnapshot{origin: origin, routes: copiedRoutes}
+		cardRoutes[b.Key] = cardRouteSnapshot{origin: origin, routeOrigin: routeOrigin, routes: copiedRoutes}
 	}
 	return offerSnapshot{offers: out, cardRoutes: cardRoutes}
 }

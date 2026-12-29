@@ -414,10 +414,13 @@ func refreshCheck(ctx context.Context, refresher Refresher, cl Client) (exp time
 func (c *Core) scheduleRefreshRetry(s *svc, gen uint64, now time.Time) (time.Duration, bool) {
 	var delay time.Duration
 	ran, _ := s.publish(gen, func() error {
-		if s.sess != nil && s.sess.expiryBasis == expiryBasisCapped {
-			// An absolute cap controls the deadline: a renewal cannot move it,
-			// so rearming a retry would only make the worker select a refresh
-			// that immediately returns and starve queued operations.
+		if s.sess != nil && s.sess.expiryBasis == expiryBasisCapped &&
+			maintenanceMode(s.policy) == Renew {
+			// An absolute cap controls a Renew deadline: a renewal cannot move
+			// it, so rearming a retry would only make the worker select a
+			// refresh that immediately returns and starve queued operations.
+			// A capped Probe session still retries its liveness check and
+			// counts unsettled answers like any other Probe failure.
 			s.refreshBackoff = 0
 			s.refreshRetryAt = time.Time{}
 			s.sess.nextRefreshAt = time.Time{}

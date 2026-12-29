@@ -210,11 +210,24 @@ func (sess *session) applyDeclaredHeaders(target *url.URL, header http.Header) {
 	}
 }
 
+// csrfMatchesTarget reports whether target is the exact portal origin the
+// session was bound to, where its declared CSRF pair may be used.
+func (sess *session) csrfMatchesTarget(target *url.URL) bool {
+	if sess == nil || target == nil || sess.portalOrigin == "" {
+		return false
+	}
+	origin, _, ok := normalizeOrigin(originOf(target))
+	return ok && origin == sess.portalOrigin
+}
+
 func (sess *session) declaredHeaderName(name string) bool {
 	if sess == nil {
 		return false
 	}
 	if sess.landingHeader != "" && strings.EqualFold(name, sess.landingHeader) {
+		return true
+	}
+	if sess.csrfHeader != "" && strings.EqualFold(name, sess.csrfHeader) {
 		return true
 	}
 	for _, h := range sess.constantHeaders {
@@ -225,17 +238,25 @@ func (sess *session) declaredHeaderName(name string) bool {
 	return false
 }
 
-func (sess *session) protectedValues() []string {
+func (sess *session) protectedValues(extra ...string) []string {
 	if sess == nil {
 		return nil
 	}
+	var out []string
 	if len(sess.filterValues) > 0 {
-		return append([]string(nil), sess.filterValues...)
+		out = append(out, sess.filterValues...)
+	} else if sess.landingValue != "" {
+		out = append(out, sess.landingValue)
 	}
-	if sess.landingValue == "" {
-		return nil
+	if sess.csrfCookie != "" && sess.jar != nil {
+		out = append(out, sess.jar.cookieValues(sess.csrfCookie)...)
 	}
-	return []string{sess.landingValue}
+	for _, v := range extra {
+		if v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func applySessionPolicyHeaders(sess *session, policy *Policy) {
@@ -246,4 +267,8 @@ func applySessionPolicyHeaders(sess *session, policy *Policy) {
 	sess.landingHeader = rule.Header
 	sess.landingQuery = rule.Query
 	sess.constantHeaders = constantHeadersOf(policy)
+	if policy != nil {
+		sess.csrfCookie = policy.CSRF.Cookie
+		sess.csrfHeader = policy.CSRF.Header
+	}
 }

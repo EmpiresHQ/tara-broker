@@ -43,11 +43,16 @@ type dokobitFakeRequest struct {
 
 // dokobitFakeAttempt is the per-token state of the synthetic Dokobit host.
 type dokobitFakeAttempt struct {
-	configCalls int
-	starts      int
-	statusCalls int
-	approved    bool
-	secret      string
+	index          int
+	configCalls    int
+	starts         int
+	statusCalls    int
+	challengeCalls int
+	logins         int
+	cardNonce      string
+	cardSecret     string
+	approved       bool
+	secret         string
 }
 
 // fakeDokobit is the synthetic headless Dokobit host of the E22-T1 addendum:
@@ -57,10 +62,19 @@ type dokobitFakeAttempt struct {
 type fakeDokobit struct {
 	t testing.TB
 
-	mu       sync.Mutex
-	requests []dokobitFakeRequest
-	attempts map[string]*dokobitFakeAttempt
-	order    []string
+	mu          sync.Mutex
+	requests    []dokobitFakeRequest
+	attempts    map[string]*dokobitFakeAttempt
+	order       []string
+	cardCert    []byte
+	cardOrigin  string
+	onCardLogin func(sessionToken, secret string)
+
+	cardConfig          func(token string) string
+	cardChallengeStatus int
+	cardChallengeAnswer string
+	cardLoginStatus     int
+	cardLoginAnswer     string
 }
 
 func newFakeDokobit(t testing.TB) *fakeDokobit {
@@ -71,11 +85,21 @@ func newFakeDokobit(t testing.TB) *fakeDokobit {
 func (d *fakeDokobit) attemptLocked(token string) *dokobitFakeAttempt {
 	a := d.attempts[token]
 	if a == nil {
-		a = &dokobitFakeAttempt{}
+		a = &dokobitFakeAttempt{index: len(d.order) + 1}
 		d.attempts[token] = a
 		d.order = append(d.order, token)
 	}
 	return a
+}
+
+// setCardProof configures the synthetic Web eID card verification and the
+// callback that approves the minted portal attempt with the returned secret.
+func (d *fakeDokobit) setCardProof(cert []byte, origin string, onLogin func(sessionToken, secret string)) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.cardCert = append([]byte(nil), cert...)
+	d.cardOrigin = origin
+	d.onCardLogin = onLogin
 }
 
 // RoundTrip serves the synthetic Dokobit origin in memory and refuses every
@@ -126,7 +150,7 @@ func (d *fakeDokobit) serveLocked(r *http.Request, body []byte) *http.Response {
 		}
 		a := d.attemptLocked(token)
 		a.configCalls++
-		return fakeResponseWithType(r, http.StatusOK, "text/html; charset=utf-8", []byte(perearst24DokobitHTML(token)))
+		return fakeResponseWithType(r, http.StatusOK, "text/html; charset=utf-8", []byte(d.cardConfigFor(token)))
 	}
 	if rest, ok := strings.CutPrefix(path, "/api/authentication/"); ok {
 		parts := strings.Split(rest, "/")
@@ -164,6 +188,10 @@ func (d *fakeDokobit) serveLocked(r *http.Request, body []byte) *http.Response {
 				return fakeResponse(r, http.StatusInternalServerError, nil)
 			}
 			return fakeResponse(r, http.StatusOK, out)
+		case len(parts) == 3 && parts[0] != "" && parts[1] == "web-eid" && parts[2] == "challenge":
+			return d.serveCardLocked(r, parts[0], "challenge", body)
+		case len(parts) == 3 && parts[0] != "" && parts[1] == "web-eid" && parts[2] == "login":
+			return d.serveCardLocked(r, parts[0], "login", body)
 		}
 	}
 	return fakeResponse(r, http.StatusNotFound, nil)
@@ -173,10 +201,14 @@ func perearst24DokobitHTML(token string) string {
 	methods := `[{"id":"mobile","attributes":[]},{"id":"smartid","attributes":[]},{"id":"smartcard","attributes":[]}]`
 	form := `{"fields":{"codeSmartid":{},"countrySmartid":{"value":"ee"}},` +
 		`"method":"POST","action":"/api/authentication/` + token + `/smartid"}`
+	webEID := `{"loginUrl":"/api/authentication/` + token + `/web-eid/login",` +
+		`"challengeUrl":"/api/authentication/` + token + `/web-eid/challenge",` +
+		`"mobileLoginUrl":"/api/authentication/` + token + `/mobile/login"}`
 	return `<div id="dokobit-identity-config"` +
 		` data-supported-methods="` + html.EscapeString(methods) + `"` +
 		` data-smart-id-form="` + html.EscapeString(form) + `"` +
 		` data-smart-id-status-url="` + html.EscapeString(`/api/authentication/`+token+`/smartid/status`) + `"` +
+		` data-web-e-id-config="` + html.EscapeString(webEID) + `"` +
 		`></div>`
 }
 

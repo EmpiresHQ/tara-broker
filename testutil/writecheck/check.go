@@ -39,6 +39,19 @@ type Case struct {
 	Marker        string
 	Mutations     func() int
 	WantMutations int
+	// Action, when nonempty, is the fixed audit action word of the final
+	// authorized write call. A confirmed write also has a preview row.
+	Action string
+	// Status is the expected receipt status for an ok or partial outcome.
+	// Empty keeps the default of sent (or partial for a partial delivery).
+	Status string
+	// Between, when non-null for a confirmed write, runs after the preview
+	// and before the confirmation call.
+	Between func()
+	// ConfirmArgs, when non-empty for a confirmed write, replaces Args as the
+	// clean confirmation arguments. The shared confirm and confirmation_id
+	// fields are added to it. It lets a test confirm with changed arguments.
+	ConfirmArgs string
 }
 
 // Check validates one write case: an unrestricted read grant, a restricted
@@ -409,6 +422,9 @@ func checkDenied(c Case, handler http.Handler, grant store.Grant, wantText strin
 // exactly this tool, the returned receipt or fixed error matches the outcome,
 // the mutation delta is exact, and the audit row carries the verified actor.
 func checkAuthorized(c Case, handler http.Handler, grant store.Grant, expectedVerified string) []string {
+	if tool, ok := service.FindTool(c.Plugin.Tools(), c.Tool); ok && tool.Confirmed {
+		return checkConfirmedAuthorized(c, handler, grant, expectedVerified)
+	}
 	var failures []string
 	add := func(msg string) { failures = append(failures, "writecheck: "+msg) }
 
@@ -468,6 +484,150 @@ func checkAuthorized(c Case, handler http.Handler, grant store.Grant, expectedVe
 	return failures
 }
 
+// confirmationIDFromAnswer reads the one-time id from a confirmed preview
+// envelope. The id is never included in a diagnostic.
+func confirmationIDFromAnswer(text string) (string, bool) {
+	var envelope struct {
+		Data struct {
+			ConfirmationID string `json:"confirmation_id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(text), &envelope); err != nil {
+		return "", false
+	}
+	return envelope.Data.ConfirmationID, envelope.Data.ConfirmationID != ""
+}
+
+// withConfirmationArgs adds the shared confirm and confirmation_id fields to
+// the case argument object.
+func withConfirmationArgs(raw, id string) (string, bool) {
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &members); err != nil || members == nil {
+		return "", false
+	}
+	members["confirm"] = json.RawMessage("true")
+	encodedID, err := json.Marshal(id)
+	if err != nil {
+		return "", false
+	}
+	members["confirmation_id"] = encodedID
+	out, err := json.Marshal(members)
+	if err != nil {
+		return "", false
+	}
+	return string(out), true
+}
+
+// checkConfirmedAuthorized drives the two calls of a confirmed write: the
+// preview must not mutate and must issue a confirmation id, then the
+// confirmation must match the declared outcome, mutation count and audit
+// actions. A refused confirmation records no action.
+func checkConfirmedAuthorized(c Case, handler http.Handler, grant store.Grant, expectedVerified string) []string {
+	var failures []string
+	add := func(msg string) { failures = append(failures, "writecheck: "+msg) }
+
+	token, label, ok := createToken(c, []store.Grant{grant})
+	if !ok {
+		add("could not create a synthetic token")
+		return failures
+	}
+	beforeAudit, err := maxAuditID(c.Store)
+	if err != nil {
+		add("the audit log could not be read")
+		return failures
+	}
+	beforeMutations := c.Mutations()
+	preview, callErr := callTool(handler, token, c.Plugin.Name(), c.Tool, c.Args)
+	if callErr != "" {
+		add(callErr)
+		return failures
+	}
+	if preview.isError {
+		add("an authorized confirmed preview answered an error")
+		return failures
+	}
+	if afterPreview := c.Mutations(); afterPreview != beforeMutations {
+		add("a confirmed preview dispatched a mutation")
+		return failures
+	}
+	id, ok := confirmationIDFromAnswer(preview.text)
+	if !ok {
+		add("a confirmed preview answer carried no confirmation id")
+		return failures
+	}
+	if c.Between != nil {
+		c.Between()
+	}
+	baseArgs := c.Args
+	if c.ConfirmArgs != "" {
+		baseArgs = c.ConfirmArgs
+	}
+	confirmArgs, ok := withConfirmationArgs(baseArgs, id)
+	if !ok {
+		add("the confirmation arguments could not be built")
+		return failures
+	}
+	res, callErr := callTool(handler, token, c.Plugin.Name(), c.Tool, confirmArgs)
+	if callErr != "" {
+		add(callErr)
+		return failures
+	}
+	afterMutations := c.Mutations()
+	if afterMutations-beforeMutations != c.WantMutations {
+		add("the write dispatched a different number of mutations than declared")
+	}
+	if strings.Contains(res.text, c.Marker) {
+		add("a confirmed write response contains the synthetic marker")
+	}
+	if msg := checkAuthorizedAnswer(c, res); msg != "" {
+		add(msg)
+	}
+	rows, err := auditRowsAfter(c.Store, beforeAudit)
+	if err != nil {
+		add("the audit log could not be read")
+		return failures
+	}
+	if len(rows) != 2 {
+		add("a confirmed write did not write exactly the preview and confirmation audit rows")
+		return failures
+	}
+	final, previewRow := rows[0], rows[1]
+	if final.Kind != "call" || final.Service != c.Plugin.Name() ||
+		final.Tool != c.Tool || final.Outcome != c.Outcome || final.Action != c.Action {
+		add("the confirmed write has the wrong final audit row")
+	}
+	if previewRow.Kind != "call" || previewRow.Service != c.Plugin.Name() ||
+		previewRow.Tool != c.Tool || previewRow.Outcome != "ok" || previewRow.Action != "preview" {
+		add("the confirmed preview has the wrong audit row")
+	}
+	for _, row := range []store.AuditRow{final, previewRow} {
+		if row.Agent != label {
+			add("the confirmed write is audited under the wrong agent")
+		}
+		if row.RequestedActor != "" {
+			add("the confirmed write audit row recorded a requested actor for a self call")
+		}
+		if row.VerifiedActor != expectedVerified {
+			add("the confirmed write audit row did not record the verified actor")
+		}
+		if row.FinishedAt == 0 {
+			add("the confirmed write audit row was not finished")
+		}
+		if auditRowHasMarker(row, c.Marker) {
+			add("an audit row contains the synthetic marker")
+		}
+		for _, field := range []string{
+			row.Kind, row.Agent, row.Service, row.Tool,
+			row.RequestedActor, row.VerifiedActor, row.Outcome, row.Action,
+		} {
+			if strings.Contains(field, id) {
+				add("an audit row contains the confirmation id")
+			}
+		}
+	}
+	return failures
+}
+
 // checkAuthorizedAnswer checks that the answer is the matching receipt or the
 // fixed error named by the case outcome, without echoing either.
 func checkAuthorizedAnswer(c Case, res callResult) string {
@@ -495,12 +655,20 @@ func checkAuthorizedAnswer(c Case, res callResult) string {
 		if raw, ok := envelope.Data["status"]; ok {
 			_ = json.Unmarshal(raw, &status)
 		}
-		want := "sent"
-		if c.Outcome == "partial" {
-			want = "partial"
+		want := c.Status
+		if want == "" {
+			want = "sent"
+			if c.Outcome == "partial" {
+				want = "partial"
+			}
 		}
 		if status != want {
 			return "the authorized write receipt has the wrong status"
+		}
+		if want == "accepted" {
+			if raw, ok := envelope.Data["state"]; ok && string(bytes.TrimSpace(raw)) != "null" {
+				return "an accepted write receipt carried state"
+			}
 		}
 		return ""
 	default:
@@ -593,10 +761,20 @@ var fixedErrorMessages = map[tara.Code]map[string]bool{
 		"context is nil":                                   true,
 		"cookie rule has no usable name":                   true,
 		"could not build the confirmation body":            true,
+		"confirmation has expired":                         true,
+		"confirmation id is required":                      true,
+		"confirmation is not valid":                        true,
+		"confirmation requires confirm true":               true,
+		"confirmed operation requires write authority":     true,
+		"invalid preview":                                  true,
+		"nothing to confirm":                               true,
+		"only one write is allowed":                        true,
 		"could not build the request":                      true,
 		"could not build the switch body":                  true,
 		"could not start a login":                          true,
 		"counties must be up to 20 codes of 1 to 4 digits": true,
+		"DELETE endpoint requires a write tool":            true,
+		"DELETE endpoint takes no body":                    true,
 		"duplicate binding key":                            true,
 		"duplicate header":                                 true,
 		"duplicate platform code":                          true,
@@ -726,6 +904,7 @@ var fixedErrorMessages = map[tara.Code]map[string]bool{
 	},
 	tara.CodeDeliveryUnknown: {
 		"delivery unknown, check the conversation before sending again": true,
+		tara.PortalUnknownMessage: true,
 	},
 	tara.CodeDenied: {
 		"no access to this service":           true,
@@ -736,13 +915,14 @@ var fixedErrorMessages = map[tara.Code]map[string]bool{
 		"unauthenticated":                     true,
 	},
 	tara.CodeNotConnected: {
-		"log in through the dashboard": true,
-		"recovering":                   true,
-		"service disabled":             true,
-		"session changed":              true,
-		"session expired":              true,
-		"session is missing":           true,
-		"shutting down":                true,
+		"log in again through the dashboard": true,
+		"log in through the dashboard":       true,
+		"recovering":                         true,
+		"service disabled":                   true,
+		"session changed":                    true,
+		"session expired":                    true,
+		"session is missing":                 true,
+		"shutting down":                      true,
 	},
 	tara.CodeQueueFull: {
 		"too many operations are waiting": true,

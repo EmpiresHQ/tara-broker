@@ -9,7 +9,9 @@ import (
 	"io"
 	"log/slog"
 	"mime"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"strconv"
 	"strings"
@@ -87,13 +89,14 @@ func logPortalBlock(logger *slog.Logger, service, host, path string, status int,
 // contracts section 5 says. agent is true for a client handed to a tool
 // handler; closed and opCtx belong to the operation such a client lives in.
 type client struct {
-	sess      *session
-	def       Service
-	agent     bool            // agent mode
-	toolName  string          // selected tool name in agent mode
-	toolWrite bool            // selected tool's write authority
-	closed    *atomic.Bool    // set when the operation is over; nil for service-mode clients
-	opCtx     context.Context // the operation's context; nil for service-mode clients
+	sess        *session
+	def         Service
+	agent       bool            // agent mode
+	toolName    string          // selected tool name in agent mode
+	toolWrite   bool            // selected tool's write authority
+	singleWrite bool            // a confirmed dispatch may send one named write
+	closed      *atomic.Bool    // set when the operation is over; nil for service-mode clients
+	opCtx       context.Context // the operation's context; nil for service-mode clients
 
 	refusedMu       sync.Mutex // guards the two fields below
 	refusedEndpoint string     // endpoint of the last refusal, "" when none
@@ -120,7 +123,8 @@ type client struct {
 	careErrMu sync.Mutex // guards the latched care storage failure
 	careErr   error
 
-	requests atomic.Int64 // requests sent by this operation client
+	requests    atomic.Int64 // requests sent by this operation client
+	namedWrites atomic.Int64 // named writes dispatched by a confirmed operation
 }
 
 var (
@@ -168,7 +172,11 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	// Freeze the body before validation and sending: a later mutation of the
 	// caller's slice cannot change the exact bytes that go on the wire.
 	req.Body = bytes.Clone(req.Body)
-	hp := requestHeaderPolicy{secretHeader: c.sess.landingHeader, constants: c.sess.constantHeaders}
+	hp := requestHeaderPolicy{
+		secretHeader: c.sess.landingHeader,
+		csrfHeader:   c.sess.csrfHeader,
+		constants:    c.sess.constantHeaders,
+	}
 	ep, path, err := checkAuthorized(c.def.Endpoints(), c.authority(), req, hp)
 	if err != nil {
 		return nil, err
@@ -198,11 +206,27 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	c.sess.applyDeclaredHeaders(httpReq.URL, httpReq.Header)
 	// Attach the jar's cookies ourselves once and validate the exact headers
 	// that will leave; the send uses a client without a jar so it cannot read a
-	// concurrently rotated jar a second time.
+	// concurrently rotated jar a second time. A declared CSRF value comes from
+	// this same cookie snapshot.
+	csrfValue := ""
 	if c.sess.jar != nil {
-		for _, ck := range c.sess.jar.Cookies(httpReq.URL) {
+		cookies := c.sess.jar.Cookies(httpReq.URL)
+		for _, ck := range cookies {
 			httpReq.AddCookie(ck)
 		}
+		if c.sess.csrfCookie != "" {
+			if value, ok := csrfValueFromCookies(cookies, c.sess.csrfCookie); ok && validHeaderValue(value) {
+				csrfValue = value
+			}
+			if ep.AgentWriteTool != "" {
+				if csrfValue == "" || c.sess.csrfHeader == "" || !c.sess.csrfMatchesTarget(httpReq.URL) {
+					return nil, csrfMissingError()
+				}
+				httpReq.Header.Set(c.sess.csrfHeader, csrfValue)
+			}
+		}
+	} else if ep.AgentWriteTool != "" && (c.sess.csrfCookie != "" || c.sess.csrfHeader != "") {
+		return nil, csrfMissingError()
 	}
 	if requestHeaderBlockSize(httpReq) > maxHeaderBytes {
 		return nil, Errf(CodeBadRequest, "request headers too large")
@@ -211,12 +235,19 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 		c.requests.Add(-1)
 		return nil, Errf(CodeBadRequest, "too many requests for this operation")
 	}
+	if ep.AgentWriteTool != "" && c.singleWrite {
+		if c.namedWrites.Add(1) > 1 {
+			c.namedWrites.Add(-1)
+			c.requests.Add(-1)
+			return nil, Errf(CodeBadRequest, "only one write is allowed")
+		}
+	}
 	hc := *c.sess.httpc
 	hc.Jar = nil
 	resp, err := c.send(&hc, httpReq)
 	if err != nil {
-		// A named clinical write has left the process: its answer is lost, so
-		// the portal may already have carried it out.
+		// A named write has left the process: its answer is lost, so the
+		// portal may already have carried it out.
 		if ep.AgentWriteTool != "" {
 			return nil, deliveryUnknownError()
 		}
@@ -224,18 +255,33 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	}
 	c.recordAnswer(resp.StatusCode)
 	defer resp.Body.Close()
-	if c.sess.jar != nil {
-		if cookies := resp.Cookies(); len(cookies) > 0 {
-			c.sess.jar.SetCookies(httpReq.URL, cookies)
-		}
+	responseCookies := resp.Cookies()
+	var responseCSRFValues []string
+	if c.sess.csrfCookie != "" {
+		responseCSRFValues = csrfValuesFromCookies(responseCookies, c.sess.csrfCookie)
 	}
+	if c.sess.jar != nil && len(responseCookies) > 0 {
+		c.sess.jar.SetCookies(httpReq.URL, responseCookies)
+	}
+	extraProtected := make([]string, 0, 1+len(responseCSRFValues))
+	if csrfValue != "" {
+		extraProtected = append(extraProtected, csrfValue)
+	}
+	extraProtected = append(extraProtected, responseCSRFValues...)
+	namedWrite := ep.AgentWriteTool != ""
+	// Once a named write has left the process, a 5xx is delivery unknown
+	// before the generic block, cookie and read handling.
+	writeFailed := namedWrite && resp.StatusCode >= 500
 	if c.sess.jar != nil && (c.sess.jar.Invalid() || c.sess.jar.RequiredMissing()) {
+		if namedWrite {
+			return nil, deliveryUnknownError()
+		}
 		return nil, ErrExpired
 	}
 	if headerSize(resp.Header) > maxHeaderBytes {
 		// A named write whose answer header block is discarded has lost its
 		// receipt; ordinary reads keep their upstream error.
-		if ep.AgentWriteTool != "" {
+		if namedWrite {
 			return nil, deliveryUnknownError()
 		}
 		return nil, Errf(CodeUpstream, "response headers too large")
@@ -246,7 +292,10 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 	// A block carrying cf-mitigated is known from the headers alone; it must
 	// not be turned into a body-limit error or handed to the plugin.
 	if isCloudflareBlockHeader(resp.StatusCode, resp.Header) {
-		c.logBlocked(ep.Path, resp)
+		c.logBlocked(ep.Path, resp, extraProtected...)
+		if namedWrite {
+			return nil, deliveryUnknownError()
+		}
 		return nil, Errf(CodeBlocked, "the portal's firewall refused the request; retry later")
 	}
 	body, err := readReplyBody(resp, maxResponseBody)
@@ -254,7 +303,7 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 		// The write was answered but its body could not be decoded or read:
 		// the receipt is lost, so the outcome is unknown. Ordinary reads keep
 		// their own upstream error.
-		if ep.AgentWriteTool != "" {
+		if namedWrite {
 			return nil, deliveryUnknownError()
 		}
 		if _, own := err.(*Error); own {
@@ -263,24 +312,30 @@ func (c *client) Do(ctx context.Context, req Request) (*Response, error) {
 		return nil, requestError(rctx, err)
 	}
 	if isCloudflareBlockPage(resp.StatusCode, resp.Header, body) {
-		c.logBlocked(ep.Path, resp)
+		c.logBlocked(ep.Path, resp, extraProtected...)
+		if namedWrite {
+			return nil, deliveryUnknownError()
+		}
 		return nil, Errf(CodeBlocked, "the portal's firewall refused the request; retry later")
 	}
 	if len(body) > maxResponseBody {
-		if ep.AgentWriteTool != "" {
+		if namedWrite {
 			return nil, deliveryUnknownError()
 		}
 		return nil, Errf(CodeUpstream, "response too large")
 	}
-	values := c.sess.protectedValues()
+	values := c.sess.protectedValues(extraProtected...)
 	cleanBody, ok := scrubProtectedBytes(body, c.sess.landingQuery, values)
 	if !ok {
-		if ep.AgentWriteTool != "" {
+		if namedWrite {
 			return nil, deliveryUnknownError()
 		}
 		return nil, Errf(CodeUpstream, "response carried a protected value")
 	}
-	header := sanitizeResponseHeader(resp.Header, c.sess.landingHeader, c.sess.landingQuery, values)
+	if writeFailed {
+		return nil, deliveryUnknownError()
+	}
+	header := sanitizeResponseHeader(resp.Header, c.sess.landingHeader, c.sess.landingQuery, values, c.sess.csrfHeader)
 	c.recordOutcome(ep.Name, resp.StatusCode)
 	return &Response{Status: resp.StatusCode, Header: header, Body: cleanBody}, nil
 }
@@ -361,7 +416,7 @@ func requestHeaderBlockSize(httpReq *http.Request) int {
 }
 
 // logBlocked writes the block warning line of the client's last request.
-func (c *client) logBlocked(path string, resp *http.Response) {
+func (c *client) logBlocked(path string, resp *http.Response, extraValues ...string) {
 	if c == nil || c.def == nil || c.sess == nil || resp == nil {
 		return
 	}
@@ -370,7 +425,41 @@ func (c *client) logBlocked(path string, resp *http.Response) {
 		host = u.Host
 	}
 	logPortalBlock(c.sess.logger, c.def.Name(), host, path,
-		resp.StatusCode, safeCFRay(resp.Header.Get("cf-ray"), c.sess.protectedValues()))
+		resp.StatusCode, safeCFRay(resp.Header.Get("cf-ray"), c.sess.protectedValues(extraValues...)))
+}
+
+// csrfValueFromCookies returns the single non-empty value of one cookie name
+// in a request's cookie snapshot.
+func csrfValueFromCookies(cookies []*http.Cookie, name string) (string, bool) {
+	value := ""
+	found := false
+	for _, ck := range cookies {
+		if ck == nil || ck.Name != name {
+			continue
+		}
+		if found || ck.Value == "" {
+			return "", false
+		}
+		found = true
+		value = ck.Value
+	}
+	return value, found
+}
+
+// csrfValuesFromCookies returns every non-empty value of one cookie name in a
+// response's Set-Cookie headers, regardless of whether the jar will store it.
+func csrfValuesFromCookies(cookies []*http.Cookie, name string) []string {
+	if name == "" {
+		return nil
+	}
+	var out []string
+	for _, ck := range cookies {
+		if ck == nil || ck.Name != name || ck.Value == "" {
+			continue
+		}
+		out = append(out, ck.Value)
+	}
+	return out
 }
 
 // recordOutcome remembers the endpoint and status of a request the portal
@@ -436,9 +525,18 @@ func (c *client) lastRequest() (string, int) {
 // portal. The client's own User-Agent and Accept-Language are set last, so a
 // plugin cannot replace them.
 func buildRequest(ctx context.Context, ep Endpoint, target, origin, userAgent string, req Request) (*http.Request, error) {
+	bodyBytes := req.Body
+	contentType := ""
+	if ep.MultipartJSONPart != "" {
+		var err error
+		bodyBytes, contentType, err = wrapMultipartJSON(ep.MultipartJSONPart, req.Body)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var body io.Reader
-	if len(req.Body) > 0 {
-		body = bytes.NewReader(req.Body)
+	if len(bodyBytes) > 0 {
+		body = bytes.NewReader(bodyBytes)
 	}
 	target += queryString(req)
 	httpReq, err := http.NewRequestWithContext(ctx, ep.Method, target, body)
@@ -450,12 +548,40 @@ func buildRequest(ctx context.Context, ep Endpoint, target, origin, userAgent st
 			httpReq.Header.Add(name, value)
 		}
 	}
+	if contentType != "" {
+		httpReq.Header.Set("Content-Type", contentType)
+	}
 	if ep.SendOrigin {
 		httpReq.Header.Set("Origin", origin)
 	}
 	httpReq.Header.Set("User-Agent", userAgent)
 	httpReq.Header.Set("Accept-Language", "et,en;q=0.8")
 	return httpReq, nil
+}
+
+// wrapMultipartJSON wraps body as the single application/json part named
+// partName in a multipart/form-data body and returns the bytes and the
+// Content-Type header carrying the generated boundary.
+func wrapMultipartJSON(partName string, body []byte) ([]byte, string, error) {
+	if !validHeaderName(partName) {
+		return nil, "", Errf(CodeBadRequest, "could not build the request")
+	}
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	header := make(textproto.MIMEHeader)
+	header.Set("Content-Disposition", mime.FormatMediaType("form-data", map[string]string{"name": partName}))
+	header.Set("Content-Type", "application/json")
+	part, err := mw.CreatePart(header)
+	if err != nil {
+		return nil, "", Errf(CodeBadRequest, "could not build the request")
+	}
+	if _, err := part.Write(body); err != nil {
+		return nil, "", Errf(CodeBadRequest, "could not build the request")
+	}
+	if err := mw.Close(); err != nil {
+		return nil, "", Errf(CodeBadRequest, "could not build the request")
+	}
+	return buf.Bytes(), mw.FormDataContentType(), nil
 }
 
 // queryString returns the encoded query of req, with a leading "?", or "".

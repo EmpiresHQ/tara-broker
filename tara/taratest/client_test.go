@@ -1633,6 +1633,53 @@ func TestFakeClientLandingHeaders(t *testing.T) {
 	}
 }
 
+// TestFakeClientCSRFHeaderRefused checks that the fake client refuses the
+// core-owned CSRF header from a plugin even when its name is otherwise allowed
+// on the endpoint, as the real client does.
+func TestFakeClientCSRFHeaderRefused(t *testing.T) {
+	policy := tara.Policy{CSRF: tara.CSRFPolicy{Cookie: "XSRF-TOKEN", Header: "X-Correlation-Id"}}
+	c := NewFakeClient(policyStubService{stubService: stubDef(), policy: policy}, false).On("data_systems", 200, testBody)
+	for _, name := range []string{"X-Correlation-Id", "x-correlation-id"} {
+		_, err := c.Do(context.Background(), tara.Request{
+			Endpoint: "data_systems",
+			Header:   http.Header{name: {"caller-value"}},
+		})
+		if err == nil || err.Error() != "bad_request: header not allowed" {
+			t.Fatalf("the fake accepted plugin CSRF header %q: %v", name, err)
+		}
+	}
+	if got := len(c.Requests()); got != 0 {
+		t.Fatalf("the fake sent %d request(s) with a plugin CSRF header, want 0", got)
+	}
+
+	// The fake strips the declared CSRF response header in any casing, even
+	// when its name does not contain "token".
+	responsePolicy := tara.Policy{CSRF: tara.CSRFPolicy{Cookie: "XSRF-TOKEN", Header: "X-Custom-CSRF"}}
+	c2 := NewFakeClient(policyStubService{stubService: stubDef(), policy: responsePolicy}, false)
+	c2.OnFunc("data", func(tara.Request) (*tara.Response, error) {
+		return &tara.Response{
+			Status: 200,
+			Header: http.Header{
+				"x-cUsToM-csrf": {"server-value"},
+				"X-Keep":        {"kept"},
+			},
+			Body: []byte(testBody),
+		}, nil
+	})
+	resp, err := c2.Do(context.Background(), tara.Request{Endpoint: "data"})
+	if err != nil {
+		t.Fatalf("Do() returned an error: %v", err)
+	}
+	for name := range resp.Header {
+		if strings.EqualFold(name, "X-Custom-CSRF") {
+			t.Fatalf("the fake response exposed the declared CSRF header %q", name)
+		}
+	}
+	if resp.Header.Get("X-Keep") != "kept" {
+		t.Fatal("the fake response dropped a harmless header")
+	}
+}
+
 // TestFakeClientLandingResponseParity checks that FakeClient uses the same
 // decoded JSON and whole-query response scrubbing as the real data client.
 func TestFakeClientLandingResponseParity(t *testing.T) {

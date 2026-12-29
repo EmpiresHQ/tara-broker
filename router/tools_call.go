@@ -75,6 +75,17 @@ func (r *Router) handleCall(ctx context.Context, req *mcp.CallToolRequest) (*mcp
 		return r.failAudited(a, "denied", in.Service, in.Tool, in.As,
 			tara.Errf(tara.CodeDenied, "%s", toolDenial(a, in.Service, principalID, in.As, tool)))
 	}
+	confirmed := tool.Confirmed
+	confirmMode := false
+	var cf confirmationFields
+	if confirmed {
+		cf, err = confirmationFieldsFromArgs(args)
+		if err != nil {
+			return r.failAudited(a, "denied", in.Service, in.Tool, in.As, err)
+		}
+		args = cf.clean
+		confirmMode = cf.hasConfirm && cf.confirm && cf.hasID
+	}
 	if tool.StoredRead != "" {
 		if !isStoredCareTool(p, tool) {
 			return r.failAudited(a, "denied", in.Service, in.Tool, in.As,
@@ -97,11 +108,63 @@ func (r *Router) handleCall(ctx context.Context, req *mcp.CallToolRequest) (*mcp
 	// decided from this flag after Run and never from a value the hook wrote
 	// into a shared error.
 	var rejectAuditFailed atomic.Bool
+	// previewBodyOut and opSessionGen are written by the read step and the
+	// Confirm hook and read by Finish, all on the broker's worker one after the
+	// other. actionWord comes from the read step, and dispatched marks that the
+	// dispatch hook ran for a confirmed write.
+	var previewBodyOut json.RawMessage
+	var opSessionGen uint64
+	var actionWord string
+	var dispatched bool
+	var confirmHook func(subject, principal tara.Actor, result any) (bool, error)
+	var dispatchHook func(ctx context.Context, op *tara.Op) (any, error)
+	if confirmed {
+		confirmHook = func(subject, principal tara.Actor, result any) (bool, error) {
+			switch v := result.(type) {
+			case service.Preview:
+				dispatch, body, cerr := r.confirmPreview(a.tokenID, subject, principal, opSessionGen,
+					in.Service, tool.Name, cf.normalized, in.As, cf.id, confirmMode, v.Preview, v.State)
+				previewBodyOut = body
+				return dispatch, cerr
+			case *service.Preview:
+				if v == nil {
+					return false, tara.Errf(tara.CodeUpstream, "invalid preview")
+				}
+				dispatch, body, cerr := r.confirmPreview(a.tokenID, subject, principal, opSessionGen,
+					in.Service, tool.Name, cf.normalized, in.As, cf.id, confirmMode, v.Preview, v.State)
+				previewBodyOut = body
+				return dispatch, cerr
+			case service.Choices, *service.Choices:
+				if confirmMode {
+					return false, tara.Errf(tara.CodeBadRequest, "nothing to confirm")
+				}
+				return false, nil
+			default:
+				return false, tara.Errf(tara.CodeUpstream, "invalid preview")
+			}
+		}
+		dispatchHook = func(ctx context.Context, op *tara.Op) (any, error) {
+			if len(tool.Actions) > 0 || actionWord != "" {
+				if actionWord == "" || actionWord == actionPreview || !actionDeclared(tool, actionWord) {
+					return nil, tara.Errf(tara.CodeUpstream, "invalid action")
+				}
+				if aerr := r.opt.Store.AuditAction(auditID, actionWord); aerr != nil {
+					r.logError("router: cannot record the audit action of a call", aerr)
+					return nil, tara.Errf(tara.CodeStorage, "audit unavailable")
+				}
+			}
+			dispatched = true
+			return tool.Dispatch(ctx, op, args)
+		}
+	}
 	result, _, err := r.opt.Broker.Run(ctx, in.Service, in.As, tara.RunHooks{
 		// The selected tool's authority is handed to the core after the E13
 		// checks above; nothing from the request metadata can change it.
-		ToolName: tool.Name,
-		Write:    tool.Write,
+		ToolName:  tool.Name,
+		Write:     tool.Write,
+		Confirmed: confirmed,
+		Confirm:   confirmHook,
+		Dispatch:  dispatchHook,
 		// The operation never reached Authorize - the service is not connected,
 		// the queue is full, the caller gave up, the session went away - so this
 		// is the only place its refusal is audited.
@@ -159,12 +222,37 @@ func (r *Router) handleCall(ctx context.Context, req *mcp.CallToolRequest) (*mcp
 			if err == nil {
 				// The encoded answer is assigned only on success: callBody's nil
 				// RawMessage would otherwise arrive here as a result that is not
-				// nil, and a failed operation carries no result at all.
-				body, encodeErr := callBody(subject, result)
+				// nil, and a failed operation carries no result at all. A preview
+				// answer was already built and size-checked with its id.
+				var body json.RawMessage
+				var encodeErr error
+				if len(previewBodyOut) > 0 {
+					body = previewBodyOut
+				} else {
+					body, encodeErr = callBody(subject, result)
+				}
 				if encodeErr != nil {
 					result, err = nil, encodeErr
 				} else {
 					result = body
+				}
+			}
+			if err == nil && !dispatched {
+				action := actionWord
+				if confirmed {
+					action = actionPreview
+				}
+				if action != "" {
+					allowed := actionDeclared(tool, action)
+					if confirmed && action == actionPreview {
+						allowed = true
+					}
+					if !allowed {
+						result, err = nil, tara.Errf(tara.CodeUpstream, "invalid action")
+					} else if aerr := r.opt.Store.AuditAction(auditID, action); aerr != nil {
+						r.logError("router: cannot record the audit action of a call", aerr)
+						result, err = nil, tara.Errf(tara.CodeStorage, "audit unavailable")
+					}
 				}
 			}
 			outcome := "ok"
@@ -183,7 +271,14 @@ func (r *Router) handleCall(ctx context.Context, req *mcp.CallToolRequest) (*mcp
 			return result, err
 		},
 	}, func(ctx context.Context, op *tara.Op) (any, error) {
-		return tool.Handler(ctx, op, args)
+		if confirmed {
+			opSessionGen = op.SessionGen
+		}
+		result, herr := tool.Handler(ctx, op, args)
+		if herr == nil && op.Action != "" {
+			actionWord = op.Action
+		}
+		return result, herr
 	})
 	if rejectAuditFailed.Load() {
 		// The refusal exists but the audit does not: the agent is told that the
@@ -264,6 +359,21 @@ func callBody(subject tara.Actor, result any) (json.RawMessage, error) {
 		return nil, tara.Errf(tara.CodeUpstream, "result too large")
 	}
 	return json.RawMessage(body), nil
+}
+
+// actionPreview is the fixed action word a successful confirmed preview or
+// choices call records.
+const actionPreview = "preview"
+
+// actionDeclared reports whether word is one of the tool's declared action
+// words. The declaration is compared exactly; a word outside it is refused.
+func actionDeclared(tool service.Tool, word string) bool {
+	for _, declared := range tool.Actions {
+		if declared == word {
+			return true
+		}
+	}
+	return false
 }
 
 // auditedTool is the tool name an audit row of a refused call carries: the

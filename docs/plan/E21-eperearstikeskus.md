@@ -4,13 +4,13 @@
 
 ## Open questions
 
-- T1 must supply exact QR refresh/status bodies, session ID handling, terminal/failure shapes and the self-only representerPerson mapping. Which fields prove the authenticated person and patient coincide? Verify cookie flags and paths.
+- T1 must supply exact QR refresh/status bodies, session ID handling, terminal/failure shapes and the self-only representerPerson mapping. Which fields prove the authenticated person and patient coincide? Cookie flags and paths were measured on 2026-12-29 (see the README Transport section and the decision above).
 - The owner’s two lists were empty. Before enabling reply, what proves the complete, current thread and its latest message, including tied times, closed states and special workflows? A fetch by Message.id alone proves only that row. Confirm attachment filename field before projecting names. Check whether a different platform contains the chats. No platform switching in this epic.
 - Mobile-ID response/code fields and native card challenge/submit remain unverified. Only T7/T8 wait for those. Unknown server lifetime does not authorize keepalive.
 
 ## Decisions and wire contract (owner handoff, 2026-12-16)
 
-One plugin `eperearstikeskus`, category `health/providers`, default disabled. Production origin `https://eperearstikeskus.ee`. Prefix **every** REST path below with `/egp_core`. Send JSON Accept and Content-Type and core-derived Origin. No CSRF requirement observed. Required JSESSIONID at `/egp_core`, measured AWSALB and AWSALBCORS optional. No TARA, wards, Google, web2app, questionnaires, prescriptions, paid services or attachment transfer. Scope is the active patient platform.
+One plugin `eperearstikeskus`, category `health/providers`, default disabled. Production origin `https://eperearstikeskus.ee`. Prefix **every** REST path below with `/egp_core`. Send JSON Accept and Content-Type and core-derived Origin. No CSRF requirement observed. Measured 2026-12-29: required `JSESSIONID` at `/egp_core` (`HttpOnly`, no `Secure`) and optional `AWSALB` at `/` (seven days, no `Secure`, needed for the balancer), both stored as `Secure` (`UpgradeSecure`); `AWSALBCORS` is not needed or declared. Wrong path or host is refused. No TARA, wards, Google, web2app, questionnaires, prescriptions, paid services or attachment transfer. Scope is the active patient platform.
 
 Every tool has a closed schema and uses service.DecodeArgs. IDs are explicit nonempty strings at MCP, converted losslessly to the verified wire type. Reject blank, malformed, duplicate or unknown input before any request. Preserve the supplied text, reject whitespace-only, invalid UTF-8 or over 8 KiB. No guessing a recipient or choosing the first conversation. Read pages return whole records, explicit completeness and continuation within the §7 limit. Reject oversize single items safely.
 

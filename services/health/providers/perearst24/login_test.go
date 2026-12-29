@@ -970,7 +970,7 @@ func (p *testPortalIO) JSON(ctx context.Context, key string, in, out any) error 
 		method, path = http.MethodGet, "/api/config"
 	case "dokobit-mint":
 		method, path = http.MethodPost, "/api/dokobit-session"
-	case "dokobit-finish":
+	case "dokobit-finish", "dokobit-card-finish":
 		method, path = http.MethodPost, "/api/login/dokobit"
 	default:
 		return errors.New("test portal io: unknown route key")
@@ -1055,12 +1055,12 @@ func TestDisabledMethodsHidden(t *testing.T) {
 		if b.Provider == nil || b.Provider.ID() != "dokobit" {
 			t.Fatal("binding does not carry the dokobit provider")
 		}
-		if want := []authn.Method{authn.MethodSmartIDCode}; !reflect.DeepEqual(b.Allowed, want) {
-			t.Error("binding Allowed does not carry only classic Smart-ID")
+		if want := []authn.Method{authn.MethodSmartIDCode, authn.MethodIDCard}; !reflect.DeepEqual(b.Allowed, want) {
+			t.Error("binding Allowed does not carry classic Smart-ID and the local ID card")
 		}
 		offers := b.Provider.Offers()
-		if len(offers) != 1 {
-			t.Fatalf("headless binding offers %d method(s), want exactly one classic Smart-ID push", len(offers))
+		if len(offers) != 2 {
+			t.Fatalf("headless binding offers %d method(s), want classic Smart-ID and the local ID card", len(offers))
 		}
 		offer := offers[0]
 		if offer.Method != authn.MethodSmartIDCode || offer.Input != authn.InputPersonalCode ||
@@ -1088,12 +1088,12 @@ func TestDisabledMethodsHidden(t *testing.T) {
 	if got := b.Provider.ID(); got != "dokobit" {
 		t.Errorf("provider ID = %q, want dokobit", got)
 	}
-	if want := []authn.Method{authn.MethodSmartIDCode}; !reflect.DeepEqual(b.Allowed, want) {
-		t.Errorf("binding Allowed has %d method(s), want only classic Smart-ID", len(b.Allowed))
+	if want := []authn.Method{authn.MethodSmartIDCode, authn.MethodIDCard}; !reflect.DeepEqual(b.Allowed, want) {
+		t.Errorf("binding Allowed has %d method(s), want classic Smart-ID and the local ID card", len(b.Allowed))
 	}
 	offers := b.Provider.Offers()
-	if len(offers) != 1 {
-		t.Fatalf("binding offers %d method(s), want exactly the measured headless classic push", len(offers))
+	if len(offers) != 2 {
+		t.Fatalf("binding offers %d method(s), want classic Smart-ID and the local ID card", len(offers))
 	}
 	offer := offers[0]
 	if offer.Method != authn.MethodSmartIDCode || offer.Input != authn.InputPersonalCode ||
@@ -1104,9 +1104,10 @@ func TestDisabledMethodsHidden(t *testing.T) {
 		{Key: "config", Method: http.MethodGet, Path: "/api/config"},
 		{Key: "dokobit-mint", Method: http.MethodPost, Path: "/api/dokobit-session"},
 		{Key: "dokobit-finish", Method: http.MethodPost, Path: "/api/login/dokobit"},
+		{Key: "dokobit-card-finish", Method: http.MethodPost, Path: "/api/login/dokobit", Require200: true},
 	}
 	if !reflect.DeepEqual(b.Routes, wantRoutes) {
-		t.Error("binding routes are not exactly the measured config, mint and finish routes")
+		t.Error("binding routes are not exactly the measured config, mint, finish and card finish routes")
 	}
 	if b.Prepare == nil {
 		t.Fatal("binding has no Prepare")
@@ -1161,8 +1162,8 @@ func TestDifferentBrandNoCookies(t *testing.T) {
 		t.Error("the binding does not declare exactly the Dokobit issuer origin")
 	}
 	offers := b.Provider.Offers()
-	if len(offers) != 1 {
-		t.Fatalf("binding offers %d method(s), want exactly one", len(offers))
+	if len(offers) != 2 {
+		t.Fatalf("binding offers %d method(s), want classic Smart-ID and the local ID card", len(offers))
 	}
 	u, err := url.Parse(f.Origin() + "/api/")
 	if err != nil {
@@ -1225,8 +1226,8 @@ func TestDifferentBrandNoCookies(t *testing.T) {
 				t.Fatalf("the binding did not validate: %v", err)
 			}
 			offers := brandBinding.Provider.Offers()
-			if len(offers) != 1 {
-				t.Fatalf("binding offers %d method(s), want exactly one", len(offers))
+			if len(offers) != 2 {
+				t.Fatalf("binding offers %d method(s), want classic Smart-ID and the local ID card", len(offers))
 			}
 			client := brand.NewClient()
 			io := &testPortalIO{t: t, f: brand, c: client}
@@ -1254,8 +1255,8 @@ func TestDifferentBrandNoCookies(t *testing.T) {
 			t.Fatalf("the local loopback binding did not validate: %v", err)
 		}
 		offers := localBinding.Provider.Offers()
-		if len(offers) != 1 {
-			t.Fatalf("local binding offers %d method(s), want exactly one", len(offers))
+		if len(offers) != 2 {
+			t.Fatalf("local binding offers %d method(s), want classic Smart-ID and the local ID card", len(offers))
 		}
 		client := local.NewClient()
 		io := &testPortalIO{t: t, f: local, c: client}
@@ -1283,8 +1284,8 @@ func TestDifferentBrandNoCookies(t *testing.T) {
 			t.Fatalf("the local binding did not validate: %v", err)
 		}
 		offers := localBinding.Provider.Offers()
-		if len(offers) != 1 {
-			t.Fatalf("local binding offers %d method(s), want exactly one", len(offers))
+		if len(offers) != 2 {
+			t.Fatalf("local binding offers %d method(s), want classic Smart-ID and the local ID card", len(offers))
 		}
 		client := local.NewClient()
 		io := &testPortalIO{t: t, f: local, c: client}
@@ -1316,8 +1317,8 @@ func TestSameJarFinalize(t *testing.T) {
 		t.Fatalf("the binding did not validate: %v", err)
 	}
 	offers := b.Provider.Offers()
-	if len(offers) != 1 {
-		t.Fatalf("binding offers %d method(s), want exactly one", len(offers))
+	if len(offers) != 2 {
+		t.Fatalf("binding offers %d method(s), want classic Smart-ID and the local ID card", len(offers))
 	}
 	offer := offers[0]
 

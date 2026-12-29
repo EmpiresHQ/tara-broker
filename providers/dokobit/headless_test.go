@@ -179,7 +179,8 @@ func headlessFixedMessage(msg string) bool {
 		errHeadlessNoSessionToken, errHeadlessBadStart, errHeadlessNoInput,
 		errHeadlessConfigDiv, errHeadlessConfigShape, errHeadlessControlCode,
 		errHeadlessBadAnswer, errHeadlessRejected, errHeadlessExpired,
-		errHeadlessNoSecret, errHeadlessBadProof,
+		errHeadlessNoSecret, errHeadlessBadProof, errHeadlessCardNonce,
+		errHeadlessCardProof, errHeadlessCardSecret, errHeadlessCardFinish,
 	} {
 		if msg == e.Error() {
 			return true
@@ -241,9 +242,11 @@ func TestHeadlessClassicLogin(t *testing.T) {
 	}
 
 	wantRoutes := map[string]authn.Route{
-		headlessConfigRoute: {Key: headlessConfigRoute, Method: "GET", Path: "/auth/{token}", HTML: true},
-		headlessStartRoute:  {Key: headlessStartRoute, Method: "POST", Path: "/api/authentication/{token}/smartid"},
-		headlessStatusRoute: {Key: headlessStatusRoute, Method: "GET", Path: "/api/authentication/{token}/smartid/status"},
+		headlessConfigRoute:        {Key: headlessConfigRoute, Method: "GET", Path: "/auth/{token}", HTML: true},
+		headlessStartRoute:         {Key: headlessStartRoute, Method: "POST", Path: "/api/authentication/{token}/smartid"},
+		headlessStatusRoute:        {Key: headlessStatusRoute, Method: "GET", Path: "/api/authentication/{token}/smartid/status"},
+		headlessCardChallengeRoute: {Key: headlessCardChallengeRoute, Method: "GET", Path: "/api/authentication/{token}/web-eid/challenge"},
+		headlessCardLoginRoute:     {Key: headlessCardLoginRoute, Method: "POST", Path: "/api/authentication/{token}/web-eid/login"},
 	}
 	if len(b.ProviderRoutes) != 1 {
 		t.Fatalf("the headless binding declared %d provider origin rule(s), want one", len(b.ProviderRoutes))

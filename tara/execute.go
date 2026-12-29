@@ -179,6 +179,9 @@ func (c *Core) operationBudget(s *svc, sess *session, gen uint64, allowRefresh b
 // stops working in every case, a panic in the handler included, and such a
 // panic becomes CodeUpstream.
 func (c *Core) handle(s *svc, sess *session, gen uint64, j *job, opCtx context.Context, principal Actor, now time.Time, st *refusalState, wasUnsettled bool) (subject Actor, cl *client, result any, err error) {
+	if j.hooks.Confirmed && !j.hooks.Write {
+		return Actor{}, nil, nil, Errf(CodeBadRequest, "confirmed operation requires write authority")
+	}
 	name := s.def.Name()
 	defer func() {
 		if cl != nil {
@@ -201,7 +204,7 @@ func (c *Core) handle(s *svc, sess *session, gen uint64, j *job, opCtx context.C
 		def:       s.def,
 		agent:     true,
 		toolName:  j.hooks.ToolName,
-		toolWrite: j.hooks.Write,
+		toolWrite: j.hooks.Write && !j.hooks.Confirmed,
 		closed:    new(atomic.Bool),
 		opCtx:     opCtx,
 	}
@@ -218,7 +221,36 @@ func (c *Core) handle(s *svc, sess *session, gen uint64, j *job, opCtx context.C
 	} else {
 		cl.practice = c.bindPracticeTarget(s, sess, gen, principal, subject, wasUnsettled)
 	}
-	result, err = j.fn(opCtx, &Op{Client: cl, Subject: subject, Principal: principal, Now: now, Contact: c.ownerContact(), refusal: st})
+	op := &Op{Client: cl, Subject: subject, Principal: principal, Now: now, Contact: c.ownerContact(), SessionGen: gen, refusal: st}
+	if !j.hooks.Confirmed {
+		result, err = j.fn(opCtx, op)
+		return subject, cl, result, err
+	}
+	if j.hooks.Confirm == nil || j.hooks.Dispatch == nil {
+		return subject, cl, nil, Errf(CodeUpstream, "invalid preview")
+	}
+	// The read step only gets read authority: it may run prerequisite reads and
+	// returns the public preview with the private state, but it cannot send the
+	// mutation before the confirmation check.
+	result, err = j.fn(opCtx, op)
+	if err != nil {
+		return subject, cl, result, err
+	}
+	dispatch, cerr := j.hooks.Confirm(subject, principal, result)
+	if cerr != nil {
+		return subject, cl, nil, cerr
+	}
+	if !dispatch {
+		return subject, cl, result, nil
+	}
+	if !s.currentSession(sess, gen) {
+		return subject, cl, nil, Errf(CodeNotConnected, "session changed")
+	}
+	// Confirm already validated and consumed the one-time id. The dispatch step
+	// may send one named write; a second one is refused by the client.
+	cl.toolWrite = true
+	cl.singleWrite = true
+	result, err = j.hooks.Dispatch(opCtx, op)
 	return subject, cl, result, err
 }
 

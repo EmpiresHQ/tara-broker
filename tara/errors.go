@@ -49,10 +49,25 @@ const BookingUnknownMessage = "the booking may or may not exist; check the appoi
 // CancelUnknownMessage is the answer of a cancellation whose result was lost.
 const CancelUnknownMessage = "the appointment may or may not be cancelled; check the appointments tool"
 
+// PortalUnknownMessage is the answer of a lost write to a portal without a
+// conversation: check the portal itself before sending again.
+const PortalUnknownMessage = "delivery unknown, check on the portal before sending again"
+
+// CSRFMissingMessage is the fixed refusal of a named write whose declared CSRF
+// cookie is missing or cannot be used. The session stays connected for reads
+// and renewal.
+const CSRFMissingMessage = "log in again through the dashboard"
+
 // deliveryUnknownError is the fixed answer of a named clinical write whose
 // result was lost after dispatch: the portal may already have carried it out.
 func deliveryUnknownError() error {
 	return Errf(CodeDeliveryUnknown, "%s", deliveryUnknownMessage)
+}
+
+// csrfMissingError is the fixed refusal of a named write that has no usable
+// declared CSRF cookie or cannot be bound to the exact portal origin.
+func csrfMissingError() error {
+	return Errf(CodeNotConnected, "%s", CSRFMissingMessage)
 }
 
 // Error is the one error type that crosses package boundaries. Msg is written
@@ -398,7 +413,42 @@ var safeMessages = map[errorKey]bool{
 // table so that adding one does not reflow it.
 var safePortalMessages = map[errorKey]bool{
 	{code: CodeBadRequest, msg: "the register asks you to check and save your data on https://www.rahvastikuregister.ee, then log in again here"}: true,
+	{code: CodeBadRequest, msg: "end_date must be today or later, at most year 2100"}:                                                             true,
+	{code: CodeBadRequest, msg: "the restriction list has no single row for this person"}:                                                         true,
+	{code: CodeResourceDenied, msg: "the portal refused the restriction change"}:                                                                  true,
+	{code: CodeUpstream, msg: "unreadable restrictions"}:                                                                                          true,
+	{code: CodeUpstream, msg: "unreadable residence application"}:                                                                                 true,
+	{code: CodeBadRequest, msg: "the waiting list has no single entry for this application"}:                                                      true,
+	{code: CodeBadRequest, msg: "only residence registration applications (A01) can be answered"}:                                                 true,
+	{code: CodeBadRequest, msg: "the residence application detail does not match the waiting entry"}:                                              true,
+	{code: CodeResourceDenied, msg: "the portal refused this application answer"}:                                                                 true,
+	{code: CodeNotConnected, msg: CSRFMissingMessage}:                                                                                             true,
 	{code: CodeBadRequest, msg: "renew estimate requires zero margin"}:                                                                            true,
+	{code: CodeBadRequest, msg: "DELETE endpoint takes no body"}:                                                                                  true,
+	{code: CodeBadRequest, msg: "DELETE endpoint requires a write tool"}:                                                                          true,
+	{code: CodeDeliveryUnknown, msg: PortalUnknownMessage}:                                                                                        true,
+	{code: CodeUpstream, msg: "response carried a protected value"}:                                                                               true,
+	{code: CodeBadRequest, msg: "csrf rule needs a cookie name and a header name"}:                                                                true,
+	{code: CodeBadRequest, msg: "csrf rule has no usable cookie name"}:                                                                            true,
+	{code: CodeBadRequest, msg: "csrf header is not usable"}:                                                                                      true,
+	{code: CodeBadRequest, msg: "csrf header collides with the landing header"}:                                                                   true,
+	{code: CodeBadRequest, msg: "csrf header collides with a constant header"}:                                                                    true,
+	{code: CodeBadRequest, msg: "csrf cookie must be optional"}:                                                                                   true,
+	{code: CodeBadRequest, msg: "csrf cookie is declared more than once"}:                                                                         true,
+}
+
+// safeConfirmMessages are the fixed confirmation messages, kept outside the
+// large tables so adding one does not reflow them.
+var safeConfirmMessages = map[errorKey]bool{
+	{code: CodeBadRequest, msg: "confirmed operation requires write authority"}: true,
+	{code: CodeBadRequest, msg: "confirmation id is required"}:                  true,
+	{code: CodeUpstream, msg: "could not create a confirmation"}:                true,
+	{code: CodeBadRequest, msg: "confirmation is not valid"}:                    true,
+	{code: CodeBadRequest, msg: "confirmation has expired"}:                     true,
+	{code: CodeBadRequest, msg: "confirmation requires confirm true"}:           true,
+	{code: CodeBadRequest, msg: "nothing to confirm"}:                           true,
+	{code: CodeBadRequest, msg: "only one write is allowed"}:                    true,
+	{code: CodeUpstream, msg: "invalid preview"}:                                true,
 }
 
 // safeStatusPrefixes are the fixed phrases whose message is the phrase and a
@@ -417,7 +467,8 @@ var safeStatusPrefixes = map[string]Code{
 // safe messages or a known status phrase with a three-digit code.
 func safeMessage(code Code, msg string) bool {
 	if safeMessages[errorKey{code: code, msg: msg}] ||
-		safePortalMessages[errorKey{code: code, msg: msg}] {
+		safePortalMessages[errorKey{code: code, msg: msg}] ||
+		safeConfirmMessages[errorKey{code: code, msg: msg}] {
 		return true
 	}
 	for prefix, want := range safeStatusPrefixes {

@@ -25,8 +25,10 @@ const (
 	// measured server lifetime is claimed and no keepalive is built on it.
 	sessionEstimate = 4 * time.Minute
 
-	// jsessionCookie is the measured session cookie of the portal.
+	// jsessionCookie and awsALBCookie are the measured session and
+	// load-balancer cookies of the portal.
 	jsessionCookie = "JSESSIONID"
+	awsALBCookie   = "AWSALB"
 	cookiePath     = "/egp_core"
 )
 
@@ -70,10 +72,15 @@ func sessionPolicy() tara.SessionPolicy {
 	return tara.SessionPolicy{Mode: tara.Passive, Estimate: sessionEstimate}
 }
 
-// sessionCookies returns the measured session cookie rule on the /egp_core
-// path.
+// sessionCookies returns the measured session cookie rules: the required
+// JSESSIONID on /egp_core and the optional AWSALB on /. Both arrive without
+// Secure from the https portal and are stored as Secure. AWSALBCORS is not
+// needed.
 func sessionCookies() []tara.CookieRule {
-	return []tara.CookieRule{{Name: jsessionCookie, Path: cookiePath, Required: true}}
+	return []tara.CookieRule{
+		{Name: jsessionCookie, Path: cookiePath, Required: true, UpgradeSecure: true},
+		{Name: awsALBCookie, Path: "/", UpgradeSecure: true},
+	}
 }
 
 // Errors the plugin writes itself. Their messages are fixed and never repeat a

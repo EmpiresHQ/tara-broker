@@ -101,6 +101,20 @@ func TestDeliveryUnknownError(t *testing.T) {
 	}
 }
 
+// TestPortalDeliveryUnknownMessagePreserved checks that the portal write
+// advice is registered as a safe delivery_unknown message and keeps its code
+// and text through the core's error shaping.
+func TestPortalDeliveryUnknownMessagePreserved(t *testing.T) {
+	got := shapeError(Errf(CodeDeliveryUnknown, "%s", PortalUnknownMessage))
+	if CodeOf(got) != CodeDeliveryUnknown {
+		t.Fatalf("CodeOf(err) = %q, want %q", CodeOf(got), CodeDeliveryUnknown)
+	}
+	want := "delivery_unknown: " + PortalUnknownMessage
+	if got == nil || got.Error() != want {
+		t.Fatalf("shaped error = %v, want %q", got, want)
+	}
+}
+
 // markerRefreshService is the test plugin whose refresh fails with a marker
 // inside its error. The core must log only fixed local text.
 type markerRefreshService struct {
@@ -335,6 +349,7 @@ func TestDocumentedSafeMessagesPreserved(t *testing.T) {
 		{"the appointment may or may not be cancelled; check the appointments tool", CodeDeliveryUnknown},
 		{"the time could not be held; nothing was booked", CodeUpstream},
 		{"the booking may or may not exist; check the appointments tool, do not book again", CodeDeliveryUnknown},
+		{PortalUnknownMessage, CodeDeliveryUnknown},
 	}
 	for _, tc := range cases {
 		got := shapeError(Errf(tc.code, "%s", tc.msg))

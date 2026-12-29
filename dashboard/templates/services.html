@@ -15,7 +15,8 @@
 {{end}}<form method="post" action="/recovery/new-key">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <p><label>Current password <input type="password" name="current" autocomplete="current-password" required></label></p>
-<p class="meta">Creating a new data key deletes nothing. Rows encrypted with the old key stay until they are replaced.</p>
+<p class="meta">Creating a new data key replaces the old wrapped key. Even if you later remember the previous password, the broker can no longer read what was encrypted with the old key. It deletes nothing: rows encrypted with the old key stay until they are replaced.</p>
+{{if .Data.CanPrevious}}<p class="meta">Try the previous password first: it keeps the existing key and the encrypted rows readable.</p>{{end}}
 <label><input type="checkbox" name="confirm" value="yes" required> I understand and want to create a new data key</label>
 <p><button type="submit">Create a new key</button></p>
 </form>

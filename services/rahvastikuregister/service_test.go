@@ -22,7 +22,13 @@ const (
 
 func newTestService() *Service { return New(Options{}) }
 
-var declaredEndpoints = []string{"account", "renew"}
+var declaredEndpoints = []string{
+	"account", "applicant_people", "person_data", "properties",
+	"applications", "notices", "data_use", "restrictions",
+	"restriction_applicants", "restriction_list", "restriction_set",
+	"residence_applications", "residence_detail", "residence_confirm", "residence_cancel",
+	"renew",
+}
 
 func requireDeclared(t *testing.T, svc *Service) {
 	t.Helper()
@@ -112,6 +118,20 @@ func TestEndpointsValid(t *testing.T) {
 	}
 	want := []tara.Endpoint{
 		{Name: "account", Method: "GET", Path: "/api/account", AgentReadable: true},
+		{Name: "applicant_people", Method: "GET", Path: "/api/personaldata/applicant-people", AgentReadable: true, OnlyTool: "person"},
+		{Name: "person_data", Method: "GET", Path: "/api/personaldata/data/{code}", AgentReadable: true, OnlyTool: "person"},
+		{Name: "properties", Method: "GET", Path: "/api/property/all", AgentReadable: true, OnlyTool: "properties"},
+		{Name: "applications", Method: "GET", Path: "/api/application/all", AgentReadable: true, OnlyTool: "applications"},
+		{Name: "notices", Method: "GET", Path: "/api/notifications/get", Query: []string{"page", "pageSize", "filter"}, AgentReadable: true, OnlyTool: "notices"},
+		{Name: "data_use", Method: "GET", Path: "/api/data-tracker", AgentReadable: true, OnlyTool: "data_use"},
+		{Name: "restrictions", Method: "GET", Path: "/api/access-restriction/all", AgentReadable: true, OnlyTool: "restrictions"},
+		{Name: "restriction_applicants", Method: "GET", Path: "/api/personaldata/applicant-people", AgentReadable: true, OnlyTool: "set_restriction"},
+		{Name: "restriction_list", Method: "GET", Path: "/api/access-restriction/all", AgentReadable: true, OnlyTool: "set_restriction"},
+		{Name: "restriction_set", Method: "POST", Path: "/api/access-restriction/lae", StateChanging: true, AgentWriteTool: "set_restriction", AcceptAny2xx: true},
+		{Name: "residence_applications", Method: "GET", Path: "/api/application/all", AgentReadable: true, OnlyTool: "answer_residence_consent"},
+		{Name: "residence_detail", Method: "GET", Path: "/api/application/residence/{id}", AgentReadable: true, OnlyTool: "answer_residence_consent"},
+		{Name: "residence_confirm", Method: "PUT", Path: "/api/application/residence/confirm/{id}", StateChanging: true, AgentWriteTool: "answer_residence_consent", AcceptAny2xx: true, ValidateBody: validateResidenceConfirmBody},
+		{Name: "residence_cancel", Method: "DELETE", Path: "/api/application/residence/cancel/{id}", StateChanging: true, AgentWriteTool: "answer_residence_consent", AcceptAny2xx: true},
 		{Name: "renew", Method: "POST", Path: "/jwt/applyrefreshtoken", StateChanging: true},
 	}
 	got := svc.Endpoints()
@@ -119,14 +139,28 @@ func TestEndpointsValid(t *testing.T) {
 		t.Fatalf("Endpoints() has %d endpoints, want %d", len(got), len(want))
 	}
 	for i := range want {
-		if !reflect.DeepEqual(got[i], want[i]) {
-			t.Errorf("Endpoints()[%d] = %+v, want %+v", i, got[i], want[i])
+		gotBody := got[i].ValidateBody != nil
+		wantBody := want[i].ValidateBody != nil
+		if gotBody != wantBody {
+			t.Errorf("Endpoints()[%d] ValidateBody present = %v, want %v", i, gotBody, wantBody)
+		}
+		gotEP, wantEP := got[i], want[i]
+		gotEP.ValidateBody, wantEP.ValidateBody = nil, nil
+		if !reflect.DeepEqual(gotEP, wantEP) {
+			t.Errorf("Endpoints()[%d] = %+v, want %+v", i, gotEP, wantEP)
 		}
 	}
+	writes := 0
 	for _, ep := range got {
 		if ep.AgentWriteTool != "" {
-			t.Errorf("endpoint %q declares a write tool, want none", ep.Name)
+			writes++
+			if ep.AgentWriteTool != "set_restriction" && ep.AgentWriteTool != answerResidenceConsentTool {
+				t.Errorf("endpoint %q declares unknown write tool %q", ep.Name, ep.AgentWriteTool)
+			}
 		}
+	}
+	if writes != 3 {
+		t.Errorf("endpoints declare %d write endpoint(s), want 3", writes)
 	}
 }
 

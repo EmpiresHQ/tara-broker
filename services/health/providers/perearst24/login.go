@@ -18,9 +18,10 @@ const (
 	// dokobitIssuer is the only issuer the portal config may name.
 	dokobitIssuer = "https://id.dokobit.com"
 
-	configRoute = "config"
-	mintRoute   = "dokobit-mint"
-	finishRoute = "dokobit-finish"
+	configRoute     = "config"
+	mintRoute       = "dokobit-mint"
+	finishRoute     = "dokobit-finish"
+	cardFinishRoute = "dokobit-card-finish"
 
 	returnField = "dokobitReturnToken"
 	loginLocale = "et"
@@ -37,28 +38,31 @@ var (
 	errWrongIssuer     = errors.New("perearst24: the portal names a different Dokobit issuer")
 )
 
-// loginBinding returns the portal's verified headless classic Smart-ID
-// binding (contracts section 6, binding key dokobit-headless): plain HTTP on
-// the attempt's jar with the stored personal code, no browser and no widget.
-// The embedded widget stays unavailable until its evidence lands in E22-T9.
-// Prepare validates the portal config (feature enabled, exact issuer) and
-// mints on the attempt jar; Finalize posts the exact return field and locale
-// on that same jar.
+// loginBinding returns the portal's verified headless Dokobit binding
+// (contracts section 6, binding key dokobit-headless): classic Smart-ID with
+// the stored personal code and the local ID card, plain HTTP on the attempt's
+// jar, no browser and no widget. The embedded widget stays unavailable until
+// its evidence lands in E22-T9. Prepare validates the portal config (feature
+// enabled, exact issuer) and mints on the attempt jar; Smart-ID finalizes
+// status-only on that jar, while the card uses its own checked finish route.
 func (s *Service) loginBinding() authn.Binding {
 	b := dokobit.Headless(bindingKey, dokobit.Portal{
 		Mint:        mintRoute,
 		Finish:      finishRoute,
+		CardFinish:  cardFinishRoute,
+		Origin:      s.origin,
 		ReturnField: returnField,
 		Locale:      loginLocale,
-		// Only the measured classic Smart-ID method may proceed. QR, Mobile-ID
-		// and the card stay absent until measured for this tenant.
-		Methods: []authn.Method{authn.MethodSmartIDCode},
+		// Classic Smart-ID and the local ID card are measured for this tenant.
+		// QR and Mobile-ID stay absent.
+		Methods: []authn.Method{authn.MethodSmartIDCode, authn.MethodIDCard},
 		Check:   s.checkLoginConfig,
 	})
 	b.Routes = []authn.Route{
 		{Key: configRoute, Method: http.MethodGet, Path: configPath},
 		{Key: mintRoute, Method: http.MethodPost, Path: mintPath},
 		{Key: finishRoute, Method: http.MethodPost, Path: finishPath},
+		{Key: cardFinishRoute, Method: http.MethodPost, Path: finishPath, Require200: true},
 	}
 	return b
 }

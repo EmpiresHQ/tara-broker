@@ -20,8 +20,8 @@ func Plugin() service.Plugin { return New(Options{}) }
 
 // Manifest is the catalog entry: the GovSSO binding whose start is the
 // service's own LoginStart, Renew maintenance on the core's refresh margin,
-// and the one measured SESSION cookie at the root path under the strict
-// Secure rule. XSRF-TOKEN is not persisted.
+// the required SESSION cookie and the optional XSRF-TOKEN cookie, both at the
+// root path under the strict Secure rule, and the CSRF header pair.
 func (s *Service) Manifest() service.Manifest {
 	return service.Manifest{
 		Category: manifestCategory,
@@ -39,11 +39,11 @@ func (s *Service) Manifest() service.Manifest {
 				Mode:   tara.Renew,
 				Margin: tara.RefreshMargin,
 			},
-			Cookies: []tara.CookieRule{{
-				Name:     sessionCookie,
-				Path:     "/",
-				Required: true,
-			}},
+			Cookies: []tara.CookieRule{
+				{Name: sessionCookie, Path: "/", Required: true},
+				{Name: csrfCookie, Path: "/", Required: false},
+			},
+			CSRF: tara.CSRFPolicy{Cookie: csrfCookie, Header: csrfHeader},
 		},
 	}
 }

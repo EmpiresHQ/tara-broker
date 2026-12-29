@@ -3,8 +3,11 @@ package ska
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -31,6 +34,7 @@ const (
 	fakeSKAPhone       = "+37250000000"
 	fakeSKAControlCode = "4321"
 	fakeSKASessionTTL  = 10 * time.Minute
+	fakeSKACSRFValue   = "synthetic-xsrf"
 
 	fakeSKALoginStartPath   = "/auth/login"
 	fakeSKAAuthenticatePath = "/auth/authenticate"
@@ -53,6 +57,19 @@ type skaRecordedRequest struct {
 	Header http.Header
 }
 
+// skaInquiryWrite is one validated multipart inquiry write the fake accepted.
+type skaInquiryWrite struct {
+	Kind     string
+	ID       string
+	PartName string
+	Body     string
+}
+
+// skaPlanWrite is one validated child leave plan write the fake accepted.
+type skaPlanWrite struct {
+	Body string
+}
+
 type skaTARAAttempt struct {
 	csrf      string
 	confirmed bool
@@ -71,20 +88,31 @@ type skaFake struct {
 	clock  *fakeportal.FakeClock
 	base   http.RoundTripper
 
-	mu               sync.Mutex
-	seq              int
-	requests         []skaRecordedRequest
-	arrived          chan struct{}
-	loginAs          string
-	current          string
-	attempts         map[string]*skaTARAAttempt
-	codes            map[string]string
-	sessions         map[string]*skaPortalSession
-	lastValue        string
-	userMode         string
-	dataMode         string
-	paymentsPageBody string
-	responses        map[string]skaPathResponse
+	mu                 sync.Mutex
+	seq                int
+	requests           []skaRecordedRequest
+	arrived            chan struct{}
+	loginAs            string
+	current            string
+	attempts           map[string]*skaTARAAttempt
+	codes              map[string]string
+	sessions           map[string]*skaPortalSession
+	lastValue          string
+	lastCSRF           string
+	omitLoginCSRF      bool
+	userMode           string
+	dataMode           string
+	paymentsPageBody   string
+	inboxItems         []string
+	inquiryStatus      int
+	inquiryBody        string
+	messageSubjectsSeq []string
+	messageSubjectsIdx int
+	writes             []skaInquiryWrite
+	planStatus         int
+	planBody           string
+	planWrites         []skaPlanWrite
+	responses          map[string]skaPathResponse
 }
 
 type skaPathResponse struct {
@@ -327,6 +355,86 @@ func (f *skaFake) latestSessionValue() string {
 	return f.lastValue
 }
 
+func (f *skaFake) latestCSRFValue() string {
+	if f == nil {
+		return ""
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lastCSRF
+}
+
+func (f *skaFake) SetOmitLoginCSRF(t *testing.T, omit bool) {
+	t.Helper()
+	if f == nil {
+		t.Fatal("SetOmitLoginCSRF needs a fixture")
+	}
+	f.mu.Lock()
+	f.omitLoginCSRF = omit
+	f.mu.Unlock()
+}
+
+func (f *skaFake) SetInboxItems(t *testing.T, items []string) {
+	t.Helper()
+	if f == nil {
+		t.Fatal("SetInboxItems needs a fixture")
+	}
+	f.mu.Lock()
+	f.inboxItems = append([]string(nil), items...)
+	f.mu.Unlock()
+}
+
+func (f *skaFake) SetMessageSubjectsSequence(t *testing.T, bodies ...string) {
+	t.Helper()
+	if f == nil {
+		t.Fatal("SetMessageSubjectsSequence needs a fixture")
+	}
+	f.mu.Lock()
+	f.messageSubjectsSeq = append([]string(nil), bodies...)
+	f.messageSubjectsIdx = 0
+	f.mu.Unlock()
+}
+
+func (f *skaFake) SetInquiryWriteResponse(t *testing.T, status int, body string) {
+	t.Helper()
+	if f == nil {
+		t.Fatal("SetInquiryWriteResponse needs a fixture")
+	}
+	f.mu.Lock()
+	f.inquiryStatus = status
+	f.inquiryBody = body
+	f.mu.Unlock()
+}
+
+func (f *skaFake) InquiryWrites() []skaInquiryWrite {
+	if f == nil {
+		return nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]skaInquiryWrite(nil), f.writes...)
+}
+
+func (f *skaFake) SetPlanWriteResponse(t *testing.T, status int, body string) {
+	t.Helper()
+	if f == nil {
+		t.Fatal("SetPlanWriteResponse needs a fixture")
+	}
+	f.mu.Lock()
+	f.planStatus = status
+	f.planBody = body
+	f.mu.Unlock()
+}
+
+func (f *skaFake) PlanWrites() []skaPlanWrite {
+	if f == nil {
+		return nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]skaPlanWrite(nil), f.planWrites...)
+}
+
 func (f *skaFake) liveSessionLocked(r *http.Request, now time.Time) (*skaPortalSession, bool) {
 	c, err := r.Cookie(sessionCookie)
 	if err != nil || c.Value == "" {
@@ -379,6 +487,21 @@ func (f *skaFake) servePortal(w http.ResponseWriter, r *http.Request) {
 		f.serveFixedData(w, r, fakeSKAEligibilityPath, fakeSKAEligibilityJSON)
 	case r.Method == http.MethodGet && r.URL.Path == fakeSKAInboxPath:
 		f.serveInbox(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKAMessageSubjectsPath:
+		f.serveMessageSubjects(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == fakeSKAInboxNewPath:
+		f.serveInquiryNew(w, r)
+	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, fakeSKAInboxPath+"/") &&
+		strings.HasSuffix(r.URL.Path, "/reply"):
+		f.serveInquiryReply(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKAChildLeaveMetaPath:
+		f.serveChildLeaveMeta(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKAChildLeaveAccountsPath:
+		f.serveChildLeaveAccounts(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == fakeSKAChildLeaveEmployersPath:
+		f.serveChildLeaveEmployers(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == fakeSKAChildLeavePlanPath:
+		f.serveChildLeavePlan(w, r)
 	case r.Method == http.MethodGet && r.URL.Path == fakeSKADocumentsIncomingPath:
 		f.serveDocuments(w, r, fakeSKADocumentsIncomingPath, "incoming")
 	case r.Method == http.MethodGet && r.URL.Path == fakeSKADocumentsOtherPath:
@@ -422,14 +545,22 @@ func (f *skaFake) servePortalAuthenticate(w http.ResponseWriter, r *http.Request
 		expiry: f.clock.Now().Add(fakeSKASessionTTL),
 	}
 	f.lastValue = value
+	omitCSRF := f.omitLoginCSRF
+	if omitCSRF {
+		f.lastCSRF = ""
+	} else {
+		f.lastCSRF = fakeSKACSRFValue
+	}
 	f.mu.Unlock()
 
 	w.Header().Add("Set-Cookie", (&http.Cookie{
 		Name: sessionCookie, Value: value, Path: "/", Secure: true, HttpOnly: true,
 	}).String())
-	w.Header().Add("Set-Cookie", (&http.Cookie{
-		Name: "XSRF-TOKEN", Value: "synthetic-xsrf", Path: "/", Secure: true,
-	}).String())
+	if !omitCSRF {
+		w.Header().Add("Set-Cookie", (&http.Cookie{
+			Name: csrfCookie, Value: fakeSKACSRFValue, Path: "/", Secure: true,
+		}).String())
+	}
 	skaWriteHTML(w, "<html><body>SKA landing</body></html>")
 }
 
@@ -609,7 +740,219 @@ func (f *skaFake) serveInbox(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	f.writeDataJSON(w, fakeSKAInboxPath, fakeSKAInboxPageJSON(page, size))
+	f.mu.Lock()
+	items := append([]string(nil), f.inboxItems...)
+	f.mu.Unlock()
+	if items == nil {
+		items = fakeSKAInquiries
+	}
+	f.writeDataJSON(w, fakeSKAInboxPath, fakeSKAInboxPageItemsJSON(items, page, size))
+}
+
+func (f *skaFake) serveMessageSubjects(w http.ResponseWriter, r *http.Request) {
+	if !f.requireDataSession(w, r) {
+		return
+	}
+	f.mu.Lock()
+	seq := append([]string(nil), f.messageSubjectsSeq...)
+	idx := f.messageSubjectsIdx
+	if len(seq) > 0 {
+		f.messageSubjectsIdx++
+	}
+	f.mu.Unlock()
+	if len(seq) > 0 {
+		if idx >= len(seq) {
+			idx = len(seq) - 1
+		}
+		skaWriteJSON(w, http.StatusOK, seq[idx])
+		return
+	}
+	f.writeDataJSON(w, fakeSKAMessageSubjectsPath, fakeSKAMessageSubjectsJSON)
+}
+
+func (f *skaFake) requireInquiryWriteSession(w http.ResponseWriter, r *http.Request) bool {
+	if r.Header.Get("Accept") != acceptJSON {
+		w.WriteHeader(http.StatusNotAcceptable)
+		return false
+	}
+	if r.Header.Get("Represented-Id") != "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return false
+	}
+	c, err := r.Cookie(csrfCookie)
+	if err != nil || c.Value == "" || r.Header.Get(csrfHeader) != c.Value {
+		w.WriteHeader(http.StatusForbidden)
+		return false
+	}
+	f.mu.Lock()
+	_, ok := f.liveSessionLocked(r, f.clock.Now())
+	f.mu.Unlock()
+	if !ok {
+		w.WriteHeader(http.StatusUnauthorized)
+		return false
+	}
+	return true
+}
+
+func readInquiryMultipartPart(r *http.Request, want string) ([]byte, error) {
+	ct := r.Header.Get("Content-Type")
+	media, params, err := mime.ParseMediaType(ct)
+	if err != nil || media != "multipart/form-data" || params["boundary"] == "" {
+		return nil, errors.New("not multipart/form-data")
+	}
+	mr := multipart.NewReader(r.Body, params["boundary"])
+	part, err := mr.NextPart()
+	if err != nil {
+		return nil, err
+	}
+	if part.FormName() != want {
+		return nil, errors.New("wrong part name")
+	}
+	partType, _, err := mime.ParseMediaType(part.Header.Get("Content-Type"))
+	if err != nil || partType != "application/json" {
+		return nil, errors.New("wrong part type")
+	}
+	data, err := io.ReadAll(part)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := mr.NextPart(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("extra part")
+	}
+	return data, nil
+}
+
+func (f *skaFake) writeInquiryResponse(w http.ResponseWriter) {
+	f.mu.Lock()
+	status := f.inquiryStatus
+	body := f.inquiryBody
+	f.mu.Unlock()
+	if status == 0 {
+		status = http.StatusAccepted
+	}
+	if body != "" {
+		w.Header().Set("Content-Type", "application/json")
+	}
+	w.WriteHeader(status)
+	if body != "" {
+		_, _ = io.WriteString(w, body)
+	}
+}
+
+func (f *skaFake) serveInquiryNew(w http.ResponseWriter, r *http.Request) {
+	if !f.requireInquiryWriteSession(w, r) {
+		return
+	}
+	body, err := readInquiryMultipartPart(r, "message")
+	if err != nil || validateNewInquiryBody(body) != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	f.writes = append(f.writes, skaInquiryWrite{
+		Kind: "new", PartName: "message", Body: string(body),
+	})
+	f.mu.Unlock()
+	f.writeInquiryResponse(w)
+}
+
+func (f *skaFake) serveInquiryReply(w http.ResponseWriter, r *http.Request) {
+	if !f.requireInquiryWriteSession(w, r) {
+		return
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, fakeSKAInboxPath+"/"), "/reply")
+	if id == "" || strings.Contains(id, "/") {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	body, err := readInquiryMultipartPart(r, "reply")
+	if err != nil || validateReplyInquiryBody(body) != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	f.writes = append(f.writes, skaInquiryWrite{
+		Kind: "reply", ID: id, PartName: "reply", Body: string(body),
+	})
+	f.mu.Unlock()
+	f.writeInquiryResponse(w)
+}
+
+func (f *skaFake) serveChildLeaveMeta(w http.ResponseWriter, r *http.Request) {
+	if !f.requireDataSession(w, r) {
+		return
+	}
+	q := r.URL.Query()
+	if len(q) != 1 || q.Get("subjectId") == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.writeDataJSON(w, fakeSKAChildLeaveMetaPath, fakeSKAChildLeaveMetaJSON)
+}
+
+func (f *skaFake) serveChildLeaveAccounts(w http.ResponseWriter, r *http.Request) {
+	if !f.requireDataSession(w, r) {
+		return
+	}
+	if r.URL.RawQuery != "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.writeDataJSON(w, fakeSKAChildLeaveAccountsPath, fakeSKAChildLeaveAccountsJSON)
+}
+
+func (f *skaFake) serveChildLeaveEmployers(w http.ResponseWriter, r *http.Request) {
+	if !f.requireDataSession(w, r) {
+		return
+	}
+	q := r.URL.Query()
+	if q.Get("userId") != "" {
+		skaWriteHTML(w, `<html><body>bad employer query</body></html>`)
+		return
+	}
+	for key := range q {
+		if key != "receiverId" {
+			skaWriteHTML(w, `<html><body>bad employer query</body></html>`)
+			return
+		}
+	}
+	f.writeDataJSON(w, fakeSKAChildLeaveEmployersPath, fakeSKAChildLeaveEmployersJSON)
+}
+
+func (f *skaFake) serveChildLeavePlan(w http.ResponseWriter, r *http.Request) {
+	if !f.requireInquiryWriteSession(w, r) {
+		return
+	}
+	if r.Header.Get("Content-Type") != acceptJSON {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	body, err := io.ReadAll(r.Body)
+	if err != nil || validatePlanChildLeaveBody(body) != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	f.planWrites = append(f.planWrites, skaPlanWrite{Body: string(body)})
+	f.mu.Unlock()
+	f.writePlanResponse(w)
+}
+
+func (f *skaFake) writePlanResponse(w http.ResponseWriter) {
+	f.mu.Lock()
+	status := f.planStatus
+	body := f.planBody
+	f.mu.Unlock()
+	if status == 0 {
+		status = http.StatusAccepted
+	}
+	if body != "" {
+		w.Header().Set("Content-Type", "application/json")
+	}
+	w.WriteHeader(status)
+	if body != "" {
+		_, _ = io.WriteString(w, body)
+	}
 }
 
 func (f *skaFake) serveDocuments(w http.ResponseWriter, r *http.Request, path, kind string) {
@@ -839,20 +1182,39 @@ func skaCookies(rec skaRecordedRequest) []*http.Cookie {
 	return (&http.Request{Header: rec.Header}).Cookies()
 }
 
-func requireSKAOnlySessionCookie(t *testing.T, what string, rec skaRecordedRequest, want string) {
+func requireSKASessionCookies(t *testing.T, what string, rec skaRecordedRequest, wantSession, wantCSRF string) {
 	t.Helper()
-	if want == "" {
+	if wantSession == "" {
 		t.Fatal("the fixture has no session cookie to compare with")
 	}
 	cookies := skaCookies(rec)
-	if len(cookies) != 1 {
-		t.Fatalf("%s carried %d cookie(s), want exactly the declared SESSION cookie", what, len(cookies))
+	sessionSeen := 0
+	csrfSeen := 0
+	sessionValue := ""
+	csrfValue := ""
+	for _, cookie := range cookies {
+		switch cookie.Name {
+		case sessionCookie:
+			sessionSeen++
+			sessionValue = cookie.Value
+		case csrfCookie:
+			csrfSeen++
+			csrfValue = cookie.Value
+		default:
+			t.Fatalf("%s carried an undeclared cookie", what)
+		}
 	}
-	if cookies[0].Name != sessionCookie {
-		t.Fatalf("%s carried cookie %q, want %q", what, cookies[0].Name, sessionCookie)
+	if sessionSeen != 1 || sessionValue != wantSession {
+		t.Fatalf("%s did not carry exactly the portal's own SESSION cookie", what)
 	}
-	if cookies[0].Value != want {
-		t.Fatalf("%s did not carry the portal's own session cookie", what)
+	if wantCSRF == "" {
+		if csrfSeen != 0 {
+			t.Fatalf("%s carried XSRF-TOKEN, want none", what)
+		}
+		return
+	}
+	if csrfSeen != 1 || csrfValue != wantCSRF {
+		t.Fatalf("%s did not carry exactly the portal's own XSRF-TOKEN cookie", what)
 	}
 }
 

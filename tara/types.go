@@ -36,7 +36,7 @@ type KnownActor struct {
 // Endpoint is one request a service will ever make.
 type Endpoint struct {
 	Name           string   // unique within the service, e.g. "prescriptions"
-	Method         string   // "GET", "PUT" or "POST"
+	Method         string   // "GET", "PUT", "POST" or "DELETE"
 	Path           string   // "/api/health-history/{id}": {name} is one path segment
 	Query          []string // names of the query parameters that may be sent
 	AgentReadable  bool     // may be requested from inside a tool handler
@@ -44,7 +44,13 @@ type Endpoint struct {
 	AgentWriteTool string   // the one declared write tool allowed to call this endpoint
 	OnlyTool       string   // narrows an AgentReadable endpoint to this one tool
 	SendOrigin     bool     // synthesize Origin from the declared portal origin
-	MaxBody        int      // request body limit in bytes; zero means 64 KiB
+	// AcceptAny2xx lets a named write accept any 2xx answer, including an
+	// empty or non-JSON body; only declared endpoints may accept those.
+	AcceptAny2xx bool
+	// MultipartJSONPart, when non-empty, sends Body as the only
+	// application/json part of a multipart/form-data request.
+	MultipartJSONPart string
+	MaxBody           int // request body limit in bytes; zero means 64 KiB
 	// ValidateBody validates the exact body of this operation before it is
 	// sent. Every endpoint sharing a POST path must declare its own validator,
 	// and one operation's validator must never accept another's payload.
@@ -187,12 +193,15 @@ type OwnerContact struct{ Phone, Email string }
 
 // Op is what a tool handler receives.
 type Op struct {
-	Client    Client // agent mode
-	Subject   Actor  // verified: the portal resolves the session to this identity
-	Principal Actor
-	Now       time.Time
-	Contact   OwnerContact
-	refusal   *refusalState // core, service and generation of this operation
+	Client     Client // agent mode
+	Subject    Actor  // verified: the portal resolves the session to this identity
+	Principal  Actor
+	Now        time.Time
+	Contact    OwnerContact
+	SessionGen uint64        // generation of the active session this operation runs on
+	Action     string        // optional fixed audit action word chosen by the tool
+	Prepared   any           // per-operation value from a confirmed Handler to its Dispatch
+	refusal    *refusalState // core, service and generation of this operation
 }
 
 // PrincipalID is the id of the principal a status names, and "" when it names

@@ -3,6 +3,7 @@ package ska
 import (
 	"testing"
 
+	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
 )
 
@@ -88,6 +89,42 @@ func conformanceCases(t *testing.T) []taratest.ToolCase {
 				"documents_incoming": fakeSKADocumentsPageJSON("incoming", 0, 1),
 				"documents_other":    fakeSKADocumentsPageJSON("other", 0, 1),
 			},
+		},
+		{
+			Name: "send_inquiry_new",
+			Tool: "send_inquiry",
+			Args: `{"text":"Synthetic inquiry text","subject_id":"SUBJ-1","domain":"FAMILY"}`,
+			Responses: map[string]string{
+				"message_subjects": fakeSKAMessageSubjectsJSON,
+				"inquiry_new":      `{"accepted":true}`,
+			},
+			Unknown:     tara.PortalUnknownMessage,
+			SharedWrite: true,
+		},
+		{
+			Name: "send_inquiry_reply",
+			Tool: "send_inquiry",
+			Args: `{"text":"Synthetic reply text","reply_to_id":"INQ-1"}`,
+			Responses: map[string]string{
+				"inquiry_inbox": fakeSKAInboxPageJSON(0, inboxPageSize),
+				"inquiry_reply": `{"accepted":true}`,
+			},
+			Unknown:     tara.PortalUnknownMessage,
+			SharedWrite: true,
+		},
+		{
+			Name: "plan_child_leave",
+			Tool: "plan_child_leave",
+			Args: `{"child_id":"50001010002","start_on":"2026-06-01","end_on":"2026-06-10","employers":[]}`,
+			Responses: map[string]string{
+				"child_leave_planning":  fakeSKAAllowancePlanningJSON,
+				"child_leave_meta":      fakeSKAChildLeaveMetaJSON,
+				"child_leave_accounts":  `["EE001234567890123456"]`,
+				"child_leave_employers": fakeSKAChildLeaveEmployersJSON,
+				"child_leave_plan":      `{"status":"SYNTHETIC"}`,
+			},
+			Unknown:     tara.PortalUnknownMessage,
+			SharedWrite: true,
 		},
 	}
 }

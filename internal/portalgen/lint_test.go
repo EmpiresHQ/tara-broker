@@ -119,6 +119,91 @@ func nothing() {}
 	})
 }
 
+// TestHTMLImportAllowedNarrowly covers the one third-party package a portal
+// production file may import: the exact golang.org/x/net/html package, and
+// never a subpackage, another x/net package or a provider file.
+func TestHTMLImportAllowedNarrowly(t *testing.T) {
+	t.Run("exact package in portal source passes", func(t *testing.T) {
+		root := fixture(t)
+		writePortal(t, root, "services/health", "health")
+		writeExpanded(t, root, "services/health/page.go", `package health
+
+import "golang.org/x/net/html"
+
+func parsePage(body string) error {
+	_, err := html.Parse(reader(body))
+	return err
+}
+`)
+		if err := lintRepo(t, root); err != nil {
+			t.Errorf("the reviewed HTML parser import was refused: %v", err)
+		}
+	})
+
+	t.Run("subpackage in portal source is refused", func(t *testing.T) {
+		root := fixture(t)
+		writePortal(t, root, "services/health", "health")
+		writeExpanded(t, root, "services/health/page.go", `package health
+
+import "golang.org/x/net/html/atom"
+
+func kind() atom.Atom { return atom.P }
+`)
+		err := lintRepo(t, root)
+		if err == nil {
+			t.Fatal("lint accepted a golang.org/x/net subpackage")
+		}
+		for _, want := range []string{"services/health/page.go", "golang.org/x/net/html/atom", "not allowed"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("lint error %q does not contain %q", err, want)
+			}
+		}
+	})
+
+	t.Run("other third-party package is refused", func(t *testing.T) {
+		root := fixture(t)
+		writePortal(t, root, "services/health", "health")
+		writeExpanded(t, root, "services/health/page.go", `package health
+
+import "golang.org/x/net/proxy"
+
+func dialer() interface{} { return proxy.Direct }
+`)
+		err := lintRepo(t, root)
+		if err == nil {
+			t.Fatal("lint accepted another golang.org/x/net package")
+		}
+		if !strings.Contains(err.Error(), "golang.org/x/net/proxy") ||
+			!strings.Contains(err.Error(), "not allowed") {
+			t.Errorf("lint error %q does not name the refused package", err)
+		}
+	})
+
+	t.Run("provider source is refused", func(t *testing.T) {
+		root := fixture(t)
+		writePortal(t, root, "services/health", "health")
+		writeProviderFixture(t, root, "providers/govsso", "govsso")
+		writeExpanded(t, root, "providers/govsso/page.go", `package govsso
+
+import "golang.org/x/net/html"
+
+func parsePage(body string) error {
+	_, err := html.Parse(reader(body))
+	return err
+}
+`)
+		err := lintRepo(t, root)
+		if err == nil {
+			t.Fatal("lint accepted the HTML parser import in provider source")
+		}
+		for _, want := range []string{"providers/govsso/page.go", "golang.org/x/net/html", "not allowed"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("lint error %q does not contain %q", err, want)
+			}
+		}
+	})
+}
+
 // TestNestedPackageCannotEscape covers the build-tag and nesting rules: a
 // forbidden import or construct in a nested provider or plugin package behind a
 // build constraint is still found, a build-tagged kit test is not runnable, and

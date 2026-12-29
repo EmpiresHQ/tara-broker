@@ -792,3 +792,95 @@ func TestNamedWriteOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestCompileConfirmedTool(t *testing.T) {
+	confirmed := func() Tool {
+		tl := validTool("transfer")
+		tl.Write = true
+		tl.Confirmed = true
+		tl.Dispatch = func(context.Context, *tara.Op, json.RawMessage) (any, error) {
+			return nil, nil
+		}
+		return tl
+	}
+
+	t.Run("valid confirmed tool compiles", func(t *testing.T) {
+		p := validPlugin("bank")
+		p.tools = []Tool{confirmed()}
+		if _, err := Compile([]Provider{p}); err != nil {
+			t.Fatalf("Compile of a valid confirmed tool returned %v", err)
+		}
+	})
+	t.Run("confirmed tool must write", func(t *testing.T) {
+		p := validPlugin("bank")
+		tl := confirmed()
+		tl.Write = false
+		p.tools = []Tool{tl}
+		wantCompileFails(t, []Provider{p}, "must write")
+	})
+	t.Run("confirmed tool needs dispatch", func(t *testing.T) {
+		p := validPlugin("bank")
+		tl := confirmed()
+		tl.Dispatch = nil
+		p.tools = []Tool{tl}
+		wantCompileFails(t, []Provider{p}, "no dispatch")
+	})
+	t.Run("dispatch requires confirmed", func(t *testing.T) {
+		p := validPlugin("bank")
+		tl := confirmed()
+		tl.Confirmed = false
+		p.tools = []Tool{tl}
+		wantCompileFails(t, []Provider{p}, "requires a confirmed tool")
+	})
+}
+
+func TestCompileToolActions(t *testing.T) {
+	base := func() *fakePlugin {
+		p := validPlugin("bank")
+		p.tools = []Tool{validTool("transfer")}
+		return p
+	}
+	t.Run("confirmed tool declares fixed words", func(t *testing.T) {
+		p := base()
+		tl := p.tools[0]
+		tl.Write = true
+		tl.Confirmed = true
+		tl.Actions = []string{"preview", "ban"}
+		tl.Dispatch = func(context.Context, *tara.Op, json.RawMessage) (any, error) { return nil, nil }
+		p.tools = []Tool{tl}
+		if _, err := Compile([]Provider{p}); err != nil {
+			t.Fatalf("Compile of a confirmed tool with fixed actions returned %v", err)
+		}
+	})
+	t.Run("read tool declares a marker word", func(t *testing.T) {
+		p := base()
+		tl := p.tools[0]
+		tl.Actions = []string{"child"}
+		p.tools = []Tool{tl}
+		if _, err := Compile([]Provider{p}); err != nil {
+			t.Fatalf("Compile of a read tool with a fixed marker returned %v", err)
+		}
+	})
+	t.Run("non-confirmed write cannot declare actions", func(t *testing.T) {
+		p := base()
+		tl := p.tools[0]
+		tl.Write = true
+		tl.Actions = []string{"ban"}
+		p.tools = []Tool{tl}
+		wantCompileFails(t, []Provider{p}, "non-confirmed write tool cannot declare actions")
+	})
+	for _, word := range []string{"", "Ban", "two words", "ban2", "ban!", "_ban", "ban_", "ban__lift", strings.Repeat("a", 33)} {
+		p := base()
+		tl := p.tools[0]
+		tl.Actions = []string{word}
+		p.tools = []Tool{tl}
+		wantCompileFails(t, []Provider{p}, "not a fixed word")
+	}
+	t.Run("duplicate action word", func(t *testing.T) {
+		p := base()
+		tl := p.tools[0]
+		tl.Actions = []string{"ban", "ban"}
+		p.tools = []Tool{tl}
+		wantCompileFails(t, []Provider{p}, "duplicate action")
+	})
+}

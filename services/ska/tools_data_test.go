@@ -230,7 +230,7 @@ func requireDataRequest(t *testing.T, f *skaFake, path string, wantQuery url.Val
 	if rec.Header.Get("Represented-Id") != "" || rec.Header.Get("X-XSRF-TOKEN") != "" {
 		t.Errorf("GET %s carried a forbidden header", path)
 	}
-	requireSKAOnlySessionCookie(t, "the "+path+" request", rec, f.latestSessionValue())
+	requireSKASessionCookies(t, "the "+path+" request", rec, f.latestSessionValue(), f.latestCSRFValue())
 	return rec
 }
 

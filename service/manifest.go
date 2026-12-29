@@ -121,8 +121,66 @@ func checkTools(service string, tools []Tool, careSource bool) error {
 		if err := checkStoredRead(service, tl, careSource); err != nil {
 			return err
 		}
+		if err := checkToolActions(service, tl); err != nil {
+			return err
+		}
+		if tl.Confirmed {
+			if !tl.Write {
+				return tara.Errf(tara.CodeBadRequest, "service %s: tool %q: a confirmed tool must write", service, tl.Name)
+			}
+			if tl.Dispatch == nil {
+				return tara.Errf(tara.CodeBadRequest, "service %s: tool %q: a confirmed tool has no dispatch", service, tl.Name)
+			}
+		} else if tl.Dispatch != nil {
+			return tara.Errf(tara.CodeBadRequest, "service %s: tool %q: a dispatch requires a confirmed tool", service, tl.Name)
+		}
 	}
 	return nil
+}
+
+// checkToolActions requires every declared action word to be a fixed
+// lower-case word without duplicates, and refuses actions on a non-confirmed
+// write tool: its word could not be stored before the mutation.
+func checkToolActions(service string, tl Tool) error {
+	if len(tl.Actions) == 0 {
+		return nil
+	}
+	if tl.Write && !tl.Confirmed {
+		return tara.Errf(tara.CodeBadRequest,
+			"service %s: tool %q: a non-confirmed write tool cannot declare actions", service, tl.Name)
+	}
+	seen := make(map[string]bool, len(tl.Actions))
+	for _, word := range tl.Actions {
+		if !validActionWord(word) {
+			return tara.Errf(tara.CodeBadRequest,
+				"service %s: tool %q: an action is not a fixed word", service, tl.Name)
+		}
+		if seen[word] {
+			return tara.Errf(tara.CodeBadRequest,
+				"service %s: tool %q: duplicate action %q", service, tl.Name, word)
+		}
+		seen[word] = true
+	}
+	return nil
+}
+
+// validActionWord reports whether word is lower-case ASCII letters with single
+// underscores between parts, at most 32 bytes.
+func validActionWord(word string) bool {
+	if len(word) < 1 || len(word) > 32 || word[len(word)-1] == '_' {
+		return false
+	}
+	for i := 0; i < len(word); i++ {
+		c := word[i]
+		if c >= 'a' && c <= 'z' {
+			continue
+		}
+		if c == '_' && i > 0 && word[i-1] != '_' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // checkEndpointTools binds endpoint tool references to exact declared tools:

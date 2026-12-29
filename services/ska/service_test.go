@@ -31,7 +31,10 @@ var declaredEndpoints = []string{
 	"allowance_planning", "paternity_leave", "seniority", "pension_data",
 	"funded_visibility", "funded_pension", "disability_applications",
 	"disability_qualifications", "pension_applications", "alimony_reports",
-	"maintenance_eligibility", "inbox", "documents_incoming", "documents_other",
+	"maintenance_eligibility", "inbox", "inquiry_inbox", "message_subjects",
+	"inquiry_new", "inquiry_reply", "documents_incoming", "documents_other",
+	"child_leave_planning", "child_leave_meta", "child_leave_accounts",
+	"child_leave_employers", "child_leave_plan",
 }
 
 // requireDeclared fails before a fake client can panic on an unknown endpoint.
@@ -128,6 +131,26 @@ func TestEndpointsValid(t *testing.T) {
 		{Name: "allowance_planning", Method: "GET",
 			Path:          "/auth/gateway/dashboard/portal/api/allowance-planning",
 			AgentReadable: true, OnlyTool: "leave_days"},
+		{Name: "child_leave_planning", Method: "GET",
+			Path:          "/auth/gateway/dashboard/portal/api/allowance-planning",
+			AgentReadable: true, OnlyTool: "plan_child_leave"},
+		{Name: "child_leave_meta", Method: "GET",
+			Path:          "/auth/gateway/parental-benefit/portal/api/allowances/child-leave-allowance-plan-meta-info",
+			Query:         []string{"subjectId"},
+			AgentReadable: true, OnlyTool: "plan_child_leave"},
+		{Name: "child_leave_accounts", Method: "GET",
+			Path:          "/auth/gateway/parental-benefit/portal/api/allowances/allowance-creation-bank-accounts",
+			AgentReadable: true, OnlyTool: "plan_child_leave"},
+		{Name: "child_leave_employers", Method: "GET",
+			Path:          "/auth/gateway/parental-benefit/portal/api/allowances/allowance-creation-employers",
+			Query:         []string{"receiverId"},
+			AgentReadable: true, OnlyTool: "plan_child_leave"},
+		{Name: "child_leave_plan", Method: "POST",
+			Path:           "/auth/gateway/parental-benefit/portal/api/allowances",
+			StateChanging:  true,
+			AgentWriteTool: "plan_child_leave",
+			AcceptAny2xx:   true,
+			ValidateBody:   validatePlanChildLeaveBody},
 		{Name: "paternity_leave", Method: "GET",
 			Path:          "/auth/gateway/familyallowance/portal/api/paternity-leave",
 			AgentReadable: true, OnlyTool: "leave_days"},
@@ -162,6 +185,27 @@ func TestEndpointsValid(t *testing.T) {
 			Path:          "/auth/gateway/client-inquiry/portal/api/inbox",
 			Query:         []string{"page", "size"},
 			AgentReadable: true, OnlyTool: "inbox"},
+		{Name: "inquiry_inbox", Method: "GET",
+			Path:          "/auth/gateway/client-inquiry/portal/api/inbox",
+			Query:         []string{"page", "size"},
+			AgentReadable: true, OnlyTool: "send_inquiry"},
+		{Name: "message_subjects", Method: "GET",
+			Path:          "/auth/gateway/client-inquiry/portal/api/message-subjects",
+			AgentReadable: true, OnlyTool: "send_inquiry"},
+		{Name: "inquiry_new", Method: "POST",
+			Path:              "/auth/gateway/client-inquiry/portal/api/inbox/new",
+			StateChanging:     true,
+			AgentWriteTool:    "send_inquiry",
+			AcceptAny2xx:      true,
+			MultipartJSONPart: "message",
+			ValidateBody:      validateNewInquiryBody},
+		{Name: "inquiry_reply", Method: "POST",
+			Path:              "/auth/gateway/client-inquiry/portal/api/inbox/{id}/reply",
+			StateChanging:     true,
+			AgentWriteTool:    "send_inquiry",
+			AcceptAny2xx:      true,
+			MultipartJSONPart: "reply",
+			ValidateBody:      validateReplyInquiryBody},
 		{Name: "documents_incoming", Method: "GET",
 			Path:          "/auth/gateway/document-management/portal/api/documents/incoming",
 			Query:         []string{"page", "size"},
@@ -176,8 +220,15 @@ func TestEndpointsValid(t *testing.T) {
 		t.Fatalf("Endpoints() has %d endpoints, want %d", len(got), len(want))
 	}
 	for i := range want {
-		if !reflect.DeepEqual(got[i], want[i]) {
-			t.Errorf("Endpoints()[%d] = %+v, want %+v", i, got[i], want[i])
+		gotBody := got[i].ValidateBody != nil
+		wantBody := want[i].ValidateBody != nil
+		if gotBody != wantBody {
+			t.Errorf("Endpoints()[%d] ValidateBody present = %v, want %v", i, gotBody, wantBody)
+		}
+		gotEP, wantEP := got[i], want[i]
+		gotEP.ValidateBody, wantEP.ValidateBody = nil, nil
+		if !reflect.DeepEqual(gotEP, wantEP) {
+			t.Errorf("Endpoints()[%d] = %+v, want %+v", i, gotEP, wantEP)
 		}
 	}
 }

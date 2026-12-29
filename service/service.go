@@ -21,9 +21,29 @@ type Tool struct {
 	InputSchema  json.RawMessage // JSON Schema, type "object", "additionalProperties": false
 	OutputSchema json.RawMessage // JSON Schema of the result; may be nil
 	Handler      Handler
-	StoredRead   string // empty, or "care_team" only for the registered CareSource
-	Write        bool   // the tool changes something on the portal; needs a grant with write access
-	Effect       string // empty except "acknowledges receipt" on fines.fine
+	StoredRead   string   // empty, or "care_team" only for the registered CareSource
+	Write        bool     // the tool changes something on the portal; needs a grant with write access
+	Effect       string   // empty except "acknowledges receipt" on fines.fine
+	Actions      []string // optional fixed audit action words the tool may record
+	// Confirmed marks a write tool that previews first and dispatches only
+	// after a one-time confirmation id. Its Handler reads the current state
+	// and returns Preview or Choices; Dispatch performs the one mutation.
+	Confirmed bool
+	Dispatch  Handler // required when Confirmed; nil otherwise
+}
+
+// Preview is the result of a confirmed tool's read step: Preview is public,
+// State is opaque private state bytes the broker copies verbatim and compares
+// exactly in memory only. The plugin must put every relevant field in State.
+type Preview struct {
+	Preview any    `json:"preview"`
+	State   []byte `json:"-"`
+}
+
+// Choices is a public list a confirmed tool returns instead of a preview.
+// It has no confirmation id, no private state and cannot be dispatched.
+type Choices struct {
+	Choices any `json:"choices"`
 }
 
 // Delivery is the receipt of a confirmed clinical write (contracts section 7).
@@ -37,6 +57,16 @@ type Delivery struct {
 	ActionID       string `json:"action_id,omitempty"`
 	Operation      string `json:"operation,omitempty"`
 	Completion     string `json:"completion,omitempty"` // "completed", "rejected", "unknown"
+}
+
+// WriteResult is the shared result of a new portal write (contracts section
+// 7). Status is "sent" when the write was accepted, carrying the optional
+// plain observed State. When the write was accepted but the state could not be
+// read again afterwards, Status is "accepted" (accepted, but the state could
+// not be read again) and State is omitted; that failed read is never an error.
+type WriteResult struct {
+	Status string `json:"status"` // "sent" or "accepted"
+	State  any    `json:"state,omitempty"`
 }
 
 // Booking is the receipt of a confirmed appointment (contracts section 7).

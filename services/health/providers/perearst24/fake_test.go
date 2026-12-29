@@ -93,6 +93,7 @@ type fakeAttempt struct {
 	personalCode string
 	approved     bool
 	finished     bool
+	card         bool
 }
 
 // fakeSession is an authenticated session after a successful finish.
@@ -124,6 +125,10 @@ type fakePortal struct {
 
 	configState  fakeConfigState
 	writeOutcome fakeWriteOutcome
+
+	finishStatus  int
+	finishBody    []byte
+	finishBodySet bool
 
 	configBodies   map[string]json.RawMessage
 	contactEntries []json.RawMessage
@@ -226,6 +231,30 @@ func (f *fakePortal) ApproveDokobit(sessionToken, personalCode string) string {
 	a.personalCode = personalCode
 	a.secret = fmt.Sprintf("synthetic-secret-token-%d", a.index)
 	return a.secret
+}
+
+// ApproveDokobitCard models the card exchange succeeding for a minted session
+// with the exact secret token the fake Dokobit host returned.
+func (f *fakePortal) ApproveDokobitCard(sessionToken, personalCode, secret string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	a := f.attempts[sessionToken]
+	if a == nil || personalCode == "" || secret == "" {
+		f.t.Fatalf("fake card approval for an unknown mint, personal code or secret")
+	}
+	a.approved = true
+	a.personalCode = personalCode
+	a.secret = secret
+	a.card = true
+}
+
+// SetFinishResponse overrides the next finish answer status and body.
+func (f *fakePortal) SetFinishResponse(status int, body []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.finishStatus = status
+	f.finishBodySet = true
+	f.finishBody = append([]byte(nil), body...)
 }
 
 // fakeSendBodyValid verifies the exact write shape both send routes accept,
@@ -909,7 +938,18 @@ func (f *fakePortal) finishLocked(r *http.Request, body []byte) *http.Response {
 		xauth:        a.xauth,
 		personalCode: a.personalCode,
 	}
-	return fakeResponse(r, http.StatusOK, nil,
+	status := http.StatusOK
+	var replyBody []byte
+	if a.card {
+		replyBody = []byte(`{"expiration":"SYNTHETIC","subject":"SYNTHETIC","userClaim":"SYNTHETIC"}`)
+	}
+	if f.finishStatus != 0 {
+		status = f.finishStatus
+	}
+	if f.finishBodySet {
+		replyBody = append([]byte(nil), f.finishBody...)
+	}
+	return fakeResponse(r, status, replyBody,
 		fakeCookie("CERTIFIC_SESSION_ID", a.rotated),
 		fakeCookie("x-auth", a.xauth))
 }

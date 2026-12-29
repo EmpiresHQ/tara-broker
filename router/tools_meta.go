@@ -308,7 +308,7 @@ func (r *Router) handleDescribe(ctx context.Context, req *mcp.CallToolRequest) (
 		tools = append(tools, describeTool{
 			Name:         tool.Name,
 			Description:  tool.Description,
-			InputSchema:  tool.InputSchema,
+			InputSchema:  publishedInputSchema(tool),
 			OutputSchema: tool.OutputSchema,
 			Access:       access,
 			Effect:       tool.Effect,

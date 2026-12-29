@@ -69,9 +69,9 @@ func TestValidateServiceGoodDeclaration(t *testing.T) {
 	}
 
 	bad := goodDeclaration()
-	bad.endpoints[0].Method = "DELETE"
+	bad.endpoints[0].Method = "PATCH"
 	if err := ValidateService(bad, false); err == nil {
-		t.Fatalf("ValidateService(declaration with a DELETE endpoint) = nil, want an error")
+		t.Fatalf("ValidateService(declaration with a PATCH endpoint) = nil, want an error")
 	}
 }
 
@@ -130,7 +130,7 @@ func TestValidateRejectsOtherMethods(t *testing.T) {
 		t.Fatalf("ValidateService() with a POST endpoint returned an error, want nil")
 	}
 
-	for _, method := range []string{"DELETE", "PATCH", "post", ""} {
+	for _, method := range []string{"PATCH", "post", ""} {
 		t.Run(method, func(t *testing.T) {
 			def := goodDeclaration()
 			def.endpoints[0].Method = method
@@ -141,12 +141,65 @@ func TestValidateRejectsOtherMethods(t *testing.T) {
 			if got := CodeOf(err); got != CodeBadRequest {
 				t.Fatalf("CodeOf(ValidateService() error) = %q, want %q", got, CodeBadRequest)
 			}
-			want := "bad_request: endpoint \"session\": method must be GET, PUT or POST"
+			want := "bad_request: endpoint \"session\": method must be GET, PUT, POST or DELETE"
 			if got := err.Error(); got != want {
 				t.Errorf("ValidateService() error = %q, want %q", got, want)
 			}
 		})
 	}
+
+	t.Run("DELETE without a write tool", func(t *testing.T) {
+		def := goodDeclaration()
+		def.endpoints[0].Method = "DELETE"
+		def.endpoints[0].StateChanging = true
+		err := ValidateService(def, false)
+		want := `bad_request: endpoint "session": DELETE endpoint requires a write tool`
+		if err == nil || err.Error() != want {
+			t.Fatalf("ValidateService() error = %v, want %q", err, want)
+		}
+	})
+
+	t.Run("DELETE without state-changing", func(t *testing.T) {
+		def := goodDeclaration()
+		def.endpoints[0].Method = "DELETE"
+		def.endpoints[0].AgentWriteTool = "writer"
+		err := ValidateService(def, false)
+		want := `bad_request: endpoint "session": agent write endpoint must be state-changing`
+		if err == nil || err.Error() != want {
+			t.Fatalf("ValidateService() error = %v, want %q", err, want)
+		}
+	})
+
+	t.Run("valid bodyless DELETE", func(t *testing.T) {
+		def := goodDeclaration()
+		def.endpoints = append(def.endpoints, Endpoint{
+			Name:           "remove",
+			Method:         "DELETE",
+			Path:           "/api/remove/{id}",
+			StateChanging:  true,
+			AgentWriteTool: "writer",
+		})
+		if err := ValidateService(def, false); err != nil {
+			t.Fatalf("ValidateService() with a valid DELETE endpoint returned %v, want nil", err)
+		}
+	})
+
+	t.Run("DELETE with a body validator", func(t *testing.T) {
+		def := goodDeclaration()
+		def.endpoints = append(def.endpoints, Endpoint{
+			Name:           "remove",
+			Method:         "DELETE",
+			Path:           "/api/remove/{id}",
+			StateChanging:  true,
+			AgentWriteTool: "writer",
+			ValidateBody:   func([]byte) error { return nil },
+		})
+		err := ValidateService(def, false)
+		want := `bad_request: endpoint "remove": DELETE endpoint takes no body`
+		if err == nil || err.Error() != want {
+			t.Fatalf("ValidateService() error = %v, want %q", err, want)
+		}
+	})
 }
 
 func TestValidateRejectsStateChangingAgentReadablePOST(t *testing.T) {
@@ -172,6 +225,52 @@ func TestValidateRejectsStateChangingAgentReadablePOST(t *testing.T) {
 	want := "bad_request: endpoint \"search\": endpoint is both agent-readable and state-changing"
 	if got := err.Error(); got != want {
 		t.Errorf("ValidateService() error = %q, want %q", got, want)
+	}
+}
+
+func TestCheckAuthorizedDELETE(t *testing.T) {
+	endpoints := []Endpoint{
+		{Name: "remove", Method: "DELETE", Path: "/api/remove/{id}", StateChanging: true, AgentWriteTool: "remover"},
+	}
+	writer := Authority{Agent: true, ToolName: "remover", Write: true}
+
+	ep, path, err := CheckAuthorized(endpoints, writer, Request{
+		Endpoint: "remove",
+		PathArgs: map[string]string{"id": "42"},
+	})
+	if err != nil {
+		t.Fatalf("CheckAuthorized() refused an allowed DELETE: %v", err)
+	}
+	if ep.Name != "remove" || path != "/api/remove/42" {
+		t.Fatalf("CheckAuthorized() returned endpoint %q and path %q, want remove and /api/remove/42", ep.Name, path)
+	}
+
+	_, _, err = CheckAuthorized(endpoints, writer, Request{
+		Endpoint: "remove",
+		PathArgs: map[string]string{"id": "42"},
+		Body:     []byte(`{"body":true}`),
+	})
+	if err == nil || err.Error() != "bad_request: DELETE endpoint takes no body" {
+		t.Fatalf("CheckAuthorized() with a DELETE body gave %v, want %q", err, "bad_request: DELETE endpoint takes no body")
+	}
+
+	for _, tc := range []struct {
+		name string
+		auth Authority
+	}{
+		{"without write permission", Authority{Agent: true, ToolName: "remover"}},
+		{"another tool", Authority{Agent: true, ToolName: "other", Write: true}},
+		{"service mode", Authority{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := CheckAuthorized(endpoints, tc.auth, Request{
+				Endpoint: "remove",
+				PathArgs: map[string]string{"id": "42"},
+			})
+			if err == nil || err.Error() != "bad_request: endpoint not available to tools" {
+				t.Fatalf("CheckAuthorized() gave %v, want %q", err, "bad_request: endpoint not available to tools")
+			}
+		})
 	}
 }
 
@@ -324,18 +423,25 @@ func TestValidateService(t *testing.T) {
 			wantInMsg: "duplicate endpoint name",
 		},
 		{
-			name: "method is not GET, PUT or POST",
+			name: "method is not GET, PUT, POST or DELETE",
 			mutate: func(s *declService) {
-				s.endpoints[0].Method = "DELETE"
+				s.endpoints[0].Method = "PATCH"
 			},
-			wantInMsg: "GET, PUT or POST",
+			wantInMsg: "GET, PUT, POST or DELETE",
 		},
 		{
 			name: "method is lower case",
 			mutate: func(s *declService) {
 				s.endpoints[0].Method = "get"
 			},
-			wantInMsg: "GET, PUT or POST",
+			wantInMsg: "GET, PUT, POST or DELETE",
+		},
+		{
+			name: "DELETE endpoint without write authority",
+			mutate: func(s *declService) {
+				s.endpoints[0].Method = "DELETE"
+			},
+			wantInMsg: "DELETE endpoint requires a write tool",
 		},
 		{
 			name: "path does not start with a slash",
@@ -372,6 +478,13 @@ func TestValidateService(t *testing.T) {
 			},
 			wantInMsg: "both agent-readable",
 		},
+		{
+			name: "any 2xx body without a write tool",
+			mutate: func(s *declService) {
+				s.endpoints[0].AcceptAny2xx = true
+			},
+			wantInMsg: "any 2xx body requires a write tool",
+		},
 	}
 
 	for _, c := range cases {
@@ -389,6 +502,17 @@ func TestValidateService(t *testing.T) {
 				t.Errorf("ValidateService() returned an error that does not mention %q", c.wantInMsg)
 			}
 		})
+	}
+}
+
+func TestValidateAcceptsAny2xxOnWrite(t *testing.T) {
+	def := goodDeclaration()
+	def.endpoints = append(def.endpoints, Endpoint{
+		Name: "save", Method: "POST", Path: "/api/save",
+		StateChanging: true, AgentWriteTool: "writer", AcceptAny2xx: true,
+	})
+	if err := ValidateService(def, false); err != nil {
+		t.Fatalf("ValidateService() with any 2xx body on a named write returned an error, want nil")
 	}
 }
 

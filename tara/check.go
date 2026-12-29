@@ -1,9 +1,11 @@
 package tara
 
 import (
+	"encoding/json"
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Request and response limits of docs/plan/contracts.md section 5.
@@ -56,14 +58,33 @@ func ValidateService(def Service, allowInsecureHTTP bool) error {
 			return Errf(CodeBadRequest, "duplicate endpoint name %q", ep.Name)
 		}
 		names[ep.Name] = true
-		if ep.Method != "GET" && ep.Method != "PUT" && ep.Method != "POST" {
-			return Errf(CodeBadRequest, "endpoint %q: method must be GET, PUT or POST", ep.Name)
+		if ep.Method != "GET" && ep.Method != "PUT" && ep.Method != "POST" && ep.Method != "DELETE" {
+			return Errf(CodeBadRequest, "endpoint %q: method must be GET, PUT, POST or DELETE", ep.Name)
 		}
 		if !strings.HasPrefix(ep.Path, "/") {
 			return Errf(CodeBadRequest, "endpoint %q: path must start with /", ep.Name)
 		}
 		if problem := pathArgProblem(ep.Path); problem != "" {
 			return Errf(CodeBadRequest, "endpoint %q: %s", ep.Name, problem)
+		}
+		if ep.Method == "DELETE" {
+			if ep.AgentWriteTool == "" {
+				return Errf(CodeBadRequest, "endpoint %q: DELETE endpoint requires a write tool", ep.Name)
+			}
+			if ep.ValidateBody != nil {
+				return Errf(CodeBadRequest, "endpoint %q: DELETE endpoint takes no body", ep.Name)
+			}
+		}
+		if ep.MultipartJSONPart != "" {
+			if ep.AgentWriteTool == "" {
+				return Errf(CodeBadRequest, "endpoint %q: multipart body requires a write tool", ep.Name)
+			}
+			if ep.Method != "POST" && ep.Method != "PUT" {
+				return Errf(CodeBadRequest, "endpoint %q: multipart body requires POST or PUT", ep.Name)
+			}
+			if !validHeaderName(ep.MultipartJSONPart) {
+				return Errf(CodeBadRequest, "endpoint %q: multipart part name is not usable", ep.Name)
+			}
 		}
 		if ep.AgentWriteTool != "" {
 			if ep.AgentReadable {
@@ -72,6 +93,9 @@ func ValidateService(def Service, allowInsecureHTTP bool) error {
 			if !ep.StateChanging {
 				return Errf(CodeBadRequest, "endpoint %q: agent write endpoint must be state-changing", ep.Name)
 			}
+		}
+		if ep.AcceptAny2xx && ep.AgentWriteTool == "" {
+			return Errf(CodeBadRequest, "endpoint %q: any 2xx body requires a write tool", ep.Name)
 		}
 		if ep.OnlyTool != "" && !ep.AgentReadable {
 			return Errf(CodeBadRequest, "endpoint %q: only-tool restriction requires an agent-readable endpoint", ep.Name)
@@ -214,10 +238,11 @@ func pathArgNames(path string) []string {
 }
 
 // requestHeaderPolicy is what a portal's policy adds to the request header
-// allowlist: the secret landing header (never settable by a plugin) and the
-// declared constant headers with their exact values.
+// allowlist: the secret landing header and CSRF header (never settable by a
+// plugin) and the declared constant headers with their exact values.
 type requestHeaderPolicy struct {
 	secretHeader string
+	csrfHeader   string
 	constants    []ConstantHeader
 }
 
@@ -235,6 +260,7 @@ func CheckAuthorized(endpoints []Endpoint, a Authority, req Request) (ep Endpoin
 func CheckAuthorizedForPolicy(endpoints []Endpoint, a Authority, req Request, p Policy) (ep Endpoint, path string, err error) {
 	hp := requestHeaderPolicy{
 		secretHeader: p.Landing.Header,
+		csrfHeader:   p.CSRF.Header,
 		constants:    append([]ConstantHeader(nil), p.ConstantHeaders...),
 	}
 	return checkAuthorized(endpoints, a, req, hp)
@@ -285,6 +311,9 @@ func checkAuthorized(endpoints []Endpoint, a Authority, req Request, hp requestH
 	if err := checkRequestHeaders(req.Header, ep, hp); err != nil {
 		return Endpoint{}, "", err
 	}
+	if ep.Method == "DELETE" && len(req.Body) > 0 {
+		return Endpoint{}, "", Errf(CodeBadRequest, "DELETE endpoint takes no body")
+	}
 	maxBody := ep.MaxBody
 	if maxBody <= 0 {
 		maxBody = defaultMaxRequestBody
@@ -308,6 +337,9 @@ func checkAuthorized(endpoints []Endpoint, a Authority, req Request, hp requestH
 		if err := ep.ValidateBody(append([]byte(nil), req.Body...)); err != nil {
 			return Endpoint{}, "", Errf(CodeBadRequest, "invalid request body")
 		}
+	}
+	if ep.MultipartJSONPart != "" && (!utf8.Valid(req.Body) || !json.Valid(req.Body)) {
+		return Endpoint{}, "", Errf(CodeBadRequest, "invalid request body")
 	}
 
 	path = ep.Path
@@ -466,6 +498,12 @@ func checkRequestHeaders(header map[string][]string, ep Endpoint, hp requestHead
 // the plugin sends.
 func requestHeaderAllowed(name, value string, ep Endpoint, hp requestHeaderPolicy) bool {
 	if hp.secretHeader != "" && strings.EqualFold(name, hp.secretHeader) {
+		return false
+	}
+	if ep.MultipartJSONPart != "" && strings.EqualFold(name, "Content-Type") {
+		return false
+	}
+	if hp.csrfHeader != "" && strings.EqualFold(name, hp.csrfHeader) {
 		return false
 	}
 	if baseRequestHeaderAllowed(name, ep) {
