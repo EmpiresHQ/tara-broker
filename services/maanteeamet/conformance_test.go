@@ -83,12 +83,13 @@ func conformanceCases(t *testing.T, cur *conformanceCurrent) []taratest.ToolCase
 	}
 	mainBody := func(code string) string {
 		name := subjectName(code)
-		return loggedInHTML(name, name, code, pageOptions{}) + fakeMenusHTML("")
+		return loggedInHTML(strings.ToUpper(name), name, code, pageOptions{}) + fakeMenusHTML("")
 	}
 	contentBody := func(kind, code string) string {
 		name := subjectName(code)
 		body := fakeContentHTML(kind, "")
 		body = strings.ReplaceAll(body, testSubjectCode, code)
+		body = strings.ReplaceAll(body, strings.ToUpper(testSubjectName), strings.ToUpper(name))
 		return strings.ReplaceAll(body, testSubjectName, name)
 	}
 	script := func(kind string) func(*taratest.FakeClient) {

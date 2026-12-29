@@ -132,6 +132,9 @@ func TestReadToolsHappyPaths(t *testing.T) {
 			doc.Categories[0].Restrictions != "–" || doc.Categories[1].Restrictions != "Kood 123" {
 			t.Fatalf("categories = %+v", doc.Categories)
 		}
+		if len(doc.Notes) != 1 || doc.Notes[0].Label != "10." || doc.Notes[0].Text != "Kood 78" {
+			t.Fatalf("notes = %+v, want only the non-empty licence note", doc.Notes)
+		}
 		requireMenuReadRequests(t, env.f, env.requestsSince(mark), fakeMntDocumentsPath, "menuForm:documentsLink")
 	})
 
@@ -184,6 +187,11 @@ func TestReadToolsHappyPaths(t *testing.T) {
 		encoded, _ := json.Marshal(got)
 		if strings.Contains(string(encoded), testSubjectName) {
 			t.Fatal("state fees result repeated the balance label name")
+		}
+		for _, forbidden := range []string{"Vaata", "vaata.jsf"} {
+			if strings.Contains(string(encoded), forbidden) {
+				t.Fatalf("state fees result leaked the row action link %q: %s", forbidden, encoded)
+			}
 		}
 		requireMenuReadRequests(t, env.f, env.requestsSince(mark), fakeMntFeesPath, "menuForm:feesLink")
 	})
@@ -265,13 +273,13 @@ func TestVehiclesFalseEmptyAndTrulyEmpty(t *testing.T) {
 
 func TestUnrecognizedContentIsNotEmpty(t *testing.T) {
 	t.Run("documents identity-only page", func(t *testing.T) {
-		body := fakeContentIdentityHTML(testSubjectName, testSubjectName, testSubjectCode)
+		body := fakeContentIdentityHTML(strings.ToUpper(testSubjectName), testSubjectName, testSubjectCode)
 		if _, err := parseDocuments([]byte(body)); err == nil || err.Error() != "upstream_failure: unreadable answer" {
 			t.Fatalf("identity-only documents page error = %v, want unreadable answer", err)
 		}
 	})
 
-	for _, mode := range []string{"identity_only_documents", "missing_category_table", "mixed_category_row"} {
+	for _, mode := range []string{"identity_only_documents", "missing_category_table", "mixed_category_row", "footer_only_documents"} {
 		t.Run("documents "+mode, func(t *testing.T) {
 			env := newMntToolEnv(t)
 			env.f.SetContentMode(t, mode)
@@ -331,7 +339,7 @@ func TestMenuRefusalsSendNoPost(t *testing.T) {
 }
 
 func TestNavigationReplyValidationRefusesEarly(t *testing.T) {
-	for _, mode := range []string{"foreign_redirect", "mismatch_redirect", "bad_xml", "no_redirect"} {
+	for _, mode := range []string{"foreign_redirect", "mismatch_redirect", "other_query_redirect", "extra_query_redirect", "bad_xml", "no_redirect"} {
 		t.Run(mode, func(t *testing.T) {
 			env := newMntToolEnv(t)
 			env.f.SetNavMode(t, mode)
@@ -358,6 +366,38 @@ func TestNavigationReplyValidationRefusesEarly(t *testing.T) {
 				t.Fatalf("navigation POST count = %d, want 1", posts)
 			}
 		})
+	}
+}
+
+func TestNavigationReplyValidationQuery(t *testing.T) {
+	origin := fakeMntOrigin
+	path := fakeMntDocumentsPath
+	reply := func(raw string) []byte {
+		return []byte(`<partial-response><redirect url="` + strings.ReplaceAll(raw, "&", "&amp;") + `"/></partial-response>`)
+	}
+	for _, raw := range []string{
+		path,
+		origin + path,
+		path + "?lang=et",
+		origin + path + "?lang=et",
+	} {
+		if err := validateNavigationReply(reply(raw), origin, path); err != nil {
+			t.Errorf("validateNavigationReply(%q) = %v, want accepted", raw, err)
+		}
+	}
+	for _, raw := range []string{
+		path + "?lang=ru",
+		path + "?lang=et&extra=1",
+		path + "?lang=et&lang=et",
+		path + "?",
+		path + "?lang=et#top",
+		origin + fakeMntVehiclesPath + "?lang=et",
+		"https://evil.test" + path + "?lang=et",
+		"http://eteenindus.mnt.test" + path + "?lang=et",
+	} {
+		if err := validateNavigationReply(reply(raw), origin, path); err == nil {
+			t.Errorf("validateNavigationReply(%q) accepted an unexpected redirect", raw)
+		}
 	}
 }
 

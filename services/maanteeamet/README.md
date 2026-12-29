@@ -13,7 +13,7 @@ identity, then reads the portal's pages.
 | Tool | What it returns |
 | --- | --- |
 | `whoami` | the personal code (11 digits, without `EE`) and name of the person logged in |
-| `documents` | driving licence documents: kind, number, authority, birth date, validity dates, category, state, and category rows |
+| `documents` | driving licence documents: kind, number, authority, birth date, validity dates, category, state, category rows and whole-licence notes |
 | `vehicles` | vehicles: plate, status, unlabelled detail lines in page order, optional named detail rows, and notices |
 | `state_fees` | the prepayment balance amount and payment rows, with `complete: false` when more rows exist than are shown or the page does not prove the list complete |
 
@@ -34,12 +34,14 @@ label. `state_fees` never requests another page.
   form and `PrimeFaces.ab` source id come only from that page. A missing,
   changed or ambiguous entry, or a hidden field that duplicates or overrides
   the action fields, is refused before any POST. The XML navigation reply must
-  redirect to that same entry's declared `GET` address.
+  redirect to that same entry's declared `GET` address, alone or with the single
+  query `lang=et`; any other query, host or path is refused.
 - The broker always stays the person who logged in. The plugin has no
   identity switching. Every tool checks the main page; the content tools also
   check the content page. On each checked page the active role must be the
-  person's own role and both the role and the personal code must match the
-  person of the operation.
+  person's own role, compared without regard to letter case, and both the role
+  and the personal code must match the person of the operation. A different
+  name or a company is refused.
 - Company names in the role list, contact data and messages are never read
   into a result.
 - Pages are parsed strictly: when an expected label or structure is missing,
@@ -53,8 +55,8 @@ label. `state_fees` never requests another page.
 
 Works against synthetic fixtures, as a plugin behind the
 [plugin contract](../../docs/service-contract.md). Login, session, identity
-check and the four reading tools are covered by tests; live reading of the
-three content pages has not been checked yet.
+check and the four reading tools are covered by tests. The three content pages
+were checked live on 2026-12-29 in a throwaway copy with the shapes below.
 
 ## What is known about the portal (measured 2026-12-28/29)
 
@@ -78,8 +80,12 @@ three content pages has not been checked yet.
   `form#rollivalik div.select-role.icon-success > h2 > a` and the 11-digit
   personal code without `EE` in
   `form#rollivalik div.select-role.icon-success > p`. The active role is
-  `form#header p.role > span.name`; it is accepted only when it exactly equals
-  the person's name from the selected role card. Anything else is refused.
+  `form#header p.role > span.name`; the live page shows it in capitals while
+  the role card has normal case. It is accepted when it equals the person's
+  name from the selected role card without regard to letter case (Unicode
+  aware, including Estonian letters). A different name or a company is
+  refused. The greeting `Tere, <name>!` still matches the role card name
+  exactly, and the actor's name stays the one from the role card.
 - The portal reports no expiry. Measured live on 2026-12-28/29: with a check
   every 4 minutes the session lived just under 4 hours; the last good check
   was 3 h 56 min after login and the next one was logged out. Activity did not
@@ -106,14 +112,24 @@ three content pages has not been checked yet.
   with the form's hidden fields, the link's source/id pair, the partial-request
   fields and `X-Requested-With: XMLHttpRequest`. The XML reply is parsed with
   `encoding/xml` and must contain a single redirect to that menu entry's
-  declared address; only then is that `GET` page read and its identity checked
-  again.
+  declared address, alone or with `?lang=et`; only then is that `GET` page read
+  and its identity checked again.
+- The documents categories table has four `th` headers, each with a tooltip
+  `div` and a `script`, and a `tfoot` with two rows of two cells: a field label
+  such as `10.` and a value that may be empty. The non-empty values are
+  whole-licence notes, returned in the document's `notes` field as `label` and
+  `text`, and are never treated as category rows. An unexpected body shape is
+  refused.
 - The state fee balance is the amount after the `span.nowrap` label in
-  `div.titleTooltipsContainer`. The fees widget's own script paginator `rows`
-  and `rowCount` decide completeness together with the shown `tr[data-ri]`
-  rows; missing or ambiguous values, values borrowed from another widget, or
-  more rows than shown mark the list incomplete, and no second page is
-  requested.
-- The tests are synthetic: `MARI MAASIKAS`, `48001010001`, a synthetic company
-name, and a local fake on exact origins. No live traffic was recorded in the
-repository.
+  `div.titleTooltipsContainer`. The fee table has six columns: an empty first
+  column (the row toggler), `Kuupäev`, `Makse number`, `Summa`, `Makse jääk`
+  and an empty last column holding an action link in the rows. All six headers
+  are checked, only the four middle cells are returned, and the toggler and
+  action link are never returned or followed. The fees widget's own script
+  paginator `rows` and `rowCount` decide completeness together with the shown
+  `tr[data-ri]` rows; missing or ambiguous values, values borrowed from another
+  widget, or more rows than shown mark the list incomplete, and no second page
+  is requested.
+- The tests are synthetic: `Mari Maasikas` (`MARI MAASIKAS` in the active role
+  header), `48001010001`, a synthetic company name, and a local fake on exact
+  origins. No live traffic was recorded in the repository.

@@ -312,7 +312,8 @@ func (f *mntFake) SetMenuMode(t *testing.T, mode string) {
 func (f *mntFake) SetNavMode(t *testing.T, mode string) {
 	t.Helper()
 	switch mode {
-	case "", "foreign_redirect", "mismatch_redirect", "bad_xml", "no_redirect":
+	case "", "foreign_redirect", "mismatch_redirect", "bad_xml", "no_redirect",
+		"other_query_redirect", "extra_query_redirect":
 	default:
 		t.Fatalf("unknown maanteeamet nav mode %q", mode)
 	}
@@ -327,7 +328,8 @@ func (f *mntFake) SetContentMode(t *testing.T, mode string) {
 	case "", "changed_person", "company_role", "missing_label", "trailer",
 		"empty_vehicles", "missing_balance", "fees_incomplete_more",
 		"fees_incomplete_missing_script", "fees_incomplete_mismatch",
-		"identity_only_documents", "missing_category_table", "mixed_category_row", "mixed_vehicle",
+		"identity_only_documents", "missing_category_table", "mixed_category_row",
+		"footer_only_documents", "mixed_vehicle",
 		"vehicle_error_no_marker", "bad_balance_double_comma",
 		"bad_balance_two_amounts", "fees_adjacent_before",
 		"fees_adjacent_after", "fees_missing_paginator_next":
@@ -492,21 +494,21 @@ func (f *mntFake) serveMainPage(w http.ResponseWriter, r *http.Request) {
 	var body string
 	switch mode {
 	case "person":
-		body = loggedInHTML(testSubjectName, testSubjectName, testSubjectCode, pageOptions{})
+		body = loggedInHTML(strings.ToUpper(testSubjectName), testSubjectName, testSubjectCode, pageOptions{})
 	case "changed_person":
-		body = loggedInHTML(testSubjectName, testSubjectName, fakeOtherPersonID, pageOptions{})
+		body = loggedInHTML(strings.ToUpper(testSubjectName), testSubjectName, fakeOtherPersonID, pageOptions{})
 	case "company":
 		body = loggedInHTML(fakeCompanyName, testSubjectName, testSubjectCode, pageOptions{})
 	case "logged_out":
 		body = loggedOutPageHTML()
 	case "missing_role":
-		body = loggedInHTML(testSubjectName, testSubjectName, testSubjectCode, pageOptions{noRole: true})
+		body = loggedInHTML(strings.ToUpper(testSubjectName), testSubjectName, testSubjectCode, pageOptions{noRole: true})
 	case "missing_name":
-		body = loggedInHTML(testSubjectName, testSubjectName, testSubjectCode, pageOptions{noName: true})
+		body = loggedInHTML(strings.ToUpper(testSubjectName), testSubjectName, testSubjectCode, pageOptions{noName: true})
 	case "missing_code":
-		body = loggedInHTML(testSubjectName, testSubjectName, testSubjectCode, pageOptions{noCode: true})
+		body = loggedInHTML(strings.ToUpper(testSubjectName), testSubjectName, testSubjectCode, pageOptions{noCode: true})
 	case "missing_greeting":
-		body = loggedInHTML(testSubjectName, testSubjectName, testSubjectCode, pageOptions{noGreeting: true})
+		body = loggedInHTML(strings.ToUpper(testSubjectName), testSubjectName, testSubjectCode, pageOptions{noGreeting: true})
 	case "both_markers":
 		body = `<html><body><button>Väljun</button><button>SISENEN</button></body></html>`
 	case "garbage":
@@ -516,12 +518,12 @@ func (f *mntFake) serveMainPage(w http.ResponseWriter, r *http.Request) {
 	case "title_login":
 		body = `<html><head><title>SISENEN</title></head><body></body></html>`
 	case "hidden_logout":
-		body = loggedInHTML(testSubjectName, testSubjectName, testSubjectCode, pageOptions{noLogout: true})
+		body = loggedInHTML(strings.ToUpper(testSubjectName), testSubjectName, testSubjectCode, pageOptions{noLogout: true})
 		body = strings.Replace(body, "</form>", `<input type="hidden" value="Väljun"></form>`, 1)
 	case "hidden_ancestor_login":
 		body = `<html><body><div hidden><button>SISENEN</button></div></body></html>`
 	default:
-		body = loggedInHTML(testSubjectName, testSubjectName, testSubjectCode, pageOptions{})
+		body = loggedInHTML(strings.ToUpper(testSubjectName), testSubjectName, testSubjectCode, pageOptions{})
 	}
 	if strings.Contains(body, `id="roleDialog"`) && !strings.Contains(body, `id="menuForm"`) {
 		body = strings.Replace(body, "</body>", fakeMenusHTML(menuMode)+"</body>", 1)
@@ -1049,6 +1051,10 @@ func (f *mntFake) serveNavigation(w http.ResponseWriter, r *http.Request) {
 			other = fakeMntVehiclesPath
 		}
 		reply = `<partial-response><redirect url="` + other + `"/></partial-response>`
+	case "other_query_redirect":
+		reply = `<partial-response><redirect url="` + target + `?lang=ru"/></partial-response>`
+	case "extra_query_redirect":
+		reply = `<partial-response><redirect url="` + target + `?lang=et&amp;extra=1"/></partial-response>`
 	case "bad_xml":
 		reply = `<partial-response><redirect url="`
 	case "no_redirect":
@@ -1059,7 +1065,7 @@ func (f *mntFake) serveNavigation(w http.ResponseWriter, r *http.Request) {
 			s.navVisited[target] = true
 		}
 		f.mu.Unlock()
-		reply = `<partial-response><redirect url="` + target + `"/></partial-response>`
+		reply = `<partial-response><redirect url="` + target + `?lang=et"/></partial-response>`
 	}
 	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
@@ -1100,7 +1106,7 @@ func fakeContentIdentityHTML(active, name, code string) string {
 }
 
 func fakeContentHTML(kind, mode string) string {
-	active, name, code := testSubjectName, testSubjectName, testSubjectCode
+	active, name, code := strings.ToUpper(testSubjectName), testSubjectName, testSubjectCode
 	if mode == "changed_person" {
 		code = fakeOtherPersonID
 	}
@@ -1119,7 +1125,7 @@ func fakeContentHTML(kind, mode string) string {
 }
 
 func fakeEmptyContentHTML(kind, mode string) string {
-	active, name, code := testSubjectName, testSubjectName, testSubjectCode
+	active, name, code := strings.ToUpper(testSubjectName), testSubjectName, testSubjectCode
 	if mode == "changed_person" {
 		code = fakeOtherPersonID
 	}
@@ -1135,7 +1141,7 @@ func fakeEmptyContentHTML(kind, mode string) string {
 			`<div class="titleTooltipsContainer"><span class="nowrap">` + testSubjectName +
 			` ettemaksu jääk on</span> 0,00 €</div>` +
 			`<div id="mainForm:riigiloivuEttemaksud"><table><thead><tr>` +
-			`<th>Kuupäev</th><th>Makse number</th><th>Summa</th><th>Makse jääk</th>` +
+			`<th></th><th>Kuupäev</th><th>Makse number</th><th>Summa</th><th>Makse jääk</th><th></th>` +
 			`</tr></thead><tbody></tbody></table></div>` +
 			`<script>PrimeFaces.cw("DataTable","widget_mainForm_riigiloivuEttemaksud",` +
 			`{paginator:{rows:10,rowCount:0,page:0}});</script></body></html>`
@@ -1156,12 +1162,23 @@ func fakeDocumentsContent(mode string) string {
 		categoryRows = `<tr data-ri="0"><th>B</th><td>02.02.2024</td><td>Kehtiv</td><td>–</td></tr>` +
 			`<tr data-ri="1"><td>BE</td><td>01.01.2020</td><td>Kehtiv</td><td>Kood 123</td></tr>`
 	}
+	headers := `<th><div class="ui-tooltip">Kategooria</div><script>tip("kategooria")</script></th>` +
+		`<th><div class="ui-tooltip">Algus</div><script>tip("algus")</script></th>` +
+		`<th><div class="ui-tooltip">Tekst</div><script>tip("tekst")</script></th>` +
+		`<th><div class="ui-tooltip">Piirangud</div><script>tip("piirangud")</script></th>`
+	notes := `<tfoot>` +
+		`<tr><td>10.</td><td>Kood 78</td></tr>` +
+		`<tr><td>11.</td><td></td></tr>` +
+		`</tfoot>`
 	categories := `<div id="docsTable:kategooriad"><table>` +
-		`<thead><tr><th>Kategooria</th><th>Algus</th><th>Tekst</th><th>Piirangud</th></tr></thead>` +
-		`<tbody>` + categoryRows + `</tbody>` +
+		`<thead><tr>` + headers + `</tr></thead>` +
+		`<tbody>` + categoryRows + `</tbody>` + notes +
 		`</table></div>`
 	if mode == "missing_category_table" {
 		categories = `<div id="docsTable:kategooriad"></div>`
+	}
+	if mode == "footer_only_documents" {
+		categories = `<div id="docsTable:kategooriad"><table>` + notes + `</table></div>`
 	}
 	return `<div class="asset"><h2>Juhiluba</h2>` +
 		`<div class="asset-details"><p>AB123456</p><p>Transpordiamet</p>` +
@@ -1238,12 +1255,14 @@ func fakeFeesContent(mode string) string {
 	if mode == "missing_balance" {
 		balance = ""
 	}
-	headers := `<th>Kuupäev</th><th>Makse number</th><th>Summa</th><th>Makse jääk</th>`
+	headers := `<th></th><th>Kuupäev</th><th>Makse number</th><th>Summa</th><th>Makse jääk</th><th></th>`
 	if mode == "missing_label" {
-		headers = `<th>Kuupäev</th><th>Summa</th><th>Makse jääk</th>`
+		headers = `<th></th><th>Kuupäev</th><th>Summa</th><th>Makse jääk</th><th></th>`
 	}
-	rows := `<tr data-ri="0"><td>01.02.2026</td><td>M-1001</td><td>20,00 €</td><td>9,99 €</td></tr>` +
-		`<tr data-ri="1"><td>15.01.2026</td><td>M-1000</td><td>10,00 €</td><td>-10,01 €</td></tr>`
+	rows := `<tr data-ri="0"><td></td><td>01.02.2026</td><td>M-1001</td><td>20,00 €</td><td>9,99 €</td>` +
+		`<td><a href="/pages/juht/riigiloivud/vaata.jsf">Vaata</a></td></tr>` +
+		`<tr data-ri="1"><td></td><td>15.01.2026</td><td>M-1000</td><td>10,00 €</td><td>-10,01 €</td>` +
+		`<td><a href="/pages/juht/riigiloivud/vaata.jsf">Vaata</a></td></tr>`
 	script := `<script>PrimeFaces.cw("DataTable","widget_mainForm_riigiloivuEttemaksud",` +
 		`{id:"mainForm:riigiloivuEttemaksud",paginator:{rows:10,rowCount:2,page:0}});</script>`
 	switch mode {

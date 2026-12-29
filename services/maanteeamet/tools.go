@@ -18,7 +18,7 @@ const (
 		"required": ["personal_code", "name"]
 	}`
 	whoamiDescription    = "Reports the personal code and name of the person logged in to Maanteeamet (Transpordiamet)."
-	documentsDescription = "Lists the driving licence documents and categories of the logged-in person at Maanteeamet (Transpordiamet)."
+	documentsDescription = "Lists the driving licence documents, categories and whole-licence notes of the logged-in person at Maanteeamet (Transpordiamet)."
 	vehiclesDescription  = "Lists the vehicles registered for the logged-in person at Maanteeamet (Transpordiamet), with details."
 	stateFeesDescription = "Returns the state fee prepayment balance and payments of the logged-in person at Maanteeamet (Transpordiamet)."
 

@@ -17,7 +17,7 @@ import (
 
 const (
 	testSubjectCode = "48001010001"
-	testSubjectName = "MARI MAASIKAS"
+	testSubjectName = "Mari Maasikas"
 	fakeCompanyName = "NÄIDIS OÜ"
 	fakeCompanyCode = "12345678"
 	testMarker      = "TOPSECRET"
@@ -225,13 +225,14 @@ func TestParsePageRejectsMissingLabelsAndWrongRole(t *testing.T) {
 		code tara.Code
 		want string
 	}{
-		{"missing active role", loggedInHTML(testSubjectName, testSubjectName, testSubjectCode, pageOptions{noRole: true}), tara.CodeUpstream, "unreadable answer"},
-		{"missing name", loggedInHTML(testSubjectName, testSubjectName, testSubjectCode, pageOptions{noName: true}), tara.CodeUpstream, "unreadable answer"},
-		{"missing code", loggedInHTML(testSubjectName, testSubjectName, testSubjectCode, pageOptions{noCode: true}), tara.CodeUpstream, "unreadable answer"},
-		{"missing greeting", loggedInHTML(testSubjectName, testSubjectName, testSubjectCode, pageOptions{noGreeting: true}), tara.CodeUpstream, "unreadable answer"},
-		{"EE prefix refused", loggedInHTML(testSubjectName, testSubjectName, "EE"+testSubjectCode, pageOptions{}), tara.CodeUpstream, "unreadable answer"},
+		{"missing active role", loggedInHTML(strings.ToUpper(testSubjectName), testSubjectName, testSubjectCode, pageOptions{noRole: true}), tara.CodeUpstream, "unreadable answer"},
+		{"missing name", loggedInHTML(strings.ToUpper(testSubjectName), testSubjectName, testSubjectCode, pageOptions{noName: true}), tara.CodeUpstream, "unreadable answer"},
+		{"missing code", loggedInHTML(strings.ToUpper(testSubjectName), testSubjectName, testSubjectCode, pageOptions{noCode: true}), tara.CodeUpstream, "unreadable answer"},
+		{"missing greeting", loggedInHTML(strings.ToUpper(testSubjectName), testSubjectName, testSubjectCode, pageOptions{noGreeting: true}), tara.CodeUpstream, "unreadable answer"},
+		{"EE prefix refused", loggedInHTML(strings.ToUpper(testSubjectName), testSubjectName, "EE"+testSubjectCode, pageOptions{}), tara.CodeUpstream, "unreadable answer"},
 		{"company role refused", loggedInHTML(fakeCompanyName, testSubjectName, testSubjectCode, pageOptions{}), tara.CodeActorRefused, "the portal is acting as another role"},
-		{"no logged-in marker", loggedInHTML(testSubjectName, testSubjectName, testSubjectCode, pageOptions{noLogout: true}), tara.CodeUpstream, "unreadable answer"},
+		{"different name refused", loggedInHTML("JUHAN TAMM", testSubjectName, testSubjectCode, pageOptions{}), tara.CodeActorRefused, "the portal is acting as another role"},
+		{"no logged-in marker", loggedInHTML(strings.ToUpper(testSubjectName), testSubjectName, testSubjectCode, pageOptions{noLogout: true}), tara.CodeUpstream, "unreadable answer"},
 		{"both markers", `<html><body><button>Väljun</button><button>SISENEN</button></body></html>`, tara.CodeUpstream, "unreadable answer"},
 		{"garbage", "not html at all", tara.CodeUpstream, "unreadable answer"},
 		{"hidden login input", `<html><body><input type="hidden" value="SISENEN"></body></html>`, tara.CodeUpstream, "unreadable answer"},
@@ -239,11 +240,11 @@ func TestParsePageRejectsMissingLabelsAndWrongRole(t *testing.T) {
 		{"hidden login input by style", `<html><body><div style="display: none"><button>SISENEN</button></div></body></html>`, tara.CodeUpstream, "unreadable answer"},
 		{"title text is not a control", `<html><head><title>SISENEN</title></head><body></body></html>`, tara.CodeUpstream, "unreadable answer"},
 		{"leaf text is not a control", `<html><body><span>SISENEN</span></body></html>`, tara.CodeUpstream, "unreadable answer"},
-		{"hidden logout input", loggedInHTML(testSubjectName, testSubjectName, testSubjectCode, pageOptions{noLogout: true}) +
+		{"hidden logout input", loggedInHTML(strings.ToUpper(testSubjectName), testSubjectName, testSubjectCode, pageOptions{noLogout: true}) +
 			`<input type="hidden" value="Väljun">`, tara.CodeUpstream, "unreadable answer"},
-		{"hidden logout button", loggedInHTML(testSubjectName, testSubjectName, testSubjectCode, pageOptions{noLogout: true}) +
+		{"hidden logout button", loggedInHTML(strings.ToUpper(testSubjectName), testSubjectName, testSubjectCode, pageOptions{noLogout: true}) +
 			`<div hidden><button>Väljun</button></div>`, tara.CodeUpstream, "unreadable answer"},
-		{"hidden logout button attribute", loggedInHTML(testSubjectName, testSubjectName, testSubjectCode, pageOptions{noLogout: true}) +
+		{"hidden logout button attribute", loggedInHTML(strings.ToUpper(testSubjectName), testSubjectName, testSubjectCode, pageOptions{noLogout: true}) +
 			`<button hidden>Väljun</button>`, tara.CodeUpstream, "unreadable answer"},
 	}
 	for _, tc := range cases {
@@ -254,6 +255,34 @@ func TestParsePageRejectsMissingLabelsAndWrongRole(t *testing.T) {
 			}
 			if tara.CodeOf(err) != tc.code || err.Error() != string(tc.code)+": "+tc.want {
 				t.Fatalf("parsePage error = %q, want code %q message %q", err, tc.code, tc.want)
+			}
+		})
+	}
+}
+
+func TestParsePageAcceptsRoleNameInAnotherCase(t *testing.T) {
+	cases := []struct {
+		name   string
+		active string
+	}{
+		{"header capitals", "MARI MAASIKAS"},
+		{"header lower case", "mari maasikas"},
+		{"header mixed case", "Mari Maasikas"},
+		{"Estonian letters", "ÕPILANE MÄGI"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			name := testSubjectName
+			if tc.name == "Estonian letters" {
+				name = "Õpilane Mägi"
+			}
+			body := loggedInHTML(tc.active, name, testSubjectCode, pageOptions{})
+			page, err := parsePage([]byte(body))
+			if err != nil {
+				t.Fatalf("parsePage: %v", err)
+			}
+			if page.kind != pageLoggedIn || page.actor.Name != name || page.actor.ID != testSubjectCode {
+				t.Fatalf("page = %+v, want actor %q", page, name)
 			}
 		})
 	}
@@ -344,7 +373,7 @@ func TestPageMethods(t *testing.T) {
 	})
 
 	t.Run("missing label is unreadable", func(t *testing.T) {
-		body := loggedInHTML(testSubjectName, testSubjectName, testSubjectCode, pageOptions{noRole: true})
+		body := loggedInHTML(strings.ToUpper(testSubjectName), testSubjectName, testSubjectCode, pageOptions{noRole: true})
 		fc := taratest.NewFakeClient(svc, false)
 		fc.On("main", 200, body)
 		_, err := svc.Liveness(ctx, fc)
