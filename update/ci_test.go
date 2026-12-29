@@ -340,8 +340,8 @@ func TestBuildWorkflowMacCI(t *testing.T) {
 			"codesign --verify --strict",
 			"test -x \"$app/Contents/MacOS/Tara\"",
 		)
-		if !hasMatrixItem(macJob, "arch: arm64") || !hasMatrixItem(macJob, "arch: amd64") {
-			t.Error("the mac job does not build Tara.app for arm64 and amd64 (x86_64)")
+		if !hasMatrixItem(macJob, "arch: arm64") || hasMatrixItem(macJob, "arch: amd64") {
+			t.Error("the mac job must build Tara.app for arm64 and not for Intel Macs")
 		}
 		if got := jobFailFast(macJob); got != "false" {
 			t.Errorf("mac job fail-fast = %q, want false", got)
