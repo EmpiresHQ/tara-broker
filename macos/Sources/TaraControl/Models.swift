@@ -36,6 +36,8 @@ public struct ServiceStatus: Decodable, Equatable, Sendable, Identifiable {
     public let lastError: String
     public let reason: String
     public let offers: [LoginOffer]
+    public let locked: Bool
+    public let lockedMessage: String
 
     public var id: String { service }
 
@@ -47,6 +49,8 @@ public struct ServiceStatus: Decodable, Equatable, Sendable, Identifiable {
         case lastError = "last_error"
         case reason
         case offers
+        case locked
+        case lockedMessage = "locked_message"
     }
 
     public init(from decoder: Decoder) throws {
@@ -58,6 +62,8 @@ public struct ServiceStatus: Decodable, Equatable, Sendable, Identifiable {
         lastError = try container.decodeIfPresent(String.self, forKey: .lastError) ?? ""
         reason = try container.decodeIfPresent(String.self, forKey: .reason) ?? ""
         offers = try container.decodeIfPresent([LoginOffer].self, forKey: .offers) ?? []
+        locked = try container.decodeIfPresent(Bool.self, forKey: .locked) ?? false
+        lockedMessage = try container.decodeIfPresent(String.self, forKey: .lockedMessage) ?? ""
     }
 }
 
@@ -139,6 +145,14 @@ public struct About: Decodable, Equatable, Sendable {
         newer = try container.decodeIfPresent(Bool.self, forKey: .newer) ?? false
         dashboardURL = try container.decodeIfPresent(String.self, forKey: .dashboardURL) ?? ""
     }
+}
+
+public enum UnlockStatus: Equatable, Sendable {
+    case unlocked
+    case wrongPassword
+    case wait(seconds: Int)
+    case noPassword
+    case recoveryNeeded
 }
 
 public enum ControlError: Error, Equatable, Sendable, LocalizedError {

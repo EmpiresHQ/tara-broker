@@ -199,6 +199,31 @@ struct ServiceRowsTests {
         #expect(IconRules.state(brokerRunning: true, rows: rows) == .loginEnded)
     }
 
+    @Test func lockedIconTakesPrecedenceOverServiceRows() throws {
+        let expired = makeService(
+            service: "health",
+            title: "Terviseportaal",
+            state: "not_connected",
+            reason: "expired"
+        )
+        #expect(
+            IconRules.state(
+                brokerRunning: true,
+                services: [expired],
+                timeZone: TimeZone(secondsFromGMT: 0)!,
+                brokerLocked: true
+            ) == .locked
+        )
+        #expect(
+            IconRules.state(
+                brokerRunning: false,
+                services: [expired],
+                timeZone: TimeZone(secondsFromGMT: 0)!,
+                brokerLocked: true
+            ) == .brokerDown
+        )
+    }
+
     @Test func iconState() throws {
         let expired = makeService(
             service: "health",

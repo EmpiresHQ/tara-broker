@@ -131,14 +131,22 @@ public enum ServiceRows {
 
 public enum IconState: Equatable, Sendable {
     case brokerDown
+    case locked
     case loginEnded
     case allFine
 }
 
 public enum IconRules {
-    public static func state(brokerRunning: Bool, rows: [ServiceRow]) -> IconState {
+    public static func state(
+        brokerRunning: Bool,
+        rows: [ServiceRow],
+        brokerLocked: Bool = false
+    ) -> IconState {
         guard brokerRunning else {
             return .brokerDown
+        }
+        if brokerLocked {
+            return .locked
         }
         if rows.contains(where: { $0.kind == .loginEnded }) {
             return .loginEnded
@@ -149,11 +157,13 @@ public enum IconRules {
     public static func state(
         brokerRunning: Bool,
         services: [ServiceStatus],
-        timeZone: TimeZone = .current
+        timeZone: TimeZone = .current,
+        brokerLocked: Bool = false
     ) -> IconState {
         state(
             brokerRunning: brokerRunning,
-            rows: ServiceRows.make(from: services, timeZone: timeZone)
+            rows: ServiceRows.make(from: services, timeZone: timeZone),
+            brokerLocked: brokerLocked
         )
     }
 }

@@ -8,8 +8,11 @@ The daemon listens on a unix socket in its state directory:
 
 Its file mode is `0600`; the state directory is `0700`. The file permissions
 are the authentication: whoever can open the socket is the owner's own user.
-There is no password and no TCP port. The socket offers login and status only;
-nothing on it creates tokens, grants or changes settings.
+Any program of the same user can reach the socket, so it may try the owner's
+password on the unlock route, but only at the shared limited rate below; it
+gets no dashboard session and no other rights. There is no TCP port. The socket
+offers login, status and owner unlock only; nothing on it creates tokens,
+grants or changes settings.
 
 The daemon removes a stale socket file left by a dead process before listening.
 A second daemon on the same state directory is refused earlier by the store's
@@ -63,6 +66,11 @@ GET /v1/services
 `stored_push` is omitted when false. Browser-only offers and the local card
 stay hidden.
 
+While the broker is locked, each entry also carries `"locked":true` and
+`"locked_message":"the broker is locked, the owner must enter the password"`.
+Both fields are omitted when the broker is unlocked. An older daemon lacks
+these fields, which a client treats as unlocked (`locked` false).
+
 ## GET /v1/about
 
 Returns the daemon's version and update facts and the dashboard URL. It takes
@@ -84,6 +92,66 @@ dashboard listener actually bound, with a trailing slash; an unspecified
 listener host (`0.0.0.0` or `::`) would be reported as loopback (`127.0.0.1` or
 `::1`) on the same port. The daemon still refuses wildcard listeners before
 startup.
+
+## POST /v1/unlock
+
+Unlocks a locked broker with the owner's password. The route exists only on
+the unix control socket; the dashboard port and the MCP port do not answer it.
+It calls the same unlock function as the dashboard login, with the same shared
+counter and limit (five wrong tries within sixty seconds), and it returns the
+same fixed results. Unlocking creates no dashboard session and sets no cookie.
+The password is never logged, audited or echoed.
+
+The body has one field, `password`, as a JSON string, within the socket's 4 KiB
+bound. Any other field, a repeated or missing `password`, trailing data or a
+query parameter is refused with `400` and checks no password.
+
+```
+POST /v1/unlock
+{"password":"..."}
+```
+
+Fixed answers: the `status` value is always present. `wait_seconds` is present
+only for `wait`.
+
+```
+200
+{"status":"unlocked"}
+```
+
+```
+401
+{"status":"wrong_password"}
+```
+
+```
+429
+Retry-After: 60
+{"status":"wait","wait_seconds":60}
+```
+
+```
+409
+{"status":"no_password"}
+```
+
+```
+409
+{"status":"recovery_needed"}
+```
+
+`unlocked` means every unlock step succeeded, including the one-time session
+takeover or restore, so the broker is now open. `wrong_password` counted one
+wrong try in the shared counter; `wait` means the limit was reached and the
+password was not checked. `no_password` means no admin password is set yet, so
+the owner must set one on the dashboard. `recovery_needed` means the stored
+wrapped key cannot be opened (after a forced reset, a missing or damaged
+wrapper, or a failed unlock step or interrupted takeover); the daemon stays
+locked and the owner must recover on the dashboard.
+
+An older daemon has no `/v1/unlock` route (it answers `404`) and no locked
+status fields. The tray app behaves as before against it: it shows no locked
+state and offers no unlock window.
 
 ## POST /v1/login/{service}
 

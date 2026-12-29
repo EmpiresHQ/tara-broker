@@ -162,6 +162,78 @@ struct NotificationModelTests {
         #expect(restarted.aboutUpdated(about).isEmpty)
     }
 
+    @Test func brokerLockedNotifiesOnceAndResetsAfterUnlock() {
+        let store = MemoryNotifiedStore()
+        let model = NotificationModel(store: store)
+        let locked = makeService(
+            service: "health",
+            title: "Terviseportaal",
+            state: "not_connected",
+            reason: "never",
+            locked: true
+        )
+        let unlocked = makeService(
+            service: "health",
+            title: "Terviseportaal",
+            state: "connected",
+            expiresAt: "2026-12-15T12:00:00Z"
+        )
+
+        #expect(model.servicesUpdated([locked]) == [
+            AppNotification(
+                kind: .brokerLocked,
+                message: "The broker is locked. Enter the password in Tara."
+            ),
+        ])
+        #expect(store.snapshot.lockedNotified == true)
+        #expect(model.servicesUpdated([locked]).isEmpty)
+
+        #expect(model.servicesUpdated([unlocked]).isEmpty)
+        #expect(store.snapshot.lockedNotified == false)
+
+        #expect(model.servicesUpdated([locked]).count == 1)
+        #expect(store.snapshot.lockedNotified == true)
+    }
+
+    @Test func unlockBeforeLockedDeliveryDoesNotSuppressNextLock() {
+        let store = MemoryNotifiedStore()
+        let model = NotificationModel(store: store)
+        let locked = makeService(
+            service: "health",
+            title: "Terviseportaal",
+            state: "not_connected",
+            reason: "never",
+            locked: true
+        )
+        let unlocked = makeService(
+            service: "health",
+            title: "Terviseportaal",
+            state: "connected",
+            expiresAt: "2026-12-15T12:00:00Z"
+        )
+
+        model.observe(services: [locked], about: nil, locked: true)
+        let alerts = model.takePendingAlerts()
+        #expect(alerts.count == 1)
+        guard let alert = alerts.first else {
+            return
+        }
+        guard let revalidated = model.revalidate(alert) else {
+            Issue.record("the locked alert was not revalidated")
+            return
+        }
+
+        model.observe(services: [unlocked], about: nil, locked: false)
+        model.accept(revalidated)
+        #expect(store.snapshot.lockedNotified == false)
+
+        model.observe(services: [locked], about: nil, locked: true)
+        let fresh = model.takePendingAlerts()
+        #expect(fresh.count == 1)
+        #expect(fresh.first?.notification.kind == .brokerLocked)
+        #expect(store.snapshot.lockedNotified == false)
+    }
+
     @Test func newVersionNotifiesOnceForEachLatestValue() {
         let store = MemoryNotifiedStore()
         let model = NotificationModel(store: store)

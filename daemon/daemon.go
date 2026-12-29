@@ -450,6 +450,7 @@ func run(ctx context.Context, cfg Config, ready func(Info), d deps) error {
 				update:        statusOf,
 				dashboardAddr: dashLn.Addr().String(),
 				locked:        locker.Locked,
+				unlock:        locker.Unlock,
 			})),
 			ReadHeaderTimeout: 10 * time.Second,
 			BaseContext:       func(net.Listener) context.Context { return controlCtx },

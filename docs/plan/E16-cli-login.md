@@ -8,6 +8,10 @@
 - A token needs MayLogin and a current grant tied to an already enrolled principal. An agent may start a supported stored classic Smart-ID or Mobile-ID push immediately. Show the comparison code on the live page and agent surface as soon as available. Approval remains on the phone. No agent card use through this login pair or the MayLogin flag, new enrollment, arbitrary recipient or second approval screen. The separate E17 `login_with_card` tool (owner, 2026-12-28) needs no MayLogin and never enrols.
 - Charge even a join to the shared service limit. Only matching agent attempts may be joined. One-time links survive neither attempt end nor daemon restart. Browser SDK work follows in E22.
 
+## Later addition (task 061): tray unlock
+
+`POST /v1/unlock` on the control socket calls the daemon's one unlock function with the dashboard's shared password throttle. It takes only `{"password":"..."}` and answers one fixed result: `200 {"status":"unlocked"}`, `401 {"status":"wrong_password"}`, `429 {"status":"wait","wait_seconds":N}` with `Retry-After`, `409 {"status":"no_password"}` or `409 {"status":"recovery_needed"}`. `GET /v1/services` also carries `locked` and `locked_message` while the broker is locked, omitted when unlocked. Unlocking opens no dashboard session, sets no cookie and never logs, audits or echoes the password. The route exists only on the unix socket, not on the dashboard or MCP ports. An older daemon lacks the route and fields and the app behaves as before. The full protocol is in `docs/control-socket.md`.
+
 ## Merged record, historical behavior through T2
 
 ## E16-T1. The daemon's control socket

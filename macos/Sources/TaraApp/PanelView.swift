@@ -13,6 +13,14 @@ struct PanelView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if model.brokerRunning {
+                if model.brokerLocked {
+                    Text("The broker is locked.")
+                        .font(.headline)
+                    Button("Enter password...") {
+                        model.requestUnlock()
+                    }
+                    Divider()
+                }
                 if model.rows.isEmpty {
                     Text("No services")
                         .foregroundColor(.secondary)

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"time"
 
 	"github.com/EmpiresHQ/tara-broker/authn"
@@ -102,15 +103,16 @@ func listenControlSocket(stateDir string, logger *slog.Logger) (net.Listener, er
 	return ln, nil
 }
 
-// controlSettings are the daemon facts GET /v1/about and GET /v1/services
-// report.
+// controlSettings are the daemon facts GET /v1/about, GET /v1/services and
+// POST /v1/unlock use.
 type controlSettings struct {
 	update        func() UpdateStatus
 	dashboardAddr string
 	locked        func() bool
+	unlock        func(string) store.UnlockResult
 }
 
-// control is the handler of the control socket's five routes. It shares the
+// control is the handler of the control socket's six routes. It shares the
 // daemon's one live viewer manager with the router and dashboard.
 type control struct {
 	broker        tara.Broker
@@ -121,10 +123,11 @@ type control struct {
 	update        func() UpdateStatus
 	dashboardAddr string
 	locked        func() bool
+	unlock        func(string) store.UnlockResult
 }
 
 // newControl returns the HTTP handler of the daemon's control socket. It
-// offers login and status only.
+// offers login, status and owner unlock only.
 func newControl(b tara.Broker, st *store.Store, clock tara.Clock, live *liveqr.Manager, logger *slog.Logger) http.Handler {
 	return newControlWith(b, st, clock, live, logger, controlSettings{})
 }
@@ -136,11 +139,13 @@ func newControlWith(b tara.Broker, st *store.Store, clock tara.Clock, live *live
 	}
 	c := &control{
 		broker: b, store: st, clock: clock, live: live, logger: logger,
-		update: settings.update, dashboardAddr: settings.dashboardAddr, locked: settings.locked,
+		update: settings.update, dashboardAddr: settings.dashboardAddr,
+		locked: settings.locked, unlock: settings.unlock,
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/services", c.getServices)
 	mux.HandleFunc("GET /v1/about", c.getAbout)
+	mux.HandleFunc("POST /v1/unlock", c.postUnlock)
 	mux.HandleFunc("POST /v1/login/{service}", c.postLogin)
 	mux.HandleFunc("GET /v1/login/{service}/events", c.getLoginEvents)
 	mux.HandleFunc("DELETE /v1/login/{service}", c.deleteLogin)
@@ -166,6 +171,19 @@ type controlAbout struct {
 	Latest       string `json:"latest"`
 	Newer        bool   `json:"newer"`
 	DashboardURL string `json:"dashboard_url"`
+}
+
+// controlUnlockRequest is the body of POST /v1/unlock. The password is never
+// logged, audited or echoed back.
+type controlUnlockRequest struct {
+	Password string
+}
+
+// controlUnlockAnswer is one fixed answer of POST /v1/unlock. WaitSeconds is
+// set only when the shared password throttle asks the caller to wait.
+type controlUnlockAnswer struct {
+	Status      string `json:"status"`
+	WaitSeconds int    `json:"wait_seconds,omitempty"`
 }
 
 // dashboardURL formats a dashboard listener address as an http URL. An
@@ -281,6 +299,105 @@ func (c *control) getServices(w http.ResponseWriter, r *http.Request) {
 		out = append(out, item)
 	}
 	c.writeJSON(w, http.StatusOK, out)
+}
+
+// decodeControlUnlock reads the one-field unlock body: only password is
+// allowed, it must be a JSON string and may appear once, with no trailing
+// data. The body shares the control socket's 4 KiB bound.
+func decodeControlUnlock(w http.ResponseWriter, r *http.Request) (controlUnlockRequest, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, controlBodyLimit)
+	dec := json.NewDecoder(r.Body)
+	tok, err := dec.Token()
+	if err != nil {
+		return controlUnlockRequest{}, err
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return controlUnlockRequest{}, errors.New("the unlock body is not a JSON object")
+	}
+	var password string
+	found := false
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return controlUnlockRequest{}, err
+		}
+		key, ok := keyTok.(string)
+		if !ok || key != "password" {
+			return controlUnlockRequest{}, errors.New("the unlock body carries an unknown field")
+		}
+		if found {
+			return controlUnlockRequest{}, errors.New("the unlock body repeats a field")
+		}
+		found = true
+		valueTok, err := dec.Token()
+		if err != nil {
+			return controlUnlockRequest{}, err
+		}
+		value, ok := valueTok.(string)
+		if !ok {
+			return controlUnlockRequest{}, errors.New("the unlock password is not a string")
+		}
+		password = value
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return controlUnlockRequest{}, err
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return controlUnlockRequest{}, errors.New("the unlock body is not closed")
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return controlUnlockRequest{}, errors.New("trailing data after the unlock body")
+	}
+	if !found {
+		return controlUnlockRequest{}, errors.New("the unlock body has no password")
+	}
+	return controlUnlockRequest{Password: password}, nil
+}
+
+// postUnlock calls the daemon's one unlock function with the shared password
+// throttle and answers one fixed result. It starts no dashboard session and
+// never logs, audits or echoes the password.
+func (c *control) postUnlock(w http.ResponseWriter, r *http.Request) {
+	if err := controlNoQuery(r); err != nil {
+		c.writeError(w, http.StatusBadRequest, controlErrBadQuery)
+		return
+	}
+	req, err := decodeControlUnlock(w, r)
+	if err != nil {
+		c.writeError(w, http.StatusBadRequest, controlErrBadBody)
+		return
+	}
+	if c.unlock == nil {
+		c.writeJSON(w, http.StatusServiceUnavailable, controlUnlockAnswer{
+			Status: string(store.UnlockRecoveryNeeded),
+		})
+		return
+	}
+	res := c.unlock(req.Password)
+	answer := controlUnlockAnswer{Status: string(res.Status)}
+	switch res.Status {
+	case store.UnlockUnlocked:
+		c.writeJSON(w, http.StatusOK, answer)
+	case store.UnlockWrongPassword:
+		c.writeJSON(w, http.StatusUnauthorized, answer)
+	case store.UnlockWait:
+		wait := res.WaitSeconds
+		if wait < 1 {
+			wait = 1
+		}
+		answer.WaitSeconds = wait
+		w.Header().Set("Retry-After", strconv.Itoa(wait))
+		c.writeJSON(w, http.StatusTooManyRequests, answer)
+	case store.UnlockNoPassword:
+		c.writeJSON(w, http.StatusConflict, answer)
+	case store.UnlockRecoveryNeeded:
+		c.writeJSON(w, http.StatusConflict, answer)
+	default:
+		c.writeJSON(w, http.StatusConflict, controlUnlockAnswer{
+			Status: string(store.UnlockRecoveryNeeded),
+		})
+	}
 }
 
 func (c *control) getAbout(w http.ResponseWriter, r *http.Request) {
