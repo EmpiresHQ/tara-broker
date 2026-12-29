@@ -48,7 +48,14 @@ const (
 			"combined_offerings": {"type": "array", "items": {"type": "object"}},
 			"migrated": {"type": "boolean"},
 			"decisions": {"type": "array", "items": {"type": "object"}},
-			"payout_info": {"type": ["object", "null"]}
+			"payout_info": {
+				"type": ["object", "null"],
+				"properties": {
+					"bank": {"type": ["string", "null"]},
+					"owner": {"type": ["string", "null"]},
+					"value": {"type": ["string", "null"]}
+				}
+			}
 		}
 	}`
 	benefitsDescription = "Lists the Sotsiaalkindlustusamet benefits of the person logged in, " +
@@ -137,7 +144,7 @@ func projectBenefit(src map[string]json.RawMessage, detail bool) (map[string]any
 		leafField{from: "typeGroup", to: "type_group", kind: leafString},
 		leafField{from: "domain", to: "domain", kind: leafString},
 		leafField{from: "status", to: "status", kind: leafNonEmptyString},
-		leafField{from: "statusFrom", to: "status_from", kind: leafString, nullable: true},
+		leafField{from: "statusFrom", to: "status_from", kind: leafString, nullable: true, optional: true},
 		leafField{from: "startOn", to: "start_on", kind: leafString, nullable: true},
 		leafField{from: "endOn", to: "end_on", kind: leafString, nullable: true},
 		leafField{from: "amount", to: "amount", kind: leafString},
@@ -166,11 +173,11 @@ func projectBenefit(src map[string]json.RawMessage, detail bool) (map[string]any
 	if !detail {
 		return out, nil
 	}
-	if err := projectObjectArrayField(out, src, "decisions", "decisions", false,
+	if err := projectOptionalObjectArrayField(out, src, "decisions", "decisions", false,
 		projectBenefitDecision); err != nil {
 		return nil, err
 	}
-	if err := projectObjectField(out, src, "payoutInfo", "payout_info", true,
+	if err := projectOptionalObjectField(out, src, "payoutInfo", "payout_info", true,
 		projectPayoutInfo); err != nil {
 		return nil, err
 	}
@@ -223,13 +230,15 @@ func projectBenefitDecision(obj map[string]json.RawMessage) (map[string]any, err
 func projectPayoutInfo(obj map[string]json.RawMessage) (map[string]any, error) {
 	out := make(map[string]any)
 	if err := copyLeafFields(out, obj,
-		leafField{from: "bank", to: "bank", kind: leafString, nullable: true},
+		leafField{from: "bank", to: "bank", kind: leafString, nullable: true, optional: true},
 		leafField{from: "owner", to: "owner", kind: leafString, nullable: true},
 	); err != nil {
 		return nil, err
 	}
-	if err := maskAccountField(out, obj, "value", "value", true); err != nil {
-		return nil, err
+	if _, ok := obj["value"]; ok {
+		if err := maskAccountField(out, obj, "value", "value", true); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }

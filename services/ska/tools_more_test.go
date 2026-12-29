@@ -68,10 +68,7 @@ func TestLeaveDaysAgainstFakePortal(t *testing.T) {
 				"type": "CHILD_LEAVE",
 				"child": {"id": "50001010002", "name": "JURI MAASIKAS"},
 				"unused_days": 120,
-				"last_plannable_date": "2026-12-31",
-				"monthly_amount": 1000.5,
-				"monthly_rate": 1.5,
-				"period": {"start_on": "2026-01-01", "end_on": "2026-12-31"}
+				"last_plannable_date": "2026-12-31"
 			}]
 		},
 		"paternity_leave": {

@@ -13,9 +13,9 @@ English snake_case names.
 | Tool | What it returns |
 | --- | --- |
 | `whoami` | the personal code (without the `EE` prefix) and name of the person logged in |
-| `benefits` | the benefits list, including children under `subject_persons`; with an `id`, one benefit with its decisions and masked payout account |
-| `payments` | family benefit payments in pages, newest first; with an `id`, how one payment was calculated, with tax, payout channel (account masked) and monthly totals |
-| `leave_days` | allowance planning (days left, last date to plan) and paternity leave in one answer; a failed part is named in `failed_sections` |
+| `benefits` | the benefits list, including children under `subject_persons`; with an `id`, one benefit with its decisions and masked payout account; measured optional fields are left out when the portal omits them |
+| `payments` | family benefit payments in pages, newest first; with a payout notice UUID `id`, how one payment was calculated, with tax, payout channel (account masked) and monthly totals |
+| `leave_days` | allowance planning (type-specific plan fields) and paternity leave (dates in ISO form) in one answer; a failed part is named in `failed_sections` |
 | `pension` | seniority total, pension date and funded pension visibility with the number of payments |
 | `applications` | disability qualifications, maintenance eligibility, and counts of disability, pension and maintenance allowance applications in separate sections; a failed section is named in `failed_sections` |
 | `inbox` | client inquiry subjects, dates and read flags, plus only the total counts of incoming and other documents |
@@ -140,7 +140,7 @@ an address.
 
 Works, as a plugin behind the [plugin contract](../../docs/service-contract.md).
 
-## What is known about the portal (measured 2026-12-28, GET only)
+## What is known about the portal (measured 2026-12-28 and 2026-12-29, GET only)
 
 - Login starts at `GET /auth/login` and passes through GovSSO to the usual TARA
   page. No extra hosts are needed.
@@ -160,16 +160,26 @@ Works, as a plugin behind the [plugin contract](../../docs/service-contract.md).
 - `GET /auth/gateway/benefit/portal/api/benefits` lists benefits and
   `GET /auth/gateway/benefit/portal/api/benefits/{uuid}` adds decisions, payout
   info and combined offerings. Benefit status words stay unchanged:
-  `MAARATUD` granted, `PEATATUD` suspended, `LOPETATUD` ended.
+  `MAARATUD` granted, `PEATATUD` suspended, `LOPETATUD` ended. Measured on
+  2026-12-29: `statusFrom` may be missing; on the detail `decisions` and
+  `payoutInfo` may be missing, and inside `payoutInfo` `bank` and `value` may
+  be missing. A missing field is left out of the result.
 - `GET /auth/gateway/parental-benefit/portal/api/payout-notice/all?page&size&sort=payoutDate,desc`
-  lists family benefit payout notices in pages; `sort` is required.
-  `GET /auth/gateway/parental-benefit/portal/api/payout-notice/{id}` returns
-  the calculation details.
+  lists family benefit payout notices in pages; `sort` is required. A payout
+  notice `id` is a canonical hyphenated UUID string in the list and detail;
+  `GET /auth/gateway/parental-benefit/portal/api/payout-notice/{id}` takes
+  that UUID and returns the calculation details.
 - `GET /auth/gateway/dashboard/portal/api/allowance-planning` returns
-  `{customerPlanningAllowed, allowancePlans:[…]}` for leave days and the last
-  planning date. `GET /auth/gateway/familyallowance/portal/api/paternity-leave`
-  returns `{births:[…]}`. Allowance type words stay unchanged, for example
-  `CHILD_LEAVE` (child leave) and `CHILD_ALLOWANCE` (child allowance).
+  `{customerPlanningAllowed, allowancePlans:[…]}`. Measured on 2026-12-29, the
+  plan fields depend on `type`: `CHILD_LEAVE` has `child {id, name}`,
+  `unusedDays` and `lastPlannableDate`; `CHILD_ALLOWANCE` and
+  `ALLOWANCE_FOR_FAMILIES_WITH_MANY_CHILDREN` have `monthlyAmount`,
+  `monthlyRate` and `period {startOn, endOn}`. An unknown plan type returns the
+  listed fields that are present.
+  `GET /auth/gateway/familyallowance/portal/api/paternity-leave` returns
+  `{births:[…]}`; its `dateOfBirth` is `dd.mm.yyyy` and is returned as
+  `YYYY-MM-DD`. Allowance type words stay unchanged, for example `CHILD_LEAVE`
+  (child leave) and `CHILD_ALLOWANCE` (child allowance).
 - `GET /auth/gateway/pension-seniority/portal/api/qualifying-periods/seniority-total`
   returns `{years, months, days}`;
   `GET /auth/gateway/pension-application/portal/api/applicant/pension-data`

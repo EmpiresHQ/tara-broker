@@ -23,7 +23,7 @@ const (
 		"properties": {
 			"id": {
 				"type": "string",
-				"description": "Payout notice id from the list; leave it out to list payments."
+				"description": "Payout notice UUID from the list; leave it out to list payments."
 			},
 			"limit": {
 				"type": "integer",
@@ -47,7 +47,7 @@ const (
 			"offset": {"type": "integer"},
 			"complete": {"type": "boolean"},
 			"next_offset": {"type": "integer"},
-			"id": {},
+			"id": {"type": "string"},
 			"payout_date": {"type": "string"},
 			"payout_amount": {},
 			"confirmation_date": {"type": "string"},
@@ -61,8 +61,8 @@ const (
 		}
 	}`
 	paymentsDescription = "Lists Sotsiaalkindlustusamet family benefit payments newest first, or with " +
-		"an id returns how one payment was calculated, including income tax, payout channel and " +
-		"monthly totals. Account numbers are masked."
+		"a payout notice UUID from the list returns how one payment was calculated, including income tax, " +
+		"payout channel and monthly totals. Account numbers are masked."
 )
 
 // paymentArgs are the closed arguments of the payments tool.
@@ -99,7 +99,7 @@ func (s *Service) handlePayments(ctx context.Context, op *tara.Op, args json.Raw
 			return nil, errInvalidArguments
 		}
 		id := *in.ID
-		if _, ok := parsePositiveInt(id); !ok {
+		if !validPaymentID(id) {
 			return nil, errInvalidArguments
 		}
 		var raw map[string]json.RawMessage

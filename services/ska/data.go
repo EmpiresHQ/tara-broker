@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
+	"time"
 
 	"github.com/EmpiresHQ/tara-broker/service"
 	"github.com/EmpiresHQ/tara-broker/tara"
@@ -106,6 +106,7 @@ const (
 	leafFilteredNonEmptyString
 	leafFilteredID
 	leafDate
+	leafDayFirstDate
 	leafAmount
 )
 
@@ -114,15 +115,20 @@ type leafField struct {
 	from, to string
 	kind     leafKind
 	nullable bool
+	optional bool
 }
 
 // copyLeafFields validates every listed leaf field and copies it unchanged
-// under its snake_case name. Missing, null when not nullable, or a container
-// where a leaf belongs is an unreadable answer.
+// under its snake_case name. A missing optional field is left out; a missing
+// required field, null when not nullable, or a container where a leaf belongs
+// is an unreadable answer.
 func copyLeafFields(out map[string]any, src map[string]json.RawMessage, fields ...leafField) error {
 	for _, field := range fields {
 		raw, ok := src[field.from]
 		if !ok {
+			if field.optional {
+				continue
+			}
 			return errUnreadableAnswer
 		}
 		if isJSONNull(raw) {
@@ -152,12 +158,27 @@ func copyLeafFields(out map[string]any, src map[string]json.RawMessage, fields .
 			} else {
 				out[field.to] = raw
 			}
+		case leafDayFirstDate:
+			var value string
+			if err := json.Unmarshal(raw, &value); err != nil {
+				return errUnreadableAnswer
+			}
+			parsed, err := time.Parse(dayFirstDateLayout, value)
+			if err != nil {
+				return errUnreadableAnswer
+			}
+			out[field.to] = parsed.Format(isoDateLayout)
 		default:
 			out[field.to] = raw
 		}
 	}
 	return nil
 }
+
+const (
+	dayFirstDateLayout = "02.01.2006"
+	isoDateLayout      = "2006-01-02"
+)
 
 func trimmedFirst(raw json.RawMessage) []byte {
 	return bytes.TrimSpace(raw)
@@ -187,16 +208,8 @@ func validLeaf(raw json.RawMessage, kind leafKind) bool {
 		var value string
 		return json.Unmarshal(trimmed, &value) == nil && validBenefitID(value)
 	case leafPaymentID:
-		if trimmed[0] == '"' {
-			var value string
-			if json.Unmarshal(trimmed, &value) != nil {
-				return false
-			}
-			_, ok := parsePositiveInt(value)
-			return ok
-		}
-		var value int64
-		return isJSONNumber(trimmed) && json.Unmarshal(trimmed, &value) == nil && value > 0
+		var value string
+		return json.Unmarshal(trimmed, &value) == nil && validPaymentID(value)
 	case leafID:
 		if trimmed[0] == '"' {
 			var value string
@@ -246,6 +259,13 @@ func validLeaf(raw json.RawMessage, kind leafKind) bool {
 	case leafDate:
 		var value string
 		return json.Unmarshal(trimmed, &value) == nil && validDateShape(value)
+	case leafDayFirstDate:
+		var value string
+		if json.Unmarshal(trimmed, &value) != nil {
+			return false
+		}
+		parsed, err := time.Parse(dayFirstDateLayout, value)
+		return err == nil && parsed.Format(dayFirstDateLayout) == value
 	case leafAmount:
 		if trimmed[0] == '"' {
 			var value string
@@ -329,6 +349,26 @@ func projectObjectArrayField(out map[string]any, src map[string]json.RawMessage,
 	}
 	out[to] = projected
 	return nil
+}
+
+// projectOptionalObjectField projects one listed object member only when it
+// is present; a missing member is left out of the result.
+func projectOptionalObjectField(out map[string]any, src map[string]json.RawMessage, from, to string, nullable bool,
+	project func(map[string]json.RawMessage) (map[string]any, error)) error {
+	if _, ok := src[from]; !ok {
+		return nil
+	}
+	return projectObjectField(out, src, from, to, nullable, project)
+}
+
+// projectOptionalObjectArrayField projects one listed array member only when
+// it is present; a missing member is left out of the result.
+func projectOptionalObjectArrayField(out map[string]any, src map[string]json.RawMessage, from, to string, nullable bool,
+	project func(map[string]json.RawMessage) (map[string]any, error)) error {
+	if _, ok := src[from]; !ok {
+		return nil
+	}
+	return projectObjectArrayField(out, src, from, to, nullable, project)
 }
 
 // maskAccountField masks one listed required account member: only its last
@@ -425,17 +465,9 @@ func validBenefitID(id string) bool {
 	return true
 }
 
-// validPaymentID accepts the positive decimal id form of a payout notice.
+// validPaymentID accepts the canonical hyphenated UUID form of a payout notice id.
 func validPaymentID(id string) bool {
-	if len(id) < 1 || len(id) > 20 {
-		return false
-	}
-	for i := 0; i < len(id); i++ {
-		if id[i] < '0' || id[i] > '9' {
-			return false
-		}
-	}
-	return true
+	return validBenefitID(id)
 }
 
 // decodeCount reads a nonnegative JSON integer. A missing, null, negative or
@@ -449,16 +481,4 @@ func decodeCount(raw json.RawMessage) (int, error) {
 		return 0, errUnreadableAnswer
 	}
 	return int(n), nil
-}
-
-// parsePositiveInt parses a canonical positive decimal path id.
-func parsePositiveInt(id string) (int, bool) {
-	if !validPaymentID(id) {
-		return 0, false
-	}
-	n, err := strconv.Atoi(id)
-	if err != nil || n <= 0 {
-		return 0, false
-	}
-	return n, true
 }

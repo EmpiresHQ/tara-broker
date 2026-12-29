@@ -48,9 +48,6 @@ const fakeSKAAllowancePlanningJSON = `{
       },
       "unusedDays": 120,
       "lastPlannableDate": "2026-12-31",
-      "monthlyAmount": 1000.5,
-      "monthlyRate": 1.5,
-      "period": {"startOn": "2026-01-01", "endOn": "2026-12-31"},
       "subjects": [{"id": "50001010002", "name": "SUBJECTSECRET"}],
       "Dropped": "TOPSECRET"
     }
@@ -63,7 +60,7 @@ const fakeSKAPaternityLeaveJSON = `{
     {
       "id": 9001,
       "allowanceType": "PATERNITY_LEAVE",
-      "dateOfBirth": "2026-02-01",
+      "dateOfBirth": "01.02.2026",
       "plannedDays": 10,
       "unplannedDays": 20,
       "planningAllowed": true,
