@@ -13,6 +13,7 @@ import (
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
 	"github.com/EmpiresHQ/tara-broker/tara/taratest"
+	"github.com/EmpiresHQ/tara-broker/testutil/storetest"
 )
 
 const (
@@ -58,12 +59,7 @@ func guardsOfThisTask(d *Dashboard, next http.Handler) http.Handler {
 // openStore opens a store in a directory of its own.
 func openStore(t *testing.T) *store.Store {
 	t.Helper()
-	s, err := store.Open(filepath.Join(t.TempDir(), "state"))
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	t.Cleanup(func() { s.Close() })
-	return s
+	return storetest.OpenEmpty(t, filepath.Join(t.TempDir(), "state"))
 }
 
 // newDashboardWithStore builds a dashboard over s, with testHost allowed.

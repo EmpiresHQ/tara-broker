@@ -385,7 +385,7 @@ func waitStepEntered(t *testing.T, p *pausedUnlockStep) {
 	t.Helper()
 	select {
 	case <-p.entered:
-	case <-time.After(time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("the unlock step did not start")
 	}
 }

@@ -381,7 +381,7 @@ func TestLoginWithCardAttemptWaitJoinAndAudit(t *testing.T) {
 	var res *mcp.CallToolResult
 	select {
 	case res = <-done:
-	case <-time.After(1500 * time.Millisecond):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("the in-progress answer did not arrive")
 	}
 	if ans := decodeCardAnswer(t, res); ans.State != "in_progress" {
@@ -407,7 +407,7 @@ func TestLoginWithCardAttemptWaitJoinAndAudit(t *testing.T) {
 	var res2 *mcp.CallToolResult
 	select {
 	case res2 = <-done2:
-	case <-time.After(1500 * time.Millisecond):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("the joined answer did not arrive")
 	}
 	if ans := decodeCardAnswer(t, res2); ans.State != "connected" {
@@ -457,7 +457,7 @@ func TestLoginWithCardFailureWindowAcrossTokens(t *testing.T) {
 		var first *mcp.CallToolResult
 		select {
 		case first = <-done:
-		case <-time.After(1500 * time.Millisecond):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("the failed answer did not arrive")
 		}
 		if !first.IsError {
@@ -487,7 +487,7 @@ func TestLoginWithCardFailureWindowAcrossTokens(t *testing.T) {
 			if ans := decodeCardAnswer(t, res); ans.State != "connected" {
 				t.Fatalf("answer after the wait = %q, want connected", ans.State)
 			}
-		case <-time.After(1500 * time.Millisecond):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("the answer after the wait did not arrive")
 		}
 	})
@@ -712,7 +712,7 @@ func TestLoginWithCardSingleDeadlineAcrossSlowSessionCheck(t *testing.T) {
 		if ans := decodeCardAnswer(t, got.res); ans.State != "in_progress" {
 			t.Fatalf("answer after one admission deadline = %q, want in_progress", ans.State)
 		}
-	case <-time.After(1000 * time.Millisecond):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("the handler did not stop at the admission deadline after the slow session check")
 	}
 }
@@ -821,7 +821,7 @@ func TestLoginWithCardPausedJoinDoesNotStartFreshAttempt(t *testing.T) {
 	env.clock.Advance(tara.LoginPoll)
 	select {
 	case <-done1:
-	case <-time.After(1000 * time.Millisecond):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("the first caller did not observe the failed attempt")
 	}
 }
@@ -871,7 +871,7 @@ func TestLoginWithCardDeadlineCancelsHeldSessionCheck(t *testing.T) {
 	var got reply
 	select {
 	case got = <-ch:
-	case <-time.After(1000 * time.Millisecond):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("the card tool did not stop at the admission deadline")
 	}
 	if got.err != nil {
@@ -880,7 +880,7 @@ func TestLoginWithCardDeadlineCancelsHeldSessionCheck(t *testing.T) {
 	requireLoginErrorText(t, got.res, "upstream_failure: the portal session could not be checked, try again later")
 	select {
 	case <-wrapper.canceled:
-	case <-time.After(1000 * time.Millisecond):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("the held session check context was not cancelled")
 	}
 	if g := len(brokerCallsWith(env.broker, "BeginLogin")); g != 0 {
@@ -953,7 +953,7 @@ func TestLoginWithCardConnectedAnswerReauthorizes(t *testing.T) {
 		var got reply
 		select {
 		case got = <-ch:
-		case <-time.After(1000 * time.Millisecond):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("card tool did not finish after reauthorization")
 		}
 		if got.err != nil {
@@ -986,7 +986,7 @@ func TestLoginWithCardConnectedAnswerReauthorizes(t *testing.T) {
 		var got reply
 		select {
 		case got = <-ch:
-		case <-time.After(1000 * time.Millisecond):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("card tool did not finish after principal replacement")
 		}
 		if got.err != nil {
@@ -1025,12 +1025,12 @@ func TestLoginWithCardJoinLosesGrantDuringWait(t *testing.T) {
 	var resA, resB *mcp.CallToolResult
 	select {
 	case resA = <-doneA:
-	case <-time.After(1500 * time.Millisecond):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("starter answer did not arrive")
 	}
 	select {
 	case resB = <-doneB:
-	case <-time.After(1500 * time.Millisecond):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("joiner answer did not arrive")
 	}
 	if ans := decodeCardAnswer(t, resA); ans.State != "connected" {

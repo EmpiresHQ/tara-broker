@@ -19,7 +19,7 @@ import (
 // waits for goroutines only and never moves a clock.
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(fakeportal.WaitLimit)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
@@ -294,7 +294,7 @@ func TestConnectedSessionExpiresByClock(t *testing.T) {
 		if err == nil || err.Error() != "not_connected: session expired" {
 			t.Fatalf("the pending operation got %q, want %q", errorText(err), "not_connected: session expired")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatalf("the pending operation was not answered when the session expired by the clock")
 	}
 	select {
@@ -302,7 +302,7 @@ func TestConnectedSessionExpiresByClock(t *testing.T) {
 		if err == nil || err.Error() != "not_connected: session expired" {
 			t.Fatalf("the waiting Rediscover got %q, want %q", errorText(err), "not_connected: session expired")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatalf("the waiting Rediscover was not answered when the session expired by the clock")
 	}
 }

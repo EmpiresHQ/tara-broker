@@ -221,12 +221,12 @@ func (f *finesFake) WaitRequest(t *testing.T, method, path string) {
 			return
 		}
 		if deadline == nil {
-			deadline = time.After(2 * time.Second)
+			deadline = time.After(fakeportal.WaitLimit)
 		}
 		select {
 		case <-arrived:
 		case <-deadline:
-			t.Fatalf("no %s %s request arrived within 2s of real time", method, path)
+			t.Fatalf("no %s %s request arrived within the real-time wait limit", method, path)
 		}
 	}
 }

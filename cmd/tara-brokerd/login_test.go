@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 	"github.com/skip2/go-qrcode"
 )
 
@@ -275,7 +276,7 @@ func TestCLIRejectsTARAClassic(t *testing.T) {
 	}
 	select {
 	case <-servicesSeen:
-	case <-time.After(time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Errorf("the command did not read GET /v1/services before refusing")
 	}
 	select {
@@ -504,7 +505,7 @@ func TestInterruptOldAttempt(t *testing.T) {
 		cancel()
 	case code := <-resultCh:
 		t.Fatalf("login exited with code %d before the event stream was open", code)
-	case <-time.After(2 * time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("the event stream did not open")
 	}
 
@@ -513,7 +514,7 @@ func TestInterruptOldAttempt(t *testing.T) {
 		if code != 130 {
 			t.Fatalf("exit code = %d, want 130", code)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		cancel()
 		t.Fatal("login did not exit after the interrupt")
 	}
@@ -525,7 +526,7 @@ func TestInterruptOldAttempt(t *testing.T) {
 		if req.URL.RawQuery != "attempt_id=attempt-1" {
 			t.Errorf("DELETE query = %q, want only attempt_id=attempt-1", req.URL.RawQuery)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Errorf("no scoped DELETE request reached the control socket after the interrupt")
 	}
 	if len(deletes) != 0 {
@@ -984,7 +985,7 @@ func TestLoginInterruptDuringPostAnswer(t *testing.T) {
 		if code != 130 {
 			t.Fatalf("exit code = %d, want 130", code)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("login did not exit after the interrupt")
 	}
 	select {
@@ -1049,7 +1050,7 @@ func TestLoginInterruptDuringPartialEvent(t *testing.T) {
 		if code != 130 {
 			t.Fatalf("exit code = %d, want 130", code)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("login did not exit after the interrupt")
 	}
 	select {
@@ -1057,7 +1058,7 @@ func TestLoginInterruptDuringPartialEvent(t *testing.T) {
 		if req.URL.RawQuery != "attempt_id=attempt-1" {
 			t.Errorf("DELETE query = %q, want attempt_id=attempt-1", req.URL.RawQuery)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Errorf("no scoped DELETE request reached the control socket after the interrupt")
 	}
 	if stdout.Len() != 0 {
@@ -1120,7 +1121,7 @@ func TestLoginInterruptCancels(t *testing.T) {
 		if code != 130 {
 			t.Fatalf("exit code = %d, want 130", code)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		cancel()
 		t.Fatal("login did not exit after the interrupt")
 	}
@@ -1130,7 +1131,7 @@ func TestLoginInterruptCancels(t *testing.T) {
 		if req.URL.RawQuery != "attempt_id=attempt-1" {
 			t.Errorf("DELETE query = %q, want attempt_id=attempt-1", req.URL.RawQuery)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Errorf("no scoped DELETE request reached the control socket after the interrupt")
 	}
 	if stdout.Len() != 0 {
@@ -1184,7 +1185,7 @@ func TestInterruptClearsTerminalPrompt(t *testing.T) {
 	}()
 	select {
 	case <-out.seen:
-	case <-time.After(2 * time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		cancel()
 		t.Fatal("the QR prompt was never drawn before the interrupt")
 	}
@@ -1194,7 +1195,7 @@ func TestInterruptClearsTerminalPrompt(t *testing.T) {
 		if code != 130 {
 			t.Fatalf("exit code = %d, want 130", code)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		cancel()
 		t.Fatal("login did not exit after the interrupt")
 	}
@@ -1203,7 +1204,7 @@ func TestInterruptClearsTerminalPrompt(t *testing.T) {
 		if req.URL.RawQuery != "attempt_id=attempt-1" {
 			t.Errorf("DELETE query = %q, want attempt_id=attempt-1", req.URL.RawQuery)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Errorf("no scoped DELETE request reached the control socket after the interrupt")
 	}
 	got := out.String()

@@ -222,7 +222,7 @@ func (p *Portal) SetCookieNext(method, path string, c *http.Cookie) {
 
 // WaitRequest blocks until a request with this method and path has arrived
 // (also one that is being held). A request that arrived earlier counts. After
-// 2 s of real time it calls t.Fatalf.
+// WaitLimit of real time it calls t.Fatalf.
 func (p *Portal) WaitRequest(t testing.TB, method, path string) {
 	t.Helper()
 	var deadline <-chan time.Time // created on the first wait, not before
@@ -247,12 +247,12 @@ func (p *Portal) WaitRequest(t testing.TB, method, path string) {
 			return
 		}
 		if deadline == nil {
-			deadline = time.After(2 * time.Second)
+			deadline = time.After(WaitLimit)
 		}
 		select {
 		case <-arrived:
 		case <-deadline:
-			t.Fatalf("no %s %s request arrived within 2s of real time", method, path)
+			t.Fatalf("no %s %s request arrived within the real-time wait limit", method, path)
 		}
 	}
 }

@@ -134,8 +134,8 @@ func waitParked(t *testing.T, hk *housekeeping) {
 	t.Helper()
 	select {
 	case <-hk.parked:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("the housekeeping pass did not register its next timer within 2s of real time")
+	case <-time.After(fakeportal.WaitLimit):
+		t.Fatalf("the housekeeping pass did not register its next timer within the real-time wait limit")
 	}
 }
 
@@ -263,8 +263,8 @@ func TestStopDuringTrim(t *testing.T) {
 	clock.Advance(10 * time.Minute)
 	select {
 	case <-st.firstTrimBegun:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("the trim did not start within 2s of real time")
+	case <-time.After(fakeportal.WaitLimit):
+		t.Fatalf("the trim did not start within the real-time wait limit")
 	}
 
 	// Stop is asked for while the first batch is inside the store, and only then
@@ -274,7 +274,7 @@ func TestStopDuringTrim(t *testing.T) {
 	close(hold)
 	select {
 	case <-hk.done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatalf("the housekeeping pass did not stop after its held batch finished")
 	}
 	if n := len(st.trimCalls()); n != 1 {

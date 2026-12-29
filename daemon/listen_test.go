@@ -10,6 +10,7 @@ import (
 
 	"github.com/EmpiresHQ/tara-broker/store"
 	"github.com/EmpiresHQ/tara-broker/tara"
+	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
 
 // TestConfiguredBase proves the one-time viewer origin comes from the first
@@ -140,7 +141,7 @@ func TestConfiguredBase(t *testing.T) {
 			if err == nil {
 				t.Fatal("the daemon stopped without an error for a hostile configured dashboard host")
 			}
-		case <-time.After(time.Second):
+		case <-time.After(fakeportal.WaitLimit):
 			_ = h.stop(t)
 			t.Fatal("the daemon neither failed nor reported ready with a hostile configured dashboard host")
 		}

@@ -600,7 +600,7 @@ func TestConcurrentClaim(t *testing.T) {
 			if out.res != good {
 				t.Fatal("the browser runner did not receive the submitted result")
 			}
-		case <-time.After(time.Second):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("the browser runner did not wake on the submitted result")
 		}
 		if err := c.SubmitBrowser(runService, id, winner.viewer, good); err == nil {
@@ -650,7 +650,7 @@ func TestOldViewerBlocked(t *testing.T) {
 			if out.err == nil {
 				t.Fatal("the first attempt's browser runner returned success after replacement")
 			}
-		case <-time.After(time.Second):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("replacing the attempt did not release its browser runner")
 		}
 	}
@@ -710,7 +710,7 @@ func TestOldViewerBlocked(t *testing.T) {
 		if out.err != nil || out.res != fresh {
 			t.Fatal("the replacement browser runner did not receive its fresh result")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("the replacement browser runner did not wake")
 	}
 
@@ -761,7 +761,7 @@ func TestCancelDuringBrowser(t *testing.T) {
 			if out.err == nil {
 				t.Fatal("a cancelled browser interaction returned success")
 			}
-		case <-time.After(time.Second):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("cancelling the attempt did not release the browser runner")
 		}
 		late := authn.BrowserResult{
@@ -840,7 +840,7 @@ func TestCancelDuringBrowser(t *testing.T) {
 			if out.err == nil {
 				t.Fatal("a browser interaction with a canceled caller context returned success")
 			}
-		case <-time.After(time.Second):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("canceling the caller context did not release the browser runner")
 		}
 		if _, err := c.ClaimBrowser(runService, id, "viewer-after-cancel"); err == nil {
@@ -872,7 +872,7 @@ func TestCancelDuringBrowser(t *testing.T) {
 			if out.err == nil {
 				t.Fatal("a claimed browser interaction with a canceled caller context returned success")
 			}
-		case <-time.After(time.Second):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("canceling the caller context did not release the claimed browser runner")
 		}
 		late := authn.BrowserResult{
@@ -927,7 +927,7 @@ func TestCancelDuringBrowser(t *testing.T) {
 			if out.err == nil {
 				t.Fatal("a browser interaction in a closed runtime returned success")
 			}
-		case <-time.After(time.Second):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("closing the runtime did not release the browser runner")
 		}
 		late := authn.BrowserResult{

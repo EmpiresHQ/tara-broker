@@ -350,8 +350,8 @@ func TestSwitchUnsettledPersistence(t *testing.T) {
 		var run identityRun
 		select {
 		case run = <-done:
-		case <-time.After(2 * time.Second):
-			t.Fatal("the switch did not return within 2 s after release")
+		case <-time.After(fakeportal.WaitLimit):
+			t.Fatal("the switch did not return within the real-time wait limit after release")
 		}
 		if run.err != nil {
 			t.Fatalf("the confirmed switch returned code %q, want none", CodeOf(run.err))

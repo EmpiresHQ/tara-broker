@@ -130,8 +130,8 @@ func waitStartError(t *testing.T, h *runHandle) error {
 	case <-h.ready:
 		_ = h.stop(t)
 		t.Fatalf("run started and called ready, want the start to fail")
-	case <-time.After(5 * time.Second):
-		t.Fatalf("run neither called ready nor returned within 5s of real time")
+	case <-time.After(fakeportal.WaitLimit):
+		t.Fatalf("run neither called ready nor returned within the real-time wait limit")
 	}
 	return nil
 }

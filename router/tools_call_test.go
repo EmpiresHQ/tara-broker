@@ -170,7 +170,7 @@ func (f *callFixture) callInBackground(ctx context.Context, args any) <-chan out
 // the test, not for time to pass in the code under test.
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(fakeportal.WaitLimit)
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)

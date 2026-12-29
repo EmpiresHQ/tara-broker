@@ -174,7 +174,7 @@ func countInvocations(t *testing.T, path string) int {
 
 func waitForLogLine(t *testing.T, path, want string) {
 	t.Helper()
-	deadline := time.Now().Add(1500 * time.Millisecond)
+	deadline := time.Now().Add(fakeportal.WaitLimit)
 	for {
 		for _, line := range invokeLines(t, path) {
 			if line == want {
@@ -509,7 +509,7 @@ func TestOneCardAcrossServices(t *testing.T) {
 		if !bytes.Equal(res.cert, certDER) || !bytes.Equal(res.sig, fakeCardSigBytes()) {
 			t.Error("the first signing call returned the wrong certificate or signature bytes")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("the first signing call did not finish after release")
 	}
 

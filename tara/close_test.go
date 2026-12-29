@@ -6,19 +6,21 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/EmpiresHQ/tara-broker/testutil/fakeportal"
 )
 
 // closeMessage is what a shutdown answers: the whole text, so that a change of
 // wording is a failing test and not a surprise for an agent.
 const closeMessage = "not_connected: shutting down"
 
-// waitClosed fails the test unless ch is closed within 2 s of real time.
+// waitClosed fails the test unless ch is closed within the real-time wait limit.
 func waitClosed(t *testing.T, what string, ch <-chan struct{}) {
 	t.Helper()
 	select {
 	case <-ch:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("%s within 2 s of real time", what)
+	case <-time.After(fakeportal.WaitLimit):
+		t.Fatalf("%s within the real-time wait limit", what)
 	}
 }
 
@@ -85,8 +87,8 @@ func TestCloseFailsQueued(t *testing.T) {
 	select {
 	case err := <-queued:
 		rec.expect(t, err, closeMessage)
-	case <-time.After(2 * time.Second):
-		t.Fatalf("Close did not fail the queued operation within 2 s of real time")
+	case <-time.After(fakeportal.WaitLimit):
+		t.Fatalf("Close did not fail the queued operation within the real-time wait limit")
 	}
 
 	select {
@@ -94,7 +96,7 @@ func TestCloseFailsQueued(t *testing.T) {
 		if err == nil || err.Error() != closeMessage {
 			t.Fatalf("a caller waiting for a discovery got %v, want %q", err, closeMessage)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatalf("Close left a caller of Rediscover without an answer")
 	}
 	waitClosed(t, "Close did not cancel the login attempt", loginCancelled)
@@ -256,8 +258,8 @@ func TestCloseCancelsAfterGrace(t *testing.T) {
 			t.Fatalf("Close cancelled the running operation after %v, want the whole grace of %v to run out first",
 				waited, f.c.shutdownGrace)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("Close did not cancel the running operation within 2 s of real time")
+	case <-time.After(fakeportal.WaitLimit):
+		t.Fatalf("Close did not cancel the running operation within the real-time wait limit")
 	}
 	waitClosed(t, "Close did not return after cutting the operation", closed)
 	if err := <-errc; CodeOf(err) != CodeTimeout {

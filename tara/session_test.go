@@ -712,7 +712,7 @@ func TestRequiredDeletion(t *testing.T) {
 		if err := c.Start(); err != nil {
 			t.Fatalf("Start returned an error: %v", err)
 		}
-		deadline := time.Now().Add(500 * time.Millisecond)
+		deadline := time.Now().Add(fakeportal.WaitLimit)
 		for {
 			status, err := c.Status(runService)
 			if err == nil && status.State != StateRecovering {

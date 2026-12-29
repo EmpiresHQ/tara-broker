@@ -130,7 +130,7 @@ func TestChromeTransportTalksToLocalTLS(t *testing.T) {
 		if got != 2 {
 			t.Errorf("the server saw protocol major %d, want 2", got)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("the server's handler was not called")
 	}
 

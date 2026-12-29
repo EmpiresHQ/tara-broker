@@ -221,7 +221,7 @@ func TestSecondPasswordLoginWithConcurrentSessionSave(t *testing.T) {
 		if err != nil {
 			t.Fatalf("concurrent session save: %v", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("concurrent session save hung during the second password login")
 	}
 	if got := countRequests(p, http.MethodGet, "/sso/token-info"); got != 1 {

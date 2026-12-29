@@ -254,7 +254,7 @@ func newWriteEnv(t *testing.T, partial bool) *writeEnv {
 		clock.ClearWaiters()
 		_ = st.Close()
 	})
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(fakeportal.WaitLimit)
 	for {
 		status, err := core.Status(writeServiceName)
 		if err == nil && status.State == tara.StateConnected {

@@ -1,7 +1,6 @@
 package tara
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
@@ -18,7 +17,7 @@ import (
 
 // careWaitTimeout bounds the real-time waits of the care worker tests on
 // channels; the injected fake clock is never advanced by a wait.
-const careWaitTimeout = time.Second
+const careWaitTimeout = fakeportal.WaitLimit
 
 // careCall is the snapshot of one ReadCare callback: who it acted as and the
 // clock time the core supplied.
@@ -1003,7 +1002,7 @@ func TestCareWorkerCancel(t *testing.T) {
 // outcome, and that neither the audit rows nor the logs carry personal codes,
 // care values or plugin error text.
 func TestCareAuditNoMedicalFields(t *testing.T) {
-	var logs bytes.Buffer
+	var logs fakeportal.LogBuffer
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	env := newCareWorkerEnvWithLogger(t, logger)
 
@@ -1102,6 +1101,9 @@ func TestCareAuditNoMedicalFields(t *testing.T) {
 		checkCareAuditNoMarkers(t, r, markers)
 	}
 
+	fakeportal.Eventually(t, func() bool {
+		return strings.Contains(logs.String(), "care check failed")
+	})
 	text := logs.String()
 	if text == "" {
 		t.Error("the failed care check wrote no log line")

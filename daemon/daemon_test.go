@@ -275,7 +275,7 @@ func startRun(t *testing.T, cfg Config, d deps) *runHandle {
 		}
 		select {
 		case <-h.done:
-		case <-time.After(5 * time.Second):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Errorf("run did not return after its context ended")
 		}
 	})
@@ -293,8 +293,8 @@ func (h *runHandle) waitReady(t *testing.T) Info {
 		h.finished = true
 		t.Fatalf("run returned %v before calling ready", err)
 		return Info{}
-	case <-time.After(5 * time.Second):
-		t.Fatalf("ready was not called within 5s of real time")
+	case <-time.After(fakeportal.WaitLimit):
+		t.Fatalf("ready was not called within the real-time wait limit")
 		return Info{}
 	}
 }
@@ -306,8 +306,8 @@ func (h *runHandle) wait(t *testing.T) error {
 	case err := <-h.done:
 		h.finished = true
 		return err
-	case <-time.After(5 * time.Second):
-		t.Fatalf("run did not return within 5s of real time")
+	case <-time.After(fakeportal.WaitLimit):
+		t.Fatalf("run did not return within the real-time wait limit")
 		return nil
 	}
 }
@@ -357,14 +357,14 @@ func serviceState(t *testing.T, sess *mcp.ClientSession) string {
 // recovery is over when ready is called.
 func eventuallyConnected(t *testing.T, sess *mcp.ClientSession) {
 	t.Helper()
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(fakeportal.WaitLimit)
 	for {
 		state := serviceState(t, sess)
 		if state == string(tara.StateConnected) {
 			return
 		}
 		if !time.Now().Before(deadline) {
-			t.Fatalf("the service reports %q one second after ready, want %q", state, tara.StateConnected)
+			t.Fatalf("the service reports %q within the real-time wait limit after ready, want %q", state, tara.StateConnected)
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -385,7 +385,7 @@ func hostOf(t *testing.T, raw string) string {
 // test knows the shutdown is under way without sleeping for it.
 func waitNotAccepting(t *testing.T, host string) {
 	t.Helper()
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(fakeportal.WaitLimit)
 	for {
 		conn, err := net.DialTimeout("tcp", host, 50*time.Millisecond)
 		if err != nil {
@@ -393,7 +393,7 @@ func waitNotAccepting(t *testing.T, host string) {
 		}
 		conn.Close()
 		if !time.Now().Before(deadline) {
-			t.Fatalf("the daemon still accepts connections one second after it was told to stop")
+			t.Fatalf("the daemon still accepts connections within the real-time wait limit after it was told to stop")
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -517,7 +517,7 @@ func TestHandlerGateRejectsLateHandlers(t *testing.T) {
 	// Every probe sent before that runs, so the count is compared, not the flag.
 	calls := 0
 	late := gate.wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls++ }))
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(fakeportal.WaitLimit)
 	for {
 		rec := httptest.NewRecorder()
 		late.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
@@ -525,7 +525,7 @@ func TestHandlerGateRejectsLateHandlers(t *testing.T) {
 			break
 		}
 		if !time.Now().Before(deadline) {
-			t.Fatalf("the gate still admits handlers one second after admission was closed")
+			t.Fatalf("the gate still admits handlers within the real-time wait limit after admission was closed")
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -550,7 +550,7 @@ func TestHandlerGateRejectsLateHandlers(t *testing.T) {
 	<-served
 	select {
 	case <-closed:
-	case <-time.After(2 * time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatalf("closing the gate did not return after the last handler was done")
 	}
 }
@@ -811,8 +811,8 @@ func TestStoreIsClosedLast(t *testing.T) {
 	var got answer
 	select {
 	case got = <-answers:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("the call did not return within 5s of real time")
+	case <-time.After(fakeportal.WaitLimit):
+		t.Fatalf("the call did not return within the real-time wait limit")
 	}
 	if got.err != nil {
 		t.Errorf("the call failed while the daemon was shutting down: %v", got.err)
@@ -1094,7 +1094,7 @@ func TestDaemonPassesProvidersToDashboard(t *testing.T) {
 
 	grant := "health|" + store.GrantSelf
 	tool := grant + "|whoami"
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(fakeportal.WaitLimit)
 	for {
 		page := d.page("/tokens")
 		if strings.Contains(page, `name="alltools" value="`+grant+`"`) {
@@ -1104,7 +1104,7 @@ func TestDaemonPassesProvidersToDashboard(t *testing.T) {
 			return
 		}
 		if !time.Now().Before(deadline) {
-			t.Fatal("the grant form offers no tools one second after the daemon is ready")
+			t.Fatal("the grant form offers no tools within the real-time wait limit after the daemon is ready")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

@@ -128,7 +128,7 @@ func advanceWhenWaiting(clock *fakeportal.FakeClock) {
 // finished, it advances the clock by one poll when the router is waiting on it.
 func awaitCardToolReply(t *testing.T, clock *fakeportal.FakeClock, st *store.Store, before int, ch <-chan cardToolReply) cardToolReply {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(fakeportal.WaitLimit)
 	for {
 		select {
 		case r := <-ch:
@@ -139,7 +139,7 @@ func awaitCardToolReply(t *testing.T, clock *fakeportal.FakeClock, st *store.Sto
 			advanceWhenWaiting(clock)
 		}
 		if !time.Now().Before(deadline) {
-			t.Fatal("login_with_card did not answer within 5s of real time")
+			t.Fatal("login_with_card did not answer within the real-time wait limit")
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -176,7 +176,7 @@ func callCardToolInProgress(t *testing.T, sess *mcp.ClientSession, p *fakeportal
 		})
 		ch <- cardToolReply{res, err}
 	}()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(fakeportal.WaitLimit)
 	for {
 		select {
 		case r := <-ch:
@@ -191,7 +191,7 @@ func callCardToolInProgress(t *testing.T, sess *mcp.ClientSession, p *fakeportal
 		}
 		advanceWhenWaiting(p.Clock)
 		if !time.Now().Before(deadline) {
-			t.Fatal("login_with_card did not answer within 5s of real time")
+			t.Fatal("login_with_card did not answer within the real-time wait limit")
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -1005,7 +1005,7 @@ func TestLoginWithCardDaemonLiveRecoveringWithoutPIN(t *testing.T) {
 	var got reply
 	select {
 	case got = <-ch:
-	case <-time.After(1500 * time.Millisecond):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("login_with_card did not answer for a live recovering session")
 	}
 	if got.err != nil {
@@ -1055,7 +1055,7 @@ func TestLoginWithCardDaemonSimultaneousRequests(t *testing.T) {
 		var got reply
 		select {
 		case got = <-ch:
-		case <-time.After(1500 * time.Millisecond):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("simultaneous card tool request did not finish")
 		}
 		if got.err != nil {

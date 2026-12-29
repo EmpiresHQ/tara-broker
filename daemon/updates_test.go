@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -107,8 +106,8 @@ func waitUpdateParked(t *testing.T, u *updater) {
 	t.Helper()
 	select {
 	case <-u.parked:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("the update loop did not register its next timer within 2s of real time")
+	case <-time.After(fakeportal.WaitLimit):
+		t.Fatalf("the update loop did not register its next timer within the real-time wait limit")
 	}
 }
 
@@ -531,7 +530,7 @@ func TestUpdateErrorKeepsRunning(t *testing.T) {
 		}
 		exe := updateTestExe(t)
 		replaceCalled := false
-		var logBuf bytes.Buffer
+		var logBuf fakeportal.LogBuffer
 		u := newUpdater(updateSettings{
 			clock:      clock,
 			checker:    checker,
@@ -574,6 +573,9 @@ func TestUpdateErrorKeepsRunning(t *testing.T) {
 			t.Errorf("a failed check reported an install, want none")
 		default:
 		}
+		fakeportal.Eventually(t, func() bool {
+			return strings.Contains(logBuf.String(), "update check failed")
+		})
 		if logs := logBuf.String(); !strings.Contains(logs, "update check failed") {
 			t.Errorf("the log has no line about the failed update check")
 		}
@@ -596,7 +598,7 @@ func TestUpdateErrorKeepsRunning(t *testing.T) {
 		}
 		exe := updateTestExe(t)
 		replaceCalled := false
-		var logBuf bytes.Buffer
+		var logBuf fakeportal.LogBuffer
 		u := newUpdater(updateSettings{
 			clock:      clock,
 			checker:    checker,
@@ -639,6 +641,9 @@ func TestUpdateErrorKeepsRunning(t *testing.T) {
 			t.Errorf("a failed fetch reported an install, want none")
 		default:
 		}
+		fakeportal.Eventually(t, func() bool {
+			return strings.Contains(logBuf.String(), "update download failed")
+		})
 		if logs := logBuf.String(); !strings.Contains(logs, "update download failed") {
 			t.Errorf("the log has no line about the failed update download")
 		}

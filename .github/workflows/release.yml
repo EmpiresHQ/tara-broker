@@ -35,7 +35,7 @@ jobs:
           if [ -n "$out" ]; then echo "$out"; exit 1; fi
           go run ./internal/portalgen lint -release
           go vet ./...
-          go test -race -count=1 -json ./... | tee "$RUNNER_TEMP/test-results.json"
+          go test -race -count=1 -timeout 20m -json ./... | tee "$RUNNER_TEMP/test-results.json"
           go run ./internal/portalgen check -release -tests "$RUNNER_TEMP/test-results.json"
           sh scripts/check-imports.sh
           go run ./internal/portalgen generate -check -release

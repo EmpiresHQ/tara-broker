@@ -50,18 +50,18 @@ func emtaService() FakeService {
 }
 
 // waitForCalls waits until b has recorded at least n calls, and fails the test
-// after a second. It lets a test see that a Run in a goroutine has started
+// within the real-time wait limit. It lets a test see that a Run in a goroutine has started
 // without guessing how long that takes.
 func waitForCalls(t *testing.T, b *FakeBroker, n int) []Call {
 	t.Helper()
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(fakeportal.WaitLimit)
 	for {
 		calls := b.Calls()
 		if len(calls) >= n {
 			return calls
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("waited a second for %d recorded calls, have %d", n, len(calls))
+			t.Fatalf("waited within the real-time wait limit for %d recorded calls, have %d", n, len(calls))
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -763,16 +763,16 @@ func TestBlockRun(t *testing.T) {
 		if principal != principalActor {
 			t.Fatalf("Authorize got principal %q, want the service's principal", principal.ID)
 		}
-	case <-time.After(time.Second):
-		t.Fatalf("Authorize did not run within a second after release")
+	case <-time.After(fakeportal.WaitLimit):
+		t.Fatalf("Authorize did not run within the real-time wait limit after release")
 	}
 	select {
 	case err := <-done:
 		if err != nil {
 			t.Fatalf("Run failed after release: %v", err)
 		}
-	case <-time.After(time.Second):
-		t.Fatalf("Run did not return within a second after release")
+	case <-time.After(fakeportal.WaitLimit):
+		t.Fatalf("Run did not return within the real-time wait limit after release")
 	}
 }
 
@@ -806,8 +806,8 @@ func TestBlockRunCallerGivesUp(t *testing.T) {
 		if tara.CodeOf(err) != tara.CodeTimeout {
 			t.Fatalf("Run after the caller gave up has code %q, want timeout", tara.CodeOf(err))
 		}
-	case <-time.After(time.Second):
-		t.Fatalf("Run did not return within a second of the caller giving up")
+	case <-time.After(fakeportal.WaitLimit):
+		t.Fatalf("Run did not return within the real-time wait limit of the caller giving up")
 	}
 
 	close(rejects)

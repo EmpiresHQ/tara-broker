@@ -971,7 +971,7 @@ func TestFourthPortalNoWiring(t *testing.T) {
 	}
 	wantTools := e2eProviderTools(t, d.services(), "second")
 	grant := "second|" + store.GrantSelf
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(fakeportal.WaitLimit)
 	for {
 		tokensPage := dash.page("/tokens")
 		missing := missingToolRows(tokensPage, grant, wantTools)

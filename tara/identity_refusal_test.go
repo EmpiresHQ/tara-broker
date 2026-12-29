@@ -364,8 +364,8 @@ func TestDeniedButSubjectChanged(t *testing.T) {
 	var run identityRun
 	select {
 	case run = <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("the operation did not return within 2 s of real time")
+	case <-time.After(fakeportal.WaitLimit):
+		t.Fatalf("the operation did not return within the real-time wait limit")
 	}
 	if code := CodeOf(run.err); code != CodeUpstream {
 		t.Fatalf("a refusal answered after the subject moved gave code %q, want %q", code, CodeUpstream)

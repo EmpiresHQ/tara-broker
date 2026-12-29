@@ -625,7 +625,7 @@ func TestLateReplyCannotPublish(t *testing.T) {
 	}()
 	select {
 	case <-svc.reached:
-	case <-time.After(2 * time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("completePortalAttempt did not reach the save step after the proof")
 	}
 	cancel()
@@ -635,7 +635,7 @@ func TestLateReplyCannotPublish(t *testing.T) {
 		if published {
 			t.Fatal("completePortalAttempt published a session cancelled between proof and save")
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("completePortalAttempt did not return after the attempt was cancelled")
 	}
 	if s.state != StateNotConnected {

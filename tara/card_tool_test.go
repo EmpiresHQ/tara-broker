@@ -346,7 +346,7 @@ func TestAgentCardToolRevocationAndJoin(t *testing.T) {
 		}
 		select {
 		case <-blocker.started:
-		case <-time.After(1500 * time.Millisecond):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("the assistant card attempt did not reach the signer")
 		}
 		if err := f.st.ReplaceAccess(f.tok.ID, store.Access{Grants: nil, MayLogin: false}, f.p.Clock.Now().Unix(), nil); err != nil {
@@ -377,7 +377,7 @@ func TestAgentCardToolRevocationAndJoin(t *testing.T) {
 		}
 		select {
 		case <-blocker.started:
-		case <-time.After(1500 * time.Millisecond):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("the assistant card attempt did not reach the signer")
 		}
 		now := p.Clock.Now().Unix()
@@ -440,7 +440,7 @@ func TestAgentCardToolRevocationAndJoin(t *testing.T) {
 		}
 		select {
 		case <-blocker.started:
-		case <-time.After(1500 * time.Millisecond):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("the first assistant card attempt did not reach the signer")
 		}
 		second, err := f.c.BeginLogin(runService, f.options(tok2.ID, registryOwnerCode))
@@ -722,7 +722,7 @@ func TestCheckStoredSessionRecoveringDeadSessionAllowsCardTool(t *testing.T) {
 	var got checkResult
 	select {
 	case got = <-ch:
-	case <-time.After(1500 * time.Millisecond):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("CheckStoredSession did not finish")
 	}
 	if got.err != nil || got.live {
@@ -1059,7 +1059,7 @@ func TestAgentCardDifferentPersonAfterNewerOwnerSessionKeepsSession(t *testing.T
 	}
 	select {
 	case <-blocker.started:
-	case <-time.After(1500 * time.Millisecond):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("the assistant card attempt did not reach the signer")
 	}
 	now := p.Clock.Now()
@@ -1173,7 +1173,7 @@ func TestCheckStoredSessionSerializedWithWorker(t *testing.T) {
 			if err != nil {
 				t.Fatalf("held operation returned %v", err)
 			}
-		case <-time.After(1500 * time.Millisecond):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("held operation did not finish")
 		}
 		select {
@@ -1181,7 +1181,7 @@ func TestCheckStoredSessionSerializedWithWorker(t *testing.T) {
 			if got.err != nil || !got.live {
 				t.Fatalf("serialized check = %v, %v; want true, nil", got.live, got.err)
 			}
-		case <-time.After(1500 * time.Millisecond):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("serialized check did not finish")
 		}
 		if got := countRequests(p, http.MethodGet, "/sso/token-info"); got != 1 {
@@ -1222,7 +1222,7 @@ func TestCheckStoredSessionSerializedWithWorker(t *testing.T) {
 			if got.err != nil || !got.live {
 				t.Fatalf("check beside refresh = %v, %v; want true, nil", got.live, got.err)
 			}
-		case <-time.After(1500 * time.Millisecond):
+		case <-time.After(fakeportal.WaitLimit):
 			t.Fatal("check beside refresh did not finish")
 		}
 	})
@@ -1252,7 +1252,7 @@ func TestCheckStoredSessionSerializedWithWorker(t *testing.T) {
 				if err != nil {
 					t.Fatalf("simultaneous check: %v", err)
 				}
-			case <-time.After(1500 * time.Millisecond):
+			case <-time.After(fakeportal.WaitLimit):
 				t.Fatal("simultaneous checks did not finish")
 			}
 		}
@@ -1374,7 +1374,7 @@ func TestCheckStoredSessionRecoveringInconclusiveAfterEstimate(t *testing.T) {
 	var got checkResult
 	select {
 	case got = <-ch:
-	case <-time.After(1500 * time.Millisecond):
+	case <-time.After(fakeportal.WaitLimit):
 		t.Fatal("CheckStoredSession did not finish")
 	}
 	if got.live || got.err == nil || got.err.Error() != "upstream_failure: could not check the session" {

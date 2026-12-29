@@ -1243,7 +1243,7 @@ func (b *loginProbeBroker) Login(service string) tara.LoginView {
 // awaitRead waits, without moving the clock, for the n-th status Login read.
 func (b *loginProbeBroker) awaitRead(t *testing.T, c *loginStatusCall, n int) {
 	t.Helper()
-	deadline := time.Now().Add(1500 * time.Millisecond)
+	deadline := time.Now().Add(fakeportal.WaitLimit)
 	for {
 		b.mu.Lock()
 		armed := b.armed
@@ -1407,7 +1407,7 @@ func TestLoginStatusWaitsThenDone(t *testing.T) {
 		default:
 		}
 		env.clock.Advance(time.Second)
-		waitStatusDone(t, c, 1500*time.Millisecond)
+		waitStatusDone(t, c, fakeportal.WaitLimit)
 		status := c.result(t)
 		if elapsed := env.clock.Now().Sub(start); elapsed != 50*time.Second {
 			t.Errorf("the status wait advanced %v of injected time, want exactly 50s", elapsed)
@@ -1453,7 +1453,7 @@ func TestLoginStatusWaitsThenDone(t *testing.T) {
 		env.broker.SetLogin(testProviderName, view)
 		advanceOneStatusPoll(t, env.clock, probe, c, 3)
 		elapsed := env.clock.Now().Sub(start)
-		waitStatusDone(t, c, 1500*time.Millisecond)
+		waitStatusDone(t, c, fakeportal.WaitLimit)
 		status := c.result(t)
 		if elapsed != 2*tara.LoginPoll {
 			t.Errorf("the status wait advanced %v of injected time, want two poll steps", elapsed)
@@ -1505,7 +1505,7 @@ func TestLoginStatusWaitsThenDone(t *testing.T) {
 		probe.awaitRead(t, c, 1)
 		advanceOneStatusPoll(t, env.clock, probe, c, 2)
 		cancel()
-		waitStatusDone(t, c, time.Second)
+		waitStatusDone(t, c, fakeportal.WaitLimit)
 		status := c.result(t)
 		requireLoginErrorText(t, status, "upstream_failure: login request was cancelled")
 		if strings.Contains(resultText(t, status), "SYNTHETIC-QR-MARKER") {
@@ -1533,7 +1533,7 @@ func TestLoginStatusWaitsThenDone(t *testing.T) {
 		env.broker.SetLogin(testProviderName, view)
 		advanceOneStatusPoll(t, env.clock, probe, c, 3)
 		elapsed := env.clock.Now().Sub(start)
-		waitStatusDone(t, c, 1500*time.Millisecond)
+		waitStatusDone(t, c, fakeportal.WaitLimit)
 		status := c.result(t)
 		if elapsed != 2*tara.LoginPoll {
 			t.Errorf("the status wait advanced %v of injected time, want two poll steps", elapsed)
@@ -1561,7 +1561,7 @@ func TestLoginStatusWaitsThenDone(t *testing.T) {
 		view.Revision++
 		env.broker.SetLogin(testProviderName, view)
 		advanceOneStatusPoll(t, env.clock, probe, c, 3)
-		waitStatusDone(t, c, 1500*time.Millisecond)
+		waitStatusDone(t, c, fakeportal.WaitLimit)
 		status := c.result(t)
 		if got, want := resultText(t, status), `{"state":"verifying"}`; got != want {
 			t.Errorf("status answer = %s, want %s", got, want)
@@ -1587,7 +1587,7 @@ func TestLoginStatusWaitsThenDone(t *testing.T) {
 			Revision: 1,
 		})
 		advanceOneStatusPoll(t, env.clock, probe, c, 3)
-		waitStatusDone(t, c, 1500*time.Millisecond)
+		waitStatusDone(t, c, fakeportal.WaitLimit)
 		status := c.result(t)
 		if got, want := resultText(t, status), `{"state":""}`; got != want {
 			t.Errorf("status answer = %s, want %s", got, want)
@@ -1697,7 +1697,7 @@ func TestRevokedDuringWait(t *testing.T) {
 		c *loginStatusCall, start time.Time) {
 		t.Helper()
 		advanceOneStatusPoll(t, env.clock, probe, c, 3)
-		waitStatusDone(t, c, 1500*time.Millisecond)
+		waitStatusDone(t, c, fakeportal.WaitLimit)
 		status := c.result(t)
 		if elapsed := env.clock.Now().Sub(start); elapsed >= 50*time.Second {
 			t.Errorf("the status wait did not stop on the late comparison code (advanced %v)", elapsed)
@@ -1830,7 +1830,7 @@ func TestRevokedDuringWait(t *testing.T) {
 			hookErr <- err
 		})
 		advanceOneStatusPoll(t, env.clock, probe, c, 3)
-		waitStatusDone(t, c, 1500*time.Millisecond)
+		waitStatusDone(t, c, fakeportal.WaitLimit)
 		if err := <-hookErr; err != nil {
 			t.Fatalf("RevokeToken in the final snapshot read: %v", err)
 		}
