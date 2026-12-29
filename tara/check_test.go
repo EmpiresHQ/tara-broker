@@ -1682,3 +1682,40 @@ func TestReadCannotWrite(t *testing.T) {
 		}
 	})
 }
+
+// TestRequestedWithOnlyNavigationEndpoint allows X-Requested-With with the
+// one fixed value only on the declared Maanteeamet navigation POST.
+func TestRequestedWithOnlyNavigationEndpoint(t *testing.T) {
+	nav := Request{Endpoint: "navigate", Header: http.Header{"X-Requested-With": {"XMLHttpRequest"}}}
+	endpoints := []Endpoint{
+		{Name: "main", Method: "GET", Path: "/pages/main.jsf", AgentReadable: true},
+		{Name: "navigate", Method: "POST", Path: "/pages/main.jsf", AgentReadable: true},
+	}
+	if _, _, err := CheckRequest(endpoints, true, nav); err != nil {
+		t.Fatalf("navigation endpoint refused the fixed XMLHttpRequest header: %v", err)
+	}
+
+	cases := []struct {
+		name      string
+		endpoints []Endpoint
+		req       Request
+	}{
+		{"other value", endpoints, Request{Endpoint: "navigate", Header: http.Header{"X-Requested-With": {"javascript"}}}},
+		{"lowercase value", endpoints, Request{Endpoint: "navigate", Header: http.Header{"X-Requested-With": {"xmlhttprequest"}}}},
+		{"other endpoint", endpoints, Request{Endpoint: "main", Header: http.Header{"X-Requested-With": {"XMLHttpRequest"}}}},
+		{"other path", []Endpoint{{Name: "navigate", Method: "POST", Path: "/pages/other.jsf", AgentReadable: true}},
+			Request{Endpoint: "navigate", Header: http.Header{"X-Requested-With": {"XMLHttpRequest"}}}},
+		{"other method", []Endpoint{{Name: "navigate", Method: "GET", Path: "/pages/main.jsf", AgentReadable: true}},
+			Request{Endpoint: "navigate", Header: http.Header{"X-Requested-With": {"XMLHttpRequest"}}}},
+		{"same path other name", []Endpoint{{Name: "other", Method: "POST", Path: "/pages/main.jsf", AgentReadable: true}},
+			Request{Endpoint: "other", Header: http.Header{"X-Requested-With": {"XMLHttpRequest"}}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := CheckRequest(tc.endpoints, true, tc.req)
+			if err == nil || err.Error() != "bad_request: header not allowed" {
+				t.Fatalf("CheckRequest() error = %v, want header not allowed", err)
+			}
+		})
+	}
+}

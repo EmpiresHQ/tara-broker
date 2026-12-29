@@ -1,41 +1,62 @@
 # Maanteeamet / Transpordiamet portal plugin
 
-**Lets an AI assistant identify the logged-in person at the Maanteeamet
-(Transpordiamet) self-service portal (`eteenindus.mnt.ee`).**
+**Lets an AI assistant read the logged-in person's driving licences, vehicles
+and state fees at the Maanteeamet (Transpordiamet) self-service portal
+(`eteenindus.mnt.ee`).**
 
 This is a plugin of [tara-broker](../../README.md). The core logs the person
 in and keeps the session; this plugin proves the session and the person's own
-identity. Reading tools follow.
+identity, then reads the portal's pages.
 
 ## What an assistant can read
 
 | Tool | What it returns |
 | --- | --- |
 | `whoami` | the personal code (11 digits, without `EE`) and name of the person logged in |
+| `documents` | driving licence documents: kind, number, authority, birth date, validity dates, category, state, and category rows |
+| `vehicles` | vehicles: plate, status, unlabelled detail lines in page order, optional named detail rows, and notices |
+| `state_fees` | the prepayment balance amount and payment rows, with `complete: false` when more rows exist than are shown or the page does not prove the list complete |
 
 The answer is the usual subject id and name added by the router; the plugin
-adds no company names from the role list and never reads contact data.
+adds no company names from the role list and never reads contact data. Vehicle
+detail paragraphs are returned as unlabelled text in page order because their
+meaning is not confirmed. The balance is returned without the name in its
+label. `state_fees` never requests another page.
 
 ## What it never touches
 
-- Read only: the only declared request is `GET /pages/main.jsf`. No menu
-  click, link, button or form is ever followed, and nothing that changes the
-  register is declared.
+- Read only: the declared requests are `GET /pages/main.jsf`, the menu
+  navigation `POST /pages/main.jsf` for exactly the three declared menu texts,
+  and the three declared `GET` pages for documents, vehicles and state fees.
+  The vehicle page's register-changing buttons (owner change, deletion,
+  plates), paging controls and every other link or button are never pressed.
+- A menu entry is selected only by its exact text from the main page, and its
+  form and `PrimeFaces.ab` source id come only from that page. A missing,
+  changed or ambiguous entry, or a hidden field that duplicates or overrides
+  the action fields, is refused before any POST. The XML navigation reply must
+  redirect to that same entry's declared `GET` address.
 - The broker always stays the person who logged in. The plugin has no
-  identity switching. If the active role on the page is not the person's own
-  role name, every call is refused.
+  identity switching. Every tool checks the main page; the content tools also
+  check the content page. On each checked page the active role must be the
+  person's own role and both the role and the personal code must match the
+  person of the operation.
 - Company names in the role list, contact data and messages are never read
   into a result.
-- The main page is parsed strictly: when an expected label is missing, the
-  answer is a fixed unreadable answer, never empty data.
+- Pages are parsed strictly: when an expected label or structure is missing,
+  the answer is a fixed unreadable answer, never empty data. A real empty
+  vehicle list is reported only from the page reached through the menu, never
+  from a direct `GET` (which can say "no records" while vehicles exist).
+- The only accepted use of `X-Requested-With: XMLHttpRequest` is this
+  navigation endpoint; the core rejects it everywhere else.
 
 ## State
 
-Works, as a plugin behind the [plugin contract](../../docs/service-contract.md).
-This first part covers login, session, identity check and `whoami`; vehicle,
-document and fee reading tools follow.
+Works against synthetic fixtures, as a plugin behind the
+[plugin contract](../../docs/service-contract.md). Login, session, identity
+check and the four reading tools are covered by tests; live reading of the
+three content pages has not been checked yet.
 
-## What is known about the portal (measured 2026-12-28/29, GET only)
+## What is known about the portal (measured 2026-12-28/29)
 
 - Login starts at `GET /oauth2/authorization/govsso` and passes through
   `govsso.ria.ee` to the usual TARA page. ID card login worked end to end.
@@ -46,8 +67,9 @@ document and fee reading tools follow.
   `mntClientId` and `ROUTEID`, and Cloudflare's `__cf_bm` on the domain
   `.eteenindus.mnt.ee`. The manifest declares exactly these four rules on `/`;
   only these are persisted.
-- The site is JSF/PrimeFaces and answers HTML only, about 58 KB. Element ids
-  such as `j_idt426` change from page to page and are never used.
+- The site is JSF/PrimeFaces: pages answer HTML of about 58 KB, and the menu
+  navigation POST answers a small XML partial-response. Element ids such as
+  `j_idt426` change from page to page and are never used.
 - A logged-in page has the button `Väljun` and the heading `Tere, <name>!`.
   The logged-out page has `SISENEN` and no `Väljun`. An address that does not
   exist answers 404 with a page that looks logged out; a 404 is never treated
@@ -78,7 +100,20 @@ document and fee reading tools follow.
   4-hour limit is a real end, so an enrolled card may log in again when it is
   reached.
 - Errors never repeat a portal response body.
-
-The tests are synthetic: `MARI MAASIKAS`, `48001010001`, a synthetic company
+- Each content-reading tool (`documents`, `vehicles`, `state_fees`) first reads
+  `GET /pages/main.jsf`, checks the session and identity, then sends the exact
+  menu navigation POST to `POST /pages/main.jsf`
+  with the form's hidden fields, the link's source/id pair, the partial-request
+  fields and `X-Requested-With: XMLHttpRequest`. The XML reply is parsed with
+  `encoding/xml` and must contain a single redirect to that menu entry's
+  declared address; only then is that `GET` page read and its identity checked
+  again.
+- The state fee balance is the amount after the `span.nowrap` label in
+  `div.titleTooltipsContainer`. The fees widget's own script paginator `rows`
+  and `rowCount` decide completeness together with the shown `tr[data-ri]`
+  rows; missing or ambiguous values, values borrowed from another widget, or
+  more rows than shown mark the list incomplete, and no second page is
+  requested.
+- The tests are synthetic: `MARI MAASIKAS`, `48001010001`, a synthetic company
 name, and a local fake on exact origins. No live traffic was recorded in the
 repository.

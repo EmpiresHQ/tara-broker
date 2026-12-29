@@ -129,10 +129,31 @@ sure that there is no booking. The table below is for reading.
 
 ## Reading Maanteeamet fields
 
-Maanteeamet (Transpordiamet) currently offers only `whoami`: the personal
-code (without the `EE` prefix) and name of the person logged in. The broker
-always stays the person who logged in; a company role on the portal is
-refused. Reading tools for vehicles, documents and state fees follow.
+Maanteeamet (Transpordiamet) offers `whoami`, `documents`, `vehicles` and
+`state_fees`. The broker always stays the person who logged in; a company role
+on the portal is refused. `whoami` reads only the main page. `documents`,
+`vehicles` and `state_fees` also check the portal's own role and personal code
+against that person and walk the portal's menu; they never press a
+register-changing button, pager or other link. Every page check compares the
+active role and personal code with the person of the operation.
+
+- `whoami` returns the personal code (without the `EE` prefix) and name.
+- `documents` returns driving licence documents: `kind`, `number`, `authority`,
+  `birth_date`, `valid_from`, `valid_until`, `category`, `state`, and
+  `categories` with `category`, `date_or_text`, `text` and `restrictions`.
+- `vehicles` returns `plate`, `status`, `notices` and `details`. `details` are
+  unlabelled text lines in page order: the portal does not confirm which line
+  is make, model or VIN, so do not label them. Optional vehicle rows differ by
+  vehicle type and are omitted when absent (`first_registration`, `category`,
+  `body_name`, `body_color`, `engine`, `engine_power`, `fuel`, `transmission`,
+  `drive`, `registration_certificate`, `registration_fee`).
+- `state_fees` returns `balance` (the amount only, never the label's name),
+  `fees` rows (`date`, `payment_number`, `amount`, `remaining`) and `complete`.
+  When `complete` is false, more rows may exist or the page could not prove the
+  list complete; paging is not read. Say the list may be incomplete rather than
+  presenting it as all payments.
+- A missing expected label is an `upstream_failure` ("unreadable answer"), not
+  empty data.
 
 ## Booking an appointment
 

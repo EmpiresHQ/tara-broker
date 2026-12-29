@@ -129,45 +129,56 @@ var (
 // strict HTML parser. Any non-response body error is a fixed upstream failure;
 // only a clearly logged-out 200 page becomes tara.ErrExpired.
 func (s *Service) readPage(ctx context.Context, c tara.Client, mode readMode) (parsedPage, error) {
+	_, page, err := s.readMain(ctx, c, mode)
+	return page, err
+}
+
+func (s *Service) readMain(ctx context.Context, c tara.Client, mode readMode) ([]byte, parsedPage, error) {
 	if ctx == nil {
-		return parsedPage{}, errNoContext
+		return nil, parsedPage{}, errNoContext
 	}
 	if c == nil {
-		return parsedPage{}, errNoClient
+		return nil, parsedPage{}, errNoClient
 	}
 	header := http.Header{"Accept": []string{acceptHTML}}
 	resp, err := c.Do(ctx, tara.Request{Endpoint: "main", Header: header})
 	if err != nil {
-		return parsedPage{}, err
+		return nil, parsedPage{}, err
 	}
 	if resp == nil {
-		return parsedPage{}, errNoResponse
+		return nil, parsedPage{}, errNoResponse
 	}
 	switch resp.Status {
 	case http.StatusOK:
 	case http.StatusUnauthorized:
 		if mode == readLogin || mode == readLiveness {
-			return parsedPage{}, tara.ErrExpired
+			return nil, parsedPage{}, tara.ErrExpired
 		}
-		return parsedPage{}, tara.ErrMaybeExpired
+		return nil, parsedPage{}, tara.ErrMaybeExpired
 	case http.StatusForbidden:
-		return parsedPage{}, tara.ErrMaybeExpired
+		return nil, parsedPage{}, tara.ErrMaybeExpired
 	case http.StatusNotFound:
 		if mode == readLiveness {
-			return parsedPage{}, tara.Errf(tara.CodeUpstream, "unexpected status %d", resp.Status)
+			return nil, parsedPage{}, tara.Errf(tara.CodeUpstream, "unexpected status %d", resp.Status)
 		}
-		return parsedPage{}, tara.Errf(tara.CodeResourceDenied, "not found")
+		return nil, parsedPage{}, tara.Errf(tara.CodeResourceDenied, "not found")
 	case http.StatusTooManyRequests:
-		return parsedPage{}, tara.Errf(tara.CodeUpstream, "rate limited")
+		return nil, parsedPage{}, tara.Errf(tara.CodeUpstream, "rate limited")
 	default:
-		return parsedPage{}, tara.Errf(tara.CodeUpstream, "unexpected status %d", resp.Status)
+		return nil, parsedPage{}, tara.Errf(tara.CodeUpstream, "unexpected status %d", resp.Status)
 	}
 	page, err := parsePage(resp.Body)
 	if err != nil {
-		return parsedPage{}, err
+		return nil, parsedPage{}, err
 	}
 	if page.kind == pageLoggedOut {
-		return parsedPage{}, tara.ErrExpired
+		return nil, parsedPage{}, tara.ErrExpired
 	}
-	return page, nil
+	return resp.Body, page, nil
+}
+
+// sameActor reports whether the page's own person is the operation's verified
+// subject. Role and personal code are both compared.
+func sameActor(a, b tara.Actor) bool {
+	return a.Kind == "person" && b.Kind == "person" && a.ID == b.ID && a.Name == b.Name
 }

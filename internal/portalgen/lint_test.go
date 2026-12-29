@@ -1347,3 +1347,48 @@ func TestHelpers(t *testing.T) {}
 		}
 	})
 }
+
+// TestXMLImportAllowedNarrowly covers the XML parser import: portal
+// production source may use encoding/xml, while provider source may not.
+func TestXMLImportAllowedNarrowly(t *testing.T) {
+	t.Run("exact package in portal source passes", func(t *testing.T) {
+		root := fixture(t)
+		writePortal(t, root, "services/health", "health")
+		writeExpanded(t, root, "services/health/nav.go", `package health
+
+import "encoding/xml"
+
+func parseNavigation(body []byte) error {
+	var v struct{}
+	return xml.Unmarshal(body, &v)
+}
+`)
+		if err := lintRepo(t, root); err != nil {
+			t.Errorf("the reviewed XML parser import was refused: %v", err)
+		}
+	})
+
+	t.Run("provider source is refused", func(t *testing.T) {
+		root := fixture(t)
+		writePortal(t, root, "services/health", "health")
+		writeProviderFixture(t, root, "providers/govsso", "govsso")
+		writeExpanded(t, root, "providers/govsso/nav.go", `package govsso
+
+import "encoding/xml"
+
+func parseNavigation(body []byte) error {
+	var v struct{}
+	return xml.Unmarshal(body, &v)
+}
+`)
+		err := lintRepo(t, root)
+		if err == nil {
+			t.Fatal("lint accepted encoding/xml in provider source")
+		}
+		for _, want := range []string{"providers/govsso/nav.go", "encoding/xml", "not allowed"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("lint error %q does not contain %q", err, want)
+			}
+		}
+	})
+}

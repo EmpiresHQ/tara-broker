@@ -32,6 +32,16 @@ type parsedPage struct {
 // logged-in or logged-out marker is not understood. A logged-out page carries
 // SISENEN and no Väljun.
 func parsePage(body []byte) (parsedPage, error) {
+	return parseIdentityPage(body, true)
+}
+
+// parseContentPage reads a logged-in content page. Content pages carry the
+// same role and identity places as the main page, without the greeting.
+func parseContentPage(body []byte) (parsedPage, error) {
+	return parseIdentityPage(body, false)
+}
+
+func parseIdentityPage(body []byte, requireGreeting bool) (parsedPage, error) {
 	root, err := html.Parse(bytes.NewReader(body))
 	if err != nil {
 		return parsedPage{}, errUnreadableAnswer
@@ -53,7 +63,7 @@ func parsePage(body []byte) (parsedPage, error) {
 	if active != name {
 		return parsedPage{}, errWrongRole
 	}
-	if !hasGreeting(root, name) {
+	if requireGreeting && !hasGreeting(root, name) {
 		return parsedPage{}, errUnreadableAnswer
 	}
 	return parsedPage{
