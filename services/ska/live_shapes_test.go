@@ -328,3 +328,34 @@ func TestPlanChildLeavePreviewOnLiveShape(t *testing.T) {
 		t.Errorf("child entry invented fields absent from CHILD_LEAVE: %s", state)
 	}
 }
+
+// TestInboxAcceptsDayFirstTimes uses the time format the live inbox sends.
+func TestInboxAcceptsDayFirstTimes(t *testing.T) {
+	docs := `{"content":[],"totalElements":0,"totalPages":0}`
+	call := func(receivedAt string) (any, error) {
+		return callFakeTool(t, "inbox", `{}`, map[string]string{
+			"inbox": `{"unreadCount":1,"items":[{"id":"11111111-2222-4333-8444-555555555555",` +
+				`"subject":"Synthetic subject","receivedAt":"` + receivedAt + `","read":false}]}`,
+			"documents_incoming": docs,
+			"documents_other":    docs,
+		})
+	}
+
+	got, err := call("03.02.2026 09:05")
+	if err != nil {
+		t.Fatalf("inbox refused a day-first time: %v", err)
+	}
+	items, ok := toolJSONMap(t, "inbox", got)["items"].([]any)
+	if !ok || len(items) != 1 {
+		t.Fatalf("inbox returned %d item(s), want 1", len(items))
+	}
+	if at := items[0].(map[string]any)["received_at"]; at != "2026-02-03T09:05" {
+		t.Errorf("received_at = %v, want 2026-02-03T09:05", at)
+	}
+
+	for _, bad := range []string{"32.01.2026 09:05", "03.02.2026 25:05", "03.02.2026", ""} {
+		if got, err := call(bad); got != nil || err == nil || tara.CodeOf(err) != tara.CodeUpstream {
+			t.Errorf("inbox accepted the time %q", bad)
+		}
+	}
+}

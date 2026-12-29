@@ -107,6 +107,7 @@ const (
 	leafFilteredID
 	leafDate
 	leafDayFirstDate
+	leafInboxTime
 	leafAmount
 )
 
@@ -168,6 +169,12 @@ func copyLeafFields(out map[string]any, src map[string]json.RawMessage, fields .
 				return errUnreadableAnswer
 			}
 			out[field.to] = parsed.Format(isoDateLayout)
+		case leafInboxTime:
+			var value string
+			if err := json.Unmarshal(raw, &value); err != nil {
+				return errUnreadableAnswer
+			}
+			out[field.to] = inboxTime(value)
 		default:
 			out[field.to] = raw
 		}
@@ -178,7 +185,21 @@ func copyLeafFields(out map[string]any, src map[string]json.RawMessage, fields .
 const (
 	dayFirstDateLayout = "02.01.2006"
 	isoDateLayout      = "2006-01-02"
+
+	// The inbox writes its times this way (seen live), without a zone.
+	dayFirstTimeLayout = "02.01.2006 15:04"
+	isoMinuteLayout    = "2006-01-02T15:04"
 )
+
+// inboxTime turns the portal's day-first time into ISO order, so that times
+// sort and read the same as elsewhere. Any other text is returned unchanged.
+func inboxTime(value string) string {
+	parsed, err := time.Parse(dayFirstTimeLayout, value)
+	if err != nil {
+		return value
+	}
+	return parsed.Format(isoMinuteLayout)
+}
 
 func trimmedFirst(raw json.RawMessage) []byte {
 	return bytes.TrimSpace(raw)
@@ -266,6 +287,12 @@ func validLeaf(raw json.RawMessage, kind leafKind) bool {
 		}
 		parsed, err := time.Parse(dayFirstDateLayout, value)
 		return err == nil && parsed.Format(dayFirstDateLayout) == value
+	case leafInboxTime:
+		var value string
+		if json.Unmarshal(trimmed, &value) != nil {
+			return false
+		}
+		return validDateShape(value) || validDateShape(inboxTime(value)+":00")
 	case leafAmount:
 		if trimmed[0] == '"' {
 			var value string

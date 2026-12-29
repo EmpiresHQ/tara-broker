@@ -695,7 +695,7 @@ func parseInquiryEntry(raw json.RawMessage) (inquiryEntry, error) {
 	return inquiryEntry{
 		ID:         id,
 		Subject:    subject,
-		ReceivedAt: receivedAt,
+		ReceivedAt: inboxTime(receivedAt),
 		Read:       read,
 	}, nil
 }

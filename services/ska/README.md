@@ -201,6 +201,8 @@ Works, as a plugin behind the [plugin contract](../../docs/service-contract.md).
   returns `{eligible}`. The debtors route is not declared.
 - `GET /auth/gateway/client-inquiry/portal/api/inbox?page&size` returns
   `{unreadCount, items:[{id, subject, receivedAt, read}]}`.
+  Seen live: `id` is a UUID and `receivedAt` is `dd.mm.yyyy hh:mm` without a zone;
+  the tool returns it as `yyyy-mm-ddThh:mm`.
 - `GET /auth/gateway/client-inquiry/portal/api/message-subjects` returns
   `[{id, domain, name:{et,en,ru}, description:{et,en,ru}}]`; measured on
   2026-12-29, `description` is missing from some subjects. A missing

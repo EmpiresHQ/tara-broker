@@ -212,7 +212,7 @@ func projectInquiry(raw json.RawMessage) (map[string]any, error) {
 	err = copyLeafFields(out, obj,
 		leafField{from: "id", to: "id", kind: leafFilteredID},
 		leafField{from: "subject", to: "subject", kind: leafFilteredString},
-		leafField{from: "receivedAt", to: "received_at", kind: leafDate},
+		leafField{from: "receivedAt", to: "received_at", kind: leafInboxTime},
 		leafField{from: "read", to: "read", kind: leafBool},
 	)
 	if err != nil {
