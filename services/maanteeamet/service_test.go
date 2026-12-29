@@ -132,11 +132,24 @@ func TestEndpoints(t *testing.T) {
 	if err := tara.ValidateService(svc, false); err != nil {
 		t.Fatalf("ValidateService: %v", err)
 	}
-	want := []tara.Endpoint{{
-		Name: "main", Method: "GET", Path: "/pages/main.jsf", AgentReadable: true,
-	}}
-	if got := svc.Endpoints(); !reflect.DeepEqual(got, want) {
-		t.Fatalf("Endpoints = %+v, want %+v", got, want)
+	want := []tara.Endpoint{
+		{Name: "main", Method: "GET", Path: "/pages/main.jsf", AgentReadable: true},
+		{Name: "navigate", Method: "POST", Path: "/pages/main.jsf", AgentReadable: true},
+		{Name: "documents", Method: "GET", Path: "/pages/juht/minudokumendid/dokumendid.jsf", AgentReadable: true},
+		{Name: "vehicles", Method: "GET", Path: "/pages/soiduk/minusoidukid/minuSoidukid.jsf", AgentReadable: true},
+		{Name: "state_fees", Method: "GET", Path: "/pages/juht/riigiloivud/riigiloivudeVaatamine.jsf", AgentReadable: true},
+	}
+	got := svc.Endpoints()
+	if len(got) != len(want) {
+		t.Fatalf("Endpoints has %d entries, want %d", len(got), len(want))
+	}
+	if got[1].ValidateBody == nil {
+		t.Fatal("navigation endpoint has no body validator")
+	}
+	comparable := append([]tara.Endpoint(nil), got...)
+	comparable[1].ValidateBody = nil
+	if !reflect.DeepEqual(comparable, want) {
+		t.Fatalf("Endpoints = %+v, want %+v", comparable, want)
 	}
 }
 

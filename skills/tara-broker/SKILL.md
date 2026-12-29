@@ -1,6 +1,6 @@
 ---
 name: tara-broker
-description: Use when the owner asks about their own or their children's data in Estonian state portals (health records, prescriptions, referrals, vaccinations, appointments, certificates from Terviseportaal; benefits, leave days, pensions and applications from Sotsiaalkindlustusamet; driver's licence, vehicle and state fee data from Maanteeamet/Transpordiamet). Reads through the tara-broker MCP server and books appointments when the owner agrees.
+description: Use when the owner asks about their own or their children's data in Estonian state portals (health records, prescriptions, referrals, vaccinations, appointments, certificates from Terviseportaal; benefits, leave days, pensions and applications from Sotsiaalkindlustusamet; population register records, properties, applications, notices, data use and advertising or research restrictions from Rahvastikuregister; driver's licence, vehicle and state fee data from Maanteeamet/Transpordiamet). Reads through the tara-broker MCP server and books appointments when the owner agrees.
 ---
 
 # tara-broker
@@ -43,6 +43,11 @@ configuration.
 3. `call` `{"service": "health", "tool": "overview", "args": {}, "as": "<actor id>"}`
    — runs one tool. `as` is optional; without it you read the owner's own
    data. To read a child's data pass that child's `id` from `list_services`.
+   Rahvastikuregister is the exception: it reports only the owner as an
+   actor. Use the owner's session, omit `as`, and pass the child's personal
+   code as `personal_code` to `person` for a valid child of role R4; the MCP
+   subject stays the owner. A grant to the owner includes the owner's children
+   there.
 
 Start with `list_services`, then `describe_service`, then `call`. For a
 general question about one person's health begin with the `overview` tool if
@@ -127,12 +132,60 @@ sure that there is no booking. The table below is for reading.
   represented by counts only. Free text is returned as written except
   link-shaped words, which become `[link]`.
 
+## Reading Rahvastikuregister fields
+
+Rahvastikuregister logs in through GovSSO. Login is a capability of the
+plugin, not a tool. The plugin offers seven read tools: `whoami`, `person`,
+`properties`, `applications`, `notices`, `data_use` and `restrictions`.
+A grant to the owner includes the owner's children; the portal reports only
+the owner as actor, so read a child's record with `person` and
+`personal_code` as described above.
+
+- `whoami` returns the logged-in person's personal code and name. It still
+  works when the register asks the person to check and save their data; every
+  other tool then answers with a fixed message saying so.
+- `person` returns one person's main data, address and former residences,
+  documents with end dates, and family. Without `personal_code` it reads the
+  owner; with `personal_code` it reads only a valid child of role R4 and
+  refuses any other code before reading.
+- `properties` returns the owner's properties and the people registered at
+  each address; the residents list PDF is left out.
+- `applications` returns applications with status words and those waiting for
+  consent, plus document applications; one request per call.
+- `notices` returns paged notices with `page`, `page_size` and `only_unread`,
+  each with title, text, dates and ids. Reading never marks a notice as read.
+- `data_use` returns who looked at the person's data in this register, newest
+  first, with time, receiver and action; `limit` is 1 to 1000.
+- `restrictions` returns advertising and research bans for the owner and the
+  children in the owner's grant; dates pass through unchanged.
+
 ## Reading Maanteeamet fields
 
-Maanteeamet (Transpordiamet) currently offers only `whoami`: the personal
-code (without the `EE` prefix) and name of the person logged in. The broker
-always stays the person who logged in; a company role on the portal is
-refused. Reading tools for vehicles, documents and state fees follow.
+Maanteeamet (Transpordiamet) offers `whoami`, `documents`, `vehicles` and
+`state_fees`. The broker always stays the person who logged in; a company role
+on the portal is refused. `whoami` reads only the main page. `documents`,
+`vehicles` and `state_fees` also check the portal's own role and personal code
+against that person and walk the portal's menu; they never press a
+register-changing button, pager or other link. Every page check compares the
+active role and personal code with the person of the operation.
+
+- `whoami` returns the personal code (without the `EE` prefix) and name.
+- `documents` returns driving licence documents: `kind`, `number`, `authority`,
+  `birth_date`, `valid_from`, `valid_until`, `category`, `state`, and
+  `categories` with `category`, `date_or_text`, `text` and `restrictions`.
+- `vehicles` returns `plate`, `status`, `notices` and `details`. `details` are
+  unlabelled text lines in page order: the portal does not confirm which line
+  is make, model or VIN, so do not label them. Optional vehicle rows differ by
+  vehicle type and are omitted when absent (`first_registration`, `category`,
+  `body_name`, `body_color`, `engine`, `engine_power`, `fuel`, `transmission`,
+  `drive`, `registration_certificate`, `registration_fee`).
+- `state_fees` returns `balance` (the amount only, never the label's name),
+  `fees` rows (`date`, `payment_number`, `amount`, `remaining`) and `complete`.
+  When `complete` is false, more rows may exist or the page could not prove the
+  list complete; paging is not read. Say the list may be incomplete rather than
+  presenting it as all payments.
+- A missing expected label is an `upstream_failure` ("unreadable answer"), not
+  empty data.
 
 ## Booking an appointment
 

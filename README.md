@@ -12,7 +12,7 @@ tara-broker closes that gap. **You** log in, on your own phone, as usual. tara-b
 
 - **Logs you in to one portal at a time.** You press Connect, scan a QR code with Smart-ID and enter PIN1 on your phone. tara-broker never sees the PIN.
 - **Keeps you logged in.** A portal session normally ends after some minutes; tara-broker quietly extends it.
-- **Gives each assistant its own key.** You choose whose data a key may read — yours, a child's, or both — and you can take the key back at any time.
+- **Gives each assistant its own key.** You choose whose data a key may read — yours, a child's, or both — and you can take the key back at any time. In Rahvastikuregister the portal reports only you as the actor, so a grant to you includes your children's records there; there is no separate grant per child.
 - **Writes down every request.** The log shows which assistant asked for what and when, not the data itself.
 - **Stays on your machine.** It is not a cloud service: the data goes from the portal to your assistant and nowhere else. It does nothing by itself — it logs in when you press the button and reads when an assistant you allowed asks.
 
@@ -24,7 +24,8 @@ An assistant talks to it over MCP and sees three commands, however many portals 
 | --- | --- | --- |
 | Terviseportaal, `minu.terviseportaal.ee` | works | appointments, referrals, prescriptions, visit history and documents, test results, vaccinations, certificates, free appointment times — [full list](services/health/README.md) |
 | Sotsiaalkindlustusamet, `iseteenindus.sotsiaalkindlustusamet.ee` | works | benefits and family benefit payments, leave days and paternity leave, pension seniority and funded pension, disability qualifications and application counts, client inquiry subjects and document counts — [full list](services/ska/README.md) |
-| Maanteeamet (Transpordiamet), `eteenindus.mnt.ee` | in development | login, session and `whoami`; vehicle, document and state fee reads follow — [full list](services/maanteeamet/README.md) |
+| Rahvastikuregister, `www.rahvastikuregister.ee` | in development | logs in through GovSSO, a login capability of the plugin and not a tool; read tools `whoami`, `person`, `properties`, `applications`, `notices`, `data_use`, `restrictions`; a grant to the owner includes the owner's children — [full list](services/rahvastikuregister/README.md) |
+| Maanteeamet (Transpordiamet), `eteenindus.mnt.ee` | in development | login, session, `whoami`, driving licence documents and categories (`documents`), vehicles (`vehicles`), and state fee balance and payments (`state_fees`) — [full list](services/maanteeamet/README.md) |
 | e-Perearstikeskus, `eperearstikeskus.ee` | in development | the current family doctor, conversations, and sending a question to the family doctor with write access; login, reading and sending are not yet confirmed live |
 | e-MTA, the tax office | planned | — |
 
