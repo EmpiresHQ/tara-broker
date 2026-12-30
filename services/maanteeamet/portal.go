@@ -22,7 +22,9 @@ const (
 
 // The measured cookies of the portal: three host cookies on the root path and
 // Cloudflare's __cf_bm scoped to the portal's domain rather than host-only.
-// All four are required for a usable session.
+// The host cookies are required for a usable session. __cf_bm is not: it is
+// Cloudflare's short-lived bot check, it runs out long before the session does,
+// and Cloudflare issues a new one with the next answer.
 const (
 	sessionCookie    = "JSESSIONID"
 	clientCookie     = "mntClientId"
@@ -76,13 +78,13 @@ func (s *Service) Manifest() service.Manifest {
 
 // cookies returns the exact measured cookie rules: JSESSIONID, mntClientId
 // and ROUTEID are host-only on /, and __cf_bm belongs to the portal's domain
-// on /.
+// on / and may be missing.
 func (s *Service) cookies() []tara.CookieRule {
 	return []tara.CookieRule{
 		{Name: sessionCookie, Path: cookiePath, Required: true},
 		{Name: clientCookie, Path: cookiePath, Required: true},
 		{Name: routeCookie, Path: cookiePath, Required: true},
-		{Name: cloudflareCookie, Path: cookiePath, Domain: s.host(), Required: true},
+		{Name: cloudflareCookie, Path: cookiePath, Domain: s.host()},
 	}
 }
 

@@ -62,7 +62,7 @@ func TestManifestAndCookies(t *testing.T) {
 		{Name: "JSESSIONID", Path: "/", Required: true},
 		{Name: "mntClientId", Path: "/", Required: true},
 		{Name: "ROUTEID", Path: "/", Required: true},
-		{Name: "__cf_bm", Path: "/", Domain: "eteenindus.mnt.ee", Required: true},
+		{Name: "__cf_bm", Path: "/", Domain: "eteenindus.mnt.ee"},
 	}
 	if !reflect.DeepEqual(m.Policy.Cookies, wantCookies) {
 		t.Fatalf("cookie rules = %+v, want %+v", m.Policy.Cookies, wantCookies)

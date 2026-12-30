@@ -68,7 +68,8 @@ were checked live on 2026-12-29 in a throwaway copy with the shapes below.
 - The session uses three host cookies on the root path, `JSESSIONID`,
   `mntClientId` and `ROUTEID`, and Cloudflare's `__cf_bm` on the domain
   `.eteenindus.mnt.ee`. The manifest declares exactly these four rules on `/`;
-  only these are persisted.
+  only these are persisted. `__cf_bm` is optional: it is short-lived, and a
+  stored session must survive a restart after it has run out.
 - The site is JSF/PrimeFaces: pages answer HTML of about 58 KB, and the menu
   navigation POST answers a small XML partial-response. Element ids such as
   `j_idt426` change from page to page and are never used.

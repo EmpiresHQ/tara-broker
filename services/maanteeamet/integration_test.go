@@ -319,6 +319,55 @@ func TestRestartRecoveryUsesStoredCookies(t *testing.T) {
 	}
 }
 
+// TestRestartKeepsSessionWithoutCloudflareCookie checks that a stored session
+// survives a restart after Cloudflare's short-lived __cf_bm has run out: it is
+// a bot check of the network in front of the portal, not part of the login.
+func TestRestartKeepsSessionWithoutCloudflareCookie(t *testing.T) {
+	f := newMntFake(t)
+	svc := New(Options{Origin: f.origin})
+	dir := filepath.Join(t.TempDir(), "state")
+	c, st := openMntCoreAt(t, f, svc, dir)
+	t.Cleanup(func() { c.Close(); _ = st.Close() })
+	mntLogin(t, f, c, mntOffer(t, c, tara.LoginSmartIDQR))
+	before := mntStatusNow(t, c, "after login")
+	c.Close()
+
+	row, err := st.LoadSession("maanteeamet")
+	if err != nil {
+		t.Fatalf("LoadSession: %v", err)
+	}
+	for i := range row.Cookies {
+		if row.Cookies[i].Name == cloudflareCookie {
+			row.Cookies[i].Expires = f.clock.Now().Add(-time.Second).Unix()
+		}
+	}
+	if err := st.UpdateCookies("maanteeamet", row.Cookies); err != nil {
+		t.Fatalf("UpdateCookies: %v", err)
+	}
+	_ = st.Close()
+	f.clock.ClearWaiters()
+
+	mark := len(f.Requests())
+	c, st = openMntCoreAt(t, f, svc, dir)
+	fakeportal.Eventually(t, func() bool {
+		s, err := c.Status("maanteeamet")
+		return err == nil && (s.State == tara.StateConnected || s.Reason != "")
+	})
+	after := mntStatusNow(t, c, "after restart")
+	if after.State != tara.StateConnected || !after.ExpiresAt.Equal(before.ExpiresAt) {
+		t.Fatalf("restart left state %q reason %q, want the same connected session", after.State, after.Reason)
+	}
+	post := f.Requests()[mark:]
+	if len(post) == 0 {
+		t.Fatal("restart recovery made no portal request")
+	}
+	for _, rec := range post {
+		if _, sent := mntCookiesOf(rec)[cloudflareCookie]; sent {
+			t.Fatal("recovery sent the expired __cf_bm")
+		}
+	}
+}
+
 func requireMntPending(t *testing.T, clock *fakeportal.FakeClock, due time.Time) {
 	t.Helper()
 	fakeportal.Eventually(t, func() bool {

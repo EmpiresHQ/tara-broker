@@ -377,6 +377,9 @@ func (f *mntFake) liveSessionLocked(r *http.Request) *mntPortalSession {
 		cloudflareCookie: s.CFBM,
 	} {
 		got, err := r.Cookie(name)
+		if err != nil && name == cloudflareCookie {
+			continue // the network's cookie, not a part of the portal's login
+		}
 		if err != nil || got.Value != want {
 			return nil
 		}
