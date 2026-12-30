@@ -453,14 +453,12 @@ func (r *portalRun) advance(total time.Duration) {
 		// Register the completion signal before advancing across the due time
 		// so a worker that finishes while Advance runs cannot be missed.
 		reachesDue := hasDue && !due.After(r.clock.Now().Add(step))
-		var refreshSig <-chan struct{}
 		var probeSig <-chan struct{}
 		var refreshBefore tara.Status
 		if reachesDue {
 			switch kind {
 			case "refresh":
 				refreshBefore, _ = r.status()
-				refreshSig = r.nextWaiterSignal()
 			case "probe":
 				probeSig = r.rec.nextEventSignal()
 			}
@@ -475,7 +473,7 @@ func (r *portalRun) advance(total time.Duration) {
 		if reachesDue {
 			switch kind {
 			case "refresh":
-				r.awaitRefresh(refreshSig)
+				r.awaitRefresh(due)
 				afterRefresh, err := r.status()
 				if err != nil || !afterRefresh.RefreshedAt.After(refreshBefore.RefreshedAt) ||
 					!afterRefresh.ExpiresAt.After(refreshBefore.ExpiresAt) {
@@ -573,18 +571,22 @@ func (r *portalRun) waitForTimerAt(due time.Time) {
 	}
 }
 
-// awaitRefresh waits until the worker finished the refresh action and
-// registered its next timer. The caller inspects the status afterwards, so a
-// renewal that scheduled a retry without advancing the expiry is a failed
-// maintenance check rather than a wait for another timer.
-func (r *portalRun) awaitRefresh(sig <-chan struct{}) {
-	if st, err := r.status(); err == nil && st.State != tara.StateConnected {
+// awaitRefresh waits until the worker finished the refresh action due at due
+// and registered its next timer: one set when the clock already read due. A
+// timer set earlier says nothing about the refresh. The caller inspects the
+// status afterwards, so a renewal that scheduled a retry without advancing the
+// expiry is a failed maintenance check rather than a wait for another timer.
+func (r *portalRun) awaitRefresh(due time.Time) {
+	c, ok := r.clock.(interface{ ArmedSince(time.Time) bool })
+	if !ok {
 		return
 	}
-	if sig == nil {
-		return
-	}
-	<-sig
+	r.settle(func() bool {
+		if st, err := r.status(); err == nil && st.State != tara.StateConnected {
+			return true
+		}
+		return c.ArmedSince(due)
+	})
 }
 
 // awaitProbe waits until the worker sent its liveness request.

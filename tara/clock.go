@@ -22,3 +22,15 @@ func (RealClock) Now() time.Time {
 func (RealClock) After(d time.Duration) <-chan time.Time {
 	return time.After(d)
 }
+
+// timerFrom returns a timer for the moment wait after now, where now is an
+// earlier reading of clock. A clock moved by hand may have moved since that
+// reading; if it offers At, the timer is set for the exact moment.
+func timerFrom(clock Clock, now time.Time, wait time.Duration) <-chan time.Time {
+	if c, ok := clock.(interface {
+		At(time.Time) <-chan time.Time
+	}); ok {
+		return c.At(now.Add(wait))
+	}
+	return clock.After(wait)
+}

@@ -290,7 +290,7 @@ func (c *Core) worker(s *svc) {
 			var timer <-chan time.Time // nil: never fires
 			before := c.clock.Now()
 			if wait > 0 {
-				timer = c.clock.After(wait)
+				timer = timerFrom(c.clock, now, wait)
 			}
 			select {
 			case <-s.wake:

@@ -23,8 +23,9 @@ type FakeClock struct {
 
 // clockWaiter is one timer still waiting for its time to come.
 type clockWaiter struct {
-	at time.Time
-	ch chan time.Time
+	at    time.Time
+	armed time.Time // what the clock read when the timer was set
+	ch    chan time.Time
 }
 
 // NewFakeClock returns a FakeClock that reads start.
@@ -42,16 +43,28 @@ func (c *FakeClock) Now() time.Time {
 
 // After returns a buffered channel (capacity 1). d <= 0: the value is already in it.
 func (c *FakeClock) After(d time.Duration) <-chan time.Time {
-	ch := make(chan time.Time, 1)
-
 	c.mu.Lock()
-	if d <= 0 {
+	return c.armLocked(c.now.Add(d))
+}
+
+// At is After for a moment instead of a duration: a goroutine that read the
+// clock before an Advance and sets its timer after it still gets the moment it
+// meant. A moment that has come: the value is already in the channel.
+func (c *FakeClock) At(at time.Time) <-chan time.Time {
+	c.mu.Lock()
+	return c.armLocked(at)
+}
+
+// armLocked sets a timer. It is called with the mutex held and releases it.
+func (c *FakeClock) armLocked(at time.Time) <-chan time.Time {
+	ch := make(chan time.Time, 1)
+	if !at.After(c.now) {
 		now := c.now
 		c.mu.Unlock()
 		ch <- now
 		return ch
 	}
-	c.waiters = append(c.waiters, &clockWaiter{at: c.now.Add(d), ch: ch})
+	c.waiters = append(c.waiters, &clockWaiter{at: at, armed: c.now, ch: ch})
 	if c.changed != nil {
 		close(c.changed)
 		c.changed = nil
@@ -59,6 +72,19 @@ func (c *FakeClock) After(d time.Duration) <-chan time.Time {
 	c.mu.Unlock()
 
 	return ch
+}
+
+// ArmedSince reports whether a waiting timer was set when the clock already
+// read t or later.
+func (c *FakeClock) ArmedSince(t time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, w := range c.waiters {
+		if !w.armed.Before(t) {
+			return true
+		}
+	}
+	return false
 }
 
 // Advance moves the time forward and fires every waiter whose time has come.
