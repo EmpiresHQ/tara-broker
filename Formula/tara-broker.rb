@@ -1,12 +1,12 @@
 class TaraBroker < Formula
   desc "Sessions with Estonian state portals for AI assistants"
   homepage "https://github.com/EmpiresHQ/tara-broker"
-  version "0.4.1"
+  version "0.4.2"
 
   on_macos do
     on_arm do
-      url "https://github.com/EmpiresHQ/tara-broker/releases/download/v0.4.1/tara-broker-darwin-arm64.tar.gz"
-      sha256 "1e223530460b2853d14f93fb0d4aec435147f21190ac5a01d3cb383fdf40a18e"
+      url "https://github.com/EmpiresHQ/tara-broker/releases/download/v0.4.2/tara-broker-darwin-arm64.tar.gz"
+      sha256 "aa6bd8c19c63fd0bae8018a121a37776ba5d1c27644352e8207eaa732bca66bc"
     end
   end
 
