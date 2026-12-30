@@ -77,8 +77,8 @@ func parseIdentityPage(body []byte, requireGreeting bool) (parsedPage, error) {
 	}, nil
 }
 
-// personIdentity finds the selected person in form#rollivalik and the active
-// role in form#header, strictly requiring each expected label once.
+// personIdentity reads the active role from form#header and the person from
+// form#rollivalik, or from the contact dialog when the role form is absent.
 func personIdentity(root *html.Node) (name, code, active string, err error) {
 	forms := findElements(root, func(n *html.Node) bool {
 		return isTag(n, "form") && attrValue(n, "id") == "header"
@@ -104,6 +104,14 @@ func personIdentity(root *html.Node) (name, code, active string, err error) {
 	roleForms := findElements(root, func(n *html.Node) bool {
 		return isTag(n, "form") && attrValue(n, "id") == "rollivalik"
 	})
+	// Transpordiamet omits the role-selection form when the person has no
+	// legal-entity representation right, so there is no role to choose.
+	// In that case, identify the logged-in person from the contact dialog.
+	// When the form is present, retain the selected-person validation below.
+	if len(roleForms) == 0 {
+		name, code, err := contactIdentity(root)
+		return name, code, active, err
+	}
 	var selected []*html.Node
 	for _, form := range roleForms {
 		selected = append(selected, findElements(form, func(n *html.Node) bool {
@@ -154,6 +162,33 @@ func personIdentity(root *html.Node) (name, code, active string, err error) {
 	return name, code, active, nil
 }
 
+func contactIdentity(root *html.Node) (string, string, error) {
+	dialogs := findElements(root, func(n *html.Node) bool { return attrValue(n, "id") == "kontaktDialog" })
+	if len(dialogs) != 1 {
+		return "", "", errUnreadableAnswer
+	}
+	headings := findElements(dialogs[0], func(n *html.Node) bool {
+		return isTag(n, "h2") && n.Parent != nil && isTag(n.Parent, "form")
+	})
+	if len(headings) != 1 {
+		return "", "", errUnreadableAnswer
+	}
+	heading := normalizeText(textOf(headings[0]))
+	separator := strings.LastIndexAny(heading, " ,")
+	if separator < 0 {
+		return "", "", errUnreadableAnswer
+	}
+	name := strings.TrimSpace(strings.TrimSuffix(heading[:separator], ","))
+	code := heading[separator+1:]
+	if strings.HasPrefix(code, "(") && strings.HasSuffix(code, ")") {
+		code = code[1 : len(code)-1]
+	}
+	if name == "" || !validPersonalCode(code) {
+		return "", "", errUnreadableAnswer
+	}
+	return name, code, nil
+}
+
 // validPersonalCode requires exactly eleven ASCII digits, without an EE prefix.
 func validPersonalCode(code string) bool {
 	if len(code) != 11 {
@@ -178,7 +213,7 @@ func hasGreeting(root *html.Node, name string) bool {
 		return false
 	})
 	for _, h := range headings {
-		if normalizeText(textOf(h)) == want {
+		if strings.EqualFold(normalizeText(textOf(h)), want) {
 			return true
 		}
 	}
